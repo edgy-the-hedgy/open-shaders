@@ -18,7 +18,6 @@ namespace DX12Native
 		uint32_t unify = kDefaultRuntimeUnificationRadius;
 		uint32_t exclude = kDefaultPreparedExclusionRadius;
 		bool additive = true;
-		bool preserveShadowLights = false;
 		bool operator==(const NativeLightSettings&) const = default;
 	};
 
@@ -34,14 +33,6 @@ namespace DX12Native
 		for (const auto& light : prepared)
 			if (light.referenceID)
 				preparedIDs.insert(light.referenceID);
-		if (!settings.preserveShadowLights) {
-			for (const auto& emitter : runtime)
-				if (!emitter.placedReference || !preparedIDs.contains(emitter.placedReference))
-					supplemental.push_back(emitter.value);
-			auto lights = ConsolidateFullShadowLights<Light>(prepared, supplemental, settings.unify, settings.exclude, settings.additive);
-			lights.resize(std::min(lights.size(), limit));
-			return { std::move(lights), uint32_t(prepared.size()) };
-		}
 		std::unordered_set<uint32_t> exactPlaced;
 		std::vector<Light> exact, preparedSelection;
 		for (const auto& emitter : runtime) {
@@ -84,11 +75,8 @@ namespace DX12Native
 	template <class Light>
 	PackedNativeLight PackNativeLight(const Light& light)
 	{
-		const float strength = std::max(light.color.x, 0.0f) * 0.2126f +
-		                       std::max(light.color.y, 0.0f) * 0.7152f +
-		                       std::max(light.color.z, 0.0f) * 0.0722f;
 		return { { { light.position.x, light.position.y, light.position.z, light.radius },
-			{ strength * std::max(light.fade, 0.0f), light.emitterRadius * light.emitterRadius,
+			{ NativeLightStrength(light), light.emitterRadius * light.emitterRadius,
 				std::max(light.emitterRadius, 0.0f), std::bit_cast<float>(light.referenceID) } } };
 	}
 }

@@ -1,5 +1,7 @@
+#include "../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
+#include "Features/DX12/LightSlicePriority.h"
 #include "Features/DX12/NativeLightPublication.h"
 #include "Features/DX12/NativeShadowHistory.h"
 #include "Features/DX12/SpatialGrid.h"
@@ -166,21 +168,28 @@ TEST_CASE("DX12 full RT keeps the two accepted checkerboard layouts", "[dx12][sh
 	CHECK(ShadowVariant(kShadowQualityPerformance) == 2);
 }
 
-TEST_CASE("Per-light visibility preserves ordinary trace variants and bounds array capacity", "[dx12][shadow]")
+TEST_CASE("Per-light visibility pairs every trace variant and bounds array capacity", "[dx12][shadow]")
 {
 	using namespace DX12Native;
-	CHECK(ShadowTraceVariant(kShadowQualityOffloading, true) == 0u);
+	CHECK(ShadowTraceVariant(kShadowQualityOffloading, false) == 0u);
+	CHECK(ShadowTraceVariant(kShadowQualityOffloading, true) == 3u);
 	CHECK(ShadowTraceVariant(kShadowQualityQuality, false) == 1u);
 	CHECK(ShadowTraceVariant(kShadowQualityPerformance, false) == 2u);
-	CHECK(ShadowTraceVariant(kShadowQualityQuality, true) == 3u);
-	CHECK(ShadowTraceVariant(kShadowQualityPerformance, true) == 4u);
+	CHECK(ShadowTraceVariant(kShadowQualityQuality, true) == 4u);
+	CHECK(ShadowTraceVariant(kShadowQualityPerformance, true) == 5u);
 	CHECK(ShadowTraceVariant(kShadowQualityPerformance, true) < kShadowTracePipelineCount);
 	CHECK(ShadowVisibilityCount(4096u, false) == 0u);
 	CHECK(ShadowVisibilityCount(0u, true) == 0u);
 	CHECK(ShadowVisibilityCount(1u, true) == 1u);
 	CHECK(ShadowVisibilityCount(4096u, true) == kMaxLightVisibilitySlots);
+	CHECK(ShadowTracedCount(187u, 64u, false) == 64u);
+	CHECK(ShadowTracedCount(187u, 64u, true) == 187u);
+	// A frame without slices shades from the combined mask, which needs every light.
+	CHECK(ShadowTracedCount(187u, 0u, false) == 187u);
 	CHECK(ShadowVisibilityCapacity(0u) == 0u);
 	CHECK(ShadowVisibilityCapacity(1u) == 2u);
+	CHECK(ShadowVisibilityCapacity(3u) == 4u);
+	CHECK(ShadowVisibilityCapacity(33u) == 64u);
 	CHECK(ShadowVisibilityCapacity(kMaxLightVisibilitySlots) == kMaxLightVisibilitySlots);
 }
 
@@ -198,6 +207,51 @@ namespace
 		uint64_t runtimeIdentity = 0;
 		uint32_t unifiedCount = 1;
 	};
+}
+
+TEST_CASE("Light slices go to shadow slots, then to the strongest lights in view", "[dx12][shadow]")
+{
+	using namespace DX12Native;
+	using Light = ConsolidationLight;
+	// referenceID doubles as the tier so each case reads from the light list alone.
+	const auto tier = [](const Light& light) { return static_cast<SliceTier>(light.referenceID); };
+	const auto make = [](SliceTier t, float distance, uint64_t identity) {
+		return Light{ .referenceID = static_cast<uint32_t>(t), .position = { distance, 0, 0 }, .runtimeIdentity = identity };
+	};
+	const Light::Vector viewer{ 0, 0, 0 };
+	LightSliceOrder<Light> order;
+	std::vector<Light> lights{ make(SliceTier::OutOfView, 0, 1), make(SliceTier::InView, 500, 2),
+		make(SliceTier::InView, 100, 3), make(SliceTier::ShadowSlot, 4000, 4) };
+	auto result = order.Order(std::span<const Light>(lights), 2, viewer, tier);
+	REQUIRE(result.size() == 4);
+	CHECK(result[0].runtimeIdentity == 4);
+	CHECK(result[1].runtimeIdentity == 3);
+	// Lights without a slice keep their submitted order.
+	CHECK(result[2].runtimeIdentity == 1);
+	CHECK(result[3].runtimeIdentity == 2);
+
+	// A holder survives a slightly stronger rival and yields to a clearly stronger one.
+	lights = { make(SliceTier::InView, 100, 3), make(SliceTier::InView, 95, 5) };
+	result = order.Order(std::span<const Light>(lights), 1, viewer, tier);
+	CHECK(result[0].runtimeIdentity == 3);
+	lights[1].fade = 2;
+	result = order.Order(std::span<const Light>(lights), 1, viewer, tier);
+	CHECK(result[0].runtimeIdentity == 5);
+
+	// More slices than lights serves all of them.
+	CHECK(order.Order(std::span<const Light>(lights), 64, viewer, tier).size() == 2);
+}
+
+TEST_CASE("Slice keys separate prepared lights and reject unusable scores", "[dx12][shadow]")
+{
+	using namespace DX12Native;
+	using Light = ConsolidationLight;
+	const Light a{ .referenceID = 7, .position = { 0, 0, 0 } };
+	const Light b{ .referenceID = 7, .position = { 64, 0, 0 } };
+	CHECK(SliceKey(a) != SliceKey(b));
+	CHECK(SliceKey(Light{ .runtimeIdentity = 9 }) == 9);
+	CHECK(SliceScore(Light{ .radius = 0 }, Light::Vector{ 0, 0, 0 }) == 0.0f);
+	CHECK(SliceScore(Light{ .fade = -1 }, Light::Vector{ 10, 0, 0 }) == 0.0f);
 }
 
 TEST_CASE("Full-shadow consolidation preserves prepared authority", "[dx12][shadow]")
@@ -458,10 +512,6 @@ TEST_CASE("Exact shadow-light identity replaces its prepared placeholder", "[dx1
 	std::array<Light, 1> prepared{ placed };
 	std::array<Emitter, 1> emitters{ Emitter{ runtime, 11, true } };
 	DX12Native::NativeLightSettings settings;
-	auto legacy = DX12Native::BuildNativeLightInventory<Light, Emitter>(prepared, emitters, settings, 16);
-	REQUIRE(legacy.first.size() == 1);
-	CHECK(legacy.first.front().runtimeIdentity == 0);
-	settings.preserveShadowLights = true;
 	auto exact = DX12Native::BuildNativeLightInventory<Light, Emitter>(prepared, emitters, settings, 16);
 	REQUIRE(exact.first.size() == 1);
 	CHECK(exact.first.front().runtimeIdentity == 42);
@@ -497,4 +547,22 @@ TEST_CASE("Scene preparation worker recovery is bounded", "[dx12][scene-prep]")
 	CHECK(DX12::CanRestartPreparationWorker(DX12::kMaxPreparationWorkerRestarts - 1));
 	CHECK_FALSE(DX12::CanRestartPreparationWorker(DX12::kMaxPreparationWorkerRestarts));
 	CHECK_FALSE(DX12::CanRestartPreparationWorker(UINT32_MAX));
+}
+
+TEST_CASE("A light's shadow slices pack into one word", "[dx12][shadow]")
+{
+	using namespace DX12Native;
+	CHECK_FALSE(HasLightShadow(kNoLightShadow));
+	CHECK_FALSE(HasLightShadow(kNoLightShadow | kLightShadowFadesWithSlot));
+	const uint packed = PackLightShadow(5u, 63u, kLightShadowFadesWithSlot);
+	CHECK(HasLightShadow(packed));
+	CHECK(LightShadowCurrent(packed) == 5u);
+	CHECK(LightShadowPrevious(packed) == 63u);
+	CHECK((packed & kLightShadowFadesWithSlot) != 0u);
+	const uint previousOnly = PackLightShadow(kNoLightShadowSlice, 7u, 0u);
+	CHECK(HasLightShadow(previousOnly));
+	CHECK(LightShadowCurrent(previousOnly) == kNoLightShadowSlice);
+	CHECK(LightShadowPrevious(previousOnly) == 7u);
+	CHECK(PackLightShadow(kNoLightShadowSlice, kNoLightShadowSlice, 0u) == kNoLightShadow);
+	CHECK(LightShadowCurrent(PackLightShadow(1u, 2u, 0xFFu)) == 1u);
 }
