@@ -13,20 +13,13 @@
 
 namespace DX12
 {
-	struct CapturedMeshSlice
-	{
-		std::vector<uint8_t> vertices;
-		std::vector<uint16_t> indices;
-		uint32_t vertexCount = 0;
-		uint32_t stride = 0;
-	};
-
 	struct CapturedAttachedShape
 	{
 		uint64_t identity = 0;
 		std::shared_ptr<const CapturedMeshSlice> mesh;
 		std::array<float, 12> transform{};
 		CasterSource casterSource;
+		bool primaryReceiver = true, shadowCaster = true;
 	};
 
 	struct UnattachedModelPlacement
@@ -66,7 +59,6 @@ namespace DX12
 		bool enumerationComplete = false;
 		bool hasUnattachedCells = false;
 		bool lightCapacityExceeded = false;
-		bool candidateOverflow = false;
 		bool captureBudgetExceeded = false;
 		bool spatialBoundsKnown = true;
 		PreparationBounds spatialBounds;
@@ -74,6 +66,7 @@ namespace DX12
 		uint32_t unlocalizedRejections = 0;
 		double captureMs = 0.0;
 		std::vector<CapturedAttachedShape> attachedShapes;
+		std::vector<AlphaBakeInput> alphaShapes;
 		std::vector<UnattachedModelPlacement> unattachedPlacements;
 		std::vector<PreparedLight> lights;
 		uint32_t nifSources = 0, missingShapes = 0;
@@ -95,12 +88,12 @@ namespace DX12
 		double captureMs = 0.0;
 	};
 
-	/** @brief Captures live references, terrain, lights, and unattached model descriptors on the game thread. */
+	// Captures live references, terrain, lights, and unattached model descriptors on the game thread.
 	[[nodiscard]] std::optional<ScenePrepRequest> CaptureScenePrepRequest(
 		SubcellKey a_key, uint32_t a_size, const RE::TESObjectCELL* a_cell,
 		const RE::TESWorldSpace* a_world, bool a_predictive, bool a_corner, bool a_consolidate, bool a_loading);
 
-	/** @brief Bounded, revision-aware subcell preparation on the shared native executor. */
+	// Bounded, revision-aware subcell preparation on the shared native executor.
 	class ScenePrepWorker
 	{
 	public:
@@ -117,7 +110,7 @@ namespace DX12
 		std::optional<ScenePrepResult> Take();
 		void Cancel();
 		void Cancel(SubcellKey key);
-		/** @brief Releases retained engine NiObjects only on the owning game thread. */
+		// Releases retained engine NiObjects only on the owning game thread.
 		void DrainRetiredObjects();
 
 	private:

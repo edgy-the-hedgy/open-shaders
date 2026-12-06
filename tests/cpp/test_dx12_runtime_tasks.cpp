@@ -1,5 +1,7 @@
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
+#include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "Features/DX12/AccelerationBatchPolicy.h"
+#include "Features/DX12/AlphaBakePolicy.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
 #include "Features/DX12/NativeLightPublication.h"
@@ -42,6 +44,29 @@ TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 0));
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 4));
 	CHECK_FALSE(DX12::PreparationWorkerAcceptsRequest(5, 5));
+}
+
+TEST_CASE("Whole interiors use enumeration and memory rather than spatial or light limits", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	CHECK(CanConsolidateInterior(true, true, false));
+	CHECK_FALSE(CanConsolidateInterior(false, true, false));
+	CHECK_FALSE(CanConsolidateInterior(true, false, false));
+	CHECK_FALSE(CanConsolidateInterior(true, true, true));
+	CHECK(ClassifyTilePreparation(true, true, false, true) == TilePreparationOutcome::Partial);
+	CHECK_FALSE(ConsolidationHeadroomImproved(109, 100));
+	CHECK(ConsolidationHeadroomImproved(110, 100));
+	CHECK(ConsolidationHeadroomImproved(1, 0));
+	CHECK_FALSE(ConsolidationHeadroomImproved(0, 0));
+}
+
+TEST_CASE("Runtime geometry uses the pool while queue backpressure scales with capacity", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	CHECK(TaskLaneLimit(TaskLane::RuntimeGeometry, 8) == 8);
+	CHECK(TaskLaneLimit(TaskLane::SceneModel, 8) == 1);
+	CHECK(TaskLaneQueueLimit(TaskLane::RuntimeGeometry, 2) == 8);
+	CHECK(TaskLaneQueueLimit(TaskLane::RuntimeGeometry, 16) == 64);
 }
 
 TEST_CASE("Independent native producers execute concurrently", "[dx12][runtime-task]")
@@ -892,6 +917,8 @@ TEST_CASE("A drawn shape held at its exact pose is answered by its key", "[dx12]
 	CHECK_FALSE(key == MakeHeldGeometryKey(0x1000, 0x2008, pose, 12, 20));
 	CHECK_FALSE(key == MakeHeldGeometryKey(0x1000, 0x2000, pose, 13, 20));
 	CHECK_FALSE(key == MakeHeldGeometryKey(0x1000, 0x2000, pose, 12, 21));
+	CHECK_FALSE(key == MakeHeldGeometryKey(0x1000, 0x2000, pose, 12, 20, 1));
+	CHECK_FALSE(key == MakeHeldGeometryKey(0x1000, 0x2000, pose, 12, 20, 2));
 }
 
 TEST_CASE("A held shape is answered only under the scope it was remembered in", "[dx12][runtime-task]")
@@ -966,4 +993,31 @@ TEST_CASE("A full set of the held shape cache gives up one slot at a time", "[dx
 	CHECK_FALSE(cache.Holds(sameSet[HeldGeometryCache::kWays + 1], scope));
 	cache.Remember(sameSet[HeldGeometryCache::kWays], scope);
 	CHECK(cache.Holds(sameSet[HeldGeometryCache::kWays], scope));
+}
+
+TEST_CASE("Alpha baking keeps uniform coverage and isolates mixed coverage", "[dx12][alpha-bake]")
+{
+	using namespace DX12;
+	CHECK(AlphaRangeClass(0.7f, 1.0f, 0.5f, 6u) == 1);
+	CHECK(AlphaRangeClass(0.0f, 0.4f, 0.5f, 6u) == -1);
+	CHECK(AlphaRangeClass(0.0f, 1.0f, 0.5f, 6u) == 0);
+	CHECK(AlphaRangeClass(0.5f, 0.5f, 0.5f, 6u) == 1);
+	CHECK(AlphaRangeClass(0.0f, 1.0f, 0.5f, 0u) == 1);
+	CHECK(AlphaRangeClass(0.0f, 1.0f, 0.5f, 7u) == -1);
+	CHECK(TaskLaneLimit(TaskLane::AlphaBake, 16u) == 1u);
+	CHECK(TaskLaneLimit(TaskLane::SceneDecode, 16u) == 16u);
+}
+
+TEST_CASE("Native geometry source and ray purpose masks are disjoint", "[dx12][runtime-task]")
+{
+	using namespace DX12Native;
+	CHECK((kStaticReceivers & kAllCasters) == 0u);
+	CHECK((kPreparedReceiver & kRuntimeReceiver) == 0u);
+	CHECK((kPreparedCaster & kRuntimeCaster) == 0u);
+	CHECK((kDynamicReceiver & (kStaticReceivers | kAllCasters)) == 0u);
+	CHECK((kDynamicCaster & kStaticCasters) == 0u);
+	CHECK(((kPreparedReceiver | kPreparedCaster) & kRuntimeReceiver) == 0u);
+	CHECK(((kRuntimeReceiver | kRuntimeCaster) & kPreparedCaster) == 0u);
+	CHECK((kRuntimeReceiver & kStaticCasters) == 0u);
+	CHECK((kRuntimeCaster & kStaticReceivers) == 0u);
 }
