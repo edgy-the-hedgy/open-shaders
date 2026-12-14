@@ -13,6 +13,7 @@ ByteAddressBuffer GeometryBuffers[] : register(t3);
 Texture2D<float4> DiffuseTextures[] : register(t0, space1);
 SamplerState DiffuseSampler : register(s0);
 ByteAddressBuffer DiffuseReady : register(t0, space2);
+StructuredBuffer<NativeDynamicPart> DynamicParts : register(t0, space3);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 
@@ -29,6 +30,8 @@ cbuffer PrimaryInputs : register(b0)
     uint SurfaceCount;
     uint DiffuseCount;
     uint GeometryBufferCount;
+    uint DynamicPartCount;
+    uint3 Padding;
 };
 
 struct PrimaryPayload
@@ -65,18 +68,58 @@ float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
     return float3(dot(surface.row0.xyz, edge), dot(surface.row1.xyz, edge), dot(surface.row2.xyz, edge));
 }
 
-bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices)
+bool ResolveSurface(PrimaryPayload hit, out NativeGeometrySurface surface, out uint primitive,
+    out uint firstVertex, out uint indexBuffer)
 {
     surface = (NativeGeometrySurface)0;
+    primitive = hit.primitive;
+    firstVertex = 0u;
+    indexBuffer = 0u;
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) == 0u)
+    {
+        if (hit.surface >= SurfaceCount)
+            return false;
+        surface = Surfaces[hit.surface];
+        indexBuffer = surface.bufferIndex;
+        return true;
+    }
+    const uint instance = hit.surface & ~kPrimaryDynamicSurfaceBit;
+    // Upper-bound search across sorted (instance, first primitive) pairs.
+    // The following range check rejects gaps and other instances.
+    uint lo = 0u, hi = DynamicPartCount;
+    while (lo < hi)
+    {
+        const uint mid = lo + (hi - lo) / 2u;
+        const NativeDynamicPart part = DynamicParts[mid];
+        if (part.instance < instance || (part.instance == instance && part.firstPrimitive <= hit.primitive))
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo == 0u)
+        return false;
+    const NativeDynamicPart part = DynamicParts[lo - 1u];
+    if (part.instance != instance || hit.primitive < part.firstPrimitive ||
+        hit.primitive - part.firstPrimitive >= part.surface.triangleCount)
+        return false;
+    surface = part.surface;
+    primitive = hit.primitive - part.firstPrimitive;
+    firstVertex = part.firstVertex;
+    indexBuffer = part.indexBuffer;
+    return true;
+}
+
+bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices, out uint firstVertex)
+{
     indices = 0u;
-    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
+    uint primitive, indexBuffer;
+    if (!ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer))
         return false;
-    surface = Surfaces[hit.surface];
     const uint flags = required | kGeometryHasTriangles;
-    if ((surface.flags & flags) != flags ||
-        hit.primitive >= surface.triangleCount || surface.bufferIndex >= GeometryBufferCount)
+    if ((surface.flags & flags) != flags || primitive >= surface.triangleCount ||
+        surface.bufferIndex >= GeometryBufferCount || indexBuffer >= GeometryBufferCount)
         return false;
-    indices = GeometryBuffers[NonUniformResourceIndex(surface.bufferIndex)].Load3(surface.indexOffset + hit.primitive * 12u);
+    indices = GeometryBuffers[NonUniformResourceIndex(indexBuffer)].Load3(surface.indexOffset + primitive * 12u);
     return all(indices < surface.vertexCount);
 }
 
@@ -85,7 +128,8 @@ bool GeometricNormal(PrimaryPayload hit, out float3 normal)
     normal = 0.0f;
     NativeGeometrySurface surface;
     uint3 indices;
-    if (!ReadTriangle(hit, 0u, surface, indices))
+    uint firstVertex;
+    if (!ReadTriangle(hit, 0u, surface, indices, firstVertex))
         return false;
     const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
     const float3 a = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u));
@@ -112,7 +156,8 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
     a = b = c = 0u;
     weights = 0.0f;
     uint3 indices;
-    if (!ReadTriangle(hit, required, surface, indices) || surface.attributeBuffer >= GeometryBufferCount)
+    uint firstVertex;
+    if (!ReadTriangle(hit, required, surface, indices, firstVertex) || surface.attributeBuffer >= GeometryBufferCount)
         return false;
     const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
     weights = DecodeBarycentrics(hit.barycentrics);
@@ -128,6 +173,9 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
             DecodeBarycentrics(provenance.w) * weights.y +
             DecodeBarycentrics(last) * weights.z;
     }
+    if (any(indices < firstVertex))
+        return false;
+    indices -= firstVertex;
     if (any(indices >= surface.attributeVertexCount))
         return false;
     a = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.x * 16u);
@@ -204,11 +252,10 @@ void PrimaryRayGen()
         if (DiagnosticMode == kPrimaryDiagnosticIdentity)
         {
             uint identity = payload.surface + 1u;
-            if ((payload.surface & kPrimaryDynamicSurfaceBit) == 0u && payload.surface < SurfaceCount)
-            {
-                const NativeGeometrySurface surface = Surfaces[payload.surface];
+            NativeGeometrySurface surface;
+            uint primitive, firstVertex, indexBuffer;
+            if (ResolveSurface(payload, surface, primitive, firstVertex, indexBuffer))
                 identity = surface.stableIdentityLow ^ surface.stableIdentityHigh;
-            }
             const uint hash = identity * 0x9e3779b9u;
             color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
         }
@@ -276,9 +323,10 @@ void PrimaryRayGen()
         else if (DiagnosticMode == kPrimaryDiagnosticMaterial)
         {
             color = float3(1.0f, 0.0f, 1.0f);
-            if ((payload.surface & kPrimaryDynamicSurfaceBit) == 0u && payload.surface < SurfaceCount)
+            NativeGeometrySurface surface;
+            uint primitive, firstVertex, indexBuffer;
+            if (ResolveSurface(payload, surface, primitive, firstVertex, indexBuffer))
             {
-                const NativeGeometrySurface surface = Surfaces[payload.surface];
                 if ((surface.materialIdentityLow | surface.materialIdentityHigh) != 0u)
                 {
                     const uint hash = (surface.materialIdentityLow ^ surface.materialIdentityHigh) * 0x9e3779b9u;

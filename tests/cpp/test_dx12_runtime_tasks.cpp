@@ -1620,10 +1620,22 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
 	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 176);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 192);
 	CHECK((kPrimaryMaxInstanceIndex & kPrimaryDynamicSurfaceBit) == 0);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryMissSurface);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryUnavailableSurface);
 	const NativeGeometry::SurfaceRecord unavailable;
 	CHECK(unavailable.flags == 0);
 	CHECK(unavailable.materialIndex == UINT32_MAX);
+}
+
+TEST_CASE("Dynamic surface ranges remain local to the associated BLAS", "[dx12][geometry]")
+{
+	using NativeGeometry::ValidDynamicRange;
+	CHECK(ValidDynamicRange(0, 3, 10));
+	CHECK(ValidDynamicRange(3, 7, 10));
+	CHECK_FALSE(ValidDynamicRange(10, 1, 10));
+	CHECK_FALSE(ValidDynamicRange(0, 0, 10));
+	CHECK_FALSE(ValidDynamicRange(11, 1, 10));
+	CHECK_FALSE(ValidDynamicRange(UINT32_MAX - 1, 4, UINT32_MAX));
 }

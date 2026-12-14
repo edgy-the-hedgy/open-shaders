@@ -55,6 +55,59 @@ namespace DX12Native
 		uint64_t Bytes() const { return sizeof(CharacterPart) + (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
 	};
 
+	struct CharacterAttributes
+	{
+		winrt::com_ptr<ID3D12Resource> buffer;
+		std::vector<uint32_t> offsets;
+	};
+
+	// Only the producer uploads vertex attributes. Combined TLAS publications
+	// share the immutable streams rather than copying all actor vertices again.
+	inline std::shared_ptr<const CharacterAttributes> PublishCharacterAttributes(ID3D12Device* device,
+		const std::shared_ptr<const std::vector<CharacterPart>>& parts,
+		const std::shared_ptr<const CharacterAttributes>& reusable = {})
+	{
+		if (!device || !parts || parts->empty())
+			return {};
+		try {
+			auto result = std::make_shared<CharacterAttributes>();
+			result->offsets.resize(parts->size(), UINT32_MAX);
+			uint64_t bytes = 0;
+			for (size_t i = 0; i < parts->size(); ++i) {
+				const auto& part = (*parts)[i];
+				if (!part.attributes || !part.vertexCount || part.attributes->vertices.size() != part.vertexCount)
+					continue;
+				if (part.attributes->Bytes() > UINT32_MAX - bytes)
+					return {};
+				result->offsets[i] = uint32_t(bytes);
+				bytes += part.attributes->Bytes();
+			}
+			if (!bytes)
+				return {};
+			if (reusable && reusable.use_count() == 1 && reusable->buffer && reusable->buffer->GetDesc().Width >= bytes) {
+				result->buffer = reusable->buffer;
+			} else {
+				const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+				const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				if (!allocation || allocation == UINT64_MAX || allocation > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
+					return {};
+				result->buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::CharacterAttributes");
+			}
+			Util::NativeUploadMapping mapping(result->buffer.get());
+			for (size_t i = 0; i < parts->size(); ++i) {
+				if (result->offsets[i] == UINT32_MAX)
+					continue;
+				const auto& attributes = *(*parts)[i].attributes;
+				mapping.Write(result->offsets[i], attributes.vertices.data(), size_t(attributes.Bytes()));
+			}
+			return result;
+		} catch (const std::exception& error) {
+			logger::warn("[NativeGeometry] Character attributes unavailable: {}", error.what());
+			return {};
+		}
+	}
+
 	struct CharacterSurface
 	{
 		enum class Kind : uint8_t { NPCGroup, PlayerGroup, RigidMover };
@@ -64,6 +117,9 @@ namespace DX12Native
 		std::array<float, 12> transform{}, previousTransform{};
 		bool previousTransformValid = false;
 		std::shared_ptr<const std::vector<CharacterPart>> partRecords;
+		winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
+		std::shared_ptr<const CharacterAttributes> renderAttributes;
+		uint32_t vertexCount = 0;
 	};
 	struct CharacterCasterFrame
 	{
@@ -449,7 +505,7 @@ namespace DX12Native
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(runtime.shaderProperty ? runtime.shaderProperty->material : nullptr);
+				part.material = NativeGeometry::CaptureMaterial(runtime.shaderProperty ? runtime.shaderProperty->material : nullptr, {}, true);
 				out.partRecords.push_back(std::move(part));
 			}
 			out.indices.insert(out.indices.end(), indices.begin(), indices.end());
@@ -537,7 +593,7 @@ namespace DX12Native
 				part.bindPose = true;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr);
+				part.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr, {}, true);
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
@@ -1418,6 +1474,8 @@ namespace DX12Native
 				                   (*selected)->actorRefits < kMaxActorRefits;
 				reusedUnsubmitted = reuse;
 				auto next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
+				const auto reusableAttributes = renderingMetadata && reuse && !next->surfaces.empty() ?
+					next->surfaces.front().renderAttributes : nullptr;
 				next->frame = frame;
 				next->scope = scope;
 				// Never retain a character pose beyond one frame of asynchronous latency.
@@ -1453,6 +1511,13 @@ namespace DX12Native
 					UpdateTable(next->palette.get(), snapshot.bones);
 					if (next->topologyIndices != snapshot.indices)
 						UpdateTable(next->indices.get(), snapshot.indices);
+				}
+				if (renderingMetadata) {
+					auto& surface = next->surfaces.front();
+					surface.renderPositions = next->positions;
+					surface.renderIndices = next->indices;
+					surface.vertexCount = next->vertices;
+					surface.renderAttributes = PublishCharacterAttributes(device.get(), surface.partRecords, reusableAttributes);
 				}
 				D3D12_RAYTRACING_INSTANCE_DESC instance{};
 				instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
@@ -1623,6 +1688,12 @@ namespace DX12Native
 								continue;
 							auto positions = Table(device.get(), mesh.positions);
 							auto indices = Table(device.get(), mesh.indices);
+							if (renderingMetadata) {
+								mesh.renderPositions = positions;
+								mesh.renderIndices = indices;
+								mesh.vertexCount = uint32_t(mesh.positions.size());
+								mesh.renderAttributes = PublishCharacterAttributes(device.get(), mesh.partRecords);
+							}
 							D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 							geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
 							geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
@@ -1667,6 +1738,10 @@ namespace DX12Native
 						auto& surface = next->surfaces.emplace_back(CharacterSurface{ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
 							reinterpret_cast<uintptr_t>(mesh.geometry.get()), mover.transform });
 						surface.partRecords = mesh.partRecords;
+						surface.renderPositions = mesh.renderPositions;
+						surface.renderIndices = mesh.renderIndices;
+						surface.renderAttributes = mesh.renderAttributes;
+						surface.vertexCount = mesh.vertexCount;
 						if (combined && combined->scope == scope && frame - combined->frame <= 1u) {
 							for (const auto& previous : combined->surfaces) {
 								if (previous.kind == surface.kind && previous.objectIdentity == surface.objectIdentity &&
@@ -1742,6 +1817,9 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> blas;
 			uint32_t triangleCount = 0;
 			std::shared_ptr<const std::vector<CharacterPart>> partRecords;
+			winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
+			std::shared_ptr<const CharacterAttributes> renderAttributes;
+			uint32_t vertexCount = 0;
 			uint32_t lastFrame = 0, lastTransformFrame = 0, lastMask = 0, lastSkipFrame = UINT32_MAX;
 			Bone lastTransform{}, lastObservedTransform{};
 			uint32_t lastOwnerValidation = 0, lastObservedMask = 0;

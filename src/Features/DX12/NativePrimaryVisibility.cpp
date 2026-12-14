@@ -21,6 +21,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <unordered_map>
 
 namespace DX12Native
 {
@@ -35,9 +36,10 @@ namespace DX12Native
 			uint32_t width, height, projectionMode, diagnosticMode;
 			Matrix viewProjection;
 			uint32_t sceneDomains, surfaceCount, diffuseCount, geometryBufferCount;
+			uint32_t dynamicPartCount, padding[3]{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
-		static_assert(sizeof(Constants) == 240 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(sizeof(Constants) == 256 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
 		struct Pipeline
 		{
@@ -56,7 +58,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[9]{};
+				D3D12_ROOT_PARAMETER params[10]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -72,6 +74,8 @@ namespace DX12Native
 				params[7].DescriptorTable = { 1, &ranges[2] };
 				params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[8].Descriptor.RegisterSpace = 2;
+				params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[9].Descriptor.RegisterSpace = 3;
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -79,7 +83,7 @@ namespace DX12Native
 				sampler.MaxLOD = D3D12_FLOAT32_MAX;
 				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 9, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 10, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				const auto serializedResult = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put());
 				if (FAILED(serializedResult) && errors)
@@ -157,6 +161,9 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene;
 			std::shared_ptr<const CharacterCasterFrame> characters;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
+			std::shared_ptr<const CharacterCasterFrame> descriptorCharacters;
+			winrt::com_ptr<ID3D12Resource> dynamicPartTable;
+			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
 #ifdef TRACY_ENABLE
 			winrt::com_ptr<ID3D12QueryHeap> timestamps;
@@ -173,27 +180,116 @@ namespace DX12Native
 			return child && expected && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(owner.put()))) && owner.get() == expected;
 		}
 
-		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry,
-			NativeTextures::DiffuseSnapshot diffuse = {})
+		struct DynamicBindings
 		{
-			const size_t bufferCount = geometry ? geometry->buffers.size() : 0;
+			std::vector<NativeGeometry::DynamicPartRecord> parts;
+			std::vector<ID3D12Resource*> buffers;
+			std::vector<std::string> paths;
+		};
+
+		DynamicBindings CollectDynamicBindings(const NativeGeometry::Publication* geometry, const CharacterCasterFrame* characters)
+		{
+			using namespace NativeGeometry;
+			DynamicBindings result;
+			if (geometry)
+				result.paths = geometry->diffusePaths;
+			if (!characters)
+				return result;
+			const auto bufferBase = geometry ? uint32_t(geometry->buffers.size()) : 0u;
+			std::unordered_map<ID3D12Resource*, uint32_t> bufferIndices;
+			std::unordered_map<std::string, uint32_t> materialIndices;
+			for (uint32_t i = 0; i < result.paths.size(); ++i)
+				materialIndices.try_emplace(result.paths[i], i);
+			const auto bufferIndex = [&](ID3D12Resource* resource) {
+				const auto [found, inserted] = bufferIndices.try_emplace(resource, bufferBase + uint32_t(result.buffers.size()));
+				if (inserted)
+					result.buffers.push_back(resource);
+				return found->second;
+			};
+			for (uint32_t instance = 0; instance < characters->surfaces.size(); ++instance) {
+				const auto& source = characters->surfaces[instance];
+				if (!source.partRecords || !source.renderPositions || !source.renderIndices ||
+					uint64_t(source.vertexCount) * 12u > source.renderPositions->GetDesc().Width ||
+					uint64_t(source.triangleCount) * 12u > source.renderIndices->GetDesc().Width)
+					continue;
+				const auto positionBuffer = bufferIndex(source.renderPositions.get());
+				const auto indexBuffer = bufferIndex(source.renderIndices.get());
+				for (size_t i = 0; i < source.partRecords->size(); ++i) {
+					const auto& part = (*source.partRecords)[i];
+					if (!ValidDynamicRange(part.firstPrimitive, part.primitiveCount, source.triangleCount) ||
+						!ValidDynamicRange(part.firstVertex, part.vertexCount, source.vertexCount))
+						continue;
+					auto& entry = result.parts.emplace_back();
+					entry.instance = instance;
+					entry.firstPrimitive = part.firstPrimitive;
+					entry.firstVertex = part.firstVertex;
+					entry.indexBuffer = indexBuffer;
+					auto& record = entry.surface;
+					record.bufferIndex = positionBuffer;
+					record.indexOffset = part.firstPrimitive * 12u;
+					record.triangleCount = part.primitiveCount;
+					record.vertexCount = source.vertexCount;
+					record.flags = kGeometryHasTriangles;
+					const auto identity = uint64_t(part.objectIdentity);
+					record.stableIdentityLow = uint32_t(identity);
+					record.stableIdentityHigh = uint32_t(identity >> 32);
+					record.transform = source.transform;
+					record.previousTransform = source.previousTransform;
+					if (source.previousTransformValid)
+						record.flags |= kGeometryHasPreviousTransform;
+					record.materialIdentityLow = uint32_t(part.material.identity);
+					record.materialIdentityHigh = uint32_t(part.material.identity >> 32);
+					if (source.renderAttributes && source.renderAttributes->buffer && part.attributes &&
+						i < source.renderAttributes->offsets.size() && source.renderAttributes->offsets[i] != UINT32_MAX) {
+						record.attributeBuffer = bufferIndex(source.renderAttributes->buffer.get());
+						record.attributeOffset = source.renderAttributes->offsets[i];
+						record.attributeVertexCount = part.vertexCount;
+						// Actor vertices are already posed in world space. Bind-pose
+						// normals/tangents must not be presented as posed shading data.
+						record.flags |= part.attributes->flags &
+							(source.kind == CharacterSurface::Kind::RigidMover ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
+						if (!part.material.diffusePath.empty()) {
+							const auto [found, inserted] = materialIndices.try_emplace(part.material.diffusePath, uint32_t(result.paths.size()));
+							if (inserted)
+								result.paths.push_back(part.material.diffusePath);
+							record.materialIndex = found->second;
+							record.clampMode = part.material.clampMode;
+							record.uvTransform = part.material.uvTransform;
+						}
+					}
+				}
+			}
+			std::ranges::sort(result.parts, [](const auto& a, const auto& b) {
+				return a.instance == b.instance ? a.firstPrimitive < b.firstPrimitive : a.instance < b.instance;
+			});
+			return result;
+		}
+
+		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry,
+			NativeTextures::DiffuseSnapshot diffuse = {}, const std::shared_ptr<const CharacterCasterFrame>& characters = {},
+			const DynamicBindings& dynamic = {})
+		{
+			const size_t staticCount = geometry ? geometry->buffers.size() : 0;
+			const size_t bufferCount = staticCount + dynamic.buffers.size();
 			const size_t geometryCount = std::max<size_t>(1, bufferCount);
 			const size_t diffuseCount = std::max<size_t>(1, diffuse.size());
 			if (geometryCount + diffuseCount + 1 > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
 				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				frame.traversal ? uint32_t(1 + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-			// Update only changed texture slots when the geometry publication and heap shape are unchanged.
-			const bool reuse = frame.descriptors && frame.descriptorGeometry == geometry &&
-				frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
-			winrt::com_ptr<ID3D12DescriptorHeap> descriptors = reuse ? frame.descriptors : nullptr;
+			// A new actor pose must not rewrite the unchanged static world descriptors.
+			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
+			const bool sameStatic = frame.descriptorGeometry == geometry;
+			const bool sameDynamic = sameStatic && frame.descriptorCharacters == characters;
+			const bool sameTextureSlots = reuseHeap && std::max<size_t>(1, frame.geometryBufferCount) == geometryCount;
+			winrt::com_ptr<ID3D12DescriptorHeap> descriptors = reuseHeap ? frame.descriptors : nullptr;
 			if (!descriptors)
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
 			auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
 			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 			view.Format = frame.format;
 			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-			if (!reuse)
+			if (!reuseHeap)
 				device->CreateUnorderedAccessView(frame.color->resource.get(), nullptr, &view, handle);
 			if (frame.traversal) {
 				const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -204,9 +300,10 @@ namespace DX12Native
 				raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 				for (size_t i = 0; i < std::max<size_t>(1, bufferCount); ++i) {
 					handle.ptr += step;
-					auto* resource = bufferCount ? geometry->buffers[i].get() : nullptr;
+					auto* resource = i < staticCount ? geometry->buffers[i].get() :
+						(i < bufferCount ? dynamic.buffers[i - staticCount] : nullptr);
 					raw.Buffer.NumElements = resource ? uint32_t(resource->GetDesc().Width / sizeof(uint32_t)) : 1u;
-					if (!reuse)
+					if (!reuseHeap || !(i < staticCount ? sameStatic : sameDynamic))
 						device->CreateShaderResourceView(resource, &raw, handle);
 				}
 				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
@@ -217,7 +314,8 @@ namespace DX12Native
 					handle.ptr += step;
 					auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
 					const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
-					if (reuse && texture == previous) {
+					if (sameTextureSlots && texture == previous &&
+						i < std::max<size_t>(1, frame.diffuseTextures.size())) {
 						ready[i] = texture ? 1u : 0u;
 						continue;
 					}
@@ -240,8 +338,25 @@ namespace DX12Native
 				}
 				Util::WriteNativeUpload(frame.diffuseReady.get(), ready.data(), size_t(bytes));
 			}
+			if (!sameDynamic || frame.dynamicPartCount != dynamic.parts.size()) {
+				frame.dynamicPartCount = 0;
+				if (!dynamic.parts.empty()) {
+					const uint64_t bytes = uint64_t(dynamic.parts.size()) * sizeof(NativeGeometry::DynamicPartRecord);
+					if (!frame.dynamicPartTable || frame.dynamicPartTable->GetDesc().Width < bytes) {
+						const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+						const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+						if (!allocation || allocation == UINT64_MAX || allocation > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
+							throw std::runtime_error("Native dynamic part table exceeds memory budget");
+						frame.dynamicPartTable = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+					}
+					Util::WriteNativeUpload(frame.dynamicPartTable.get(), dynamic.parts.data(), size_t(bytes));
+					frame.dynamicPartCount = uint32_t(dynamic.parts.size());
+				}
+			}
+			frame.geometryBufferCount = uint32_t(bufferCount);
 			frame.descriptors = std::move(descriptors);
 			frame.descriptorGeometry = geometry;
+			frame.descriptorCharacters = characters;
 			frame.diffuseTextures = std::move(diffuse);
 		}
 
@@ -447,11 +562,12 @@ namespace DX12Native
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
+				const auto dynamic = CollectDynamicBindings(geometry.get(), frame->characters.get());
 				NativeTextures::DiffuseSnapshot diffuse;
-				if (mode == kPrimaryDiagnosticTextured && geometry && frame->scene && resolveDiffuse)
-					diffuse = resolveDiffuse(geometry->diffusePaths, frame->scene->scope);
-				if (frame->descriptorGeometry != geometry || frame->diffuseTextures != diffuse)
-					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse));
+				if (mode == kPrimaryDiagnosticTextured && resolveDiffuse && !dynamic.paths.empty())
+					diffuse = resolveDiffuse(dynamic.paths, frame->scene ? frame->scene->scope : frame->characters->scope);
+				if (frame->descriptorGeometry != geometry || frame->descriptorCharacters != frame->characters || frame->diffuseTextures != diffuse)
+					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamic);
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
@@ -468,7 +584,7 @@ namespace DX12Native
 						camera.renderExtent.width, camera.renderExtent.height, ProjectionMode(camera.inverseProjection.Transpose()), mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
 						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()),
-						geometry ? uint32_t(geometry->buffers.size()) : 0u };
+						frame->geometryBufferCount, frame->dynamicPartCount };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -483,9 +599,10 @@ namespace DX12Native
 					commands->SetComputeRootDescriptorTable(6, geometryHandle);
 					auto diffuseHandle = geometryHandle;
 					diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
-						std::max<size_t>(1, geometry ? geometry->buffers.size() : 0);
+						std::max<size_t>(1, frame->geometryBufferCount);
 					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
 					commands->SetComputeRootShaderResourceView(8, frame->diffuseReady->GetGPUVirtualAddress());
+					commands->SetComputeRootShaderResourceView(9, frame->dynamicPartCount ? frame->dynamicPartTable->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 #ifdef TRACY_ENABLE

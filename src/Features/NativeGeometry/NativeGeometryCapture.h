@@ -5,6 +5,7 @@
 #include "../../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSTextureSet.h"
+#include "RE/N/NiSourceTexture.h"
 #include "RE/V/VertexDesc.h"
 #include "Utils/StringUtils.h"
 
@@ -72,11 +73,12 @@ namespace NativeGeometry
 		return result->flags ? result : nullptr;
 	}
 
-	inline MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {})
+	inline MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
+		bool allowSpecializedDiffuse = false)
 	{
 		MaterialSource result;
 		if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
-			(material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault && alphaDiffusePath.empty()))
+			(material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault && alphaDiffusePath.empty() && !allowSpecializedDiffuse))
 			return result;
 		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(material);
 		uint64_t hash = 14695981039346656037ull;
@@ -98,6 +100,8 @@ namespace NativeGeometry
 		}
 		if (!Util::IsValidTexturePath(result.diffusePath)) {
 			result.diffusePath = Util::NormalizeTexturePath(alphaDiffusePath);
+			if (allowSpecializedDiffuse && !Util::IsValidTexturePath(result.diffusePath) && lighting.diffuseTexture)
+				result.diffusePath = Util::NormalizeTexturePath(lighting.diffuseTexture->name.c_str());
 			if (!Util::IsValidTexturePath(result.diffusePath))
 				result.diffusePath.clear();
 			for (const unsigned char byte : result.diffusePath)

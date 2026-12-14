@@ -21,6 +21,18 @@ namespace NativeGeometry
 		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, alphaProvenanceOffset = 0, attributeVertexCount = 0;
 	};
 	static_assert(sizeof(SurfaceRecord) == 176 && offsetof(SurfaceRecord, transform) == 32);
+	// Sorted by TLAS instance then BLAS primitive range. A part's attributes
+	// are local to firstVertex; intersection indices still address the whole BLAS.
+	struct DynamicPartRecord
+	{
+		SurfaceRecord surface;
+		uint32_t instance = 0, firstPrimitive = 0, firstVertex = 0, indexBuffer = 0;
+	};
+	static_assert(sizeof(DynamicPartRecord) == 192 && offsetof(DynamicPartRecord, instance) == 176);
+	constexpr bool ValidDynamicRange(uint32_t first, uint32_t count, uint32_t total)
+	{
+		return count != 0 && first <= total && count <= total - first;
+	}
 }
 #else
 static const uint kGeometryHasTriangles = 1u;
@@ -36,6 +48,11 @@ struct NativeGeometrySurface
 	float4 previousRow0, previousRow1, previousRow2;
 	uint materialIdentityLow, materialIdentityHigh;
 	uint alphaProvenanceOffset, attributeVertexCount;
+};
+struct NativeDynamicPart
+{
+	NativeGeometrySurface surface;
+	uint instance, firstPrimitive, firstVertex, indexBuffer;
 };
 #endif
 
