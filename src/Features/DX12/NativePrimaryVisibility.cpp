@@ -513,7 +513,7 @@ namespace DX12Native
 				commands->ResourceBarrier(1, &end);
 				DX::ThrowIfFailed(commands->Close());
 				const auto ready = frame->ready.Next();
-				const auto consumed = frame->consumed.Next();
+				const auto consumerFenceValue = frame->consumed.Next();
 				if (frame->characters) {
 					const auto& dynamic = *frame->characters;
 					const auto completed = dynamic.readyFence->GetCompletedValue();
@@ -556,7 +556,7 @@ namespace DX12Native
 				output.diagnosticOnly = true;
 				output.consumerFence11 = frame->consumed.fence11;
 				output.consumerFence12 = frame->consumed.fence12;
-				output.consumerFenceValue = consumed;
+				output.consumerFenceValue = consumerFenceValue;
 				TracyPlot("NativeVisibility.dispatchPixels", int64_t(traversal ? uint64_t(camera.renderExtent.width) * camera.renderExtent.height : 0));
 				TracyPlot("NativeVisibility.slotBytes", int64_t(frame->allocationBytes));
 				std::scoped_lock lock(mutex);
