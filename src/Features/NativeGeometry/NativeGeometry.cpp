@@ -38,6 +38,18 @@ namespace NativeGeometry
 		record.triangleCount = uint32_t(shape.indices.size() / 3);
 		record.flags |= kGeometryHasTriangles;
 		++supported;
+		if (!shape.alphaBaked && shape.attributes && shape.attributes->vertices.size() == shape.positions.size()) {
+			attributeRecords.push_back(uint32_t(records.size() - 1));
+			attributeMeshes.push_back(shape.attributes);
+			if (!shape.material.diffusePath.empty()) {
+				const auto [material, added] = materialIndices.try_emplace(shape.material.diffusePath, uint32_t(diffusePaths.size()));
+				if (added)
+					diffusePaths.push_back(shape.material.diffusePath);
+				record.materialIndex = material->second;
+				record.uvTransform = shape.material.uvTransform;
+				record.clampMode = shape.material.clampMode;
+			}
+		}
 	}
 
 	std::shared_ptr<const Publication> Builder::Finish(ID3D12Device* device)
@@ -55,6 +67,41 @@ namespace NativeGeometry
 			auto result = std::make_shared<Publication>();
 			result->table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc,
 				D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::SurfaceTable");
+			// Compact immutable attribute streams separately from intersection geometry.
+			// Deduplicate repeated decoded meshes within the publication.
+			uint64_t attributeBytes = 0;
+			std::unordered_map<const AttributeMesh*, uint32_t> offsets;
+			for (const auto& mesh : attributeMeshes) {
+				if (offsets.contains(mesh.get()))
+					continue;
+				if (mesh->Bytes() > UINT32_MAX - attributeBytes) {
+					attributeBytes = 0;
+					break;
+				}
+				offsets.emplace(mesh.get(), uint32_t(attributeBytes));
+				attributeBytes += mesh->Bytes();
+			}
+			if (attributeBytes) {
+				const auto attrDesc = CD3DX12_RESOURCE_DESC::Buffer(attributeBytes);
+				const auto attrAllocation = device->GetResourceAllocationInfo(0, 1, &attrDesc).SizeInBytes;
+				if (attrAllocation != UINT64_MAX && attrAllocation <= DX12Native::VideoMemoryBudget{}.Query(device, 0).effectiveBytes) {
+					auto attributes = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, attrDesc,
+						D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::Attributes");
+					Util::NativeUploadMapping mapping(attributes.get());
+					for (const auto& [mesh, offset] : offsets)
+						mapping.Write(offset, mesh->vertices.data(), size_t(mesh->Bytes()));
+					const auto bufferIndex = uint32_t(buffers.size());
+					buffers.push_back(std::move(attributes));
+					for (size_t i = 0; i < attributeRecords.size(); ++i) {
+						auto& record = records[attributeRecords[i]];
+						record.attributeBuffer = bufferIndex;
+						record.attributeOffset = offsets.at(attributeMeshes[i].get());
+						record.flags |= attributeMeshes[i]->flags;
+					}
+					result->attributeSurfaces = uint32_t(attributeRecords.size());
+				}
+			}
+			result->diffusePaths = std::move(diffusePaths);
 			Util::WriteNativeUpload(result->table.get(), records.data(), size_t(bytes));
 			result->surfaces = uint32_t(records.size());
 			result->supportedSurfaces = supported;

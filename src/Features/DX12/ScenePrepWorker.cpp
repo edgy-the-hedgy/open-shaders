@@ -1,4 +1,5 @@
 #include "ScenePrepWorker.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
 #include "AlphaBakeCapture.h"
 #include "DX12TaskScheduler.h"
 #include "DX12Control.h"
@@ -120,6 +121,8 @@ namespace DX12
 			uint32_t indexCount = 0;
 			uint32_t stride = 0;
 			std::optional<AlphaBakeMaterial> alpha;
+			NativeGeometry::AttributeLayout attributes;
+			NativeGeometry::MaterialSource material;
 			bool primaryReceiver = true, shadowCaster = true;
 		};
 
@@ -203,6 +206,10 @@ namespace DX12
 			a_out.firstIndex = firstIndex;
 			a_out.indexCount = indexCount;
 			a_out.stride = stride;
+			if (globals::features::dx12Control.GetExecutionPolicy().fullNative && !a_out.alpha) {
+				a_out.attributes = NativeGeometry::CaptureLayout(desc);
+				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr);
+			}
 			return GeometryInspectResult::Accepted;
 		}
 
@@ -276,6 +283,7 @@ namespace DX12
 				auto owned = std::make_shared<CapturedMeshSlice>();
 				owned->vertexCount = extracted.vertexCount;
 				owned->stride = extracted.stride;
+				owned->attributes = extracted.attributes;
 				owned->vertices.assign(extracted.rawVertices, extracted.rawVertices + size_t(vertexBytes));
 				owned->indices.assign(first, first + extracted.indexCount);
 				mesh = std::move(owned);
@@ -295,13 +303,14 @@ namespace DX12
 				{ reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
 					reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 					extracted.stride, extracted.firstIndex },
-				extracted.primaryReceiver, extracted.shadowCaster });
+				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 		}
 
 		struct CachedDecodedMesh
 		{
 			std::vector<float3> positions;
 			std::vector<uint32_t> indices;
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 			uint64_t bytes = 0;
 		};
 
@@ -311,6 +320,7 @@ namespace DX12
 			std::shared_ptr<const CachedDecodedMesh> mesh;
 			AffineTransform toModel{};
 			bool primaryReceiver = true, shadowCaster = true;
+			NativeGeometry::MaterialSource material;
 		};
 
 		struct CachedModelExtraction
@@ -387,7 +397,7 @@ namespace DX12
 				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster });
 				return;
 			}
-			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * sizeof(float3) +
+			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * (sizeof(float3) + (extracted.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 													 uint64_t(extracted.indexCount) * sizeof(uint32_t) + sizeof(CachedDecodedMesh) + sizeof(ExtractedModelShape));
 			if (!reservation)
 				throw PreparationMemoryDeferred{};
@@ -400,10 +410,11 @@ namespace DX12
 				++a_out.missing;
 				return;
 			}
+			mesh->attributes = NativeGeometry::DecodeAttributes(extracted.rawVertices, extracted.vertexCount, extracted.stride, extracted.attributes);
 			mesh->bytes = uint64_t(mesh->positions.size()) * sizeof(float3) +
-			              uint64_t(mesh->indices.size()) * sizeof(uint32_t);
+			              uint64_t(mesh->indices.size()) * sizeof(uint32_t) + (mesh->attributes ? mesh->attributes->Bytes() : 0);
 			a_out.bytes += 128ull + mesh->bytes;
-			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster });
+			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 		}
 	}
 
@@ -1010,7 +1021,8 @@ namespace DX12
 		void EmitShape(
 			uint64_t a_identity, const std::vector<float3>& a_positions,
 			const std::vector<uint32_t>& a_indices, const std::array<float, 12>& a_transform,
-			std::string_view a_nifPath, CasterSource a_source = {}, bool primaryReceiver = true, bool shadowCaster = true)
+			std::string_view a_nifPath, CasterSource a_source = {}, bool primaryReceiver = true, bool shadowCaster = true,
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes = {}, const NativeGeometry::MaterialSource& material = {})
 		{
 			const auto& a_request = request;
 			auto& pub = result.publication;
@@ -1033,7 +1045,7 @@ namespace DX12
 
 			++pub.eligibleShapes;
 			const uint64_t bytes = uint64_t(a_positions.size()) * sizeof(float3) +
-			                       uint64_t(a_indices.size()) * sizeof(uint32_t);
+			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.diffusePath.size();
 			if (!a_identity || !emittedIdentities.insert(a_identity).second) {
 				RecordRejection(pub.rejectionReasons, pub.failedShapes, "duplicate shape identity");
 				return;
@@ -1051,6 +1063,8 @@ namespace DX12
 			shape->shadowCaster = shadowCaster;
 			shape->positions = a_positions;
 			shape->indices = a_indices;
+			shape->attributes = std::move(attributes);
+			shape->material = material;
 			shape->mesh = MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 			shape->transform = a_transform;
 			pub.geometryBytes += bytes;
@@ -1123,7 +1137,7 @@ namespace DX12
 				if (!attached.mesh || !seen.insert(attached.mesh.get()).second)
 					continue;
 				const auto& mesh = *attached.mesh;
-				const uint64_t bytes = uint64_t(mesh.vertexCount) * sizeof(float3) + uint64_t(mesh.indices.size()) * sizeof(uint32_t);
+				const uint64_t bytes = uint64_t(mesh.vertexCount) * (sizeof(float3) + (mesh.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) + uint64_t(mesh.indices.size()) * sizeof(uint32_t);
 				if (reserved > cacheAllowance || bytes > cacheAllowance - reserved)
 					continue;
 				reserved += bytes;
@@ -1162,7 +1176,7 @@ namespace DX12
 				for (size_t i = first; i < last && !Canceled(); ++i) {
 					auto& input = decodeInputs[i];
 					const auto& mesh = *input.mesh;
-					PreparationMemoryReservation reservation(uint64_t(mesh.vertexCount) * sizeof(float3) +
+					PreparationMemoryReservation reservation(uint64_t(mesh.vertexCount) * (sizeof(float3) + (mesh.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 															 uint64_t(mesh.indices.size()) * sizeof(uint32_t) + sizeof(CachedDecodedMesh));
 					if (!reservation)
 						continue;
@@ -1170,7 +1184,8 @@ namespace DX12
 					if (!DecodeRawMeshBuffers(mesh.vertices.data(), mesh.vertexCount, mesh.stride,
 							mesh.indices.data(), 0, static_cast<uint32_t>(mesh.indices.size()), fresh->positions, fresh->indices))
 						continue;
-					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) + uint64_t(fresh->indices.size()) * sizeof(uint32_t);
+					fresh->attributes = NativeGeometry::DecodeAttributes(mesh.vertices.data(), mesh.vertexCount, mesh.stride, mesh.attributes);
+					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) + uint64_t(fresh->indices.size()) * sizeof(uint32_t) + (fresh->attributes ? fresh->attributes->Bytes() : 0);
 					input.decoded = std::move(fresh);
 				}
 			} catch (const std::bad_alloc&) {
@@ -1231,7 +1246,7 @@ namespace DX12
 				if (const auto it = rawCache.find(sliceKey); it != rawCache.end()) {
 					decoded = it->second;
 				} else {
-					const uint64_t bytes = uint64_t(attached.mesh->vertexCount) * sizeof(float3) +
+					const uint64_t bytes = uint64_t(attached.mesh->vertexCount) * (sizeof(float3) + (attached.mesh->attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 					                       uint64_t(attached.mesh->indices.size()) * sizeof(uint32_t) + sizeof(CachedDecodedMesh);
 					if (!HasAvailableSystemMemory(bytes)) {
 						rawCache.clear();
@@ -1248,8 +1263,9 @@ namespace DX12
 						RecordRejection(pub.rejectionReasons, pub.failedShapes, "invalid decoded mesh data");
 						continue;
 					}
+					fresh->attributes = NativeGeometry::DecodeAttributes(attached.mesh->vertices.data(), attached.mesh->vertexCount, attached.mesh->stride, attached.mesh->attributes);
 					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) +
-					               uint64_t(fresh->indices.size()) * sizeof(uint32_t);
+					               uint64_t(fresh->indices.size()) * sizeof(uint32_t) + (fresh->attributes ? fresh->attributes->Bytes() : 0);
 					decoded = fresh;
 					if (rawCacheBytes <= cacheAllowance && fresh->bytes <= cacheAllowance - rawCacheBytes) {
 						rawCacheBytes += fresh->bytes;
@@ -1264,7 +1280,7 @@ namespace DX12
 					rawCache.clear();
 					rawCacheBytes = 0;
 				}
-				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster);
+				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, decoded->attributes, attached.material);
 			}
 			rawCache.clear();
 			a_request.attachedShapes.clear();
@@ -1386,7 +1402,7 @@ namespace DX12
 				EmitShape(
 					MakeShapeIdentity(placement.refFormID, modelShape.ordinal),
 					modelShape.mesh->positions, modelShape.mesh->indices, rows,
-					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster);
+					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, modelShape.mesh->attributes, modelShape.material);
 			}
 		}
 

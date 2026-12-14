@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AlphaBakeData.h"
+#include "../NativeGeometry/NativeGeometryData.h"
 #include "DX12MeshKey.h"
 #include "Feature.h"
 #include "NativeCasterSource.h"
@@ -47,7 +48,7 @@ namespace DX12
 		float4 nativeSpot{};
 	};
 
-	// The preparation publishes triangle geometry without textures or materials.
+	// Intersection geometry and optional Full Native shading inputs.
 	struct Shape
 	{
 		uint64_t identity = 0;
@@ -57,6 +58,9 @@ namespace DX12
 		std::vector<uint32_t> indices;
 		Util::ContentHash::Hash128 mesh;  // MeshKey of positions and indices.
 		std::array<float, 12> transform{};
+		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
+		NativeGeometry::MaterialSource material;
+		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + material.diffusePath.size(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 	};

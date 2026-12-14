@@ -1,5 +1,6 @@
 #include "DX12NativeScene.h"
 #include "../NativeGeometry/NativeGeometry.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
@@ -190,7 +191,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -940,8 +941,11 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	candidate.transform[11] = pose[3];
 	if (auto* catalog = globals::features::dx12Control.GetNativeTextures()) {
 		const auto* property = geometryRuntime.shaderProperty.get();
-		if (property && property->material)
+		candidate.attributes = NativeGeometry::CaptureLayout(desc);
+		if (property && property->material) {
+			candidate.material = NativeGeometry::CaptureMaterial(property->material);
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
+		}
 	}
 	runtime->geometryCapture.Observe(candidate, frame, grid);
 }
@@ -1107,7 +1111,7 @@ json DX12NativeScene::GetStatus() const
 			{ "triangles", scene->inputs->triangles } };
 		if (const auto& geometry = scene->renderGeometry)
 			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },
-				{ "supportedSurfaces", geometry->supportedSurfaces }, { "alphaBakedSurfaces", geometry->alphaSurfaces },
+				{ "supportedSurfaces", geometry->supportedSurfaces }, { "attributeSurfaces", geometry->attributeSurfaces }, { "diffusePaths", geometry->diffusePaths.size() }, { "alphaBakedSurfaces", geometry->alphaSurfaces },
 				{ "uniqueGeometryBuffers", geometry->buffers.size() }, { "geometryAllocationBytes", geometry->geometryBytes },
 				{ "surfaceTableAllocationBytes", geometry->tableBytes } };
 		else if (globals::features::dx12Control.GetExecutionPolicy().fullNative)

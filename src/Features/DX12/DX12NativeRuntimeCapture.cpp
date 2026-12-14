@@ -1,4 +1,5 @@
 #include "DX12NativeRuntimeCapture.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
 #include "SystemMemoryBudget.h"
@@ -286,6 +287,8 @@ namespace DX12Native
 			packet.transform = candidate.transform;
 			packet.stride = candidate.stride;
 			packet.vertexCount = candidate.vertexCount;
+			packet.attributes = candidate.attributes;
+			packet.material = candidate.material;
 			packet.vertices.resize(static_cast<size_t>(vertexBytes));
 			std::memcpy(packet.vertices.data(), candidate.vertices, packet.vertices.size());
 			packet.indices.assign(candidate.indices, candidate.indices + indexCount);
@@ -376,7 +379,7 @@ namespace DX12Native
 			if (closing || packet.generation != generation)
 				return {};
 		}
-		DX12::PreparationMemoryReservation allocation(uint64_t(packet.vertexCount) * sizeof(float3) +
+		DX12::PreparationMemoryReservation allocation(uint64_t(packet.vertexCount) * (sizeof(float3) + (packet.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 													  uint64_t(packet.indices.size()) * sizeof(uint32_t) + sizeof(DX12::Shape));
 		if (!allocation)
 			return {};
@@ -405,6 +408,8 @@ namespace DX12Native
 			return {};
 		}
 		shape->indices.assign(packet.indices.begin(), packet.indices.end());
+		shape->attributes = NativeGeometry::DecodeAttributes(packet.vertices.data(), packet.vertexCount, packet.stride, packet.attributes);
+		shape->material = packet.material;
 		shape->mesh = DX12::MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 
 		const auto grid = globals::features::dx12Resources().GetGrid();

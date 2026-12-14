@@ -393,7 +393,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 		DXGI_FORMAT format, uint32_t mode)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticNormals || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticVertexColor || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)

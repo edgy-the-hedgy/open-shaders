@@ -85,6 +85,58 @@ bool GeometricNormal(PrimaryPayload hit, out float3 normal)
     return all(isfinite(normal));
 }
 
+bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
+    out uint4 a, out uint4 b, out uint4 c, out float3 weights)
+{
+    surface = (NativeGeometrySurface)0;
+    a = b = c = 0u;
+    weights = 0.0f;
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
+        return false;
+    surface = Surfaces[hit.surface];
+    if ((surface.flags & required) != required || (surface.flags & kGeometryAlphaBaked) != 0u ||
+        hit.primitive >= surface.triangleCount)
+        return false;
+    const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
+    const uint3 indices = GeometryBuffers[buffer].Load3(surface.indexOffset + hit.primitive * 12u);
+    if (any(indices >= surface.vertexCount))
+        return false;
+    const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
+    a = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.x * 16u);
+    b = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.y * 16u);
+    c = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.z * 16u);
+    const float2 bary = float2(hit.barycentrics & 65535u, hit.barycentrics >> 16u) / 65535.0f;
+    weights = max(float3(1.0f - bary.x - bary.y, bary), 0.0f);
+    weights /= max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
+    return true;
+}
+
+float4 UnpackRGBA(uint value)
+{
+    return float4(value & 255u, (value >> 8u) & 255u, (value >> 16u) & 255u, value >> 24u) / 255.0f;
+}
+
+float2 UnpackUV(uint value)
+{
+    return float2(f16tof32(value & 65535u), f16tof32(value >> 16u));
+}
+
+bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c, float3 weights, out float3 normal)
+{
+    const float3 local = (UnpackRGBA(a.y).xyz * weights.x + UnpackRGBA(b.y).xyz * weights.y +
+        UnpackRGBA(c.y).xyz * weights.z) * 2.0f - 1.0f;
+    const float3 r0 = surface.row0.xyz, r1 = surface.row1.xyz, r2 = surface.row2.xyz;
+    const float3 co0 = cross(r1, r2), co1 = cross(r2, r0), co2 = cross(r0, r1);
+    const float determinant = dot(r0, co0);
+    const float3 world = float3(dot(co0, local), dot(co1, local), dot(co2, local)) * sign(determinant);
+    const float n2 = dot(world, world);
+    normal = 0.0f;
+    if (!isfinite(n2) || n2 <= 1e-16f || abs(determinant) <= 1e-16f)
+        return false;
+    normal = world * rsqrt(n2);
+    return all(isfinite(normal));
+}
+
 [shader("raygeneration")]
 void PrimaryRayGen()
 {
@@ -134,6 +186,32 @@ void PrimaryRayGen()
         {
             float3 normal;
             color = GeometricNormal(payload, normal) ? normal * 0.5f + 0.5f : float3(1.0f, 0.0f, 1.0f);
+        }
+        else if (DiagnosticMode >= kPrimaryDiagnosticSmoothNormals && DiagnosticMode <= kPrimaryDiagnosticVertexColor)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            const uint required = DiagnosticMode == kPrimaryDiagnosticSmoothNormals ? kGeometryHasNormal :
+                (DiagnosticMode == kPrimaryDiagnosticUV ? kGeometryHasUV : kGeometryHasColor);
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, required, surface, a, b, c, weights))
+            {
+                if (DiagnosticMode == kPrimaryDiagnosticSmoothNormals)
+                {
+                    float3 normal;
+                    if (InterpolatedNormal(surface, a, b, c, weights, normal))
+                        color = normal * 0.5f + 0.5f;
+                }
+                else if (DiagnosticMode == kPrimaryDiagnosticUV)
+                {
+                    const float2 uv = UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y + UnpackUV(c.x) * weights.z;
+                    if (all(isfinite(uv)))
+                        color = float3(frac(uv), 0.0f);
+                }
+                else
+                    color = UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+            }
         }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)
             color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);

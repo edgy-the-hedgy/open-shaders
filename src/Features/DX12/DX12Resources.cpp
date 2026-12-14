@@ -427,7 +427,7 @@ namespace DX12
 			shape->indices.size() % 3)
 			return false;
 		const uint64_t shapeBytes = uint64_t(shape->positions.size()) * sizeof(float3) +
-		                            uint64_t(shape->indices.size()) * sizeof(uint32_t);
+		                            uint64_t(shape->indices.size()) * sizeof(uint32_t) + shape->ShadingBytes();
 		if (!shapeBytes || !IsInvertibleTransform3x4(shape->transform))
 			return false;
 		PreparationBounds bounds;

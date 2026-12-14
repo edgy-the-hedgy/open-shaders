@@ -30,6 +30,8 @@ namespace DX12Native
 		// Key of the drawn shape, unset when not computed.
 		std::optional<HeldGeometryKey> heldKey;
 		uintptr_t parentIdentity = 0, propertyIdentity = 0;
+		NativeGeometry::AttributeLayout attributes;
+		NativeGeometry::MaterialSource material;
 	};
 
 	// Bounded CPU-only SCM capture, with ordered native-pool conversion/publication.
@@ -61,6 +63,8 @@ namespace DX12Native
 			uint32_t stride = 0, vertexCount = 0;
 			std::vector<uint8_t> vertices;
 			std::vector<uint16_t> indices;
+			NativeGeometry::AttributeLayout attributes;
+			NativeGeometry::MaterialSource material;
 		};
 		struct CaptureResult
 		{
