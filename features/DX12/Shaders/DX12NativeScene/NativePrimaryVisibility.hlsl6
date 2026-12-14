@@ -28,7 +28,7 @@ cbuffer PrimaryInputs : register(b0)
     uint SceneDomains;
     uint SurfaceCount;
     uint DiffuseCount;
-    uint Reserved;
+    uint GeometryBufferCount;
 };
 
 struct PrimaryPayload
@@ -65,19 +65,29 @@ float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
     return float3(dot(surface.row0.xyz, edge), dot(surface.row1.xyz, edge), dot(surface.row2.xyz, edge));
 }
 
+bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices)
+{
+    surface = (NativeGeometrySurface)0;
+    indices = 0u;
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
+        return false;
+    surface = Surfaces[hit.surface];
+    const uint flags = required | kGeometryHasTriangles;
+    if ((surface.flags & flags) != flags || (surface.flags & kGeometryAlphaBaked) != 0u ||
+        hit.primitive >= surface.triangleCount || surface.bufferIndex >= GeometryBufferCount)
+        return false;
+    indices = GeometryBuffers[NonUniformResourceIndex(surface.bufferIndex)].Load3(surface.indexOffset + hit.primitive * 12u);
+    return all(indices < surface.vertexCount);
+}
+
 bool GeometricNormal(PrimaryPayload hit, out float3 normal)
 {
     normal = 0.0f;
-    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
-        return false;
-    const NativeGeometrySurface surface = Surfaces[hit.surface];
-    if ((surface.flags & kGeometryHasTriangles) == 0u || (surface.flags & kGeometryAlphaBaked) != 0u ||
-        hit.primitive >= surface.triangleCount)
+    NativeGeometrySurface surface;
+    uint3 indices;
+    if (!ReadTriangle(hit, 0u, surface, indices))
         return false;
     const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
-    const uint3 indices = GeometryBuffers[buffer].Load3(surface.indexOffset + hit.primitive * 12u);
-    if (any(indices >= surface.vertexCount))
-        return false;
     const float3 a = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u));
     const float3 b = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u));
     const float3 c = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.z * 12u));
@@ -92,18 +102,10 @@ bool GeometricNormal(PrimaryPayload hit, out float3 normal)
 bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
     out uint4 a, out uint4 b, out uint4 c, out float3 weights)
 {
-    surface = (NativeGeometrySurface)0;
     a = b = c = 0u;
     weights = 0.0f;
-    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
-        return false;
-    surface = Surfaces[hit.surface];
-    if ((surface.flags & (required | kGeometryHasTriangles)) != (required | kGeometryHasTriangles) || (surface.flags & kGeometryAlphaBaked) != 0u ||
-        hit.primitive >= surface.triangleCount)
-        return false;
-    const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
-    const uint3 indices = GeometryBuffers[buffer].Load3(surface.indexOffset + hit.primitive * 12u);
-    if (any(indices >= surface.vertexCount))
+    uint3 indices;
+    if (!ReadTriangle(hit, required, surface, indices) || surface.attributeBuffer >= GeometryBufferCount)
         return false;
     const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
     a = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.x * 16u);
@@ -242,11 +244,14 @@ void PrimaryRayGen()
                     DiffuseTextures[material].GetDimensions(width, height);
                     // Initial unlit diagnostic samples authored color at mip zero.
                     // Preserve the material's clamp axes, leaving wrap to the sampler.
-                    if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);
-                    if ((surface.clampMode & 1u) == 0u) uv.y = clamp(uv.y, 0.5f / height, 1.0f - 0.5f / height);
-                    color = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, 0.0f).rgb;
-                    if ((surface.flags & kGeometryHasColor) != 0u)
-                        color *= UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+                    if (width > 0u && height > 0u)
+                    {
+                        if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);
+                        if ((surface.clampMode & 1u) == 0u) uv.y = clamp(uv.y, 0.5f / height, 1.0f - 0.5f / height);
+                        color = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, 0.0f).rgb;
+                        if ((surface.flags & kGeometryHasColor) != 0u)
+                            color *= UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+                    }
                 }
             }
         }

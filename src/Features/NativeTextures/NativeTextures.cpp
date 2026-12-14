@@ -54,10 +54,9 @@ namespace NativeTextures
 			if (!stream.good() || !stream.stream)
 				return result;
 			result.bytes = stream.stream->totalSize;
-			constexpr size_t kDdsHeaderBytes = 4 + 124 + 20;
-			std::array<uint8_t, kDdsHeaderBytes> buffer{};
+			std::array<uint8_t, kDDSMaximumHeaderBytes> buffer{};
 			const auto size = static_cast<uint32_t>(std::min<uint64_t>(result.bytes, buffer.size()));
-			if (size < 4 + 124 || !stream.read(buffer.data(), size))
+			if (size < kDDSMinimumHeaderBytes || !stream.read(buffer.data(), size))
 				return result;
 			result.valid = SUCCEEDED(DirectX::GetMetadataFromDDSMemory(buffer.data(), size, DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION, result.metadata));
 			return result;
@@ -70,7 +69,7 @@ namespace NativeTextures
 		std::unordered_map<std::string, Source> sources;
 		std::deque<std::string> pending;
 		uint32_t scope = 0;
-		bool scheduled = false, retired = false;
+		bool scheduled = false, retired = false, preferHeaders = true;
 		std::deque<std::string> pendingResidency;
 		std::shared_ptr<TextureUpload> upload;
 		winrt::com_ptr<ID3D12Device> uploadDevice;
@@ -86,15 +85,19 @@ namespace NativeTextures
 			}
 		}
 
-		void QueueResidency(const std::string& path, Source& source)
+		void QueueResidency(const std::string& path, Source& source, bool prioritize = true)
 		{
-			if (source.header == HeaderState::Ready &&
-				((source.substituted && NormalSourceEligible(source.metadata, source.bytes)) ||
-				 (source.diffuseRequested && Clock::now() - source.lastDiffuseRequest < kDiagnosticIdle && DiffuseSourceEligible(source.metadata, source.bytes))) &&
-				!source.resident && !source.residencyQueued && !source.residencyFailed) {
+			if (source.header != HeaderState::Ready || source.resident || source.residencyQueued || source.residencyFailed)
+				return;
+			const bool diffuse = source.diffuseRequested && Clock::now() - source.lastDiffuseRequest < kDiagnosticIdle &&
+				DiffuseSourceEligible(source.metadata, source.bytes);
+			if (!diffuse && (!source.substituted || !NormalSourceEligible(source.metadata, source.bytes)))
+				return;
+			if (diffuse && prioritize)
+				pendingResidency.push_front(path);
+			else
 				pendingResidency.push_back(path);
-				source.residencyQueued = true;
-			}
+			source.residencyQueued = true;
 		}
 
 		void RetireUpload()
@@ -166,7 +169,7 @@ namespace NativeTextures
 						}
 					}
 					retryAfter = now + kIdleLifetime;
-					QueueResidency(path, source);
+					QueueResidency(path, source, false);
 				} else {
 					source.residencyFailed = true;
 					++failedUploads;
@@ -389,8 +392,13 @@ namespace NativeTextures
 			}
 			if (current->retired || current->scheduled)
 				return;
-			residency = device && queue && !current->upload && !current->pendingResidency.empty() && Clock::now() >= current->retryAfter;
-			if (!residency && current->pending.empty())
+			const bool uploadsAvailable = device && queue && !current->upload && !current->pendingResidency.empty() && now >= current->retryAfter;
+			const bool headersAvailable = !current->pending.empty();
+			// Header discovery must continue even when a large substituted-normal backlog exists.
+			residency = uploadsAvailable && (!headersAvailable || !current->preferHeaders);
+			if (uploadsAvailable && headersAvailable)
+				current->preferHeaders = residency;
+			if (!residency && !headersAvailable)
 				return;
 			current->scheduled = true;
 		}

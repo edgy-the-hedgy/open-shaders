@@ -34,7 +34,7 @@ namespace DX12Native
 			float4 positionAdjust;
 			uint32_t width, height, projectionMode, diagnosticMode;
 			Matrix viewProjection;
-			uint32_t sceneDomains, surfaceCount, diffuseCount, reserved{};
+			uint32_t sceneDomains, surfaceCount, diffuseCount, geometryBufferCount;
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(sizeof(Constants) == 240 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -83,7 +83,7 @@ namespace DX12Native
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				const auto serializedResult = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put());
 				if (FAILED(serializedResult) && errors)
-					logger::error("[NativeVisibility] Root signature: {}", static_cast<const char*>(errors->GetBufferPointer()));
+					logger::error("[NativeVisibility] Root signature: {}", std::string_view(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()));
 				DX::ThrowIfFailed(serializedResult);
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
 
@@ -216,14 +216,16 @@ namespace DX12Native
 				for (size_t i = 0; i < diffuseCount; ++i) {
 					handle.ptr += step;
 					auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
+					const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
+					if (reuse && texture == previous) {
+						ready[i] = texture ? 1u : 0u;
+						continue;
+					}
 					if (texture && !SameDevice(texture->resource.get(), device)) {
 						diffuse[i].reset();
 						texture.reset();
 					}
 					ready[i] = texture ? 1u : 0u;
-					const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
-					if (reuse && texture == previous)
-						continue;
 					colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 					colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
 					device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
@@ -468,7 +470,8 @@ namespace DX12Native
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
 						camera.renderExtent.width, camera.renderExtent.height, ProjectionMode(camera.inverseProjection.Transpose()), mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
-						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()) };
+						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()),
+						geometry ? uint32_t(geometry->buffers.size()) : 0u };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());

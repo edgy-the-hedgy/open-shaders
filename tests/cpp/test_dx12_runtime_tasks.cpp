@@ -1,5 +1,9 @@
 #include "Utils/ParticleLightMath.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
+#include "../../package/Shaders/Common/NativeGeometryABI.hlsli"
+#include "../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
+#include "Features/DX12/NativeProjectionPolicy.h"
+#include "Features/NativeGeometry/NativeGeometryData.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/DX12/AccelerationBatchPolicy.h"
 #include "Features/DX12/AdaptiveWorkloadBudget.h"
@@ -1544,4 +1548,64 @@ TEST_CASE("NativeTextures only preflights unshared ordinary world normals", "[dx
 	CHECK_FALSE(NormalMetadataEligible(true, true, 6, 2048, 2048, 12));
 	CHECK_FALSE(NormalMetadataEligible(true, false, 2, 2048, 2048, 12));
 	CHECK_FALSE(NormalMetadataEligible(true, false, 1, 0, 2048, 12));
+}
+
+TEST_CASE("Native camera projection classification preserves finite and infinite reverse-Z modes", "[dx12][camera]")
+{
+	struct MatrixFields
+	{
+		float _31 = 0, _32 = 0, _41 = 0, _42 = 0, _33 = 0, _34 = 1, _43 = 0, _44 = 1;
+	};
+	using DX12Native::ProjectionMode;
+	MatrixFields m;
+	m._33 = 9;
+	CHECK(ProjectionMode(m) == 1);
+	m._33 = -9;
+	m._34 = 10;
+	CHECK(ProjectionMode(m) == 2);
+	m = {};
+	m._43 = -1;
+	CHECK(ProjectionMode(m) == 3);
+	m._43 = 1;
+	m._44 = 0;
+	CHECK(ProjectionMode(m) == 4);
+	m._31 = 0.1f;
+	CHECK(ProjectionMode(m) == 0);
+	m = {};
+	m._33 = std::numeric_limits<float>::quiet_NaN();
+	CHECK(ProjectionMode(m) == 0);
+}
+
+TEST_CASE("Texture substitution validates full source and staging mip footprints", "[dx12][textures]")
+{
+	using NativeTextures::DDSMipChainFits;
+	const auto rgba = [](uint64_t width, uint64_t height) {
+		return std::pair{ width * 4, width * height * 4 };
+	};
+	const auto bc1 = [](uint64_t width, uint64_t height) {
+		const auto row = ((width + 3) / 4) * 8;
+		return std::pair{ row, row * ((height + 3) / 4) };
+	};
+	constexpr uint64_t header = NativeTextures::kDDSMinimumHeaderBytes;
+	CHECK(DDSMipChainFits(4, 4, 2, header + 80, 4096, 1536, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 2, header + 79, 4096, 1536, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 2, header + 80, 4096, 1535, 256, 512, rgba));
+	CHECK(DDSMipChainFits(1, 1, 1, header + 8, 4096, 256, 256, 512, bc1));
+	CHECK_FALSE(DDSMipChainFits(1, 1, 2, header + 16, 4096, 1024, 256, 512, bc1));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 1, header + 64, header + 63, 4096, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 1, header + 64, 4096, 4096, 0, 512, rgba));
+}
+
+TEST_CASE("Native rendering surface and visibility layouts preserve disjoint domains", "[dx12][geometry]")
+{
+	using namespace DX12Native;
+	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
+	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
+	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 176);
+	CHECK((kPrimaryMaxInstanceIndex & kPrimaryDynamicSurfaceBit) == 0);
+	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryMissSurface);
+	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryUnavailableSurface);
+	const NativeGeometry::SurfaceRecord unavailable;
+	CHECK(unavailable.flags == 0);
+	CHECK(unavailable.materialIndex == UINT32_MAX);
 }

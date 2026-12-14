@@ -6,7 +6,8 @@
 namespace DX12Native
 {
 	// Modes 1/2 are finite normal/reversed, 3/4 infinite; pixel-dependent projections classify homogeneous endpoints in the kernel.
-	inline uint32_t ProjectionMode(const Matrix& m)
+	template <class MatrixType>
+	inline uint32_t ProjectionMode(const MatrixType& m)
 	{
 		if (m._31 != 0.0f || m._32 != 0.0f || m._41 != 0.0f || m._42 != 0.0f)
 		return 0;

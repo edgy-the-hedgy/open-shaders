@@ -33,25 +33,36 @@ namespace NativeTextures
 		}
 	}
 
-	static bool SourceDimensionsEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	static bool SourceDimensionsEligible(const DirectX::TexMetadata& metadata)
 	{
-		return sourceBytes && sourceBytes <= kMaxSourceBytes &&
+		return
 			NormalMetadataEligible(metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D, metadata.IsCubemap(),
 				metadata.arraySize, metadata.width, metadata.height, metadata.mipLevels) &&
 			metadata.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
 			metadata.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && metadata.mipLevels <= D3D12_REQ_MIP_LEVELS;
 	}
 
-	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	static bool SourceLayoutEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
 	{
-		return SourceDimensionsEligible(metadata, sourceBytes) && NormalFormatEligible(metadata.format);
+		return SourceDimensionsEligible(metadata) &&
+			DDSMipChainFits(metadata.width, metadata.height, metadata.mipLevels, sourceBytes,
+				kMaxSourceBytes, kMaxStagingBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+				[format = metadata.format](uint64_t width, uint64_t height) {
+					size_t row = 0, slice = 0;
+					if (FAILED(DirectX::ComputePitch(format, size_t(width), size_t(height), row, slice)))
+						return std::pair<uint64_t, uint64_t>{};
+					return std::pair<uint64_t, uint64_t>{ row, slice };
+				});
 	}
 
-	bool DiffuseSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
 	{
-		if (!SourceDimensionsEligible(metadata, sourceBytes))
-			return false;
-		switch (DirectX::MakeLinear(metadata.format)) {
+		return NormalFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
+	}
+
+	static bool DiffuseFormatEligible(DXGI_FORMAT format)
+	{
+		switch (DirectX::MakeLinear(format)) {
 		case DXGI_FORMAT_BC1_UNORM:
 		case DXGI_FORMAT_BC2_UNORM:
 		case DXGI_FORMAT_BC3_UNORM:
@@ -65,13 +76,18 @@ namespace NativeTextures
 		}
 	}
 
+	bool DiffuseSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	{
+		return DiffuseFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
+	}
+
 	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
 		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred)
 	{
 		ZoneScopedN("NativeTextures::UploadOriginal");
 		deferred = false;
 		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-			!DiffuseSourceEligible(expected, 1) || DX12Native::GpuDeviceRemoved(device))
+			!DiffuseFormatEligible(expected.format) || !SourceDimensionsEligible(expected) || DX12Native::GpuDeviceRemoved(device))
 			return {};
 
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };
