@@ -37,27 +37,6 @@
 
 namespace DX12Native
 {
-	std::optional<CameraStateEntry> ReadCameraStateEntry(RE::BSGraphics::CameraStateData& entry, bool jittered)
-	{
-		if (globals::game::isVR)
-			return std::nullopt;
-		const auto* view = entry.GetViewData();
-		const auto* runtime = entry.GetFlatRuntimeData();
-		if (!view || !runtime)
-			return std::nullopt;
-		return CameraStateEntry{ *view, runtime->posAdjust, runtime->previousPosAdjust, jittered };
-	}
-
-	std::optional<CameraStateEntry> GetWorldCameraStateEntry()
-	{
-		if (globals::game::isVR)
-			return std::nullopt;
-		auto* entry = Util::FindWorldCameraEntry();
-		if (!entry)
-			return std::nullopt;
-		const bool jittered = globals::game::graphicsState->FindCameraDataCache(RE::Main::WorldRootCamera(), true) == entry;
-		return ReadCameraStateEntry(*entry, jittered);
-	}
 
 	globals::FrameBuffer BuildWorldCameraFrameBuffer(const CameraStateEntry& entry)
 	{
@@ -442,7 +421,7 @@ bool DX12NativeScene::IsNativeFrameReady() const
 void DX12NativeScene::PostPostLoad()
 {
 	if (!globals::game::isVR && globals::features::dx12Control.UsesNativeLLF())
-		ReverseZ::InstallCameraHooks();
+		DX12Native::InstallWorldCameraHooks();
 }
 
 bool DX12NativeScene::CanPrepareNativeFrame() const

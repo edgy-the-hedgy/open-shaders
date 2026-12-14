@@ -7,6 +7,7 @@
 #include "Features/DX12/CharacterTopologyPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
 #include "Features/NativeComposite/NativeCompositeTypes.h"
+#include "Features/DX12/NativeCameraPolicy.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
@@ -84,6 +85,19 @@ TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default
 	CHECK(ResolveRendererMode(false, RendererMode::FullNative) == RendererMode::Off);
 	CHECK(ResolveRendererMode(true, RendererMode::RTShadows) == RendererMode::RTShadows);
 	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
+}
+
+TEST_CASE("Native camera history rejects scene and resolution changes", "[dx12][camera]")
+{
+	using namespace DX12Native;
+	using NativeComposite::Extent;
+	const Extent extent{ 1920, 1080 };
+	CHECK(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, extent, false));
+	CHECK(CameraHistoryCompatible({ UINT32_MAX, 2 }, { 0, 2 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 3 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 9, 2 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, { 1280, 720 }, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, extent, true));
 }
 
 TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]")

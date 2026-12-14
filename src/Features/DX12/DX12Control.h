@@ -13,6 +13,11 @@ namespace NativeComposite
 {
 	class Composite;
 }
+namespace DX12Native
+{
+	class NativeCamera;
+	struct CameraStateEntry;
+}
 namespace NativeLLF
 {
 	class LightingFeature;
@@ -71,6 +76,9 @@ struct DX12Control final : OverlayFeature
 	void GameReset() override;
 	/** @brief Returns the Full Native compositor only while the boot session is active. */
 	NativeComposite::Composite* GetComposite() const;
+	DX12Native::NativeCamera* GetNativeCamera() const;
+	void ObserveNativeCamera(const DX12Native::CameraStateEntry& entry);
+	void PublishNativeCamera();
 	/** @brief Invokes the shared pre-upscaling boundary. */
 	void OnPreUpscale();
 	/** @brief Stops the compositor before renderer shutdown. */

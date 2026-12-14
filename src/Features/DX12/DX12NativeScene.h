@@ -6,6 +6,7 @@
 #include "DX12NativeRuntimeCapture.h"
 #include "DX12NativeShadowTrace.h"
 #include "NativeLightPublication.h"
+#include "NativeCamera.h"
 
 #include <array>
 #include <atomic>
@@ -16,23 +17,6 @@
 #include <unordered_map>
 #include <vector>
 
-namespace DX12Native
-{
-	// Flat world-camera snapshot copied from CommonLib's typed camera table for native scene publication.
-	struct CameraStateEntry
-	{
-		RE::BSGraphics::ViewData viewData;
-		RE::NiPoint3 posAdjust;
-		RE::NiPoint3 previousPosAdjust;
-		bool useJitter;
-	};
-
-	[[nodiscard]] std::optional<CameraStateEntry> ReadCameraStateEntry(RE::BSGraphics::CameraStateData& entry, bool jittered);
-	[[nodiscard]] std::optional<CameraStateEntry> GetWorldCameraStateEntry();
-
-	// Rebuild the world camera constants independently of the current render view.
-	[[nodiscard]] globals::FrameBuffer BuildWorldCameraFrameBuffer(const CameraStateEntry& entry);
-}
 
 // Native primary DXR receiver and per-light surface visibility.
 struct DX12NativeScene final

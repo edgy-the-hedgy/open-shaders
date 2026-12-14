@@ -1,7 +1,7 @@
 #include "ReverseZ.h"
 
 #include "Features/DX12/DX12Control.h"
-#include "Features/DX12/DX12NativeScene.h"
+#include "Features/DX12/NativeCamera.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/D3D.h"
@@ -753,44 +753,6 @@ void ReverseZ::FixupMappedFrameBufferVR(globals::FrameBufferVR& a_frameBuffer)
 
 namespace
 {
-	struct BSGraphics_State_BuildCameraStateData
-	{
-		static void thunk(RE::BSGraphics::State* a_state, void* a_entry, RE::NiCamera* a_camera, char a_jitter)
-		{
-			func(a_state, a_entry, a_camera, a_jitter);
-			if (globals::features::reverseZ.IsActive())
-				globals::features::reverseZ.ApplyReverseProjection(a_entry, a_camera);
-			if (!globals::game::isVR && globals::features::dx12Control.UsesNativeLLF() &&
-				a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera() && a_entry) {
-				if (auto entry = DX12Native::ReadCameraStateEntry(*static_cast<RE::BSGraphics::CameraStateData*>(a_entry), a_jitter != 0))
-					globals::features::dx12NativeScene().OnWorldCameraBuilt(*entry, a_jitter != 0);
-			}
-		}
-		static inline REL::Relocation<decltype(thunk)> func;
-	};
-
-	struct BSGraphics_State_SetCameraData
-	{
-		static void thunk(RE::BSGraphics::State* a_state, const RE::NiCamera* a_camera, std::uint32_t a_flags)
-		{
-			const bool renderingCubemap = globals::state && (globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
-			const bool reverse = globals::features::reverseZ.IsActive();
-			if (reverse)
-				SetProjectionReversed(globals::features::reverseZ.ExpectPublishedReversal(a_camera, renderingCubemap));
-			func(a_state, a_camera, a_flags);
-			if (reverse) {
-				if (!renderingCubemap)
-					globals::features::reverseZ.ReversePublishedProjection();
-				globals::features::reverseZ.TracePublishedCamera(a_camera);
-				SetProjectionReversed(g_reversalActive.load(std::memory_order_relaxed) && PublishedProjectionIsReversed());
-			}
-			if (!globals::game::isVR && !renderingCubemap && globals::features::dx12Control.UsesNativeLLF() &&
-				a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera())
-				globals::features::dx12NativeScene().OnWorldCameraPublished();
-		}
-		static inline REL::Relocation<decltype(thunk)> func;
-	};
-
 	struct ID3D11DeviceContext_OMSetDepthStencilState
 	{
 		static void thunk(ID3D11DeviceContext* This, ID3D11DepthStencilState* pDepthStencilState, UINT StencilRef)
@@ -1110,17 +1072,20 @@ void ReverseZ::PostPostLoad()
 {
 	LatchBootState();
 	if (activeThisBoot)
-		InstallCameraHooks();
+		DX12Native::InstallWorldCameraHooks();
 }
 
-void ReverseZ::InstallCameraHooks()
+void ReverseZ::BeforeCameraPublication(const RE::NiCamera* camera, bool renderingCubemap)
 {
-	static std::once_flag installed;
-	std::call_once(installed, [] {
-		stl::detour_thunk<BSGraphics_State_BuildCameraStateData>(REL::RelocationID(75711, 77520));
-		stl::detour_thunk<BSGraphics_State_SetCameraData>(REL::RelocationID(75694, 77503));
-		logger::info("Installed shared world camera build and publication hooks");
-	});
+	SetProjectionReversed(ExpectPublishedReversal(camera, renderingCubemap));
+}
+
+void ReverseZ::AfterCameraPublication(const RE::NiCamera* camera, bool renderingCubemap)
+{
+	if (!renderingCubemap)
+		ReversePublishedProjection();
+	TracePublishedCamera(camera);
+	SetProjectionReversed(g_reversalActive.load(std::memory_order_relaxed) && PublishedProjectionIsReversed());
 }
 
 #undef I18N_KEY_PREFIX

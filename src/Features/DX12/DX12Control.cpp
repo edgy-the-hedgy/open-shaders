@@ -4,6 +4,7 @@
 #include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
+#include "NativeCamera.h"
 #include "DX12Resources.h"
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
@@ -19,6 +20,7 @@ struct DX12Control::Services
 	DX12Resources resources;
 	DX12NativeScene scene;
 	std::unique_ptr<NativeComposite::Composite> composite;
+	std::unique_ptr<DX12Native::NativeCamera> camera;
 };
 
 DX12Control::DX12Control() = default;
@@ -204,8 +206,10 @@ void DX12Control::LoadSettings(json& input)
 		candidate->resources.LoadSettings(resources);
 		candidate->scene.LoadSettings(scene);
 		candidate->lighting.LoadSettings(native);
-		if (GetPreferredMode() == DX12Native::RendererMode::FullNative)
+		if (GetPreferredMode() == DX12Native::RendererMode::FullNative) {
 			candidate->composite = std::make_unique<NativeComposite::Composite>();
+			candidate->camera = std::make_unique<DX12Native::NativeCamera>();
+		}
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		services = std::move(candidate);
 		modeBootSnapshot.LatchIfNeeded(modeSettings);
@@ -260,6 +264,20 @@ void DX12Control::RegisterUxActions()
 		}));
 	if (!IsActive())
 		return;
+	if (GetNativeCamera()) {
+		FEATURE_QUERY("camera", "Immutable Full Native world camera diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* camera = globals::features::dx12Control.GetNativeCamera();
+				const auto view = camera ? camera->Get() : nullptr;
+				const auto pose = camera ? camera->GetPose() : nullptr;
+				if (!view)
+					return { { "published", false }, { "poseObserved", bool(pose) } };
+				return { { "published", true }, { "poseObserved", bool(pose) }, { "frame", view->identity.frame },
+					{ "generation", view->identity.generation }, { "revision", view->revision },
+					{ "width", view->renderExtent.width }, { "height", view->renderExtent.height },
+					{ "historyValid", view->historyValid }, { "reversedDepth", view->reversedDepth } };
+			}));
+	}
 	if (GetComposite()) {
 		FEATURE_QUERY("composite", "NativeComposite pre-upscale boundary diagnostics. Params: none.",
 			([](const Feature*, const json&) -> json {
@@ -313,6 +331,23 @@ NativeComposite::Composite* DX12Control::GetComposite() const
 	return IsActive() ? services->composite.get() : nullptr;
 }
 
+DX12Native::NativeCamera* DX12Control::GetNativeCamera() const
+{
+	return IsActive() ? services->camera.get() : nullptr;
+}
+
+void DX12Control::ObserveNativeCamera(const DX12Native::CameraStateEntry& entry)
+{
+	if (auto* camera = GetNativeCamera())
+		camera->ObserveBuilt(entry, services->composite->GetStatistics().identity.generation);
+}
+
+void DX12Control::PublishNativeCamera()
+{
+	if (auto* camera = GetNativeCamera())
+		camera->Publish(services->composite->GetStatistics().identity.generation);
+}
+
 void DX12Control::OnPreUpscale()
 {
 	if (auto* composite = GetComposite())
@@ -321,20 +356,26 @@ void DX12Control::OnPreUpscale()
 
 void DX12Control::ShutdownComposite()
 {
-	if (UsesNativeLLF() && services->composite)
+	if (UsesNativeLLF() && services->composite) {
+		services->camera->Shutdown();
 		services->composite->Shutdown();
+	}
 }
 
 void DX12Control::PreCreateRenderTargets()
 {
 	if (auto* composite = GetComposite())
 		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
 }
 
 void DX12Control::GameReset()
 {
 	if (auto* composite = GetComposite())
 		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
 }
 
 void DX12Control::SetupResources()
@@ -343,6 +384,8 @@ void DX12Control::SetupResources()
 		Lighting().SetupResources();
 	if (auto* composite = GetComposite())
 		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
 }
 
 void DX12Control::Prepass()
@@ -388,6 +431,8 @@ void DX12Control::OnLoadingMenuEvent(bool opening)
 		return;
 	if (auto* composite = GetComposite())
 		composite->SetLoading(opening);
+	if (auto* camera = GetNativeCamera())
+		camera->SetLoading(opening);
 	Resources().OnLoadingMenuEvent(opening);
 	Scene().OnLoadingMenuEvent(opening);
 }
