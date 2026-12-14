@@ -387,7 +387,7 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	if (!runtime) {
 		runtime.emplace();
 		if (legacyShadows)
-			runtime->shadows->emplace();
+			runtime->shadows.emplace();
 	}
 }
 
