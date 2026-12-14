@@ -562,12 +562,12 @@ namespace DX12Native
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
-				const auto dynamic = CollectDynamicBindings(geometry.get(), frame->characters.get());
+				const auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get());
 				NativeTextures::DiffuseSnapshot diffuse;
-				if (mode == kPrimaryDiagnosticTextured && resolveDiffuse && !dynamic.paths.empty())
-					diffuse = resolveDiffuse(dynamic.paths, frame->scene ? frame->scene->scope : frame->characters->scope);
+				if (mode == kPrimaryDiagnosticTextured && resolveDiffuse && !dynamicBindings.paths.empty())
+					diffuse = resolveDiffuse(dynamicBindings.paths, frame->scene ? frame->scene->scope : frame->characters->scope);
 				if (frame->descriptorGeometry != geometry || frame->descriptorCharacters != frame->characters || frame->diffuseTextures != diffuse)
-					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamic);
+					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
