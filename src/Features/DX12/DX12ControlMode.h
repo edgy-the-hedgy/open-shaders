@@ -61,7 +61,8 @@ namespace DX12Native
 	constexpr RendererExecutionPolicy RendererPolicy(RendererMode mode)
 	{
 		const bool native = mode != RendererMode::Off;
-		return { native, native, native, native, native, mode == RendererMode::RTShadows, mode == RendererMode::FullNative };
+		const bool raster = mode == RendererMode::RTShadows;
+		return { native, native, native, native, raster, raster, mode == RendererMode::FullNative };
 	}
 
 	struct RendererModeSettings

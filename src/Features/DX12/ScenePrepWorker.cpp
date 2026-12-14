@@ -1,6 +1,7 @@
 #include "ScenePrepWorker.h"
 #include "AlphaBakeCapture.h"
 #include "DX12TaskScheduler.h"
+#include "DX12Control.h"
 #include "NativeGeometryPolicy.h"
 #include "SystemMemoryBudget.h"
 
@@ -420,6 +421,7 @@ namespace DX12
 
 		ZoneScopedN("DX12::Preparation::Capture");
 		const auto captureStarted = Util::GetQpcTicks();
+		const bool nativeOnly = globals::features::dx12Control.GetExecutionPolicy().fullNative;
 		if (a_progress && (!a_cell->IsAttached() || (!a_world && !a_consolidate))) {
 			*a_progress = {};
 			return std::nullopt;
@@ -487,7 +489,12 @@ namespace DX12
 				if (request.consolidate)
 					request.spatialBounds.Include(pos.x, pos.y);
 				if (request.consolidate || InsideSubcellXY(pos.x, pos.y, a_key.x, a_key.y, a_size)) {
-					if (request.lights.size() < kMaxPreparedLights) {
+					if (nativeOnly && request.lights.size() == request.lights.capacity() &&
+						!HasAvailableSystemMemory(std::max<size_t>(1, request.lights.capacity()) * sizeof(PreparedLight) * 2u)) {
+						request.captureBudgetExceeded = true;
+						return RE::BSContainer::ForEachResult::kStop;
+					}
+					if (nativeOnly || request.lights.size() < kMaxPreparedLights) {
 						PreparedLight prepared;
 						prepared.referenceID = refID;
 						prepared.position = float3{ pos.x, pos.y, pos.z };

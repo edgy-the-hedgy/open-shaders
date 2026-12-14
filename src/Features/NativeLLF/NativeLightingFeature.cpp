@@ -55,7 +55,7 @@ namespace NativeLLF
 	void LightingFeature::EnforceFixedSettings()
 	{
 		particleSettings.EnableParticleLights = true;
-		particleSettings.EnableParticleLightsCulling = true;
+		particleSettings.EnableParticleLightsCulling = !globals::features::dx12Control.GetExecutionPolicy().fullNative;
 		particleSettings.EnableParticleLightsDetection = true;
 		particleSettings.EnableParticleLightsOptimization = true;
 	}
@@ -70,18 +70,23 @@ namespace NativeLLF
 
 	void LightingFeature::PostPostLoad()
 	{
+		if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+			ApplySettings();
 		InstallEngineLightHooks();
-		GetRenderer().InstallHooks();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			GetRenderer().InstallHooks();
 	}
 
 	void LightingFeature::DataLoaded()
 	{
-		ClusteredLighting::UnlockMagicLightLimit();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			ClusteredLighting::UnlockMagicLightLimit();
 	}
 
 	void LightingFeature::SetupResources()
 	{
-		GetRenderer().SetupResources();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			GetRenderer().SetupResources();
 	}
 
 	void LightingFeature::PreShadowMaps()
@@ -89,19 +94,22 @@ namespace NativeLLF
 		// The engine-owned observation hook feeds the native executor even before DX11 requests the light buffer or a shadow consumer runs.
 		if (auto* graphics = globals::game::graphicsState)
 			Get().ObserveFrame(graphics->GetFrameCount());
-		GetRenderer().PrepareClusters();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			GetRenderer().PrepareClusters();
 		// Surface visibility submits first; fog retains its independent consumer offer.
 	}
 
 	void LightingFeature::Prepass()
 	{
-		GetRenderer().Prepass();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			GetRenderer().Prepass();
 	}
 
 	void LightingFeature::Reset()
 	{
 		Get().AdvanceParticleInput();
-		GetRenderer().Reset();
+		if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
+			GetRenderer().Reset();
 	}
 
 	void LightingFeature::OnSceneTransitionReset(bool opening)

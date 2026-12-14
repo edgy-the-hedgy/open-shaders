@@ -5,6 +5,7 @@
 
 #include "Feature.h"
 #include "Features/DX12/FullShadowLightConsolidation.h"
+#include "Features/DX12/SystemMemoryBudget.h"
 #include "Features/LightLimitFix/RadiusMath.h"
 
 #include "Globals.h"
@@ -656,7 +657,6 @@ namespace ParticleLighting
 		bool enqueued = false;
 		{
 			std::lock_guard<std::mutex> queueLock{ particleLightsQueueMutex };
-			constexpr std::size_t kMaxQueuedParticleLights = static_cast<std::size_t>(MAX_LIGHTS) * 16u;
 			enqueued = LightingOwnership::TryEnqueue(queuedParticleLights, info, kMaxQueuedParticleLights);
 		}
 
@@ -817,7 +817,7 @@ namespace ParticleLighting
 		flushClusteredLight();
 	}
 
-	Pipeline::NativeSnapshot Pipeline::CaptureNative(const RE::NiPoint3& eye)
+	Pipeline::NativeSnapshot Pipeline::CaptureNative(const RE::NiPoint3& eye, bool nativeOnly)
 	{
 		ZoneScopedN("NativeLLF::ObserveParticles");
 		NativeSnapshot result;
@@ -825,15 +825,20 @@ namespace ParticleLighting
 		if (!result.controls || !result.controls->EnableParticleLights)
 			return result;
 		result.eye = eye;
+		result.nativeOnly = nativeOnly;
 		result.fadeStart = RE::Sky::GetLightLODStartFadeSquared();
 		result.fadeEnd = RE::Sky::GetLightLODEndFadeSquared();
 		const auto& controls = *result.controls;
 		// The existing output and per-emitter caps define the worst-case
 		// captured sample budget; no unbounded accumulation across frames.
-		const size_t maxSamples = size_t(MAX_LIGHTS) * size_t(std::max(1, controls.MaxParticlesPerEmitter));
+		const auto perEmitter = size_t(std::max(1, controls.MaxParticlesPerEmitter));
 		size_t sampleCount = 0;
 		std::scoped_lock lock(particleLightsQueueMutex);
-		result.emitters.reserve(std::min<size_t>(currentParticleLights.size(), MAX_LIGHTS));
+		const size_t maxSamples = nativeOnly ?
+			std::min(currentParticleLights.size() * perEmitter,
+				size_t(DX12::AvailablePreparationMemory() / (2u * sizeof(NativeSample) + sizeof(NativeParticleLight)))) :
+			size_t(MAX_LIGHTS) * perEmitter;
+		result.emitters.reserve(nativeOnly ? currentParticleLights.size() : std::min<size_t>(currentParticleLights.size(), MAX_LIGHTS));
 		// Several render passes can enqueue the same geometry. Preserve baseline
 		// expansion but count its physical emitter only once for shadow promotion.
 		struct GeometrySamples
@@ -855,6 +860,7 @@ namespace ParticleLighting
 				break;
 			NativeEmitter emitter;
 			emitter.sourceOrdinal = emitterOrdinals.try_emplace(observed.node.get(), uint32_t(emitterOrdinals.size())).first->second;
+			emitter.identity = reinterpret_cast<uintptr_t>(observed.node.get());
 			emitter.billboard = observed.billboard;
 			emitter.radiusMultiplier = observed.radiusMult;
 			const auto [found, inserted] = geometrySamples.try_emplace(observed.node.get());
@@ -915,33 +921,38 @@ namespace ParticleLighting
 		return result;
 	}
 
-	std::vector<Pipeline::LightData> Pipeline::ExpandNative(const NativeSnapshot& input,
+	std::vector<Pipeline::NativeParticleLight> Pipeline::ExpandNative(const NativeSnapshot& input,
 		std::vector<std::vector<uint32_t>>* provenance)
 	{
 		ZoneScopedN("NativeLLF::ExpandParticles");
-		std::vector<LightData> result;
+		std::vector<NativeParticleLight> result;
 		if (!input.controls || !input.controls->EnableParticleLights)
 			return result;
 		const auto& controls = *input.controls;
-		result.reserve(std::min<size_t>(input.emitters.size(), MAX_LIGHTS));
+		result.reserve(input.nativeOnly ? input.emitters.size() : std::min<size_t>(input.emitters.size(), MAX_LIGHTS));
 		const float3 eye{ input.eye.x, input.eye.y, input.eye.z };
-		const auto append = [&](LightData light, float3 world, const std::vector<uint32_t>& members) {
-			if (result.size() >= MAX_LIGHTS)
+		std::unordered_map<uint32_t, uint64_t> identities;
+		std::unordered_map<uint64_t, uint32_t> groupOrdinals;
+		if (input.nativeOnly)
+			for (const auto& emitter : input.emitters)
+				identities.try_emplace(emitter.sourceOrdinal, emitter.identity);
+		const auto append = [&](NativeParticleLight light, float3 world, const std::vector<uint32_t>& members) {
+			if (!input.nativeOnly && result.size() >= MAX_LIGHTS)
 				return;
 			const auto relative = world - eye;
 			if (!FinalizeParticleFade(relative.Dot(relative), light.radius, controls.MaxParticleDistance, input.fadeStart, input.fadeEnd,
 					light.color.x, light.color.y, light.color.z, light.fade))
 				return;
-			light.invRadius = 1.0f / light.radius;
-			light.lightFlags.set(LightFlags::Simple);
-			light.lightFlags.set(LightFlags::Particle);
-			light.positionWS[0].data = world;
-			light.positionWS[1].data = world;
+			light.position = world;
+			if (input.nativeOnly && !members.empty()) {
+				light.emitterIdentity = identities.at(members.front());
+				light.groupOrdinal = groupOrdinals[light.emitterIdentity]++;
+			}
 			result.push_back(light);
 			if (provenance)
 				provenance->push_back(members);
 		};
-		LightData cluster{};
+		NativeParticleLight cluster{};
 		std::vector<uint32_t> members;
 		DX12Native::FullShadowDetail::PeakEmission peak;
 		float3 positionSum{};
@@ -951,7 +962,7 @@ namespace ParticleLighting
 				return;
 			cluster.radius /= float(count);
 			peak.Apply(cluster);
-			append(cluster, positionSum / float(count) + eye, members);
+			append(cluster, positionSum / float(count) + (input.nativeOnly ? float3{} : eye), members);
 			members.clear();
 			cluster = {};
 			peak = {};
@@ -960,7 +971,7 @@ namespace ParticleLighting
 		};
 		for (const auto& emitter : input.emitters) {
 			const uint32_t ordinal = emitter.sourceOrdinal;
-			if (result.size() >= MAX_LIGHTS)
+			if (!input.nativeOnly && result.size() >= MAX_LIGHTS)
 				break;
 			for (const auto& sample : emitter.samples) {
 				if (emitter.billboard) {
@@ -973,7 +984,7 @@ namespace ParticleLighting
 				}
 				if (count) {
 					const auto average = positionSum / float(count);
-					const auto delta = (sample.position - eye) - average;
+					const auto delta = (sample.position - (input.nativeOnly ? float3{} : eye)) - average;
 					const float radiusDiff = std::abs(cluster.radius / float(count) - sample.radius);
 					if (SplitParticleGroup(radiusDiff, std::sqrt(delta.Dot(delta)), controls.ParticleClusterThreshold, controls.EnableParticleLightsOptimization))
 						flush();
@@ -984,7 +995,7 @@ namespace ParticleLighting
 				if (members.empty() || members.back() != ordinal)
 					members.push_back(ordinal);
 				cluster.radius += sample.radius * emitter.radiusMultiplier * controls.ParticleRadius;
-				positionSum += sample.position - eye;
+				positionSum += sample.position - (input.nativeOnly ? float3{} : eye);
 				++count;
 			}
 		}

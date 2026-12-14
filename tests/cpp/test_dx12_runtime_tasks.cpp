@@ -118,7 +118,7 @@ TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]
 	CHECK(full.nativeCamera);
 	CHECK(full.nativeGeometry);
 	CHECK(full.nativeLightSourcing);
-	CHECK(full.rasterLightDelivery);
+	CHECK_FALSE(full.rasterLightDelivery);
 	CHECK_FALSE(full.legacyShadows);
 	CHECK(full.fullNative);
 }

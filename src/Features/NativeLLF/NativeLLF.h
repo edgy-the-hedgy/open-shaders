@@ -21,10 +21,25 @@
 
 namespace NativeLLF
 {
-	// World-space emitter and the metadata needed to evaluate its shadow.
+	struct LightAttenuation
+	{
+		float invRadius = 0.0f, fadeZone = 0.0f, sizeBias = 0.0f;
+	};
+
+	struct LightEvaluation
+	{
+		float3 color{};
+		float fade = 1.0f, radius = 0.0f;
+		LightAttenuation attenuation;
+		stl::enumeration<PointLightFlags::Flags> lightFlags;
+		float4 nativeSpot{};
+	};
+
+	// World-space emitter and shared sourcing metadata.
 	struct Source
 	{
 		DX12::PreparedLight light;
+		LightAttenuation attenuation;
 		bool spot = false, projectionValid = false, prepared = false, flickers = false, carried = false;
 		float3 restPosition{};
 		bool authoredShadowCaster = false;
@@ -32,6 +47,8 @@ namespace NativeLLF
 		bool activeGridShadowCaster = false;
 		// Observation-local emitter ordinals, not individual particle samples.
 		std::vector<uint32_t> particleSources;
+		uint64_t particleEmitter = 0;
+		uint32_t particleGroup = 0;
 	};
 
 	// Reuse compatible scene membership, prepared emitters first.
@@ -56,11 +73,10 @@ namespace NativeLLF
 		};
 		std::vector<Slot> slots;
 		std::vector<Source> sources;
-		std::vector<ClusteredLighting::LightData> raster;
 		std::unordered_map<uint64_t, uint32_t> sourceIndices;
 	};
 
-	// Immutable frame; both visual consumer arrays have identical ordering.
+	// Immutable world-space publication. Raster records exist only for RT Shadows delivery.
 	struct Frame
 	{
 		uint32_t frame = 0, cell = 0, scope = 0, particleCount = 0, preparedCount = 0;
@@ -69,7 +85,7 @@ namespace NativeLLF
 		uint32_t dirtyBegin = 0, dirtyEnd = 0;
 		uint32_t reusedInputs = 0, changedInputs = 0;
 		DX12Native::NativeLightSettings settings;
-		bool rtShadowsOverdrive = false;
+		bool rtShadowsOverdrive = false, rasterDelivery = false;
 		uintptr_t sceneIdentity = 0;
 		uint32_t inputCount = 0, unifiedCount = 0, excludedCount = 0;
 		uint32_t workloadStage = 0, adaptiveEligible = 0, adaptiveExcluded = 0;
@@ -130,7 +146,7 @@ namespace NativeLLF
 		struct AsyncState;
 		struct Work;
 		LightInput ObserveLight(RE::BSLight* source, RE::NiLight* light, const std::optional<Policy::AuthoredLight>& authored);
-		static ClusteredLighting::LightData EvaluateLight(const LightInput& input);
+		static LightEvaluation EvaluateLight(const LightInput& input);
 		std::shared_ptr<Observation> Observe(RE::ShadowSceneNode& node, uint32_t frame, uint32_t cell,
 			uint32_t scope, const std::shared_ptr<const DX12::Grid>& grid);
 		void InvalidateInventory();

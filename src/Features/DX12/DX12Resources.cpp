@@ -2055,18 +2055,18 @@ void DX12Resources::OnRuntimeDisabled()
 	}
 }
 
-std::vector<DX12::PreparedLight> DX12Resources::CollectPreparedLights(const DX12::Grid& current)
+std::vector<DX12::PreparedLight> DX12Resources::CollectPreparedLights(const DX12::Grid& current, bool rasterDelivery)
 {
 	std::vector<DX12::PreparedLight> lights;
-	lights.reserve(DX12::kMaxPreparedLights);
+	if (rasterDelivery)
+		lights.reserve(DX12::kMaxPreparedLights);
 	std::unordered_set<uint32_t> seen;
 	const auto append = [&](const auto& tiles) {
 		for (const auto& tile : tiles) {
 			if (!tile)
 				continue;
 			for (const auto& light : tile->lights) {
-				// Active tiles come first; never publish more than the shadow consumer can trace.
-				if (lights.size() >= DX12::kMaxPreparedLights)
+				if (rasterDelivery && lights.size() >= DX12::kMaxPreparedLights)
 					return;
 				if (light.referenceID && !seen.insert(light.referenceID).second)
 					continue;

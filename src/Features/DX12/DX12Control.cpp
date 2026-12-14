@@ -181,6 +181,8 @@ void DX12Control::DrawSettings()
 
 std::vector<std::pair<std::string_view, std::string_view>> DX12Control::GetShaderDefineOptions()
 {
+	if (!GetExecutionPolicy().rasterLightDelivery)
+		return {};
 	return { { "NATIVE_LLF", "1" } };
 }
 
