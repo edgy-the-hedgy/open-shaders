@@ -1358,7 +1358,7 @@ namespace NativeLLF
 				for (size_t i : indices) {
 					if (representative[i] != i)
 						continue;
-					if (frame->rasterDelivery && sources.size() >= ClusteredLighting::kMaxLights) {
+					if (!DeliveryPolicy::AdmitRecord(frame->rasterDelivery, sources.size(), ClusteredLighting::kMaxLights)) {
 						++frame->overflowCount;
 						continue;
 					}

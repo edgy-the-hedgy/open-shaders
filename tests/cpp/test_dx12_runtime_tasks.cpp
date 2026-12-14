@@ -1520,3 +1520,12 @@ TEST_CASE("NativeComposite detects scene and camera-mode epoch changes", "[dx12]
 	CHECK(ContextChanged(context, { 12, 35, 1 }));
 	CHECK(ContextChanged(context, { 12, 34, 2 }));
 }
+
+TEST_CASE("Native light publication does not inherit the DX11 capacity", "[dx12][lights]")
+{
+	using NativeLLF::DeliveryPolicy::AdmitRecord;
+	CHECK(AdmitRecord(true, 1023, 1024));
+	CHECK_FALSE(AdmitRecord(true, 1024, 1024));
+	CHECK(AdmitRecord(false, 1024, 1024));
+	CHECK(AdmitRecord(false, 4096, 1024));
+}
