@@ -1,0 +1,98 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+
+namespace NativeComposite
+{
+	enum class Semantic : uint8_t
+	{
+		SceneColor,
+		Depth,
+		MotionVectors,
+		Count
+	};
+
+	enum class Composition : uint8_t
+	{
+		Replace,
+		Additive
+	};
+
+	struct Extent
+	{
+		uint32_t width = 0;
+		uint32_t height = 0;
+
+		constexpr bool Valid() const { return width != 0 && height != 0; }
+		constexpr bool operator==(const Extent&) const = default;
+	};
+
+	struct FrameIdentity
+	{
+		uint32_t frame = 0;
+		uint64_t generation = 0;
+
+		constexpr bool operator==(const FrameIdentity&) const = default;
+	};
+
+	// Graphics frame counters wrap; ordering is only defined within half the counter range.
+	constexpr bool FrameAfter(uint32_t frame, uint32_t previous)
+	{
+		const auto delta = frame - previous;
+		return delta != 0 && delta < 0x80000000u;
+	}
+
+	class FrameTracker
+	{
+	public:
+		/** @brief Invalidates all offers after a resource or scene transition. */
+		void Invalidate()
+		{
+			++generation;
+			lastFrame.reset();
+		}
+
+		/** @brief Admits one execution per frame and resource generation. */
+		bool Enter(uint32_t frame)
+		{
+			if (lastFrame && !FrameAfter(frame, *lastFrame))
+				return false;
+			lastFrame = frame;
+			return true;
+		}
+
+		/** @brief Allows a producer to offer a future boundary's output. */
+		bool CanPublish(FrameIdentity identity) const
+		{
+			return identity.generation == generation && (!lastFrame || FrameAfter(identity.frame, *lastFrame));
+		}
+
+		/** @brief Returns the identity of the current resource epoch. */
+		uint64_t Generation() const { return generation; }
+
+	private:
+		uint64_t generation = 1;
+		std::optional<uint32_t> lastFrame;
+	};
+
+	enum class OutputState : uint8_t
+	{
+		Unavailable,
+		Ready,
+		Pending,
+		Invalidated
+	};
+
+	/** @brief Classifies an offer without interpreting its pixel values or waiting for the GPU. */
+	constexpr OutputState ClassifyOutput(FrameIdentity offered, FrameIdentity expected, bool hasResource, bool hasDependency, uint64_t completed, uint64_t required)
+	{
+		if (offered != expected)
+			return OutputState::Invalidated;
+		if (!hasResource)
+			return OutputState::Unavailable;
+		if (hasDependency && completed == UINT64_MAX)
+			return OutputState::Invalidated;
+		return hasDependency && completed < required ? OutputState::Pending : OutputState::Ready;
+	}
+}

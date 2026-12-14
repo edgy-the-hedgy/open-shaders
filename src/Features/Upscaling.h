@@ -287,6 +287,8 @@ public:
 	**/
 	virtual void Load() override;
 	virtual void PostPostLoad() override;
+	/** @brief Installs the shared pre-upscaling interception once, including Full Native without Upscaling. */
+	static void InstallPreUpscaleHook();
 	virtual void SetupResources() override;
 	/** @brief Routes rain around temporal reconstruction for both vendor upscalers. */
 	bool WantsDrawHook() const override { return true; }

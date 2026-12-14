@@ -9,6 +9,10 @@
 
 struct DX12Resources;
 struct DX12NativeScene;
+namespace NativeComposite
+{
+	class Composite;
+}
 namespace NativeLLF
 {
 	class LightingFeature;
@@ -61,6 +65,14 @@ struct DX12Control final : OverlayFeature
 	void PostPostLoad() override;
 	void DataLoaded() override;
 	void SetupResources() override;
+	void PreCreateRenderTargets() override;
+	void GameReset() override;
+	/** @brief Returns the Full Native compositor only while the boot session is active. */
+	NativeComposite::Composite* GetComposite() const;
+	/** @brief Invokes the shared pre-upscaling boundary. */
+	void OnPreUpscale();
+	/** @brief Stops the compositor before renderer shutdown. */
+	void ShutdownComposite();
 	void Prepass() override;
 	void Reset() override;
 	bool WantsPreShadowMapsHook() const override { return UsesNativeLLF(); }

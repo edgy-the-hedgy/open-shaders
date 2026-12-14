@@ -1,5 +1,7 @@
 #include "DX12Control.h"
+#include "../NativeComposite/NativeComposite.h"
 #include "../NativeLLF/NativeLLF.h"
+#include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
 #include "DX12Resources.h"
@@ -16,6 +18,7 @@ struct DX12Control::Services
 	NativeLLF::LightingFeature lighting;
 	DX12Resources resources;
 	DX12NativeScene scene;
+	std::unique_ptr<NativeComposite::Composite> composite;
 };
 
 DX12Control::DX12Control() = default;
@@ -158,6 +161,17 @@ void DX12Control::DrawSettings()
 		Resources().DrawSettings();
 		Resources().DrawDevResourceStatus();
 		Scene().DrawDevSettings();
+		if (const auto* composite = GetComposite()) {
+			const auto status = composite->GetStatistics();
+			ImGui::SeparatorText("NativeComposite");
+			ImGui::Text("Frame %u | Generation %llu | %u x %u", status.identity.frame,
+				static_cast<unsigned long long>(status.identity.generation), status.extent.width, status.extent.height);
+			ImGui::Text("Resources: %s | Executions: %llu | Skipped composition: %llu",
+				status.resourcesReady ? "Ready" : "Unavailable", static_cast<unsigned long long>(status.executions),
+				static_cast<unsigned long long>(status.skipped));
+			ImGui::Text("Outputs ready %u / pending %u | Invalidated %llu", status.readyOutputs, status.pendingOutputs,
+				static_cast<unsigned long long>(status.invalidated));
+		}
 		Util::EndPillTabItem();
 	}
 	Util::EndPillTabBar();
@@ -190,11 +204,15 @@ void DX12Control::LoadSettings(json& input)
 		candidate->resources.LoadSettings(resources);
 		candidate->scene.LoadSettings(scene);
 		candidate->lighting.LoadSettings(native);
+		if (GetPreferredMode() == DX12Native::RendererMode::FullNative)
+			candidate->composite = std::make_unique<NativeComposite::Composite>();
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		services = std::move(candidate);
 		modeBootSnapshot.LatchIfNeeded(modeSettings);
 		session.store(SessionState::Active, std::memory_order_release);
 		logger::info("DX12 renderer mode: {}", DX12Native::RendererModeName(GetActiveMode()));
+		if (services->composite)
+			logger::info("NativeComposite initialized (pass-through)");
 	} else {
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		Lighting().LoadSettings(native);
@@ -223,6 +241,7 @@ void DX12Control::OnRuntimeDisabled()
 	auto expected = SessionState::Active;
 	if (!session.compare_exchange_strong(expected, SessionState::Stopped, std::memory_order_acq_rel))
 		return;
+	ShutdownComposite();
 	NativeLLF::Get().Reset();
 	Scene().OnRuntimeDisabled();
 	Resources().OnRuntimeDisabled();
@@ -241,6 +260,21 @@ void DX12Control::RegisterUxActions()
 		}));
 	if (!IsActive())
 		return;
+	if (GetComposite()) {
+		FEATURE_QUERY("composite", "NativeComposite pre-upscale boundary diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* composite = globals::features::dx12Control.GetComposite();
+				if (!composite)
+					return { { "active", false } };
+				const auto s = composite->GetStatistics();
+				return { { "active", !s.stopped }, { "resourcesReady", s.resourcesReady },
+					{ "frame", s.identity.frame }, { "generation", s.identity.generation },
+					{ "width", s.extent.width }, { "height", s.extent.height }, { "loading", s.loading },
+					{ "executions", s.executions }, { "skipped", s.skipped }, { "duplicateBoundaries", s.duplicateBoundaries },
+					{ "readyOutputs", s.readyOutputs }, { "pendingOutputs", s.pendingOutputs }, { "invalidated", s.invalidated },
+					{ "consumedOutputs", 0 }, { "compositionDispatches", 0 }, { "interopCopies", 0 } };
+			}));
+	}
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid and published TLAS counts. Params: none.",
 		[](const Feature*, const json&) -> json { return globals::features::dx12NativeScene().GetStatus(); });
 	FEATURE_QUERY("inventory", "Returns the current native light inventory counts and frame. Params: none.",
@@ -262,6 +296,8 @@ void DX12Control::PostPostLoad()
 		return;
 	Lighting().PostPostLoad();
 	Scene().PostPostLoad();
+	if (GetComposite())
+		Upscaling::InstallPreUpscaleHook();
 }
 
 void DX12Control::DataLoaded()
@@ -272,10 +308,41 @@ void DX12Control::DataLoaded()
 	Resources().DataLoaded();
 }
 
+NativeComposite::Composite* DX12Control::GetComposite() const
+{
+	return IsActive() ? services->composite.get() : nullptr;
+}
+
+void DX12Control::OnPreUpscale()
+{
+	if (auto* composite = GetComposite())
+		composite->Execute();
+}
+
+void DX12Control::ShutdownComposite()
+{
+	if (UsesNativeLLF() && services->composite)
+		services->composite->Shutdown();
+}
+
+void DX12Control::PreCreateRenderTargets()
+{
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
+}
+
+void DX12Control::GameReset()
+{
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
+}
+
 void DX12Control::SetupResources()
 {
 	if (UsesNativeLLF())
 		Lighting().SetupResources();
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
 }
 
 void DX12Control::Prepass()
@@ -319,6 +386,8 @@ void DX12Control::OnLoadingMenuEvent(bool opening)
 {
 	if (!IsActive())
 		return;
+	if (auto* composite = GetComposite())
+		composite->SetLoading(opening);
 	Resources().OnLoadingMenuEvent(opening);
 	Scene().OnLoadingMenuEvent(opening);
 }

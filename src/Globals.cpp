@@ -325,6 +325,7 @@ namespace globals
 		game::quitGame = true;
 		if (shaderCache)
 			shaderCache->StopCompilation();
+		features::dx12Control.ShutdownComposite();
 		// Native CPU work has its own lifecycle, independent of shader shutdown.
 		if (features::dx12Control.UsesNativeLLF())
 			DX12::ShutdownTaskScheduler();

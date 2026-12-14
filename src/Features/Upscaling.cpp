@@ -1599,6 +1599,14 @@ struct FaceGen_CopyRenderTarget
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
+void Upscaling::InstallPreUpscaleHook()
+{
+	static std::once_flag installed;
+	std::call_once(installed, [] {
+		stl::write_thunk_call<Main_PostProcessing>(REL::RelocationID(100430, 107148).address() + REL::Relocate(0x1F0, 0x1E7, 0x206));
+	});
+}
+
 void Upscaling::PostPostLoad()
 {
 	// Guard before foveatedRender.PostPostLoad() so its hooks also stand down.
@@ -1625,7 +1633,7 @@ void Upscaling::PostPostLoad()
 	REL::safe_write(REL::RelocationID(35556, 36555).address() + REL::Relocate(0x2D, 0x2D, 0x25), REL::NOP5, sizeof(REL::NOP5));
 
 	// Performs upscaling in between volumetric lighting and post processing
-	stl::write_thunk_call<Main_PostProcessing>(REL::RelocationID(100430, 107148).address() + REL::Relocate(0x1F0, 0x1E7, 0x206));
+	InstallPreUpscaleHook();
 
 	// Patches facegen texture generation to not use dynamic resolution
 	const auto faceGenUpdate = REL::RelocationID(26455, 27041).address();
@@ -3637,6 +3645,14 @@ void Upscaling::MenuManagerDrawInterfaceStartHook::thunk(int64_t a1)
 
 void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32_t a3, RE::RENDER_TARGET a_target, void* a_4, bool a_5)
 {
+	auto& control = globals::features::dx12Control;
+	if (control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+		control.OnPreUpscale();
+		if (!globals::features::upscaling.loaded) {
+			func(a_this, a3, a_target, a_4, a_5);
+			return;
+		}
+	}
 	auto& postProcessing = globals::features::postProcessing;
 	if (postProcessing.loaded) {
 		postProcessing.DrawBeforeUpscaling();

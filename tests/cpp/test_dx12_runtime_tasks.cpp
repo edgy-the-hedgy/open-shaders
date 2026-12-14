@@ -6,6 +6,7 @@
 #include "Features/DX12/AlphaBakePolicy.h"
 #include "Features/DX12/CharacterTopologyPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
+#include "Features/NativeComposite/NativeCompositeTypes.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
@@ -31,6 +32,46 @@
 #include <tuple>
 #include <unordered_set>
 #include <vector>
+
+TEST_CASE("NativeComposite rejects old frames and invalidates resource generations", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	FrameTracker tracker;
+	const auto generation = tracker.Generation();
+	CHECK(tracker.CanPublish({ 10, generation }));
+	CHECK(tracker.Enter(10));
+	CHECK_FALSE(tracker.Enter(10));
+	CHECK_FALSE(tracker.CanPublish({ 10, generation }));
+	CHECK_FALSE(tracker.CanPublish({ 9, generation }));
+	CHECK(tracker.CanPublish({ 11, generation }));
+	tracker.Invalidate();
+	CHECK_FALSE(tracker.CanPublish({ 11, generation }));
+	CHECK(tracker.CanPublish({ 11, tracker.Generation() }));
+	CHECK(tracker.Enter(11));
+}
+
+TEST_CASE("NativeComposite frame ordering survives engine counter wrap", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	FrameTracker tracker;
+	CHECK(tracker.Enter(UINT32_MAX));
+	CHECK(tracker.CanPublish({ 0, tracker.Generation() }));
+	CHECK(tracker.Enter(0));
+	CHECK_FALSE(tracker.Enter(UINT32_MAX));
+}
+
+TEST_CASE("NativeComposite publication validity is independent of pixel values", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameIdentity frame{ 12, 4 };
+	CHECK(ClassifyOutput(frame, frame, true, false, 0, 0) == OutputState::Ready);
+	CHECK(ClassifyOutput(frame, frame, true, true, 5, 6) == OutputState::Pending);
+	CHECK(ClassifyOutput(frame, frame, true, true, 6, 6) == OutputState::Ready);
+	CHECK(ClassifyOutput(frame, frame, true, true, UINT64_MAX, 6) == OutputState::Invalidated);
+	CHECK(ClassifyOutput(frame, frame, false, false, 0, 0) == OutputState::Unavailable);
+	CHECK(ClassifyOutput({ 11, 4 }, frame, true, false, 0, 0) == OutputState::Invalidated);
+	CHECK(ClassifyOutput({ 12, 3 }, frame, true, false, 0, 0) == OutputState::Invalidated);
+}
 
 TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default", "[dx12][mode]")
 {
