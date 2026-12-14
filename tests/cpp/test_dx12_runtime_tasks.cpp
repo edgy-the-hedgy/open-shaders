@@ -1509,3 +1509,14 @@ TEST_CASE("Native scheduling metadata preserves critical lane policy", "[dx12][r
 	CHECK(IsBackgroundTask(TaskLane::RuntimeGeometry));
 	CHECK(TaskLaneLimit(TaskLane::RuntimeGeometry, 8) == 8);
 }
+
+TEST_CASE("NativeComposite detects scene and camera-mode epoch changes", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameContext context{ 12, 34, 1 };
+	CHECK_FALSE(ContextChanged(std::nullopt, context));
+	CHECK_FALSE(ContextChanged(context, context));
+	CHECK(ContextChanged(context, { 13, 34, 1 }));
+	CHECK(ContextChanged(context, { 12, 35, 1 }));
+	CHECK(ContextChanged(context, { 12, 34, 2 }));
+}

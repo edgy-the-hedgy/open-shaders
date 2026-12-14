@@ -36,6 +36,19 @@ namespace NativeComposite
 		constexpr bool operator==(const FrameIdentity&) const = default;
 	};
 
+	struct FrameContext
+	{
+		uint32_t cell = 0;
+		uintptr_t cameraState = 0;
+		uint32_t upscaleMethod = 0;
+		constexpr bool operator==(const FrameContext&) const = default;
+	};
+
+	constexpr bool ContextChanged(const std::optional<FrameContext>& previous, FrameContext next)
+	{
+		return previous && *previous != next;
+	}
+
 	// Graphics frame counters wrap; ordering is only defined within half the counter range.
 	constexpr bool FrameAfter(uint32_t frame, uint32_t previous)
 	{

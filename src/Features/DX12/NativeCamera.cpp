@@ -150,7 +150,7 @@ namespace DX12Native
 			return;
 		const auto frame = graphics->GetFrameCount();
 		const auto output = globals::state->screenSize;
-		const auto extent = Util::ConvertToDynamic(output);
+		const auto extent = Util::ConvertToDynamic(output, true);
 		if (!std::isfinite(extent.x) || !std::isfinite(extent.y) || !std::isfinite(output.x) || !std::isfinite(output.y) ||
 		    extent.x <= 0 || extent.y <= 0 || output.x <= 0 || output.y <= 0)
 			return;
@@ -161,6 +161,8 @@ namespace DX12Native
 			return;
 		const auto current = Get();
 		const NativeComposite::FrameIdentity identity{ frame, generation };
+		if (const auto early = GetPose(); !early || early->identity != identity)
+			pose.store(std::make_shared<const NativeCameraPose>(NativeCameraPose{ identity, *entry }), std::memory_order_release);
 		if (current && current->identity == identity && current->renderExtent == renderExtent &&
 		    current->outputExtent == outputExtent && current->jitterX == jitterX && current->jitterY == jitterY && SameEntry(current->entry, *entry))
 			return;

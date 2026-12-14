@@ -60,7 +60,7 @@ namespace NativeComposite
 
 		const auto& targets = renderer->GetRuntimeData().renderTargets;
 		const auto& depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
-		const auto viewport = Util::ConvertToDynamic(state->screenSize);
+		const auto viewport = Util::ConvertToDynamic(state->screenSize, true);
 		if (!std::isfinite(viewport.x) || !std::isfinite(viewport.y) || viewport.x <= 0.0f || viewport.y <= 0.0f)
 			return std::nullopt;
 		EngineInputs inputs{
@@ -86,6 +86,8 @@ namespace NativeComposite
 		}
 		tracker.Invalidate();
 		engineInputs.reset();
+		frameContext.reset();
+		preparedFrame.reset();
 		stats.identity = { 0, tracker.Generation() };
 		stats.extent = {};
 		stats.resourcesReady = false;
@@ -173,6 +175,38 @@ namespace NativeComposite
 		}
 	}
 
+	bool Composite::RefreshInputsLocked()
+	{
+		const auto inputs = ReadEngineInputs();
+		if (!inputs) {
+			if (engineInputs)
+				InvalidateLocked();
+			return false;
+		}
+		if (engineInputs && *engineInputs != *inputs)
+			InvalidateLocked();
+		engineInputs = inputs;
+		stats.extent = inputs->extent;
+		stats.resourcesReady = true;
+		return true;
+	}
+
+	uint64_t Composite::PrepareFrame(FrameContext context)
+	{
+		std::scoped_lock lock(mutex);
+		if (stats.stopped || stats.loading || !globals::game::graphicsState)
+			return tracker.Generation();
+		const auto frame = globals::game::graphicsState->GetFrameCount();
+		if (ContextChanged(frameContext, context))
+			InvalidateLocked();
+		if (!preparedFrame || *preparedFrame != frame) {
+			RefreshInputsLocked();
+			preparedFrame = frame;
+		}
+		frameContext = context;
+		return tracker.Generation();
+	}
+
 	void Composite::Execute()
 	{
 		ZoneScopedN("NativeComposite::Execute");
@@ -181,16 +215,10 @@ namespace NativeComposite
 			++stats.skipped;
 			return;
 		}
-		const auto inputs = ReadEngineInputs();
-		if (!inputs) {
-			if (engineInputs)
-				InvalidateLocked();
+		if (!RefreshInputsLocked()) {
 			++stats.skipped;
 			return;
 		}
-		if (engineInputs && *engineInputs != *inputs)
-			InvalidateLocked();
-		engineInputs = inputs;
 
 		const auto frame = globals::game::graphicsState->GetFrameCount();
 		if (!tracker.Enter(frame)) {
@@ -198,8 +226,6 @@ namespace NativeComposite
 			return;
 		}
 		stats.identity = { frame, tracker.Generation() };
-		stats.extent = inputs->extent;
-		stats.resourcesReady = true;
 		++stats.executions;
 		AcquireOutputs(stats.identity);
 		// Existing DX11 targets remain authoritative; no bindings, dispatches or copies.

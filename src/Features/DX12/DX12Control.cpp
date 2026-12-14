@@ -10,6 +10,7 @@
 #include "Globals.h"
 #include "State.h"
 #include "Utils/DevBenchUx.h"
+#include "Utils/Game.h"
 #include "Utils/UI.h"
 
 #include <cassert>
@@ -347,13 +348,28 @@ void DX12Control::ObserveNativeCamera(const DX12Native::CameraStateEntry& entry)
 void DX12Control::PublishNativeCamera()
 {
 	if (auto* camera = GetNativeCamera())
-		camera->Publish(services->composite->GetStatistics().identity.generation);
+	{
+		const auto* cell = Util::GetPlayerCell();
+		const auto* playerCamera = globals::game::playerCamera;
+		const NativeComposite::FrameContext context{
+			cell ? cell->GetFormID() : 0u,
+			playerCamera ? reinterpret_cast<uintptr_t>(playerCamera->currentState.get()) : 0u,
+			static_cast<uint32_t>(globals::features::upscaling.GetUpscaleMethod())
+		};
+		camera->Publish(services->composite->PrepareFrame(context));
+	}
 }
 
 void DX12Control::OnPreUpscale()
 {
-	if (auto* composite = GetComposite())
+	if (auto* composite = GetComposite()) {
 		composite->Execute();
+		if (auto* camera = GetNativeCamera()) {
+			const auto snapshot = camera->Get();
+			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)
+				camera->Invalidate();
+		}
+	}
 }
 
 void DX12Control::ShutdownComposite()

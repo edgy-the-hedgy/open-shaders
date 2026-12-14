@@ -51,6 +51,8 @@ namespace NativeComposite
 	public:
 		/** @brief Observes the existing engine inputs at the pre-upscaling boundary without changing them. */
 		void Execute();
+		// Refresh the resource epoch before camera-dependent producers publish.
+		uint64_t PrepareFrame(FrameContext context);
 
 		/** @brief Rejects stale output after resource creation or recreation. */
 		void Invalidate();
@@ -86,11 +88,14 @@ namespace NativeComposite
 		static TextureIdentity Describe(ID3D11Texture2D* texture);
 		static std::optional<EngineInputs> ReadEngineInputs();
 		void InvalidateLocked();
+		bool RefreshInputsLocked();
 		void AcquireOutputs(FrameIdentity identity);
 
 		mutable std::mutex mutex;
 		FrameTracker tracker;
 		std::optional<EngineInputs> engineInputs;
+		std::optional<FrameContext> frameContext;
+		std::optional<uint32_t> preparedFrame;
 		std::array<std::optional<Output>, static_cast<size_t>(Semantic::Count)> outputs;
 		Statistics stats{ .identity = { 0, 1 } };
 	};
