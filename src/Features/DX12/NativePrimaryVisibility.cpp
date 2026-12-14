@@ -331,10 +331,10 @@ namespace DX12Native
 		std::optional<NativeComposite::Output> mailbox;
 		uint32_t mailboxMode = 0;
 		std::atomic<bool> busy{ false };
-		uint64_t offeredRevision = 0;
-		uint32_t offeredMode = 0;
+		std::atomic<uint64_t> publishedRevision{ 0 };
+		std::atomic<uint32_t> publishedMode{ 0 };
 		bool warned = false, pipelineUnavailable = false;
-		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 };
+		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
 		std::atomic<double> lastGpuMs{ 0.0 };
@@ -362,10 +362,7 @@ namespace DX12Native
 				const bool traversal = mode != kPrimaryDiagnosticClear;
 				if (traversal && pipelineUnavailable)
 					return;
-				{
-					std::scoped_lock lock(mutex);
-					mailbox.reset();
-				}
+				// Keep the previous submitted image until consumption or replacement.
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
 					return;
@@ -562,6 +559,8 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				mailbox = std::move(output);
 				mailboxMode = mode;
+				publishedMode.store(mode, std::memory_order_relaxed);
+				publishedRevision.store(camera.revision, std::memory_order_release);
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -592,20 +591,19 @@ namespace DX12Native
 			current = std::make_shared<State>(backend);
 			state.store(current, std::memory_order_release);
 		}
-		if (current->offeredRevision == camera->revision && current->offeredMode == mode)
+		if (current->publishedRevision.load(std::memory_order_acquire) == camera->revision &&
+			current->publishedMode.load(std::memory_order_relaxed) == mode)
 			return;
 		if (current->busy.exchange(true, std::memory_order_acq_rel)) {
 			++current->busySkipped;
 			return;
 		}
-		const auto revision = camera->revision;
 		const auto scheduler = DX12::GetTaskScheduler();
 		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
 			[current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters), format, mode, diffuse = std::move(diffuse)] {
 				current->Run(*camera, scene, characters, format, mode, diffuse);
 			})) {
-			current->offeredRevision = revision;
-			current->offeredMode = mode;
+			// The worker marks the revision only after successful publication.
 		} else {
 			++current->rejected;
 			current->busy.store(false, std::memory_order_release);
@@ -621,9 +619,17 @@ namespace DX12Native
 		auto result = std::exchange(current->mailbox, std::nullopt);
 		if (!result)
 			return {};
-		if (current->mailboxMode != mode || result->identity != camera.identity || result->cameraRevision != camera.revision) {
+		// Diagnostic-only tolerance for one late frame or a newer same-frame camera revision.
+		// Consume each submission once; never carry across resource generations or extents.
+		if (current->mailboxMode != mode || result->identity.generation != camera.identity.generation ||
+			result->extent != camera.renderExtent || camera.identity.frame - result->identity.frame > 1u) {
 			++current->stale;
 			return {};
+		}
+		if (result->identity != camera.identity || result->cameraRevision != camera.revision) {
+			++current->lateDiagnostic;
+			result->identity = camera.identity;
+			result->cameraRevision = camera.revision;
 		}
 		++current->consumed;
 		return result;
@@ -638,7 +644,7 @@ namespace DX12Native
 			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
 			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
-			{ "deviceMismatch", current->deviceMismatch.load() },
+			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
 			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };

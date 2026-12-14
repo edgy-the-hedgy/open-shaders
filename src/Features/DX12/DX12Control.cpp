@@ -462,6 +462,8 @@ void DX12Control::PreShadowMaps()
 		Resources().PreShadowMaps();
 		Scene().PreShadowMaps();
 		Scene().PumpNativeTextures();
+		if (Scene().WantsPrimaryDiagnostic())
+			PublishNativeCamera();
 	}
 }
 
@@ -472,8 +474,11 @@ std::function<void()> DX12Control::OnRenderPassBegin(const RE::BSRenderPass* pas
 
 void DX12Control::OnOpaqueRasterReady()
 {
-	if (IsActive())
+	if (IsActive()) {
 		Scene().OnOpaqueRasterReady();
+		if (Scene().WantsPrimaryDiagnostic())
+			PublishNativeCamera();
+	}
 }
 
 void DX12Control::OnLoadingMenuEvent(bool opening)

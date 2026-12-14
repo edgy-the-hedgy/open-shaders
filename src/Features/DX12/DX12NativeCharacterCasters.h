@@ -998,6 +998,8 @@ namespace DX12Native
 		{
 			if (combined && combined->Submitted(frame, scope))
 				return combined;
+			if (renderingMetadata && actorFrames[1] && actorFrames[1]->Submitted(frame, scope))
+				return actorFrames[1];
 			for (const auto& actor : actorFrames)
 				if (actor && actor->Submitted(frame, scope))
 					return actor;
@@ -1090,7 +1092,9 @@ namespace DX12Native
 			attemptedScope = scope;
 			attemptedMoverRevision = moverRevision;
 			attemptedActorRevision = actorRevision;
-			combined.reset();
+			// Retain the last valid combined publication until a replacement is submitted.
+			if (!renderingMetadata || (combined && !combined->Submitted(frame, scope)))
+				combined.reset();
 			TracyPlot("DX12.Characters.PendingPreparation", int64_t(pendingActors != nullptr));
 			TracyPlot("DX12.Characters.NPCPoseAge", actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? int64_t(frame - actorFrames[0]->frame) : int64_t(-1));
 			TracyPlot("DX12.Characters.PlayerPoseAge", actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? int64_t(frame - actorFrames[1]->frame) : int64_t(-1));
@@ -1277,6 +1281,10 @@ namespace DX12Native
 					rejectedParts += input.rejected;
 					failure = std::move(input.failure);
 					if (input.result || input.empty) {
+						// A transient empty player capture must not erase a still-valid pose.
+						if (renderingMetadata && group == 1u && input.empty && !input.result &&
+							actorFrames[group] && actorFrames[group]->Submitted(work->frame, scope))
+							continue;
 						actorFrames[group] = std::move(input.result);
 						++actorRevision;
 					}
@@ -1524,14 +1532,24 @@ namespace DX12Native
 			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
 			const auto npc = actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? actorFrames[0] : nullptr;
 			const auto player = actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? actorFrames[1] : nullptr;
-			if (!hasMovers && !(npc && player))
+			if (!hasMovers && !(npc && player)) {
+				if (renderingMetadata && combined && ((!npc && combined->actorSource) || (!player && combined->playerSource)))
+					combined.reset();
 				return;
+			}
 			std::shared_ptr<CharacterCasterFrame>* attempted = nullptr;
 			try {
 				Initialize(backend);
 				auto device = backend.d3d12Device.try_as<ID3D12Device5>();
 				if (!device || moverCompletion->GetCompletedValue() == UINT64_MAX)
 					return;
+				for (auto& slot : moverSlots) {
+					if (slot && slot->readyValue == UINT64_MAX && !GpuDeviceRemoved(device.get())) {
+						const auto rescue = ++nextMoverFence;
+						if (SUCCEEDED(backend.commandQueue->Signal(moverCompletion.get(), rescue)))
+							slot->readyValue = rescue;
+					}
+				}
 				auto selected = std::ranges::find_if(moverSlots, [](const auto& slot) {
 					return !slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue));
 				});
@@ -1543,7 +1561,7 @@ namespace DX12Native
 				next->readyValue = 0;
 				next->frame = frame;
 				next->scope = scope;
-				next->allowedAge = 0;
+				next->allowedAge = renderingMetadata ? DX12::kMaximumCharacterPoseAge : 0u;
 				next->actorSource = npc;
 				next->playerSource = player;
 				next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u);

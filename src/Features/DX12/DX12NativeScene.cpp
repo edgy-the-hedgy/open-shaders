@@ -195,9 +195,27 @@ void DX12NativeScene::DrawDevSettings()
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
-			if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticOff)
-				primaryVisibility.Reset();
+			primaryVisibility.Reset();
 		}
+		const char* descriptions[]{
+			"No diagnostic replacement.",
+			"Uniform test color: validates native image publication and composition.",
+			"White = ray hit; black = miss; magenta = unavailable.",
+			"Hashed colors = surface identities; black = miss; magenta = unavailable.",
+			"Grayscale = logarithmic ray distance (brighter = farther); black = miss.",
+			"Grayscale = projected device depth (reverse-Z: brighter = nearer); black = miss.",
+			"Blue = static geometry; orange = dynamic geometry; black = miss.",
+			"RGB = world-space geometric normal, mapped from [-1, 1] to [0, 1].",
+			"RGB = interpolated world-space normal, mapped from [-1, 1] to [0, 1].",
+			"Red = fractional U; green = fractional V; blue = zero.",
+			"RGB = interpolated vertex color.",
+			"RGB = authored diffuse color, without lighting.",
+			"Hashed colors = authored material identities.",
+			"Green = positive tangent handedness; orange = negative handedness."
+		};
+		ImGui::TextWrapped("%s", descriptions[primaryDiagnosticMode < IM_ARRAYSIZE(descriptions) ? primaryDiagnosticMode : 0u]);
+		if (primaryDiagnosticMode >= DX12Native::kPrimaryDiagnosticNormals)
+			ImGui::TextDisabled("Black = miss; magenta = unavailable or unsupported surface data.");
 		ImGui::TextDisabled("Works with upscaling and frame generation. Engine depth/motion remain raster-based.");
 		ImGui::TextDisabled("Temporal artifacts are possible; native depth/motion are not yet published.");
 	}
@@ -530,9 +548,9 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (!scope || (scene && scene->scope != scope))
 		scene.reset();
 	// Use already submitted poses only; do not capture unfinished engine animation state at camera publication.
-	auto characters = GetPublishedCharacters();
-	if (!scope || !characters || !characters->Submitted(camera->identity.frame, scope))
-		characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : nullptr;
+	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
+	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
+		characters.reset();
 	NativeTextures::DiffuseResolver diffuse;
 	if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticTextured)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
