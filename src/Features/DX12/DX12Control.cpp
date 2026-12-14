@@ -222,7 +222,7 @@ void DX12Control::LoadSettings(json& input)
 		session.store(SessionState::Active, std::memory_order_release);
 		logger::info("DX12 renderer mode: {}", DX12Native::RendererModeName(GetActiveMode()));
 		if (services->composite)
-			logger::info("NativeComposite initialized (pass-through)");
+			logger::info("NativeComposite initialized (experimental diagnostic integration)");
 	} else {
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		Lighting().LoadSettings(native);
@@ -298,7 +298,7 @@ void DX12Control::RegisterUxActions()
 					{ "width", s.extent.width }, { "height", s.extent.height }, { "loading", s.loading },
 					{ "executions", s.executions }, { "skipped", s.skipped }, { "duplicateBoundaries", s.duplicateBoundaries },
 					{ "readyOutputs", s.readyOutputs }, { "pendingOutputs", s.pendingOutputs }, { "invalidated", s.invalidated },
-					{ "consumedOutputs", 0 }, { "compositionDispatches", 0 }, { "interopCopies", 0 } };
+					{ "consumedOutputs", s.consumedOutputs }, { "compositionDispatches", 0 }, { "interopCopies", s.interopCopies } };
 			}));
 	}
 	if (GetNativeTextures()) {
@@ -374,13 +374,25 @@ void DX12Control::PublishNativeCamera()
 			static_cast<uint32_t>(globals::features::upscaling.GetUpscaleMethod())
 		};
 		camera->Publish(services->composite->PrepareFrame(context));
+		const auto snapshot = camera->Get();
+		const auto& upscale = globals::features::upscaling;
+		if (snapshot && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount() &&
+			upscale.GetUpscaleMethod() == Upscaling::UpscaleMethod::kNONE && upscale.GetFrameGenMethod() == Upscaling::FrameGenMethod::kNone)
+			Scene().OfferPrimaryDiagnostic(snapshot, services->composite->GetStatistics().colorFormat);
 	}
 }
 
 void DX12Control::OnPreUpscale()
 {
 	if (auto* composite = GetComposite()) {
-		composite->Execute();
+		const auto& upscale = globals::features::upscaling;
+		const bool diagnostic = upscale.GetUpscaleMethod() == Upscaling::UpscaleMethod::kNONE &&
+			upscale.GetFrameGenMethod() == Upscaling::FrameGenMethod::kNone;
+		const auto* nativeCamera = GetNativeCamera();
+		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
+		if (diagnostic && view)
+			Scene().PublishPrimaryDiagnostic(*view, *composite);
+		composite->Execute(view ? view->revision : 0, diagnostic);
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();
 			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)

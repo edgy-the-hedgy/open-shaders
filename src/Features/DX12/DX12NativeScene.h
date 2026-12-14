@@ -7,6 +7,7 @@
 #include "DX12NativeShadowTrace.h"
 #include "NativeLightPublication.h"
 #include "NativeCamera.h"
+#include "NativePrimaryVisibility.h"
 
 #include <array>
 #include <atomic>
@@ -57,6 +58,8 @@ struct DX12NativeScene final
 	void OnFrameJitterReady();
 	void OnWorldCameraBuilt(const DX12Native::CameraStateEntry& entry, bool jittered);
 	void OnWorldCameraPublished();
+	void OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format);
+	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
 	// Observe CPU-backed opaque rigid geometry from SCM or normal render passes.
 	void ObserveRigidCaster(RE::BSGeometry& geometry);
 	// Frame-wide policy established before SCM scheduling.
@@ -77,6 +80,8 @@ private:
 	void ApplyPendingLoadingReset();
 	void ResetNativeFrameState();
 	std::optional<GraphicsBackend> backend, shadowBackend;
+	DX12Native::PrimaryVisibility primaryVisibility;
+	uint32_t primaryDiagnosticMode = 0;
 	bool EnsureGeometryBackend();
 	bool EnsureShadowBackend();
 	bool CanPrepareNativeFrame() const;

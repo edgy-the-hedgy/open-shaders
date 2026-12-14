@@ -187,6 +187,15 @@ void DX12NativeScene::DrawDevSettings()
 		ImGui::TextDisabled("Character updates: NPC every %u frame(s) | Player every %u frame(s)",
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
+	if (control.GetExecutionPolicy().fullNative) {
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance" };
+		int mode = int(primaryDiagnosticMode);
+		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
+			primaryDiagnosticMode = uint32_t(mode);
+			primaryVisibility.Reset();
+		}
+		ImGui::TextDisabled("Diagnostic color only: disable upscaling, TAA and frame generation.");
+	}
 	bool audit = coverageAudit.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox(T("menu.dx12.scene.audit_caster_coverage", "Audit exact caster coverage"), &audit))
 		coverageAudit.store(audit, std::memory_order_relaxed);
@@ -494,6 +503,26 @@ void DX12NativeScene::OnWorldCameraPublished()
 			NativeLLF::GetRenderer().PrepareClusters();
 	}
 	DispatchNativeVisibility();
+}
+
+void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format)
+{
+	if (!backend || !primaryDiagnosticMode || !globals::features::dx12Control.GetExecutionPolicy().fullNative ||
+		!globals::state || !globals::state->IsDeveloperMode() || globals::features::dx12Resources().IsLoading() ||
+		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId())
+		return;
+	auto scene = GetPublishedScene();
+	const auto location = Util::GetPlayerSpatialLocation();
+	if (!location || !location->cell || (scene && scene->scope != (location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID())))
+		scene.reset();
+	primaryVisibility.Offer(*backend, camera, std::move(scene), format, primaryDiagnosticMode);
+}
+
+void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
+{
+	if (primaryDiagnosticMode && globals::state && globals::state->IsDeveloperMode())
+		if (auto output = primaryVisibility.Take(camera, primaryDiagnosticMode))
+			composite.Publish(std::move(*output));
 }
 
 void DX12NativeScene::PrepareLoadingScene(std::shared_ptr<const DX12::Grid> grid)
@@ -934,6 +963,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::ResetNativeFrameState()
 {
+	primaryVisibility.Reset();
 	nativeReadyFrame.store(UINT32_MAX, std::memory_order_release);
 	nativeSceneScope.store(0, std::memory_order_release);
 	publishedCharacters.store({}, std::memory_order_release);

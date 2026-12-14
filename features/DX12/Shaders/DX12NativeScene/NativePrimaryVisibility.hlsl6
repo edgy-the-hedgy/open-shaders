@@ -9,6 +9,7 @@ static const uint kMaxInstanceIndex = 0x00ffffffu;
 
 RaytracingAccelerationStructure Scene : register(t0);
 RWStructuredBuffer<uint4> Visibility : register(u0);
+RWTexture2D<float4> Diagnostic : register(u1);
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -17,7 +18,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 PositionAdjust;
     uint2 Size;
     uint ProjectionMode;
-    uint Reserved;
+    uint DiagnosticMode;
 };
 
 struct PrimaryPayload
@@ -68,4 +69,21 @@ void PrimaryRayGen()
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
+
+    float3 color = 0.0f;
+    if (payload.surface == kUnavailableSurface)
+        color = float3(1.0f, 0.0f, 1.0f);
+    else if (payload.surface != kMissSurface)
+    {
+        if (DiagnosticMode == 3u)
+        {
+            const uint hash = (payload.surface + 1u) * 0x9e3779b9u;
+            color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
+        }
+        else if (DiagnosticMode == 4u)
+            color = saturate(log2(1.0f + payload.distance) / 16.0f);
+        else
+            color = 1.0f;
+    }
+    Diagnostic[pixel] = float4(color, 1.0f);
 }

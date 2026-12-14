@@ -1,0 +1,355 @@
+#include "NativePrimaryVisibility.h"
+
+#include "DX12GpuRetirement.h"
+#include "DX12TaskScheduler.h"
+#include "GraphicsInterop.h"
+#include "NativeResourceUpload.h"
+#include "Utils/FileSystem.h"
+#include "Utils/TracyZones.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <directx/d3dx12.h>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+
+namespace DX12Native
+{
+	namespace
+	{
+		constexpr uint32_t kClearMode = 1;
+		constexpr uint64_t kVisibilityRecordBytes = 16;
+		constexpr uint64_t kMaxBytecodeBytes = 4 * VideoMemoryBudget::kMiB;
+		constexpr uint64_t kTableAlignment = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+		struct Constants
+		{
+			Matrix inverseProjection, inverseView;
+			float4 positionAdjust;
+			uint32_t width, height, projectionMode, diagnosticMode;
+		};
+		static_assert(sizeof(Constants) == 160);
+
+		struct Pipeline
+		{
+			winrt::com_ptr<ID3D12RootSignature> root;
+			winrt::com_ptr<ID3D12StateObject> state;
+			winrt::com_ptr<ID3D12Resource> table;
+
+			explicit Pipeline(ID3D12Device5* device)
+			{
+				D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 };
+				D3D12_ROOT_PARAMETER params[4]{};
+				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+				params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				params[3].DescriptorTable = { 1, &range };
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 4, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				winrt::com_ptr<ID3DBlob> serialized, errors;
+				DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
+				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
+
+				const auto bytes = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / "NativePrimaryVisibility.dxil", kMaxBytecodeBytes);
+				const D3D12_EXPORT_DESC exports[]{
+					{ L"PrimaryRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE }
+				};
+				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, 3, exports };
+				D3D12_HIT_GROUP_DESC hit{};
+				hit.HitGroupExport = L"PrimaryHitGroup";
+				hit.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+				hit.ClosestHitShaderImport = L"PrimaryClosestHit";
+				const D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{ uint32_t(kVisibilityRecordBytes), 2 * sizeof(float) };
+				const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{ root.get() };
+				const D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{ 1 };
+				const D3D12_STATE_SUBOBJECT subobjects[]{
+					{ D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library },
+					{ D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hit },
+					{ D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shaderConfig },
+					{ D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &globalRoot },
+					{ D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig }
+				};
+				const D3D12_STATE_OBJECT_DESC description{ D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, subobjects };
+				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
+				winrt::com_ptr<ID3D12StateObjectProperties> properties;
+				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup" };
+				std::array<std::byte, 3 * kTableAlignment> records{};
+				for (size_t i = 0; i < std::size(names); ++i) {
+					const auto* identifier = properties->GetShaderIdentifier(names[i]);
+					if (!identifier)
+						throw std::runtime_error("Native primary shader identifier unavailable");
+					std::memcpy(records.data() + i * kTableAlignment, identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+				}
+				table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+					CD3DX12_RESOURCE_DESC::Buffer(records.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
+				Util::WriteNativeUpload(table.get(), records.data(), records.size());
+			}
+
+			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height) const
+			{
+				const auto address = table->GetGPUVirtualAddress();
+				D3D12_DISPATCH_RAYS_DESC rays{};
+				rays.RayGenerationShaderRecord = { address, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
+				rays.MissShaderTable = { address + kTableAlignment, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
+				rays.HitGroupTable = { address + 2 * kTableAlignment, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
+				rays.Width = width;
+				rays.Height = height;
+				rays.Depth = 1;
+				commands->SetPipelineState1(state.get());
+				commands->DispatchRays(&rays);
+			}
+		};
+
+		struct Frame
+		{
+			NativeComposite::Extent extent;
+			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+			bool traversal = false;
+			uint64_t allocationBytes = 0, readyValue = 0;
+			SharedFence ready, consumed;
+			std::unique_ptr<WrappedResource> color;
+			winrt::com_ptr<ID3D11Texture2D> texture11;
+			winrt::com_ptr<ID3D12Resource> visibility, constants;
+			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
+			winrt::com_ptr<ID3D12CommandAllocator> allocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
+			std::shared_ptr<const Pipeline> pipeline;
+			std::shared_ptr<const TopLevel> scene;
+		};
+
+		std::shared_ptr<Frame> CreateFrame(const GraphicsBackend& backend, NativeComposite::Extent extent,
+			DXGI_FORMAT format, bool traversal, uint64_t tracked)
+		{
+			auto* device = backend.d3d12Device.get();
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
+			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+				!(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) ||
+				!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
+				throw std::runtime_error("Native diagnostic target format has no typed UAV store");
+			const auto textureDesc = CD3DX12_RESOURCE_DESC::Tex2D(format, extent.width, extent.height, 1, 1, 1, 0,
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+			const auto visibilityDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(extent.width) * extent.height * kVisibilityRecordBytes,
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			const auto colorBytes = device->GetResourceAllocationInfo(0, 1, &textureDesc).SizeInBytes;
+			const auto visibilityBytes = traversal ? device->GetResourceAllocationInfo(0, 1, &visibilityDesc).SizeInBytes : 0;
+			const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
+			if (!colorBytes || colorBytes == UINT64_MAX || visibilityBytes == UINT64_MAX ||
+				colorBytes > allowance || visibilityBytes > allowance - colorBytes || tracked > allowance - colorBytes - visibilityBytes)
+				return {};
+			auto frame = std::make_shared<Frame>();
+			frame->extent = extent;
+			frame->format = format;
+			frame->traversal = traversal;
+			frame->allocationBytes = colorBytes + visibilityBytes;
+			D3D11_TEXTURE2D_DESC shared{};
+			shared.Width = extent.width;
+			shared.Height = extent.height;
+			shared.MipLevels = shared.ArraySize = shared.SampleDesc.Count = 1;
+			shared.Format = format;
+			shared.Usage = D3D11_USAGE_DEFAULT;
+			shared.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			frame->color = std::make_unique<WrappedResource>(shared, backend.d3d11Device.get(), device, "NativeVisibility::Diagnostic");
+			winrt::com_ptr<ID3D11Resource> resource11;
+			frame->color->srv->GetResource(resource11.put());
+			DX::ThrowIfFailed(resource11->QueryInterface(IID_PPV_ARGS(frame->texture11.put())));
+			if (traversal) {
+				frame->visibility = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, visibilityDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				frame->constants = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+					CD3DX12_RESOURCE_DESC::Buffer(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT), D3D12_RESOURCE_STATE_GENERIC_READ);
+			}
+			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(frame->descriptors.put())));
+			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+			view.Format = format;
+			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+			device->CreateUnorderedAccessView(frame->color->resource.get(), nullptr, &view, frame->descriptors->GetCPUDescriptorHandleForHeapStart());
+			if (!traversal) {
+				heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(frame->clearDescriptors.put())));
+				device->CreateUnorderedAccessView(frame->color->resource.get(), nullptr, &view, frame->clearDescriptors->GetCPUDescriptorHandleForHeapStart());
+			}
+			frame->ready.Create(device, backend.d3d11Device.get(), "NativeVisibility::Ready");
+			frame->consumed.Create(device, backend.d3d11Device.get(), "NativeVisibility::Consumed");
+			const auto queueType = backend.commandQueue->GetDesc().Type;
+			DX::ThrowIfFailed(device->CreateCommandAllocator(queueType, IID_PPV_ARGS(frame->allocator.put())));
+			DX::ThrowIfFailed(device->CreateCommandList(0, queueType, frame->allocator.get(), nullptr, IID_PPV_ARGS(frame->commands.put())));
+			DX::ThrowIfFailed(frame->commands->Close());
+			return frame;
+		}
+	}
+
+	struct PrimaryVisibility::State
+	{
+		GraphicsBackend backend;
+		std::shared_ptr<Pipeline> pipeline;
+		std::array<std::shared_ptr<Frame>, 2> slots;
+		std::mutex mutex;
+		std::optional<NativeComposite::Output> mailbox;
+		uint32_t mailboxMode = 0;
+		std::atomic<bool> busy{ false };
+		uint64_t offeredRevision = 0;
+		uint32_t offeredMode = 0;
+		bool warned = false;
+
+		explicit State(const GraphicsBackend& value) : backend(value) {}
+		~State()
+		{
+			for (auto& slot : slots) {
+				if (slot && slot->readyValue && !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
+					const auto dependency = FencePoint(slot->ready.fence12.get(), slot->readyValue);
+					RetireAfterFences(std::move(slot), backend.d3d12Device, { dependency });
+				}
+			}
+		}
+
+		void Run(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode)
+		{
+			ZoneScopedN("NativeVisibility::Record");
+			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
+			try {
+				const bool traversal = mode != kClearMode;
+				{
+					std::scoped_lock lock(mutex);
+					mailbox.reset();
+				}
+				auto* device = backend.d3d12Device.get();
+				if (FAILED(device->GetDeviceRemovedReason()))
+					return;
+				if (traversal && (!scene || !scene->acceleration || !scene->inputs || !scene->producerFence ||
+					scene->producerFence->GetCompletedValue() == UINT64_MAX || scene->producerFence->GetCompletedValue() < scene->producerValue))
+					return;
+				std::shared_ptr<Frame>* available = nullptr;
+				for (auto& slot : slots) {
+					if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))) {
+						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal))
+							available = &slot;
+					}
+				}
+				if (!available)
+					return;
+				auto& frame = *available;
+				if (!frame || frame->extent != camera.renderExtent || frame->format != format || frame->traversal != traversal) {
+					frame.reset();
+					uint64_t tracked = 0;
+					for (const auto& slot : slots)
+						if (slot)
+							tracked += slot->allocationBytes;
+					frame = CreateFrame(backend, camera.renderExtent, format, traversal, tracked);
+					if (!frame)
+						return;
+				}
+				if (traversal && !pipeline) {
+					winrt::com_ptr<ID3D12Device5> dxr;
+					DX::ThrowIfFailed(device->QueryInterface(IID_PPV_ARGS(dxr.put())));
+					pipeline = std::make_shared<Pipeline>(dxr.get());
+				}
+				frame->scene = traversal ? std::move(scene) : nullptr;
+				frame->pipeline = traversal ? pipeline : nullptr;
+				frame->readyValue = 0;
+				DX::ThrowIfFailed(frame->allocator->Reset());
+				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
+				auto* commands = frame->commands.get();
+				auto* color = frame->color->resource.get();
+				ID3D12DescriptorHeap* heaps[]{ frame->descriptors.get() };
+				commands->SetDescriptorHeaps(1, heaps);
+				const auto start = CD3DX12_RESOURCE_BARRIER::Transition(color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				commands->ResourceBarrier(1, &start);
+				const auto gpu = frame->descriptors->GetGPUDescriptorHandleForHeapStart();
+				if (traversal) {
+					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
+						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
+						camera.renderExtent.width, camera.renderExtent.height, 0, mode };
+					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
+					commands->SetComputeRootSignature(pipeline->root.get());
+					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
+					commands->SetComputeRootShaderResourceView(1, frame->scene->acceleration->GetGPUVirtualAddress());
+					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
+					commands->SetComputeRootDescriptorTable(3, gpu);
+					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
+					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
+					commands->ResourceBarrier(1, &barrier);
+				} else {
+					const float clear[]{ 0.15f, 0.35f, 0.70f, 1.0f };
+					commands->ClearUnorderedAccessViewFloat(gpu, frame->clearDescriptors->GetCPUDescriptorHandleForHeapStart(),
+						color, clear, 0, nullptr);
+				}
+				const auto end = CD3DX12_RESOURCE_BARRIER::Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+				commands->ResourceBarrier(1, &end);
+				DX::ThrowIfFailed(commands->Close());
+				const auto ready = frame->ready.Next();
+				const auto consumed = frame->consumed.Next();
+				ID3D12CommandList* lists[]{ commands };
+				backend.commandQueue->ExecuteCommandLists(1, lists);
+				frame->readyValue = UINT64_MAX;
+				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
+				frame->readyValue = ready;
+				NativeComposite::Output output;
+				output.identity = camera.identity;
+				output.extent = camera.renderExtent;
+				output.format = format;
+				output.resource = frame->texture11;
+				output.fence = frame->ready.fence11;
+				output.fenceValue = ready;
+				output.lifetime = frame;
+				output.cameraRevision = camera.revision;
+				output.diagnosticOnly = true;
+				output.consumerFence11 = frame->consumed.fence11;
+				output.consumerFence12 = frame->consumed.fence12;
+				output.consumerFenceValue = consumed;
+				TracyPlot("NativeVisibility.dispatchPixels", int64_t(traversal ? uint64_t(camera.renderExtent.width) * camera.renderExtent.height : 0));
+				TracyPlot("NativeVisibility.slotBytes", int64_t(frame->allocationBytes));
+				std::scoped_lock lock(mutex);
+				mailbox = std::move(output);
+				mailboxMode = mode;
+			} catch (const std::exception& error) {
+				if (!warned) {
+					logger::warn("[NativeVisibility] Diagnostic preparation failed: {}", error.what());
+					warned = true;
+				}
+			}
+		}
+	};
+
+	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
+		std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode)
+	{
+		if (!camera || !camera->renderExtent.Valid() || !mode || format == DXGI_FORMAT_UNKNOWN ||
+			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
+			return;
+		if (mode != kClearMode && !scene)
+			return;
+		if (!state)
+			state = std::make_shared<State>(backend);
+		auto current = state;
+		if ((current->offeredRevision == camera->revision && current->offeredMode == mode) ||
+			current->busy.exchange(true, std::memory_order_acq_rel))
+			return;
+		const auto revision = camera->revision;
+		const auto scheduler = DX12::GetTaskScheduler();
+		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
+			[current, camera = std::move(camera), scene = std::move(scene), format, mode] {
+				current->Run(*camera, scene, format, mode);
+			})) {
+			current->offeredRevision = revision;
+			current->offeredMode = mode;
+		} else {
+			current->busy.store(false, std::memory_order_release);
+		}
+	}
+
+	std::optional<NativeComposite::Output> PrimaryVisibility::Take(const NativeCameraSnapshot& camera, uint32_t mode)
+	{
+		if (!state)
+			return {};
+		std::scoped_lock lock(state->mutex);
+		auto result = std::exchange(state->mailbox, std::nullopt);
+		if (!result || state->mailboxMode != mode || result->identity != camera.identity || result->cameraRevision != camera.revision)
+			return {};
+		return result;
+	}
+}

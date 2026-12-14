@@ -29,6 +29,12 @@ namespace NativeComposite
 		uint64_t fenceValue = 0;
 		// Producer lease protects allocation reuse; producer still retires its own in-flight GPU work.
 		std::shared_ptr<const void> lifetime;
+		uint64_t cameraRevision = 0;
+		bool diagnosticOnly = false;
+		// Shared producer-owned completion fence for DX11 GPU consumption.
+		winrt::com_ptr<ID3D11Fence> consumerFence11;
+		winrt::com_ptr<ID3D12Fence> consumerFence12;
+		uint64_t consumerFenceValue = 0;
 	};
 
 	struct Statistics
@@ -44,13 +50,15 @@ namespace NativeComposite
 		uint64_t invalidated = 0;
 		uint32_t readyOutputs = 0;
 		uint32_t pendingOutputs = 0;
+		DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
+		uint64_t consumedOutputs = 0, interopCopies = 0;
 	};
 
 	class Composite
 	{
 	public:
 		/** @brief Observes the existing engine inputs at the pre-upscaling boundary without changing them. */
-		void Execute();
+		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
 		uint64_t PrepareFrame(FrameContext context);
 
@@ -89,7 +97,8 @@ namespace NativeComposite
 		static std::optional<EngineInputs> ReadEngineInputs();
 		void InvalidateLocked();
 		bool RefreshInputsLocked();
-		void AcquireOutputs(FrameIdentity identity);
+		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic);
+		bool ConsumeDiagnostic(Output& output);
 
 		mutable std::mutex mutex;
 		FrameTracker tracker;

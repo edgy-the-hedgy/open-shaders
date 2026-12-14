@@ -1,4 +1,5 @@
 #include "NativeComposite.h"
+#include "Features/DX12/DX12GpuRetirement.h"
 
 #include "Globals.h"
 #include "State.h"
@@ -71,9 +72,9 @@ namespace NativeComposite
 		};
 		if (Util::IsMinimizedExtent(inputs.extent.width, inputs.extent.height))
 			return std::nullopt;
-		for (const auto& texture : inputs.textures)
-			if (!texture.address || !texture.extent.Valid() || inputs.extent.width > texture.extent.width || inputs.extent.height > texture.extent.height)
-				return std::nullopt;
+		const auto& color = inputs.textures[0];
+		if (!color.address || !color.extent.Valid() || inputs.extent.width > color.extent.width || inputs.extent.height > color.extent.height)
+			return std::nullopt;
 		return inputs;
 	}
 
@@ -90,6 +91,7 @@ namespace NativeComposite
 		preparedFrame.reset();
 		stats.identity = { 0, tracker.Generation() };
 		stats.extent = {};
+		stats.colorFormat = DXGI_FORMAT_UNKNOWN;
 		stats.resourcesReady = false;
 		stats.readyOutputs = stats.pendingOutputs = 0;
 	}
@@ -145,7 +147,45 @@ namespace NativeComposite
 		return true;
 	}
 
-	void Composite::AcquireOutputs(FrameIdentity identity)
+	bool Composite::ConsumeDiagnostic(Output& output)
+	{
+		if (!engineInputs || output.semantic != Semantic::SceneColor || output.composition != Composition::Replace ||
+			output.extent != engineInputs->extent || output.format != engineInputs->textures[0].format ||
+			!output.consumerFence11 || !output.consumerFence12 || !output.consumerFenceValue)
+			return false;
+		const auto* source = std::get_if<winrt::com_ptr<ID3D11Texture2D>>(&output.resource);
+		const auto* producer = std::get_if<winrt::com_ptr<ID3D11Fence>>(&output.fence);
+		if (!source || !*source || !producer || !*producer || !output.fenceValue)
+			return false;
+		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
+		D3D11_TEXTURE2D_DESC src{}, dst{};
+		(*source)->GetDesc(&src);
+		destination->GetDesc(&dst);
+		if (src.Format != dst.Format || src.SampleDesc.Count != 1 || dst.SampleDesc.Count != 1 ||
+			src.Width != output.extent.width || src.Height != output.extent.height ||
+			src.ArraySize != 1 || src.MipLevels != 1)
+			return false;
+		winrt::com_ptr<ID3D11DeviceContext4> context;
+		winrt::com_ptr<ID3D12Device> device;
+		if (FAILED(globals::d3d::context->QueryInterface(IID_PPV_ARGS(context.put()))) ||
+			FAILED(output.consumerFence12->GetDevice(IID_PPV_ARGS(device.put()))))
+			return false;
+		const auto completed = (*producer)->GetCompletedValue();
+		if (completed == UINT64_MAX || (completed < output.fenceValue &&
+			FAILED(context->Wait(producer->get(), output.fenceValue))))
+			return false;
+		// The producer has already submitted its queue signal; the wait is GPU-side only.
+		const D3D11_BOX box{ 0, 0, 0, src.Width, src.Height, 1 };
+		context->CopySubresourceRegion(destination, 0, 0, 0, 0, source->get(), 0, &box);
+		const auto hr = context->Signal(output.consumerFence11.get(), output.consumerFenceValue);
+		const auto dependency = DX12Native::FencePoint(output.consumerFence12.get(), SUCCEEDED(hr) ? output.consumerFenceValue : UINT64_MAX);
+		DX12Native::RetireAfterFences(std::move(output), std::move(device), { dependency });
+		++stats.consumedOutputs;
+		++stats.interopCopies;
+		return true;
+	}
+
+	void Composite::AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic)
 	{
 		ZoneScopedN("NativeComposite::AcquireOutputs");
 		stats.readyOutputs = stats.pendingOutputs = 0;
@@ -170,7 +210,11 @@ namespace NativeComposite
 			default:
 				break;
 			}
-			// Foundation observes offers only; no GPU consumer acquires their contents.
+			if ((state == OutputState::Ready || state == OutputState::Pending) && allowDiagnostic &&
+				slot->diagnosticOnly && cameraRevision && slot->cameraRevision == cameraRevision) {
+				if (!ConsumeDiagnostic(*slot))
+					++stats.invalidated;
+			}
 			slot.reset();
 		}
 	}
@@ -187,6 +231,7 @@ namespace NativeComposite
 			InvalidateLocked();
 		engineInputs = inputs;
 		stats.extent = inputs->extent;
+		stats.colorFormat = inputs->textures[0].format;
 		stats.resourcesReady = true;
 		return true;
 	}
@@ -207,7 +252,7 @@ namespace NativeComposite
 		return tracker.Generation();
 	}
 
-	void Composite::Execute()
+	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic)
 	{
 		ZoneScopedN("NativeComposite::Execute");
 		std::scoped_lock lock(mutex);
@@ -227,8 +272,9 @@ namespace NativeComposite
 		}
 		stats.identity = { frame, tracker.Generation() };
 		++stats.executions;
-		AcquireOutputs(stats.identity);
-		// Existing DX11 targets remain authoritative; no bindings, dispatches or copies.
-		++stats.skipped;
+		const auto previous = stats.consumedOutputs;
+		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic);
+		if (stats.consumedOutputs == previous)
+			++stats.skipped;
 	}
 }
