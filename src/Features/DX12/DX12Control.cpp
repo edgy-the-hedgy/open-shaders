@@ -206,7 +206,7 @@ void DX12Control::LoadSettings(json& input)
 	if (current == SessionState::Inactive) {
 		auto candidate = std::make_unique<Services>();
 		candidate->resources.LoadSettings(resources);
-		candidate->scene.LoadSettings(scene);
+		candidate->scene.LoadSettings(scene, GetPreferredMode() == DX12Native::RendererMode::RTShadows);
 		candidate->lighting.LoadSettings(native);
 		if (GetPreferredMode() == DX12Native::RendererMode::FullNative) {
 			candidate->composite = std::make_unique<NativeComposite::Composite>();
@@ -223,7 +223,7 @@ void DX12Control::LoadSettings(json& input)
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		Lighting().LoadSettings(native);
 		Resources().LoadSettings(resources);
-		Scene().LoadSettings(scene);
+		Scene().LoadSettings(scene, GetExecutionPolicy().legacyShadows);
 	}
 }
 

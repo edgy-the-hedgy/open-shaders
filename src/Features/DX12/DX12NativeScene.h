@@ -30,6 +30,7 @@ struct DX12NativeScene final
 	bool CasterInTlas(RE::BSGeometry& geometry) const;
 	void AuditCasterCoverage(RE::BSGeometry& geometry) const;
 	std::shared_ptr<const DX12Native::TopLevel> GetPublishedScene() const { return runtime ? runtime->acceleration.GetScene() : nullptr; }
+	std::shared_ptr<const DX12Native::CharacterCasterFrame> GetPublishedCharacters() const { return publishedCharacters.load(std::memory_order_acquire); }
 	// Native scene work follows boot-latched NativeLLF ownership.
 	bool AllowsNativeSceneWork() const;
 	void DrawOverlay();
@@ -49,7 +50,7 @@ struct DX12NativeScene final
 		nativeSceneScope.store(0, std::memory_order_release);
 		return true;
 	}
-	void LoadSettings(json& a_input);
+	void LoadSettings(json& a_input, bool legacyShadows);
 	static void SaveSettings(json& output, const DX12NativeScene* instance);
 	void OnOpaqueRasterReady();
 	void PostPostLoad();
@@ -93,10 +94,11 @@ private:
 	{
 		DX12Native::RuntimeGeometryCapture geometryCapture;
 		DX12Native::AccelerationWorker acceleration;
-		DX12Native::ShadowMaskTrace shadows;
+		std::optional<DX12Native::ShadowMaskTrace> shadows;
 	};
 	std::optional<Runtime> runtime;
 	std::unique_ptr<DX12Native::NativeCharacterCasters> characterCasters;
+	std::atomic<std::shared_ptr<const DX12Native::CharacterCasterFrame>> publishedCharacters;
 	SharedFence nativeVisibilityConsumed;
 	std::shared_ptr<const DX12Native::ShadowMaskFrame> boundCurrent;
 	uint64_t tracedInventoryRevision = 0;
