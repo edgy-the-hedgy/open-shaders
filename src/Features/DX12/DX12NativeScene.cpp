@@ -191,7 +191,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -907,7 +907,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 			if (scope) {
 				if (!characterCasters)
-					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
+					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(globals::features::dx12Control.GetExecutionPolicy().fullNative);
 				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &participation);
 			}
 		}
@@ -1112,7 +1112,7 @@ json DX12NativeScene::GetStatus() const
 		status["tlas"] = { { "published", true }, { "scope", scene->scope }, { "revision", scene->geometryRevision },
 			{ "instances", scene->inputs->geometry.size() }, { "preparedShapes", scene->inputs->preparedShapes },
 			{ "observedShapes", scene->inputs->observedShapes }, { "duplicateShapes", scene->inputs->duplicateShapes },
-			{ "triangles", scene->inputs->triangles } };
+			{ "triangles", scene->inputs->triangles }, { "blasBytes", scene->blasBytes }, { "tlasBytes", scene->tlasBytes }, { "uniqueBlas", scene->bottoms.size() } };
 		if (const auto& geometry = scene->renderGeometry)
 			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },
 				{ "supportedSurfaces", geometry->supportedSurfaces }, { "attributeSurfaces", geometry->attributeSurfaces }, { "diffusePaths", geometry->diffusePaths.size() }, { "alphaBakedSurfaces", geometry->alphaSurfaces },
@@ -1122,6 +1122,17 @@ json DX12NativeScene::GetStatus() const
 			status["nativeGeometry"] = { { "published", false } };
 	} else {
 		status["tlas"] = { { "published", false } };
+	}
+	if (const auto characters = GetPublishedCharacters(); characters && globals::features::dx12Control.GetExecutionPolicy().fullNative) {
+		uint64_t parts = 0, bytes = 0;
+		for (const auto& surface : characters->surfaces)
+			if (surface.partRecords) {
+				parts += surface.partRecords->size();
+				for (const auto& part : *surface.partRecords)
+					bytes += part.Bytes();
+			}
+		status["nativeCharacterGeometry"] = { { "frame", characters->frame }, { "instances", characters->surfaces.size() },
+			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "bind_pose_or_local" } };
 	}
 	status["casterCoverage"] = { { "coveredCasterChecks", coveredCasterChecks.load(std::memory_order_relaxed) },
 		{ "missingCasterChecks", missingCasterChecks.load(std::memory_order_relaxed) } };

@@ -57,10 +57,11 @@ namespace DX12
 		std::vector<float3> positions;
 		std::vector<uint32_t> indices;
 		Util::ContentHash::Hash128 mesh;  // MeshKey of positions and indices.
-		std::array<float, 12> transform{};
+		std::array<float, 12> transform{}, previousTransform{};
+		bool previousTransformValid = false;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		NativeGeometry::MaterialSource material;
-		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + material.diffusePath.size(); }
+		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 	};

@@ -12,9 +12,15 @@ namespace NativeGeometry
 	void Builder::Append(const DX12::Shape& shape, const DX12Native::BottomLevel& bottom)
 	{
 		auto& record = records.emplace_back();
-		record.stableIdentityLow = uint32_t(shape.identity);
-		record.stableIdentityHigh = uint32_t(shape.identity >> 32);
+		const auto stableIdentity = shape.runtimeObjectKey ? shape.runtimeObjectKey : shape.identity;
+		record.stableIdentityLow = uint32_t(stableIdentity);
+		record.stableIdentityHigh = uint32_t(stableIdentity >> 32);
 		record.transform = shape.transform;
+		record.previousTransform = shape.previousTransform;
+		if (shape.previousTransformValid)
+			record.flags |= kGeometryHasPreviousTransform;
+		record.materialIdentityLow = uint32_t(shape.material.identity);
+		record.materialIdentityHigh = uint32_t(shape.material.identity >> 32);
 		if (shape.alphaBaked) {
 			record.flags |= kGeometryAlphaBaked;
 			++alpha;

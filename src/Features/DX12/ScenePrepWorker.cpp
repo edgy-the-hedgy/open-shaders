@@ -1045,7 +1045,7 @@ namespace DX12
 
 			++pub.eligibleShapes;
 			const uint64_t bytes = uint64_t(a_positions.size()) * sizeof(float3) +
-			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.diffusePath.size();
+			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.Bytes();
 			if (!a_identity || !emittedIdentities.insert(a_identity).second) {
 				RecordRejection(pub.rejectionReasons, pub.failedShapes, "duplicate shape identity");
 				return;
@@ -1067,6 +1067,10 @@ namespace DX12
 			shape->material = material;
 			shape->mesh = MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 			shape->transform = a_transform;
+			if (shape->attributes) {
+				shape->previousTransform = a_transform;
+				shape->previousTransformValid = true; // Prepared rigid placement is stationary in this publication.
+			}
 			pub.geometryBytes += bytes;
 			if (a_request.consolidate)
 				batchShapes.push_back({ shape, shapeBounds, bytes });

@@ -9,7 +9,7 @@ namespace NativeGeometry
 {
 	inline constexpr uint32_t kGeometryHasTriangles = 1u;
 	inline constexpr uint32_t kGeometryAlphaBaked = 2u;
-	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u;
+	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u;
 	struct SurfaceRecord
 	{
 		uint32_t bufferIndex = 0, vertexOffset = 0, indexOffset = 0, triangleCount = 0;
@@ -17,13 +17,15 @@ namespace NativeGeometry
 		std::array<float, 12> transform{};
 		uint32_t attributeBuffer = 0, attributeOffset = 0, materialIndex = UINT32_MAX, clampMode = 3;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
+		std::array<float, 12> previousTransform{};
+		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, reserved[2]{};
 	};
-	static_assert(sizeof(SurfaceRecord) == 112 && offsetof(SurfaceRecord, transform) == 32);
+	static_assert(sizeof(SurfaceRecord) == 176 && offsetof(SurfaceRecord, transform) == 32);
 }
 #else
 static const uint kGeometryHasTriangles = 1u;
 static const uint kGeometryAlphaBaked = 2u;
-static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u;
+static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u;
 struct NativeGeometrySurface
 {
 	uint bufferIndex, vertexOffset, indexOffset, triangleCount;
@@ -31,6 +33,9 @@ struct NativeGeometrySurface
 	float4 row0, row1, row2;
 	uint attributeBuffer, attributeOffset, materialIndex, clampMode;
 	float4 uvTransform;
+	float4 previousRow0, previousRow1, previousRow2;
+	uint materialIdentityLow, materialIdentityHigh;
+	uint2 reserved;
 };
 #endif
 

@@ -68,6 +68,7 @@ namespace DX12Native
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+				sampler.MaxAnisotropy = 1;
 				sampler.MaxLOD = D3D12_FLOAT32_MAX;
 				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -426,7 +427,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticTextured || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticHandedness || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)

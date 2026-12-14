@@ -242,6 +242,31 @@ void PrimaryRayGen()
                 }
             }
         }
+        else if (DiagnosticMode == kPrimaryDiagnosticMaterial)
+        {
+            color = float3(1.0f, 0.0f, 1.0f);
+            if ((payload.surface & kPrimaryDynamicSurfaceBit) == 0u && payload.surface < SurfaceCount)
+            {
+                const NativeGeometrySurface surface = Surfaces[payload.surface];
+                if ((surface.materialIdentityLow | surface.materialIdentityHigh) != 0u)
+                {
+                    const uint hash = (surface.materialIdentityLow ^ surface.materialIdentityHigh) * 0x9e3779b9u;
+                    color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
+                }
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticHandedness)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasTangent | kGeometryHasHandedness, surface, a, b, c, weights))
+            {
+                const float handedness = UnpackRGBA(a.z).w * weights.x + UnpackRGBA(b.z).w * weights.y + UnpackRGBA(c.z).w * weights.z;
+                color = handedness > 0.5f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.3f, 0.0f);
+            }
+        }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)
             color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);
         else if (DiagnosticMode == kPrimaryDiagnosticDistance)
