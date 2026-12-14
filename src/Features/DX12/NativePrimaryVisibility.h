@@ -5,6 +5,7 @@
 #include "Features/NativeComposite/NativeComposite.h"
 #include "../NativeTextures/NativeTextures.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -20,10 +21,11 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {});
 		std::optional<NativeComposite::Output> Take(const NativeCameraSnapshot& camera, uint32_t mode);
-		void Reset() { state.reset(); }
+		void Reset() { state.store({}, std::memory_order_release); }
+		nlohmann::json GetStatus() const;
 
 	private:
 		struct State;
-		std::shared_ptr<State> state;
+		std::atomic<std::shared_ptr<State>> state;
 	};
 }

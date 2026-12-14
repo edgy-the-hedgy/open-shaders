@@ -1117,7 +1117,7 @@ json DX12NativeScene::GetStatus() const
 			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },
 				{ "supportedSurfaces", geometry->supportedSurfaces }, { "attributeSurfaces", geometry->attributeSurfaces }, { "diffusePaths", geometry->diffusePaths.size() }, { "alphaBakedSurfaces", geometry->alphaSurfaces },
 				{ "uniqueGeometryBuffers", geometry->buffers.size() }, { "geometryAllocationBytes", geometry->geometryBytes },
-				{ "surfaceTableAllocationBytes", geometry->tableBytes } };
+				{ "surfaceTableAllocationBytes", geometry->tableBytes }, { "attributeAllocationBytes", geometry->attributeBytes } };
 		else if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
 			status["nativeGeometry"] = { { "published", false } };
 	} else {
@@ -1134,6 +1134,8 @@ json DX12NativeScene::GetStatus() const
 		status["nativeCharacterGeometry"] = { { "frame", characters->frame }, { "instances", characters->surfaces.size() },
 			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "bind_pose_or_local" } };
 	}
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+		status["primaryVisibility"] = primaryVisibility.GetStatus();
 	status["casterCoverage"] = { { "coveredCasterChecks", coveredCasterChecks.load(std::memory_order_relaxed) },
 		{ "missingCasterChecks", missingCasterChecks.load(std::memory_order_relaxed) } };
 	if (runtime->shadows) {

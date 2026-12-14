@@ -1,4 +1,5 @@
 #include "NativePrimaryVisibility.h"
+#include "NativeProjectionPolicy.h"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
@@ -148,6 +149,12 @@ namespace DX12Native
 			std::shared_ptr<const CharacterCasterFrame> characters;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
+#ifdef TRACY_ENABLE
+			winrt::com_ptr<ID3D12QueryHeap> timestamps;
+			winrt::com_ptr<ID3D12Resource> timestampReadback;
+			uint64_t timestampFrequency = 0;
+			bool timingPending = false;
+#endif
 		};
 
 		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry,
@@ -248,6 +255,21 @@ namespace DX12Native
 			frame->ready.Create(device, backend.d3d11Device.get(), "NativeVisibility::Ready");
 			frame->consumed.Create(device, backend.d3d11Device.get(), "NativeVisibility::Consumed");
 			const auto queueType = backend.commandQueue->GetDesc().Type;
+#ifdef TRACY_ENABLE
+			if (traversal) {
+				D3D12_QUERY_HEAP_DESC timing{};
+				timing.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+				timing.Count = 2;
+				if (SUCCEEDED(backend.commandQueue->GetTimestampFrequency(&frame->timestampFrequency)) && frame->timestampFrequency &&
+					SUCCEEDED(device->CreateQueryHeap(&timing, IID_PPV_ARGS(frame->timestamps.put())))) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(2 * sizeof(uint64_t));
+					const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+					if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+						D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(frame->timestampReadback.put()))))
+						frame->timestamps = nullptr;
+				}
+			}
+#endif
 			DX::ThrowIfFailed(device->CreateCommandAllocator(queueType, IID_PPV_ARGS(frame->allocator.put())));
 			DX::ThrowIfFailed(device->CreateCommandList(0, queueType, frame->allocator.get(), nullptr, IID_PPV_ARGS(frame->commands.put())));
 			DX::ThrowIfFailed(frame->commands->Close());
@@ -267,6 +289,11 @@ namespace DX12Native
 		uint64_t offeredRevision = 0;
 		uint32_t offeredMode = 0;
 		bool warned = false;
+		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 };
+		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
+		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
+		std::atomic<double> lastGpuMs{ 0.0 };
+		std::atomic<bool> timingValid{ false };
 
 		explicit State(const GraphicsBackend& value) : backend(value) {}
 		~State()
@@ -300,17 +327,40 @@ namespace DX12Native
 				if (characters && (!characters->Submitted(camera.identity.frame, characters->scope) ||
 					characters->surfaces.empty() || (scene && characters->scope != scene->scope)))
 					characters.reset();
-				if (traversal && !scene && !characters)
+				if (traversal && !scene && !characters) {
+					++unavailable;
 					return;
+				}
 				std::shared_ptr<Frame>* available = nullptr;
 				for (auto& slot : slots) {
+#ifdef TRACY_ENABLE
+					if (slot && slot->timingPending && slot->readyValue &&
+						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
+						const D3D12_RANGE read{ 0, 2 * sizeof(uint64_t) };
+						const D3D12_RANGE written{};
+						void* mapped = nullptr;
+						if (SUCCEEDED(slot->timestampReadback->Map(0, &read, &mapped))) {
+							const auto* ticks = static_cast<const uint64_t*>(mapped);
+							if (ticks[1] >= ticks[0]) {
+								const double ms = double(ticks[1] - ticks[0]) * 1000.0 / double(slot->timestampFrequency);
+								lastGpuMs.store(ms, std::memory_order_relaxed);
+								timingValid.store(true, std::memory_order_release);
+								TracyPlot("NativeVisibility.gpuMs", ms);
+							}
+							slot->timestampReadback->Unmap(0, &written);
+						}
+						slot->timingPending = false;
+					}
+#endif
 					if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))) {
 						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal))
 							available = &slot;
 					}
 				}
-				if (!available)
+				if (!available) {
+					++slotDeferred;
 					return;
+				}
 				auto& frame = *available;
 				if (!frame || frame->extent != camera.renderExtent || frame->format != format || frame->traversal != traversal) {
 					frame.reset();
@@ -319,8 +369,10 @@ namespace DX12Native
 						if (slot)
 							tracked += slot->allocationBytes;
 					frame = CreateFrame(backend, camera.renderExtent, format, traversal, tracked);
-					if (!frame)
+					if (!frame) {
+						++slotDeferred;
 						return;
+					}
 				}
 				if (traversal && !pipeline) {
 					winrt::com_ptr<ID3D12Device5> dxr;
@@ -349,7 +401,7 @@ namespace DX12Native
 				if (traversal) {
 					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
-						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose(),
+						camera.renderExtent.width, camera.renderExtent.height, ProjectionMode(camera.inverseProjection.Transpose()), mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
 						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()) };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
@@ -370,7 +422,17 @@ namespace DX12Native
 					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
+#ifdef TRACY_ENABLE
+					if (frame->timestamps)
+						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+#endif
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
+#ifdef TRACY_ENABLE
+					if (frame->timestamps) {
+						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+						commands->ResolveQueryData(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, frame->timestampReadback.get(), 0);
+					}
+#endif
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
 					commands->ResourceBarrier(1, &barrier);
 				} else {
@@ -396,6 +458,23 @@ namespace DX12Native
 				frame->readyValue = UINT64_MAX;
 				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
 				frame->readyValue = ready;
+#ifdef TRACY_ENABLE
+				frame->timingPending = traversal && bool(frame->timestamps);
+#endif
+				if (traversal)
+					++dispatched;
+				else
+					++clears;
+				lastRevision.store(camera.revision, std::memory_order_relaxed);
+				lastWidth.store(camera.renderExtent.width, std::memory_order_relaxed);
+				lastHeight.store(camera.renderExtent.height, std::memory_order_relaxed);
+				lastDomains.store((frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u), std::memory_order_relaxed);
+				uint64_t bytes = 0;
+				for (const auto& slot : slots)
+					if (slot)
+						bytes += slot->allocationBytes;
+				lastBytes.store(bytes, std::memory_order_relaxed);
+				budgetAvailable.store(VideoMemoryBudget{}.Query(device, 0).effectiveBytes, std::memory_order_relaxed);
 				NativeComposite::Output output;
 				output.identity = camera.identity;
 				output.extent = camera.renderExtent;
@@ -414,7 +493,11 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				mailbox = std::move(output);
 				mailboxMode = mode;
+				++published;
+				if (const auto scheduler = DX12::PeekTaskScheduler())
+					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
 			} catch (const std::exception& error) {
+				++failures;
 				if (!warned) {
 					logger::warn("[NativeVisibility] Diagnostic preparation failed: {}", error.what());
 					warned = true;
@@ -432,12 +515,17 @@ namespace DX12Native
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)
 			return;
-		if (!state)
-			state = std::make_shared<State>(backend);
-		auto current = state;
-		if ((current->offeredRevision == camera->revision && current->offeredMode == mode) ||
-			current->busy.exchange(true, std::memory_order_acq_rel))
+		auto current = state.load(std::memory_order_acquire);
+		if (!current) {
+			current = std::make_shared<State>(backend);
+			state.store(current, std::memory_order_release);
+		}
+		if (current->offeredRevision == camera->revision && current->offeredMode == mode)
 			return;
+		if (current->busy.exchange(true, std::memory_order_acq_rel)) {
+			++current->busySkipped;
+			return;
+		}
 		const auto revision = camera->revision;
 		const auto scheduler = DX12::GetTaskScheduler();
 		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
@@ -447,18 +535,39 @@ namespace DX12Native
 			current->offeredRevision = revision;
 			current->offeredMode = mode;
 		} else {
+			++current->rejected;
 			current->busy.store(false, std::memory_order_release);
 		}
 	}
 
 	std::optional<NativeComposite::Output> PrimaryVisibility::Take(const NativeCameraSnapshot& camera, uint32_t mode)
 	{
-		if (!state)
+		const auto current = state.load(std::memory_order_acquire);
+		if (!current)
 			return {};
-		std::scoped_lock lock(state->mutex);
-		auto result = std::exchange(state->mailbox, std::nullopt);
-		if (!result || state->mailboxMode != mode || result->identity != camera.identity || result->cameraRevision != camera.revision)
+		std::scoped_lock lock(current->mutex);
+		auto result = std::exchange(current->mailbox, std::nullopt);
+		if (!result)
 			return {};
+		if (current->mailboxMode != mode || result->identity != camera.identity || result->cameraRevision != camera.revision) {
+			++current->stale;
+			return {};
+		}
+		++current->consumed;
 		return result;
+	}
+
+	nlohmann::json PrimaryVisibility::GetStatus() const
+	{
+		const auto current = state.load(std::memory_order_acquire);
+		if (!current)
+			return { { "active", false } };
+		return { { "active", true }, { "busy", current->busy.load() }, { "dispatches", current->dispatched.load() },
+			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
+			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
+			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
+			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
+			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
+			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
 	}
 }

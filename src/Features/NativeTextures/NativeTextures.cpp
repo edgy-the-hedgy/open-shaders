@@ -35,7 +35,7 @@ namespace NativeTextures
 			uint64_t bytes = 0;
 			DirectX::TexMetadata metadata{};
 			bool substituted = false, diffuseRequested = false, originalObserved = false, residencyQueued = false, residencyFailed = false;
-			Clock::time_point touched{};
+			Clock::time_point touched{}, lastDiffuseRequest{};
 			std::shared_ptr<const ResidentTexture> resident;
 		};
 
@@ -74,7 +74,8 @@ namespace NativeTextures
 		std::deque<std::string> pendingResidency;
 		std::shared_ptr<TextureUpload> upload;
 		winrt::com_ptr<ID3D12Device> uploadDevice;
-		Clock::time_point retryAfter{};
+		Clock::time_point retryAfter{}, lastTrim{};
+		static constexpr auto kDiagnosticIdle = std::chrono::seconds(3);
 		uint64_t completedUploads = 0, deferredUploads = 0, failedUploads = 0, evictions = 0;
 
 		~State()
@@ -89,7 +90,7 @@ namespace NativeTextures
 		{
 			if (source.header == HeaderState::Ready &&
 				((source.substituted && NormalSourceEligible(source.metadata, source.bytes)) ||
-				 (source.diffuseRequested && DiffuseSourceEligible(source.metadata, source.bytes))) &&
+				 (source.diffuseRequested && Clock::now() - source.lastDiffuseRequest < kDiagnosticIdle && DiffuseSourceEligible(source.metadata, source.bytes))) &&
 				!source.resident && !source.residencyQueued && !source.residencyFailed) {
 				pendingResidency.push_back(path);
 				source.residencyQueued = true;
@@ -126,7 +127,13 @@ namespace NativeTextures
 				}
 				path = std::move(pendingResidency.front());
 				pendingResidency.pop_front();
-				metadata = sources.at(path).metadata;
+				auto& source = sources.at(path);
+				if (!source.substituted && (!source.diffuseRequested || Clock::now() - source.lastDiffuseRequest >= kDiagnosticIdle)) {
+					source.residencyQueued = false;
+					scheduled = false;
+					return;
+				}
+				metadata = source.metadata;
 			}
 			std::shared_ptr<TextureUpload> result;
 			bool deferred = false;
@@ -341,6 +348,7 @@ namespace NativeTextures
 				auto& source = found->second;
 				source.roles |= 1u;
 				source.diffuseRequested = true;
+				source.lastDiffuseRequest = now;
 				source.touched = now;
 				if (inserted)
 					current->pending.push_back(path);
@@ -361,6 +369,17 @@ namespace NativeTextures
 		{
 			std::scoped_lock lock(current->mutex);
 			current->RetireUpload();
+			const auto now = Clock::now();
+			if (now - current->lastTrim >= State::kDiagnosticIdle) {
+				current->lastTrim = now;
+				for (auto& [_, source] : current->sources) {
+					if (!source.substituted && source.resident && source.resident.use_count() == 1 &&
+						now - source.lastDiffuseRequest >= State::kDiagnosticIdle) {
+						source.resident.reset();
+						++current->evictions;
+					}
+				}
+			}
 			if (current->retired || current->scheduled)
 				return;
 			residency = device && queue && !current->upload && !current->pendingResidency.empty() && Clock::now() >= current->retryAfter;
@@ -403,7 +422,7 @@ namespace NativeTextures
 			return { { "active", false } };
 		std::scoped_lock lock(current->mutex);
 		size_t ready = 0, unavailable = 0, candidates = 0, verified = 0;
-		uint64_t sourceBytes = 0, residentBytes = 0;
+		uint64_t sourceBytes = 0, residentBytes = 0, diffuseCompatibilityBytes = 0, possibleDuplicateBytes = 0;
 		size_t substituted = 0, resident = 0, possibleDuplicate = 0, diffuseRequested = 0, diffuseResident = 0;
 		for (const auto& [path, source] : current->sources) {
 			const bool candidate = NormalCandidate(path, source.roles, source.ordinaryMaterial);
@@ -411,18 +430,22 @@ namespace NativeTextures
 			substituted += source.substituted;
 			diffuseRequested += source.diffuseRequested;
 			diffuseResident += source.diffuseRequested && bool(source.resident);
-			possibleDuplicate += source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
+			const bool duplicate = source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
+			possibleDuplicate += duplicate;
 			if (source.resident) {
 				++resident;
 				residentBytes += source.resident->allocationBytes;
+				if (source.diffuseRequested)
+					diffuseCompatibilityBytes += source.resident->allocationBytes;
+				if (duplicate)
+					possibleDuplicateBytes += source.resident->allocationBytes;
 			}
 			ready += source.header == HeaderState::Ready;
 			unavailable += source.header == HeaderState::Unavailable;
 			if (source.header == HeaderState::Ready) {
 				sourceBytes += source.bytes;
 				const auto& meta = source.metadata;
-				verified += candidate && NormalMetadataEligible(meta.dimension == DirectX::TEX_DIMENSION_TEXTURE2D,
-					meta.IsCubemap(), meta.arraySize, meta.width, meta.height, meta.mipLevels);
+				verified += candidate && NormalSourceEligible(meta, source.bytes);
 			}
 		}
 		return { { "active", !current->retired }, { "scope", current->scope }, { "uniqueSources", current->sources.size() },
@@ -432,6 +455,7 @@ namespace NativeTextures
 			{ "pooledDummyResources", NormalDummyReady() ? 1 : 0 }, { "dummyLogicalTexelBytes", NormalDummyReady() ? 4 : 0 },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
 			{ "diagnosticDiffuseRequests", diffuseRequested }, { "diagnosticDiffuseResident", diffuseResident },
+			{ "diagnosticDiffuseCompatibilityAllocationBytes", diffuseCompatibilityBytes }, { "possibleDuplicateNativeAllocationBytes", possibleDuplicateBytes },
 			{ "residentTextures", resident }, { "residentAllocationBytes", residentBytes },
 			{ "pendingResidency", current->pendingResidency.size() },
 			{ "pendingTextureBytes", current->upload ? current->upload->texture->allocationBytes : 0 },

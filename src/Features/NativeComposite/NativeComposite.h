@@ -51,7 +51,7 @@ namespace NativeComposite
 		uint32_t readyOutputs = 0;
 		uint32_t pendingOutputs = 0;
 		DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
-		uint64_t consumedOutputs = 0, interopCopies = 0;
+		uint64_t consumedOutputs = 0, interopCopies = 0, interopLogicalBytes = 0, gpuWaits = 0, signalFailures = 0;
 	};
 
 	class Composite

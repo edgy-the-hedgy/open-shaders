@@ -23,7 +23,7 @@ namespace NativeGeometry
 		std::vector<winrt::com_ptr<ID3D12Resource>> buffers;
 		uint32_t surfaces = 0, supportedSurfaces = 0, alphaSurfaces = 0, attributeSurfaces = 0;
 		std::vector<std::string> diffusePaths;
-		uint64_t geometryBytes = 0, tableBytes = 0;
+		uint64_t geometryBytes = 0, tableBytes = 0, attributeBytes = 0;
 	};
 
 	class Builder

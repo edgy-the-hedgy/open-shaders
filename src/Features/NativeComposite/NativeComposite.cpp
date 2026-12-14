@@ -8,6 +8,7 @@
 #include "Utils/RenderExtent.h"
 #include "Utils/TracyZones.h"
 
+#include <DirectXTex.h>
 #include <cmath>
 #include <type_traits>
 #include <utility>
@@ -177,7 +178,14 @@ namespace NativeComposite
 		// The producer has already submitted its queue signal; the wait is GPU-side only.
 		const D3D11_BOX box{ 0, 0, 0, src.Width, src.Height, 1 };
 		context->CopySubresourceRegion(destination, 0, 0, 0, 0, source->get(), 0, &box);
+		if (completed < output.fenceValue)
+			++stats.gpuWaits;
 		const auto hr = context->Signal(output.consumerFence11.get(), output.consumerFenceValue);
+		if (FAILED(hr))
+			++stats.signalFailures;
+		size_t rowPitch = 0, slicePitch = 0;
+		if (SUCCEEDED(DirectX::ComputePitch(src.Format, src.Width, src.Height, rowPitch, slicePitch)))
+			stats.interopLogicalBytes += slicePitch;
 		const auto dependency = DX12Native::FencePoint(output.consumerFence12.get(), SUCCEEDED(hr) ? output.consumerFenceValue : UINT64_MAX);
 		DX12Native::RetireAfterFences(std::move(output), std::move(device), { dependency });
 		++stats.consumedOutputs;

@@ -105,6 +105,7 @@ namespace NativeGeometry
 						record.flags |= attributeMeshes[i]->flags;
 					}
 					result->attributeSurfaces = uint32_t(attributeRecords.size());
+					result->attributeBytes = attrAllocation;
 				}
 			}
 			result->diffusePaths = std::move(diffusePaths);

@@ -298,7 +298,8 @@ void DX12Control::RegisterUxActions()
 					{ "width", s.extent.width }, { "height", s.extent.height }, { "loading", s.loading },
 					{ "executions", s.executions }, { "skipped", s.skipped }, { "duplicateBoundaries", s.duplicateBoundaries },
 					{ "readyOutputs", s.readyOutputs }, { "pendingOutputs", s.pendingOutputs }, { "invalidated", s.invalidated },
-					{ "consumedOutputs", s.consumedOutputs }, { "compositionDispatches", 0 }, { "interopCopies", s.interopCopies } };
+					{ "consumedOutputs", s.consumedOutputs }, { "compositionDispatches", 0 }, { "interopCopies", s.interopCopies },
+					{ "interopLogicalBytes", s.interopLogicalBytes }, { "gpuWaits", s.gpuWaits }, { "signalFailures", s.signalFailures } };
 			}));
 	}
 	if (GetNativeTextures()) {
