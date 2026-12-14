@@ -47,6 +47,23 @@ namespace DX12Native
 		return mode == RendererMode::FullNative && feature == "Upscaling";
 	}
 
+	struct RendererExecutionPolicy
+	{
+		bool nativeInfrastructure;
+		bool nativeCamera;
+		bool nativeGeometry;
+		bool nativeLightSourcing;
+		bool rasterLightDelivery;
+		bool legacyShadows;
+		bool fullNative;
+	};
+
+	constexpr RendererExecutionPolicy RendererPolicy(RendererMode mode)
+	{
+		const bool native = mode != RendererMode::Off;
+		return { native, native, native, native, native, mode == RendererMode::RTShadows, mode == RendererMode::FullNative };
+	}
+
 	struct RendererModeSettings
 	{
 		RendererMode mode = RendererMode::RTShadows;

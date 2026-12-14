@@ -974,7 +974,7 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 	if (hasPreShadowHooks) {
 		Feature::ApplyPreShadowMapsHooks();
 		// All native producer hooks have run. Primary DXR no longer needs the depth prepass.
-		if (globals::features::dx12Control.UsesNativeLLF())
+		if (globals::features::dx12Control.ExecutesLegacyShadows())
 			globals::features::dx12NativeScene().DispatchNativeVisibility();
 	}
 	func();

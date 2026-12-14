@@ -44,6 +44,8 @@ struct DX12Control final : OverlayFeature
 	DX12Native::RendererMode GetSelectedMode() const;
 	/** @brief Renderer ownership latched for the current session. */
 	DX12Native::RendererMode GetActiveMode() const;
+	DX12Native::RendererExecutionPolicy GetExecutionPolicy() const { return DX12Native::RendererPolicy(GetActiveMode()); }
+	bool ExecutesLegacyShadows() const { return IsActive() && GetExecutionPolicy().legacyShadows; }
 	/** @brief Baseline features excluded from this session before their initialization. */
 	bool SuppressesFeature(std::string_view feature) const;
 	const char* GetSettingsLockReason(std::string_view feature) const override;

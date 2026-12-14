@@ -3623,7 +3623,7 @@ void Upscaling::Main_UpdateJitter::thunk(RE::BSGraphics::State* a_state)
 	globals::features::upscaling.ConfigureTAA();
 	func(a_state);
 	globals::features::upscaling.ConfigureUpscaling(a_state);
-	if (!globals::game::isVR && globals::features::dx12Control.UsesNativeLLF() && a_state == globals::game::graphicsState)
+	if (!globals::game::isVR && globals::features::dx12Control.ExecutesLegacyShadows() && a_state == globals::game::graphicsState)
 		globals::features::dx12NativeScene().OnFrameJitterReady();
 }
 

@@ -555,6 +555,7 @@ namespace NativeLLF
 		uint32_t frame = 0, cell = 0, scope = 0, interval = 1, workloadStage = 0;
 		double workloadPressure = 0;
 		bool rtShadowsOverdrive = false;
+		bool legacyShadows = true;
 		std::optional<RE::NiPoint3> playerPosition;
 		uintptr_t sceneIdentity = 0;
 		uint64_t preparedRevision = 0, contextEpoch = 0, settingsRevision = 0, engineEpoch = 0;
@@ -1330,6 +1331,17 @@ namespace NativeLLF
 			AdmitVisualLights();
 			frame->groupingPublications = owner->groupingPublications;
 			frame->backgroundGroupingPublications = owner->groupingPublications;
+			if (!observation->legacyShadows) {
+				for (size_t i = 0; i < frame->sources.size(); ++i) {
+					auto& source = frame->sources[i];
+					source.light.nativeShadowEligible = false;
+					frame->raster[i].nativeSourceIndex = uint32_t(i);
+					frame->raster[i].nativeShadow = DX12Native::kNoLightShadow;
+					SetWorldPosition(frame->raster[i], source.light.position);
+				}
+				PublishPackedInventory();
+				return;
+			}
 			const auto policy = DX12Native::ExecutionPolicy(frame->rtShadowsOverdrive);
 			// Snapshot actual prepared and runtime geometry coverage once, not once per emitter.
 			const auto& grid = observation->residency;
@@ -1369,69 +1381,73 @@ namespace NativeLLF
 
 		void PublishPackedInventory()
 		{
-			ZoneScopedN("NativeLLF::AssignVisibilitySlots");
+			ZoneScopedN("NativeLLF::PackDelivery");
 			const auto& previous = owner->previous;
-			const auto proximityCount = std::ranges::count_if(frame->sources, [](const Source& source) {
-				return source.proximityShadowCaster;
-			});
-			uint32_t residentStaticCount = 0;
-			TracyPlot("NativeLLF.proximityShadowcasters", int64_t(proximityCount));
-			frame->shadowLights.reserve(frame->sources.size());
-			frame->shadowEmitters.reserve(frame->sources.size());
-			for (uint32_t i = 0; i < frame->sources.size(); ++i) {
-				const auto& source = frame->sources[i];
-				const auto& light = source.light;
-				auto& raster = frame->raster[i];
-				raster.nativeSourceIndex = i;
-				raster.nativeShadow = DX12Native::kNoLightShadow;
-				if (source.authoredShadowCaster) {
-					if (light.unifiedCount > 1u)
-						++frame->inheritedShadowCount;
-					else
-						++frame->authoredShadowCount;
-				} else if (light.nativeShadowEligible) {
-					++frame->promotedShadowCount;
+			uint32_t shadowCount = 0;
+			if (observation->legacyShadows) {
+				ZoneScopedN("NativeLLF::AssignVisibilitySlots");
+				const auto proximityCount = std::ranges::count_if(frame->sources, [](const Source& source) {
+					return source.proximityShadowCaster;
+				});
+				uint32_t residentStaticCount = 0;
+				TracyPlot("NativeLLF.proximityShadowcasters", int64_t(proximityCount));
+				frame->shadowLights.reserve(frame->sources.size());
+				frame->shadowEmitters.reserve(frame->sources.size());
+				for (uint32_t i = 0; i < frame->sources.size(); ++i) {
+					const auto& source = frame->sources[i];
+					const auto& light = source.light;
+					auto& raster = frame->raster[i];
+					raster.nativeSourceIndex = i;
+					raster.nativeShadow = DX12Native::kNoLightShadow;
+					if (source.authoredShadowCaster) {
+						if (light.unifiedCount > 1u)
+							++frame->inheritedShadowCount;
+						else
+							++frame->authoredShadowCount;
+					} else if (light.nativeShadowEligible) {
+						++frame->promotedShadowCount;
+					}
+					const bool surfaceEligible = light.nativeShadowEligible;
+					const bool activeShadow = surfaceEligible && (!source.spot || source.projectionValid);
+					if (activeShadow) {
+						raster.nativeShadow = uint32_t(frame->shadowLights.size());
+						frame->shadowLights.push_back(light);
+						frame->shadowLights.back().nativeShadowEligible = true;
+						if (source.activeGridShadowCaster)
+							++residentStaticCount;
+						if (source.prepared)
+							++frame->preparedShadowCount;
+					} else if (surfaceEligible) {
+						++frame->invalidShadowProjectionCount;
+					}
+					if (raster.nativeShadow != DX12Native::kNoLightShadow) {
+						auto packed = DX12Native::PackNativeLight(frame->shadowLights.back());
+						packed[3][3] = std::bit_cast<float>(i);
+						packed[1][2] = source.proximityShadowCaster ? 1.0f : 0.0f;
+						frame->shadowEmitters.push_back(packed);
+					}
 				}
-				const bool surfaceEligible = light.nativeShadowEligible;
-				const bool activeShadow = surfaceEligible && (!source.spot || source.projectionValid);
-				if (activeShadow) {
-					raster.nativeShadow = uint32_t(frame->shadowLights.size());
-					frame->shadowLights.push_back(light);
-					frame->shadowLights.back().nativeShadowEligible = true;
-					if (source.activeGridShadowCaster)
-						++residentStaticCount;
-					if (source.prepared)
-						++frame->preparedShadowCount;
-				} else if (surfaceEligible) {
-					++frame->invalidShadowProjectionCount;
+				// Compact rank follows the exact capped surface inventory, not the full lighting inventory.
+				shadowCount = DX12Native::ShadowVisibilityCount(uint32_t(std::min(frame->shadowEmitters.size(), size_t(DX12::kMaxPreparedLights))));
+				bool validMapping = true;
+				uint32_t previousSource = 0;
+				for (uint32_t i = 0; i < shadowCount; ++i) {
+					const uint32_t source = std::bit_cast<uint32_t>(frame->shadowEmitters[i][3][3]);
+					if (source >= DX12Native::kClusterLightLimit || (i != 0 && source <= previousSource)) {
+						validMapping = false;
+						break;
+					}
+					frame->shadowSourceWords[source >> 5u][0] |= 1u << (source & 31u);
+					previousSource = source;
 				}
-				if (raster.nativeShadow != DX12Native::kNoLightShadow) {
-					auto packed = DX12Native::PackNativeLight(frame->shadowLights.back());
-					packed[3][3] = std::bit_cast<float>(i);
-					packed[1][2] = source.proximityShadowCaster ? 1.0f : 0.0f;
-					frame->shadowEmitters.push_back(packed);
+				uint32_t prefix = 0;
+				for (auto& word : frame->shadowSourceWords) {
+					word[1] = prefix;
+					prefix += uint32_t(std::popcount(word[0]));
 				}
+				frame->shadowClusterMappingValid = validMapping && prefix == shadowCount;
+				TracyPlot("NativeLLF.residentStaticShadowcasters", int64_t(residentStaticCount));
 			}
-			// Compact rank follows the exact capped surface inventory, not the full lighting inventory.
-			const uint32_t shadowCount = DX12Native::ShadowVisibilityCount(uint32_t(std::min(frame->shadowEmitters.size(), size_t(DX12::kMaxPreparedLights))));
-			bool validMapping = true;
-			uint32_t previousSource = 0;
-			for (uint32_t i = 0; i < shadowCount; ++i) {
-				const uint32_t source = std::bit_cast<uint32_t>(frame->shadowEmitters[i][3][3]);
-				if (source >= DX12Native::kClusterLightLimit || (i != 0 && source <= previousSource)) {
-					validMapping = false;
-					break;
-				}
-				frame->shadowSourceWords[source >> 5u][0] |= 1u << (source & 31u);
-				previousSource = source;
-			}
-			uint32_t prefix = 0;
-			for (auto& word : frame->shadowSourceWords) {
-				word[1] = prefix;
-				prefix += uint32_t(std::popcount(word[0]));
-			}
-			frame->shadowClusterMappingValid = validMapping && prefix == shadowCount;
-			TracyPlot("NativeLLF.residentStaticShadowcasters", int64_t(residentStaticCount));
 			frame->revision = publicationSerial.fetch_add(1, std::memory_order_relaxed) + 1;
 			// Compute camera-independent spatial compatibility; do not build unused sampling hierarchies.
 			{
@@ -1715,7 +1731,8 @@ namespace NativeLLF
 		input->settings = scene.NativeLLFSpatialSettings();
 		input->interval = scene.NativeLLFObservationInterval();
 		TracyPlot("DX12.Workload.LightObservationInterval", int64_t(input->interval));
-		input->rtShadowsOverdrive = scene.RTShadowsOverdrive();
+		input->legacyShadows = globals::features::dx12Control.GetExecutionPolicy().legacyShadows;
+		input->rtShadowsOverdrive = input->legacyShadows && scene.RTShadowsOverdrive();
 		if (const auto* player = globals::game::player) {
 			const auto position = player->GetPosition();
 			if (std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z))

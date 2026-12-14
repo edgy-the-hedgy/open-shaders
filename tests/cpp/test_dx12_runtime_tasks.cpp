@@ -86,6 +86,29 @@ TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default
 	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
 }
 
+TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	const auto off = RendererPolicy(RendererMode::Off);
+	const auto shadows = RendererPolicy(RendererMode::RTShadows);
+	const auto full = RendererPolicy(RendererMode::FullNative);
+	CHECK_FALSE(off.nativeInfrastructure);
+	CHECK_FALSE(off.legacyShadows);
+	CHECK_FALSE(off.fullNative);
+	CHECK(shadows.nativeCamera);
+	CHECK(shadows.nativeGeometry);
+	CHECK(shadows.nativeLightSourcing);
+	CHECK(shadows.rasterLightDelivery);
+	CHECK(shadows.legacyShadows);
+	CHECK_FALSE(shadows.fullNative);
+	CHECK(full.nativeCamera);
+	CHECK(full.nativeGeometry);
+	CHECK(full.nativeLightSourcing);
+	CHECK(full.rasterLightDelivery);
+	CHECK_FALSE(full.legacyShadows);
+	CHECK(full.fullNative);
+}
+
 TEST_CASE("Full Native excludes baseline features without affecting other renderer modes", "[dx12][mode]")
 {
 	using namespace DX12Native;
@@ -127,6 +150,14 @@ TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-
 	CHECK(TaskWorkerCount(16) == 8);
 	CHECK(TaskWorkerCount(24) == 12);
 	CHECK(TaskWorkerCount(32) == 16);
+	CHECK(TaskWorkerCount(0, true) == 1);
+	CHECK(TaskWorkerCount(3, true) == 3);
+	CHECK(TaskWorkerCount(4, true) == 3);
+	CHECK(TaskWorkerCount(8, true) == 6);
+	CHECK(TaskWorkerCount(12, true) == 9);
+	CHECK(TaskWorkerCount(16, true) == 12);
+	CHECK(TaskWorkerCount(24, true) == 18);
+	CHECK(TaskWorkerCount(32, true) == 24);
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 0));
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 4));
 	CHECK_FALSE(DX12::PreparationWorkerAcceptsRequest(5, 5));

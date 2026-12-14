@@ -62,7 +62,7 @@ struct DX12NativeScene final
 			return false;
 		runtime->acceleration.Reset();
 		runtime->geometryCapture.Reset();
-		shadowLightScope.store(0, std::memory_order_release);
+		nativeSceneScope.store(0, std::memory_order_release);
 		return true;
 	}
 	void LoadSettings(json& a_input);
@@ -86,12 +86,13 @@ struct DX12NativeScene final
 
 private:
 	// Gates native scene work; never disables DX11 baseline shadows.
-	bool CanTraceNativeShadowsInCurrentCell() const;
+	bool CanPrepareSceneInCurrentCell() const;
 	bool nativeSessionStarted = false;  // Render/main-thread lifecycle.
 	std::atomic<bool> loadingResetPending{ false };
 	void ApplyPendingLoadingReset();
 	void ResetNativeFrameState();
 	std::optional<GraphicsBackend> backend, shadowBackend;
+	bool EnsureGeometryBackend();
 	bool EnsureShadowBackend();
 	bool CanPrepareNativeFrame() const;
 	void PrepareNativeFrame();
@@ -128,7 +129,7 @@ private:
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
 	std::atomic<float> shadowSoftness{ SettingsDefaults::shadowSoftness };
 	// One immutable, ordered light selection shared by SCM and the RayQuery dispatch.
-	std::atomic<uint32_t> shadowLightScope{ 0 };
+	std::atomic<uint32_t> nativeSceneScope{ 0 };
 	std::atomic<uint32_t> nativeReadyFrame{ UINT32_MAX };
 	std::atomic<bool> debugRTLights{ SettingsDefaults::debugRTLights };
 	bool WantsLightPreview() const;

@@ -18,10 +18,10 @@
 
 namespace DX12
 {
-	// Separate DX12 pool size is half the logical processors, rounded up; no CPU affinity.
-	constexpr unsigned TaskWorkerCount(unsigned logicalProcessors)
+	// Capacity does not override adaptive worker admission.
+	constexpr unsigned TaskWorkerCount(unsigned logicalProcessors, bool fullNative = false)
 	{
-		return std::max(1u, unsigned((uint64_t(logicalProcessors) + 1u) / 2u));
+		return std::max(1u, unsigned((uint64_t(logicalProcessors) * (fullNative ? 3u : 2u) + 3u) / 4u));
 	}
 
 	enum class TaskLane : size_t
