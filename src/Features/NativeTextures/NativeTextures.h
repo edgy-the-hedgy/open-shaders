@@ -3,12 +3,28 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <d3d12.h>
+#include <winrt/base.h>
 #include <nlohmann/json.hpp>
 
 namespace RE { class BSShaderMaterial; }
 
 namespace NativeTextures
 {
+	// CPU descriptor and resource stay together for the lifetime of a material consumer.
+	struct ResidentTexture
+	{
+		std::string path;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		uint32_t width = 0, height = 0, mips = 0;
+		uint64_t allocationBytes = 0;
+		winrt::com_ptr<ID3D12Resource> resource;
+		winrt::com_ptr<ID3D12DescriptorHeap> descriptor;
+	};
+
+	void InstallNormalSubstitution();
 	class Catalog
 	{
 	public:
@@ -19,7 +35,11 @@ namespace NativeTextures
 		void Observe(RE::BSShaderMaterial& material, uint32_t scope);
 
 		/** @brief Schedules bounded DDS header inspection on the native executor. */
-		void Pump();
+		void Pump(ID3D12Device* device, ID3D12CommandQueue* queue);
+
+		// Called only before a verified material-local normal binding is replaced.
+		bool RecordNormalSubstitution(const std::string& path);
+		std::shared_ptr<const ResidentTexture> Acquire(std::string_view path) const;
 
 		/** @brief Retires the current scene catalog without waiting for workers. */
 		void Reset();
@@ -30,5 +50,6 @@ namespace NativeTextures
 	private:
 		struct State;
 		std::atomic<std::shared_ptr<State>> state;
+		std::atomic<uint64_t> substitutionRequests{ 0 };
 	};
 }

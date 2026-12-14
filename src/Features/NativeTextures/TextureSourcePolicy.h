@@ -9,6 +9,7 @@ namespace NativeTextures
 	inline constexpr uint32_t kAuthoredSlots = 8;
 	inline constexpr uint32_t kNormalSlot = 1;
 	inline constexpr uint32_t kNormalRole = 1u << kNormalSlot;
+	inline constexpr const char* kNormalDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_normal.dds";
 	inline constexpr std::string_view kDummyPrefix = "textures\\communityshaders\\nativepbr\\dummy_";
 
 	/** @brief Initial substitution candidates are unshared normal maps of ordinary world materials. */

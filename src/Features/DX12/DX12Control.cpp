@@ -331,6 +331,8 @@ void DX12Control::PostPostLoad()
 	Scene().PostPostLoad();
 	if (GetComposite())
 		Upscaling::InstallPreUpscaleHook();
+	if (GetNativeTextures())
+		NativeTextures::InstallNormalSubstitution();
 }
 
 void DX12Control::DataLoaded()
@@ -458,8 +460,7 @@ void DX12Control::PreShadowMaps()
 	if (IsActive()) {
 		Resources().PreShadowMaps();
 		Scene().PreShadowMaps();
-		if (auto* textures = GetNativeTextures())
-			textures->Pump();
+		Scene().PumpNativeTextures();
 	}
 }
 

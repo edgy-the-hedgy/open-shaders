@@ -1,5 +1,8 @@
 #include "NativeTextures.h"
 #include "TextureSourcePolicy.h"
+#include "NativeTextureUpload.h"
+#include "Features/DX12/DX12GpuRetirement.h"
+#include "RE/N/NiSourceTexture.h"
 
 #include "Features/DX12/DX12TaskScheduler.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
@@ -11,6 +14,7 @@
 #include <DirectXTex.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -20,6 +24,7 @@ namespace NativeTextures
 {
 	namespace
 	{
+		using Clock = std::chrono::steady_clock;
 		enum class HeaderState : uint8_t { Queued, Ready, Unavailable };
 
 		struct Source
@@ -29,6 +34,9 @@ namespace NativeTextures
 			HeaderState header = HeaderState::Queued;
 			uint64_t bytes = 0;
 			DirectX::TexMetadata metadata{};
+			bool substituted = false, originalObserved = false, residencyQueued = false, residencyFailed = false;
+			Clock::time_point touched{};
+			std::shared_ptr<const ResidentTexture> resident;
 		};
 
 		struct HeaderResult
@@ -63,6 +71,93 @@ namespace NativeTextures
 		std::deque<std::string> pending;
 		uint32_t scope = 0;
 		bool scheduled = false, retired = false;
+		std::deque<std::string> pendingResidency;
+		std::shared_ptr<TextureUpload> upload;
+		winrt::com_ptr<ID3D12Device> uploadDevice;
+		Clock::time_point retryAfter{};
+		uint64_t completedUploads = 0, deferredUploads = 0, failedUploads = 0, evictions = 0;
+
+		~State()
+		{
+			if (upload && !DX12Native::GpuFenceRetired(upload->fence.get(), upload->readyValue)) {
+				const auto dependency = DX12Native::FencePoint(upload->fence.get(), upload->readyValue);
+				DX12Native::RetireAfterFences(std::move(upload), std::move(uploadDevice), { dependency });
+			}
+		}
+
+		void QueueResidency(const std::string& path, Source& source)
+		{
+			if (source.substituted && source.header == HeaderState::Ready && NormalFormatEligible(source.metadata.format) &&
+				!source.resident && !source.residencyQueued && !source.residencyFailed) {
+				pendingResidency.push_back(path);
+				source.residencyQueued = true;
+			}
+		}
+
+		void RetireUpload()
+		{
+			if (!upload || !DX12Native::GpuFenceRetired(upload->fence.get(), upload->readyValue))
+				return;
+			if (auto found = sources.find(upload->texture->path); found != sources.end()) {
+				auto& source = found->second;
+				source.residencyQueued = false;
+				if (DX12Native::FenceValueCompleted(true, upload->fence->GetCompletedValue(), upload->readyValue)) {
+					source.resident = upload->texture;
+					++completedUploads;
+				} else {
+					source.residencyFailed = true;
+					++failedUploads;
+				}
+			}
+			upload.reset();
+		}
+
+		void UploadOne(winrt::com_ptr<ID3D12Device> device, winrt::com_ptr<ID3D12CommandQueue> queue)
+		{
+			std::string path;
+			DirectX::TexMetadata metadata{};
+			{
+				std::scoped_lock lock(mutex);
+				if (retired || pendingResidency.empty() || upload) {
+					scheduled = false;
+					return;
+				}
+				path = std::move(pendingResidency.front());
+				pendingResidency.pop_front();
+				metadata = sources.at(path).metadata;
+			}
+			std::shared_ptr<TextureUpload> result;
+			bool deferred = false;
+			try {
+				result = UploadOriginalNormal(device.get(), queue.get(), path, metadata, deferred);
+			} catch (...) {
+			}
+			std::scoped_lock lock(mutex);
+			if (result) {
+				uploadDevice = std::move(device);
+				upload = std::move(result); // Retain even if this scene was cancelled during submission.
+			} else if (auto found = sources.find(path); found != sources.end()) {
+				auto& source = found->second;
+				source.residencyQueued = false;
+				if (deferred && !retired) {
+					++deferredUploads;
+					const auto now = Clock::now();
+					constexpr auto kIdleLifetime = std::chrono::seconds(2);
+					for (auto& [_, entry] : sources) {
+						if (entry.resident && entry.resident.use_count() == 1 && now - entry.touched > kIdleLifetime) {
+							entry.resident.reset();
+							++evictions;
+						}
+					}
+					retryAfter = now + kIdleLifetime;
+					QueueResidency(path, source);
+				} else {
+					source.residencyFailed = true;
+					++failedUploads;
+				}
+			}
+			scheduled = false;
+		}
 
 		void InspectBatch()
 		{
@@ -88,6 +183,7 @@ namespace NativeTextures
 					entry->second.header = result.valid ? HeaderState::Ready : HeaderState::Unavailable;
 					entry->second.metadata = result.metadata;
 					entry->second.bytes = result.bytes;
+					QueueResidency(path, entry->second);
 				}
 			}
 			std::scoped_lock lock(mutex);
@@ -133,6 +229,11 @@ namespace NativeTextures
 			current = std::move(next);
 		}
 		const bool ordinary = lighting.GetFeature() == RE::BSShaderMaterial::Feature::kDefault;
+		const auto normalPath = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(kNormalSlot));
+		const auto boundNormal = lighting.normalTexture && lighting.normalTexture->name.c_str() ?
+			Util::NormalizeTexturePath(lighting.normalTexture->name.c_str()) : std::string{};
+		const auto authoredNormal = normalPath ? Util::NormalizeTexturePath(normalPath) : std::string{};
+		const bool dummyBound = boundNormal == kNormalDummyAsset;
 		std::unordered_map<std::string, uint32_t> paths;
 		for (uint32_t slot = 0; slot < kAuthoredSlots; ++slot) {
 			const auto* authored = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot));
@@ -148,26 +249,105 @@ namespace NativeTextures
 		for (auto& [path, roles] : paths) {
 			const auto [found, inserted] = current->sources.try_emplace(path);
 			found->second.roles |= roles;
-			found->second.ordinaryMaterial &= ordinary;
+			auto& source = found->second;
+			source.ordinaryMaterial &= ordinary;
+			source.touched = Clock::now();
+			if (path == authoredNormal && dummyBound && NormalCandidate(path, roles, ordinary))
+				source.substituted = true;
+			else if (path == authoredNormal && !boundNormal.empty())
+				source.originalObserved |= boundNormal == path;
 			if (inserted)
 				current->pending.push_back(path);
+			current->QueueResidency(path, source);
 		}
 	}
 
-	void Catalog::Pump()
+	bool Catalog::RecordNormalSubstitution(const std::string& path)
+	{
+		if (!Util::IsValidTexturePath(path) || !NormalCandidate(path, kNormalRole, true))
+			return false;
+		const auto current = state.load(std::memory_order_acquire);
+		if (!current)
+			return false;
+		HeaderResult result;
+		{
+			std::scoped_lock lock(current->mutex);
+			if (current->retired)
+				return false;
+			if (auto found = current->sources.find(path); found != current->sources.end()) {
+				if (!NormalCandidate(path, found->second.roles | kNormalRole, found->second.ordinaryMaterial))
+					return false;
+				if (found->second.header == HeaderState::Ready)
+					result = { found->second.bytes, found->second.metadata, true };
+			}
+		}
+		if (!result.valid)
+			result = InspectHeader(path);
+		const auto& meta = result.metadata;
+		if (!result.valid || !NormalFormatEligible(meta.format) ||
+			!NormalMetadataEligible(meta.dimension == DirectX::TEX_DIMENSION_TEXTURE2D, meta.IsCubemap(),
+				meta.arraySize, meta.width, meta.height, meta.mipLevels))
+			return false;
+		std::scoped_lock lock(current->mutex);
+		if (current->retired)
+			return false;
+		auto& source = current->sources[path];
+		if (!NormalCandidate(path, source.roles | kNormalRole, source.ordinaryMaterial))
+			return false;
+		source.roles |= kNormalRole;
+		source.header = HeaderState::Ready;
+		source.metadata = meta;
+		source.bytes = result.bytes;
+		source.substituted = true;
+		source.touched = Clock::now();
+		current->QueueResidency(path, source);
+		substitutionRequests.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+
+	std::shared_ptr<const ResidentTexture> Catalog::Acquire(std::string_view path) const
+	{
+		const auto current = state.load(std::memory_order_acquire);
+		if (!current)
+			return {};
+		std::scoped_lock lock(current->mutex);
+		if (current->retired)
+			return {};
+		const auto found = current->sources.find(std::string(path));
+		return found == current->sources.end() ? nullptr : found->second.resident;
+	}
+
+	void Catalog::Pump(ID3D12Device* device, ID3D12CommandQueue* queue)
 	{
 		const auto current = state.load(std::memory_order_acquire);
 		if (!current)
 			return;
+		bool residency = false;
 		{
 			std::scoped_lock lock(current->mutex);
-			if (current->retired || current->scheduled || current->pending.empty())
+			current->RetireUpload();
+			if (current->retired || current->scheduled)
+				return;
+			residency = device && queue && !current->upload && !current->pendingResidency.empty() && Clock::now() >= current->retryAfter;
+			if (!residency && current->pending.empty())
 				return;
 			current->scheduled = true;
 		}
 		const auto scheduler = DX12::GetTaskScheduler();
-		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::TextureMetadata, [current] { current->InspectBatch(); }))
-			return;
+		if (scheduler) {
+			if (residency) {
+				winrt::com_ptr<ID3D12Device> retainedDevice;
+				winrt::com_ptr<ID3D12CommandQueue> retainedQueue;
+				retainedDevice.copy_from(device);
+				retainedQueue.copy_from(queue);
+				if (scheduler->TrySubmit(DX12::TaskLane::TextureMetadata, [current, retainedDevice, retainedQueue] {
+					current->UploadOne(retainedDevice, retainedQueue);
+				}))
+					return;
+			} else if (scheduler->TrySubmit(DX12::TaskLane::TextureMetadata, [current] { current->InspectBatch(); })) {
+				return;
+			}
+		}
 		std::scoped_lock lock(current->mutex);
 		current->scheduled = false;
 	}
@@ -188,10 +368,17 @@ namespace NativeTextures
 			return { { "active", false } };
 		std::scoped_lock lock(current->mutex);
 		size_t ready = 0, unavailable = 0, candidates = 0, verified = 0;
-		uint64_t sourceBytes = 0;
+		uint64_t sourceBytes = 0, residentBytes = 0;
+		size_t substituted = 0, resident = 0, possibleDuplicate = 0;
 		for (const auto& [path, source] : current->sources) {
 			const bool candidate = NormalCandidate(path, source.roles, source.ordinaryMaterial);
 			candidates += candidate;
+			substituted += source.substituted;
+			possibleDuplicate += source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
+			if (source.resident) {
+				++resident;
+				residentBytes += source.resident->allocationBytes;
+			}
 			ready += source.header == HeaderState::Ready;
 			unavailable += source.header == HeaderState::Unavailable;
 			if (source.header == HeaderState::Ready) {
@@ -204,6 +391,14 @@ namespace NativeTextures
 		return { { "active", !current->retired }, { "scope", current->scope }, { "uniqueSources", current->sources.size() },
 			{ "headersReady", ready }, { "headersUnavailable", unavailable }, { "headersPending", current->sources.size() - ready - unavailable },
 			{ "normalCandidates", candidates }, { "headerEligibleNormalCandidates", verified }, { "sourceFileBytes", sourceBytes },
-			{ "phase", "source_preflight" } };
+			{ "substitutionRequests", substitutionRequests.load(std::memory_order_relaxed) },
+			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
+			{ "residentTextures", resident }, { "residentAllocationBytes", residentBytes },
+			{ "pendingResidency", current->pendingResidency.size() },
+			{ "pendingTextureBytes", current->upload ? current->upload->texture->allocationBytes : 0 },
+			{ "pendingStagingBytes", current->upload ? current->upload->stagingBytes : 0 },
+			{ "completedUploads", current->completedUploads }, { "deferredUploads", current->deferredUploads },
+			{ "failedUploads", current->failedUploads }, { "evictions", current->evictions },
+			{ "phase", "normal_substitution_residency" } };
 	}
 }

@@ -38,6 +38,7 @@ struct DX12NativeScene final
 	bool IsOverlayVisible() const;
 	std::function<void()> OnRenderPassBegin(const RE::BSRenderPass* pass);
 	void PreShadowMaps();
+	void PumpNativeTextures();
 	// Prepares a loading destination through the same acceleration worker without scene ownership.
 	void PrepareLoadingScene(std::shared_ptr<const DX12::Grid> grid);
 	// Retires a whole-cell build when it cannot fit the current DXGI budget.

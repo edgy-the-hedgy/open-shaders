@@ -583,6 +583,12 @@ bool DX12NativeScene::EnsureShadowBackend()
 	return true;
 }
 
+void DX12NativeScene::PumpNativeTextures()
+{
+	if (auto* textures = globals::features::dx12Control.GetNativeTextures())
+		textures->Pump(backend ? backend->d3d12Device.get() : nullptr, backend ? backend->commandQueue.get() : nullptr);
+}
+
 void DX12NativeScene::PreShadowMaps()
 {
 	if (!runtime)
