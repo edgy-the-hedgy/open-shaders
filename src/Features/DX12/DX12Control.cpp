@@ -378,9 +378,7 @@ void DX12Control::PublishNativeCamera()
 		};
 		camera->Publish(services->composite->PrepareFrame(context));
 		const auto snapshot = camera->Get();
-		const auto& upscale = globals::features::upscaling;
-		if (snapshot && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount() &&
-			upscale.GetUpscaleMethod() == Upscaling::UpscaleMethod::kNONE && upscale.GetFrameGenMethod() == Upscaling::FrameGenMethod::kNone)
+		if (snapshot && globals::game::graphicsState && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount())
 			Scene().OfferPrimaryDiagnostic(snapshot, services->composite->GetStatistics().colorFormat);
 	}
 }
@@ -388,15 +386,15 @@ void DX12Control::PublishNativeCamera()
 void DX12Control::OnPreUpscale()
 {
 	if (auto* composite = GetComposite()) {
-		const auto& upscale = globals::features::upscaling;
-		const bool diagnostic = upscale.GetUpscaleMethod() == Upscaling::UpscaleMethod::kNONE &&
-			upscale.GetFrameGenMethod() == Upscaling::FrameGenMethod::kNone;
+		const bool diagnostic = Scene().WantsPrimaryDiagnostic();
 		const auto* nativeCamera = GetNativeCamera();
 		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
 		if (!diagnostic)
 			Scene().ResetPrimaryDiagnostic();
 		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount())
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
+		// Native debug color follows the existing upscale and frame-generation pipeline.
+		// Engine depth and motion vectors are deliberately not replaced by diagnostics.
 		composite->Execute(view ? view->revision : 0, diagnostic);
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();

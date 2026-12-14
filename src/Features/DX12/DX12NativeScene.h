@@ -61,6 +61,7 @@ struct DX12NativeScene final
 	void OnWorldCameraPublished();
 	void OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format);
 	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
+	bool WantsPrimaryDiagnostic() const;
 	void ResetPrimaryDiagnostic() { primaryVisibility.Reset(); }
 	// Observe CPU-backed opaque rigid geometry from SCM or normal render passes.
 	void ObserveRigidCaster(RE::BSGeometry& geometry);

@@ -198,7 +198,8 @@ void DX12NativeScene::DrawDevSettings()
 			if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticOff)
 				primaryVisibility.Reset();
 		}
-		ImGui::TextDisabled("Diagnostic color only: disable upscaling, TAA and frame generation.");
+		ImGui::TextDisabled("Works with upscaling and frame generation. Engine depth/motion remain raster-based.");
+		ImGui::TextDisabled("Temporal artifacts are possible; native depth/motion are not yet published.");
 	}
 	bool audit = coverageAudit.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox(T("menu.dx12.scene.audit_caster_coverage", "Audit exact caster coverage"), &audit))
@@ -509,10 +510,16 @@ void DX12NativeScene::OnWorldCameraPublished()
 	DispatchNativeVisibility();
 }
 
+bool DX12NativeScene::WantsPrimaryDiagnostic() const
+{
+	return primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticOff &&
+	       globals::features::dx12Control.GetExecutionPolicy().fullNative &&
+	       globals::state && globals::state->IsDeveloperMode();
+}
+
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format)
 {
-	if (!backend || !primaryDiagnosticMode || !globals::features::dx12Control.GetExecutionPolicy().fullNative ||
-		!globals::state || !globals::state->IsDeveloperMode() || globals::features::dx12Resources().IsLoading() ||
+	if (!backend || !WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
 		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId())
 		return;
 	if (!camera)
@@ -535,7 +542,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
 {
-	if (primaryDiagnosticMode && globals::state && globals::state->IsDeveloperMode())
+	if (WantsPrimaryDiagnostic())
 		if (auto output = primaryVisibility.Take(camera, primaryDiagnosticMode))
 			composite.Publish(std::move(*output));
 }
