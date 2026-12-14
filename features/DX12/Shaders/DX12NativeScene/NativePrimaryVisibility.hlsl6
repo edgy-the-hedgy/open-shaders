@@ -1,12 +1,15 @@
 #include "NativePrimaryRay.hlsli"
 #include "Common/NativeGeometryMasks.hlsli"
 #include "Common/NativePrimaryVisibilityABI.hlsli"
+#include "Common/NativeGeometryABI.hlsli"
 
 // Publication-local surface indices address the exact TLAS input arrays.
 // Static and current dynamic BLAS builds use one geometry descriptor per instance.
 
 RaytracingAccelerationStructure Scene : register(t0);
 RaytracingAccelerationStructure DynamicScene : register(t1);
+StructuredBuffer<NativeGeometrySurface> Surfaces : register(t2);
+ByteAddressBuffer GeometryBuffers[] : register(t3);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 
@@ -20,7 +23,8 @@ cbuffer PrimaryInputs : register(b0)
     uint DiagnosticMode;
     row_major float4x4 ViewProjection;
     uint SceneDomains;
-    uint3 Reserved;
+    uint SurfaceCount;
+    uint2 Reserved;
 };
 
 struct PrimaryPayload
@@ -50,6 +54,35 @@ void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersection
     const uint2 barycentrics = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     payload.barycentrics = barycentrics.x | (barycentrics.y << 16u);
     payload.distance = RayTCurrent();
+}
+
+float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
+{
+    return float3(dot(surface.row0.xyz, edge), dot(surface.row1.xyz, edge), dot(surface.row2.xyz, edge));
+}
+
+bool GeometricNormal(PrimaryPayload hit, out float3 normal)
+{
+    normal = 0.0f;
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
+        return false;
+    const NativeGeometrySurface surface = Surfaces[hit.surface];
+    if ((surface.flags & kGeometryHasTriangles) == 0u || (surface.flags & kGeometryAlphaBaked) != 0u ||
+        hit.primitive >= surface.triangleCount)
+        return false;
+    const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
+    const uint3 indices = GeometryBuffers[buffer].Load3(surface.indexOffset + hit.primitive * 12u);
+    if (any(indices >= surface.vertexCount))
+        return false;
+    const float3 a = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u));
+    const float3 b = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u));
+    const float3 c = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.z * 12u));
+    const float3 crossNormal = cross(TransformEdge(surface, b - a), TransformEdge(surface, c - a));
+    const float lengthSquared = dot(crossNormal, crossNormal);
+    if (!isfinite(lengthSquared) || lengthSquared <= 1e-16f)
+        return false;
+    normal = crossNormal * rsqrt(lengthSquared);
+    return all(isfinite(normal));
 }
 
 [shader("raygeneration")]
@@ -96,6 +129,11 @@ void PrimaryRayGen()
         {
             const uint hash = (payload.surface + 1u) * 0x9e3779b9u;
             color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticNormals)
+        {
+            float3 normal;
+            color = GeometricNormal(payload, normal) ? normal * 0.5f + 0.5f : float3(1.0f, 0.0f, 1.0f);
         }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)
             color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);

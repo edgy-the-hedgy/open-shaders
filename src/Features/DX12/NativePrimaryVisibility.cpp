@@ -3,12 +3,14 @@
 
 #include "DX12GpuRetirement.h"
 #include "DX12NativeCharacterCasters.h"
+#include "../NativeGeometry/NativeGeometry.h"
 #include "DX12TaskScheduler.h"
 #include "GraphicsInterop.h"
 #include "NativeResourceUpload.h"
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -30,7 +32,7 @@ namespace DX12Native
 			float4 positionAdjust;
 			uint32_t width, height, projectionMode, diagnosticMode;
 			Matrix viewProjection;
-			uint32_t sceneDomains, reserved[3]{};
+			uint32_t sceneDomains, surfaceCount, reserved[2]{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(sizeof(Constants) == 240 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -43,16 +45,23 @@ namespace DX12Native
 
 			explicit Pipeline(ID3D12Device5* device)
 			{
-				D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 };
-				D3D12_ROOT_PARAMETER params[5]{};
+				D3D12_DESCRIPTOR_RANGE ranges[]{
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 },
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 }
+				};
+				D3D12_ROOT_PARAMETER params[7]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 				params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-				params[3].DescriptorTable = { 1, &range };
+				params[3].DescriptorTable = { 1, &ranges[0] };
 				params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[4].Descriptor.ShaderRegister = 1;
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 5, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[5].Descriptor.ShaderRegister = 2;
+				params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				params[6].DescriptorTable = { 1, &ranges[1] };
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 7, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
@@ -126,7 +135,40 @@ namespace DX12Native
 			std::shared_ptr<const Pipeline> pipeline;
 			std::shared_ptr<const TopLevel> scene;
 			std::shared_ptr<const CharacterCasterFrame> characters;
+			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
 		};
+
+		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry)
+		{
+			const size_t bufferCount = geometry ? geometry->buffers.size() : 0;
+			if (bufferCount >= D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
+			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+				frame.traversal ? uint32_t(1 + std::max<size_t>(1, bufferCount)) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+			winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
+			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
+			auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
+			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+			view.Format = frame.format;
+			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+			device->CreateUnorderedAccessView(frame.color->resource.get(), nullptr, &view, handle);
+			if (frame.traversal) {
+				const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+				raw.Format = DXGI_FORMAT_R32_TYPELESS;
+				raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+				raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+				for (size_t i = 0; i < std::max<size_t>(1, bufferCount); ++i) {
+					handle.ptr += step;
+					auto* resource = bufferCount ? geometry->buffers[i].get() : nullptr;
+					raw.Buffer.NumElements = resource ? uint32_t(resource->GetDesc().Width / sizeof(uint32_t)) : 1u;
+					device->CreateShaderResourceView(resource, &raw, handle);
+				}
+			}
+			frame.descriptors = std::move(descriptors);
+			frame.descriptorGeometry = geometry;
+		}
 
 		std::shared_ptr<Frame> CreateFrame(const GraphicsBackend& backend, NativeComposite::Extent extent,
 			DXGI_FORMAT format, bool traversal, uint64_t tracked)
@@ -168,14 +210,12 @@ namespace DX12Native
 				frame->constants = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
 					CD3DX12_RESOURCE_DESC::Buffer(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT), D3D12_RESOURCE_STATE_GENERIC_READ);
 			}
-			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(frame->descriptors.put())));
-			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-			view.Format = format;
-			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-			device->CreateUnorderedAccessView(frame->color->resource.get(), nullptr, &view, frame->descriptors->GetCPUDescriptorHandleForHeapStart());
+			WriteGeometryDescriptors(device, *frame, {});
 			if (!traversal) {
-				heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+				D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+				view.Format = format;
+				view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(frame->clearDescriptors.put())));
 				device->CreateUnorderedAccessView(frame->color->resource.get(), nullptr, &view, frame->clearDescriptors->GetCPUDescriptorHandleForHeapStart());
 			}
@@ -262,6 +302,9 @@ namespace DX12Native
 				}
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
+				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
+				if (frame->descriptorGeometry != geometry)
+					WriteGeometryDescriptors(device, *frame, geometry);
 				frame->pipeline = traversal ? pipeline : nullptr;
 				frame->readyValue = 0;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -277,7 +320,8 @@ namespace DX12Native
 					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
 						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose(),
-						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u) };
+						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
+						geometry ? geometry->surfaces : 0u };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -286,6 +330,10 @@ namespace DX12Native
 					// Bind a valid TLAS in each slot; the domain flags forbid traversing an absent one.
 					commands->SetComputeRootShaderResourceView(1, staticAddress ? staticAddress : dynamicAddress);
 					commands->SetComputeRootShaderResourceView(4, dynamicAddress ? dynamicAddress : staticAddress);
+					commands->SetComputeRootShaderResourceView(5, geometry ? geometry->table->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
+					auto geometryHandle = gpu;
+					geometryHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					commands->SetComputeRootDescriptorTable(6, geometryHandle);
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
@@ -345,7 +393,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 		DXGI_FORMAT format, uint32_t mode)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticDomain || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticNormals || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)

@@ -1,0 +1,76 @@
+#include "NativeGeometry.h"
+
+#include "Features/DX12/DX12NativeAcceleration.h"
+#include "Features/DX12/VideoMemoryBudget.h"
+#include "NativeResourceUpload.h"
+#include "Utils/TracyZones.h"
+
+#include <directx/d3dx12.h>
+
+namespace NativeGeometry
+{
+	void Builder::Append(const DX12::Shape& shape, const DX12Native::BottomLevel& bottom)
+	{
+		auto& record = records.emplace_back();
+		record.stableIdentityLow = uint32_t(shape.identity);
+		record.stableIdentityHigh = uint32_t(shape.identity >> 32);
+		record.transform = shape.transform;
+		if (shape.alphaBaked) {
+			record.flags |= kGeometryAlphaBaked;
+			++alpha;
+		}
+		if (!bottom.renderGeometry || shape.positions.empty() || shape.indices.empty() ||
+			shape.positions.size() > UINT32_MAX || shape.indices.size() > UINT32_MAX)
+			return;
+		const auto size = bottom.renderGeometry->GetDesc().Width;
+		const uint64_t vertices = uint64_t(shape.positions.size()) * sizeof(float3);
+		const uint64_t indices = uint64_t(shape.indices.size()) * sizeof(uint32_t);
+		if (size > UINT32_MAX || bottom.vertexOffset > size || vertices > size - bottom.vertexOffset ||
+			bottom.indexOffset > size || indices > size - bottom.indexOffset)
+			return;
+		const auto [found, inserted] = bufferIndices.try_emplace(bottom.renderGeometry.get(), uint32_t(buffers.size()));
+		if (inserted)
+			buffers.push_back(bottom.renderGeometry);
+		record.bufferIndex = found->second;
+		record.vertexOffset = uint32_t(bottom.vertexOffset);
+		record.indexOffset = uint32_t(bottom.indexOffset);
+		record.vertexCount = uint32_t(shape.positions.size());
+		record.triangleCount = uint32_t(shape.indices.size() / 3);
+		record.flags |= kGeometryHasTriangles;
+		++supported;
+	}
+
+	std::shared_ptr<const Publication> Builder::Finish(ID3D12Device* device)
+	{
+		ZoneScopedN("NativeGeometry::Publish");
+		if (!device || !supported || records.empty())
+			return {};
+		try {
+			const auto bytes = uint64_t(records.size()) * sizeof(SurfaceRecord);
+			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+			const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+			if (!allocation || allocation == UINT64_MAX ||
+				allocation > DX12Native::VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
+				return {};
+			auto result = std::make_shared<Publication>();
+			result->table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::SurfaceTable");
+			Util::WriteNativeUpload(result->table.get(), records.data(), size_t(bytes));
+			result->surfaces = uint32_t(records.size());
+			result->supportedSurfaces = supported;
+			result->alphaSurfaces = alpha;
+			result->tableBytes = allocation;
+			for (const auto& buffer : buffers) {
+				const auto resource = buffer->GetDesc();
+				result->geometryBytes += device->GetResourceAllocationInfo(0, 1, &resource).SizeInBytes;
+			}
+			result->buffers = std::move(buffers);
+			TracyPlot("NativeGeometry.surfaceCount", int64_t(result->surfaces));
+			TracyPlot("NativeGeometry.geometryBytes", int64_t(result->geometryBytes));
+			return result;
+		} catch (const std::exception& error) {
+			logger::warn("[NativeGeometry] Surface table unavailable: {}", error.what());
+			return {};
+		}
+	}
+}

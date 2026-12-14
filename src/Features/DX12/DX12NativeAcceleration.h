@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace NativeGeometry { struct Publication; }
+
 namespace DX12Native
 {
 	struct BottomLevel
@@ -19,12 +21,15 @@ namespace DX12Native
 		std::shared_ptr<const DX12::Shape> shape;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		uint64_t offset = 0;
+		winrt::com_ptr<ID3D12Resource> renderGeometry;
+		uint64_t vertexOffset = 0, indexOffset = 0;
 	};
 
 	struct TopLevel
 	{
 		std::shared_ptr<const SceneInputs> inputs;
 		std::vector<std::shared_ptr<const BottomLevel>> bottoms;
+		std::shared_ptr<const NativeGeometry::Publication> renderGeometry;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		winrt::com_ptr<ID3D12Fence> producerFence;
 		uint64_t producerValue = 0;
@@ -43,7 +48,7 @@ namespace DX12Native
 	public:
 		~AccelerationScene();
 		// Retains the shared device and the native scene's direct queue.
-		bool Initialize(const GraphicsBackend& a_backend);
+		bool Initialize(const GraphicsBackend& a_backend, bool rendering = false);
 		// Invalidates the visible scene while letting submitted GPU work retire.
 		void Reset();
 		// Returns only a GPU-completed TLAS, with all rigid casters retained.
@@ -114,7 +119,7 @@ namespace DX12Native
 		uint64_t targetRevision = 0;
 		uint32_t targetScope = 0;
 		std::string failure;
-		bool budgetDeferred = false;
+		bool budgetDeferred = false, renderingGeometry = false;
 	};
 
 	// Coordinate acceleration builds on the native pool; consumers never build inline.
@@ -127,7 +132,7 @@ namespace DX12Native
 		AccelerationWorker& operator=(const AccelerationWorker&) = delete;
 
 		// Captures device references lazily; initialization runs on the shared pool.
-		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context);
+		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool rendering = false);
 		// Build only the newest unpublished grid.
 		void Request(std::shared_ptr<const DX12::Grid> a_grid);
 		// Builds a destination grid without exposing it to gameplay consumers.

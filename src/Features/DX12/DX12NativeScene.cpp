@@ -1,4 +1,5 @@
 #include "DX12NativeScene.h"
+#include "../NativeGeometry/NativeGeometry.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
@@ -189,7 +190,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -544,7 +545,7 @@ void DX12NativeScene::PrepareLoadingScene(std::shared_ptr<const DX12::Grid> grid
 		!std::ranges::any_of(grid->resident, [](const auto& tile) { return tile && !tile->shapes.empty(); }))
 		return;
 	nativeSessionStarted = true;
-	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context))
+	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context, globals::features::dx12Control.GetExecutionPolicy().fullNative))
 		runtime->acceleration.RequestStaged(std::move(grid));
 }
 
@@ -682,7 +683,7 @@ void DX12NativeScene::PrepareNativeFrame()
 	preparedNativeScope = scope;
 	runtime->geometryCapture.Flush();
 	// Only a revision-coalesced mailbox handoff on this thread. All BLAS/TLAS allocations and command recording run as bounded native-pool tasks.
-	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context))
+	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context, globals::features::dx12Control.GetExecutionPolicy().fullNative))
 		runtime->acceleration.Request(std::move(grid));
 	const bool legacy = globals::features::dx12Control.ExecutesLegacyShadows();
 	if (legacy ? EnsureShadowBackend() : EnsureGeometryBackend()) {
@@ -1104,6 +1105,13 @@ json DX12NativeScene::GetStatus() const
 			{ "instances", scene->inputs->geometry.size() }, { "preparedShapes", scene->inputs->preparedShapes },
 			{ "observedShapes", scene->inputs->observedShapes }, { "duplicateShapes", scene->inputs->duplicateShapes },
 			{ "triangles", scene->inputs->triangles } };
+		if (const auto& geometry = scene->renderGeometry)
+			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },
+				{ "supportedSurfaces", geometry->supportedSurfaces }, { "alphaBakedSurfaces", geometry->alphaSurfaces },
+				{ "uniqueGeometryBuffers", geometry->buffers.size() }, { "geometryAllocationBytes", geometry->geometryBytes },
+				{ "surfaceTableAllocationBytes", geometry->tableBytes } };
+		else if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+			status["nativeGeometry"] = { { "published", false } };
 	} else {
 		status["tlas"] = { { "published", false } };
 	}

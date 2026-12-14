@@ -1,4 +1,5 @@
 #include "DX12NativeAcceleration.h"
+#include "../NativeGeometry/NativeGeometry.h"
 #include "NativeResourceUpload.h"
 #include "GraphicsInterop.h"
 #include "../../../package/Shaders/Common/NativeGeometryMasks.hlsli"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <directx/d3dx12.h>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <unordered_set>
@@ -74,15 +76,16 @@ namespace DX12Native
 		RetireAfterFences(std::pair{ backend.commandQueue, std::move(retiring) }, std::move(retainedDevice), std::move(dependencies));
 	}
 
-	bool AccelerationScene::Initialize(const GraphicsBackend& a_backend)
+	bool AccelerationScene::Initialize(const GraphicsBackend& a_backend, bool rendering)
 	{
 		if (completion)
 			return backend.d3d12Device.get() == a_backend.d3d12Device.get() &&
-			       backend.commandQueue.get() == a_backend.commandQueue.get();
+			       backend.commandQueue.get() == a_backend.commandQueue.get() && renderingGeometry == rendering;
 		if (!a_backend.d3d12Device || !a_backend.commandQueue)
 			return false;
 		try {
 			backend = a_backend;
+			renderingGeometry = rendering;
 			DX::ThrowIfFailed(backend.d3d12Device->QueryInterface(IID_PPV_ARGS(device.put())));
 			D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
 			DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options)));
@@ -144,7 +147,10 @@ namespace DX12Native
 			const uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
 			if (!bytes || bytes == UINT64_MAX)
 				throw std::runtime_error("Invalid native acceleration allocation");
-			return bytes;
+			// Full Native retains a GPU-local copy of the BLAS input, so budget both it and transient staging.
+			if (renderingGeometry && !a_unorderedAccess && bytes > UINT64_MAX / 2)
+				throw AllocationDeferred{};
+			return renderingGeometry && !a_unorderedAccess ? 2 * bytes : bytes;
 		};
 		struct Planned
 		{
@@ -198,9 +204,18 @@ namespace DX12Native
 
 		a_build.sourceUpload = Buffer(batch.sourceBytes, D3D12_HEAP_TYPE_UPLOAD,
 			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::RigidGeometryUpload");
+		winrt::com_ptr<ID3D12Resource> geometry;
+		if (renderingGeometry) {
+			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(batch.sourceBytes);
+			const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+			if (batch.sourceBytes > UINT32_MAX || !bytes || bytes == UINT64_MAX || bytes > videoBudget.Query(device.get(), 0).effectiveBytes)
+				throw AllocationDeferred{};
+			geometry = Util::CreateNativeResource(device.get(), D3D12_HEAP_TYPE_DEFAULT, desc,
+				D3D12_RESOURCE_STATE_COPY_DEST, L"NativeGeometry::PositionsAndIndices");
+		}
 		{
 			Util::NativeUploadMapping mapping(a_build.sourceUpload.get());
-			const D3D12_GPU_VIRTUAL_ADDRESS sourceAddress = a_build.sourceUpload->GetGPUVirtualAddress();
+			const D3D12_GPU_VIRTUAL_ADDRESS sourceAddress = geometry ? geometry->GetGPUVirtualAddress() : a_build.sourceUpload->GetGPUVirtualAddress();
 			for (size_t i = 0; i < planned.size(); ++i) {
 				auto& entry = planned[i];
 				const uint64_t source = batch.slices[i].source;
@@ -221,6 +236,11 @@ namespace DX12Native
 			bottom->shape = planned[i].shape;
 			bottom->acceleration = results;
 			bottom->offset = batch.slices[i].result;
+			if (geometry) {
+				bottom->renderGeometry = geometry;
+				bottom->vertexOffset = batch.slices[i].source;
+				bottom->indexOffset = bottom->vertexOffset + planned[i].vertexBytes;
+			}
 			a_build.bottomLevels.push_back(std::move(bottom));
 		}
 		using CompactedSize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC;
@@ -230,6 +250,12 @@ namespace DX12Native
 		a_build.compactedSizeReadback = Buffer(sizeBytes, D3D12_HEAP_TYPE_READBACK,
 			D3D12_RESOURCE_STATE_COPY_DEST, L"DX12NativeScene::BLASCompactedSizeReadback");
 		Begin(a_build);
+		if (geometry) {
+			a_build.commands->CopyBufferRegion(geometry.get(), 0, a_build.sourceUpload.get(), 0, batch.sourceBytes);
+			const auto readableGeometry = CD3DX12_RESOURCE_BARRIER::Transition(geometry.get(),
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			a_build.commands->ResourceBarrier(1, &readableGeometry);
+		}
 		for (size_t i = 0; i < planned.size(); ++i) {
 			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
 			build.Inputs = planned[i].inputs;
@@ -295,6 +321,9 @@ namespace DX12Native
 			bottom->shape = sources[i]->shape;
 			bottom->acceleration = results;
 			bottom->offset = plan.offsets[i];
+			bottom->renderGeometry = sources[i]->renderGeometry;
+			bottom->vertexOffset = sources[i]->vertexOffset;
+			bottom->indexOffset = sources[i]->indexOffset;
 			a_build.bottomLevels.push_back(std::move(bottom));
 		}
 		a_build.compacted = std::move(sources);
@@ -341,6 +370,9 @@ namespace DX12Native
 		instances.reserve(target->geometry.size());
 		top->bottoms.reserve(target->geometry.size());
 
+		std::optional<NativeGeometry::Builder> geometryBuilder;
+		if (renderingGeometry)
+			geometryBuilder.emplace();
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
@@ -357,6 +389,8 @@ namespace DX12Native
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
+			if (geometryBuilder)
+				geometryBuilder->Append(*input, *found->second);
 			if (input->alphaBaked) {
 				++top->alphaInstances;
 				if (alphaCounted.insert(found->second.get()).second)
@@ -371,6 +405,8 @@ namespace DX12Native
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
 
+		if (geometryBuilder)
+			top->renderGeometry = geometryBuilder->Finish(device.get());
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
 		a_build.sourceUpload = Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD,
 			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::InstanceUpload");

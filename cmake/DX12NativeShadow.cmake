@@ -53,6 +53,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
                 "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"
+                "${_native_common_dir}/NativeGeometryABI.hlsli"
             )
         elseif(_name STREQUAL "BuildLightClusters")
             set(_contracts "${_native_common_dir}/NativeClusterLayout.hlsli")

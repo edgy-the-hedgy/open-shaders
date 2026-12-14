@@ -16,6 +16,7 @@ namespace DX12Native
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticDistance = 4u;
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticDepth = 5u;
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticDomain = 6u;
+	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticNormals = 7u;
 
 	// Surface indices are local to their exact pinned static/dynamic TLAS publication.
 	NATIVE_VISIBILITY_CONST kPrimaryStaticScene = 1u;

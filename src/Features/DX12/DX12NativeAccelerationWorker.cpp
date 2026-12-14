@@ -25,6 +25,7 @@ namespace DX12Native
 		uint64_t resetSerial = 0;
 		uint64_t lastRevision = std::numeric_limits<uint64_t>::max();
 		uint32_t lastScope = 0;
+		bool renderingGeometry = false;
 		bool scheduled = false;
 		bool closing = false;
 		bool needsAdvance = false;
@@ -48,7 +49,7 @@ namespace DX12Native
 		Stop();
 	}
 
-	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
+	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool rendering)
 	{
 		if (!a_device || !a_context)
 			return false;
@@ -58,6 +59,7 @@ namespace DX12Native
 				return false;
 			auto next = std::make_shared<State>();
 			next->scheduler = std::move(scheduler);
+			next->renderingGeometry = rendering;
 			next->device.copy_from(a_device);
 			next->context.copy_from(a_context);
 			state.store(std::move(next), std::memory_order_release);
@@ -216,7 +218,7 @@ namespace DX12Native
 			if (!a_state->acceleration && a_state->inputs) {
 				auto backend = GraphicsBackend::Create(a_state->device.get(), a_state->context.get(), failure);
 				auto acceleration = std::make_unique<AccelerationScene>();
-				if (!backend || !acceleration->Initialize(*backend)) {
+				if (!backend || !acceleration->Initialize(*backend, a_state->renderingGeometry)) {
 					if (failure.empty())
 						failure = acceleration->Failure();
 					if (failure.empty())
