@@ -73,7 +73,7 @@ bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface s
         return false;
     surface = Surfaces[hit.surface];
     const uint flags = required | kGeometryHasTriangles;
-    if ((surface.flags & flags) != flags || (surface.flags & kGeometryAlphaBaked) != 0u ||
+    if ((surface.flags & flags) != flags ||
         hit.primitive >= surface.triangleCount || surface.bufferIndex >= GeometryBufferCount)
         return false;
     indices = GeometryBuffers[NonUniformResourceIndex(surface.bufferIndex)].Load3(surface.indexOffset + hit.primitive * 12u);
@@ -99,6 +99,13 @@ bool GeometricNormal(PrimaryPayload hit, out float3 normal)
     return all(isfinite(normal));
 }
 
+float3 DecodeBarycentrics(uint packed)
+{
+    const float2 bary = float2(packed & 65535u, packed >> 16u) / 65535.0f;
+    const float3 weights = max(float3(1.0f - bary.x - bary.y, bary), 0.0f);
+    return weights / max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
+}
+
 bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
     out uint4 a, out uint4 b, out uint4 c, out float3 weights)
 {
@@ -108,12 +115,24 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
     if (!ReadTriangle(hit, required, surface, indices) || surface.attributeBuffer >= GeometryBufferCount)
         return false;
     const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
+    weights = DecodeBarycentrics(hit.barycentrics);
+    if ((surface.flags & kGeometryAlphaBaked) != 0u)
+    {
+        // Position welding does not preserve seams. Map the hit through its
+        // generated triangle to original, unwelded vertices and barycentrics.
+        const uint address = surface.alphaProvenanceOffset + hit.primitive * 20u;
+        const uint4 provenance = GeometryBuffers[attributes].Load4(address);
+        const uint last = GeometryBuffers[attributes].Load(address + 16u);
+        indices = uint3(provenance.x & 65535u, provenance.x >> 16u, provenance.y);
+        weights = DecodeBarycentrics(provenance.z) * weights.x +
+            DecodeBarycentrics(provenance.w) * weights.y +
+            DecodeBarycentrics(last) * weights.z;
+    }
+    if (any(indices >= surface.attributeVertexCount))
+        return false;
     a = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.x * 16u);
     b = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.y * 16u);
     c = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.z * 16u);
-    const float2 bary = float2(hit.barycentrics & 65535u, hit.barycentrics >> 16u) / 65535.0f;
-    weights = max(float3(1.0f - bary.x - bary.y, bary), 0.0f);
-    weights /= max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
     return true;
 }
 
@@ -157,7 +176,6 @@ void PrimaryRayGen()
         PositionAdjust, ProjectionMode, ray, origin))
     {
         payload.surface = kPrimaryMissSurface;
-        // Alpha-baked triangles remain intersection-only until original primitive mapping is retained.
         if ((SceneDomains & kPrimaryStaticScene) != 0u)
             TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, payload);
         if ((SceneDomains & kPrimaryDynamicScene) != 0u)

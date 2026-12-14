@@ -46,9 +46,12 @@ namespace NativeGeometry
 		record.triangleCount = uint32_t(shape.indices.size() / 3);
 		record.flags |= kGeometryHasTriangles;
 		++supported;
-		if (!shape.alphaBaked && shape.attributes && shape.attributes->vertices.size() == shape.positions.size()) {
+		if (shape.attributes && !shape.attributes->vertices.empty() && shape.attributes->vertices.size() <= UINT32_MAX &&
+			(shape.alphaBaked ? shape.alphaProvenance && shape.alphaProvenance->triangles.size() == record.triangleCount :
+				shape.attributes->vertices.size() == shape.positions.size())) {
 			attributeRecords.push_back(uint32_t(records.size() - 1));
 			attributeMeshes.push_back(shape.attributes);
+			alphaProvenance.push_back(shape.alphaProvenance);
 			if (!shape.material.diffusePath.empty()) {
 				const auto [material, added] = materialIndices.try_emplace(shape.material.diffusePath, uint32_t(diffusePaths.size()));
 				if (added)
@@ -89,6 +92,19 @@ namespace NativeGeometry
 				offsets.emplace(mesh.get(), uint32_t(attributeBytes));
 				attributeBytes += mesh->Bytes();
 			}
+			std::unordered_map<const AlphaProvenance*, uint32_t> provenanceOffsets;
+			if (attributeBytes) {
+				for (const auto& provenance : alphaProvenance) {
+					if (!provenance || provenanceOffsets.contains(provenance.get()))
+						continue;
+					if (provenance->Bytes() > UINT32_MAX - attributeBytes) {
+						attributeBytes = 0;
+						break;
+					}
+					provenanceOffsets.emplace(provenance.get(), uint32_t(attributeBytes));
+					attributeBytes += provenance->Bytes();
+				}
+			}
 			if (attributeBytes) {
 				const auto attrDesc = CD3DX12_RESOURCE_DESC::Buffer(attributeBytes);
 				const auto attrAllocation = device->GetResourceAllocationInfo(0, 1, &attrDesc).SizeInBytes;
@@ -98,12 +114,17 @@ namespace NativeGeometry
 					Util::NativeUploadMapping mapping(attributes.get());
 					for (const auto& [mesh, offset] : offsets)
 						mapping.Write(offset, mesh->vertices.data(), size_t(mesh->Bytes()));
+					for (const auto& [provenance, offset] : provenanceOffsets)
+						mapping.Write(offset, provenance->triangles.data(), size_t(provenance->Bytes()));
 					const auto bufferIndex = uint32_t(buffers.size());
 					buffers.push_back(std::move(attributes));
 					for (size_t i = 0; i < attributeRecords.size(); ++i) {
 						auto& record = records[attributeRecords[i]];
 						record.attributeBuffer = bufferIndex;
 						record.attributeOffset = offsets.at(attributeMeshes[i].get());
+						record.attributeVertexCount = uint32_t(attributeMeshes[i]->vertices.size());
+						if (alphaProvenance[i])
+							record.alphaProvenanceOffset = provenanceOffsets.at(alphaProvenance[i].get());
 						record.flags |= attributeMeshes[i]->flags;
 					}
 					result->attributeSurfaces = uint32_t(attributeRecords.size());

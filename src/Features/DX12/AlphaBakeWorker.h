@@ -1,6 +1,7 @@
 #pragma once
 #include "AlphaBakePolicy.h"
 #include "DX12Resources.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
 #include "RE/B/BSResourceNiBinaryStream.h"
 #include "SystemMemoryBudget.h"
 #include <DirectXPackedVector.h>
@@ -186,11 +187,13 @@ namespace DX12
 	{
 		float3 p;
 		float u, v, alpha;
+		float baryU = 0, baryV = 0;
 	};
 	inline AlphaBakeVertex AlphaLerp(const AlphaBakeVertex& a, const AlphaBakeVertex& b, float t)
 	{
 		return { { std::lerp(a.p.x, b.p.x, t), std::lerp(a.p.y, b.p.y, t), std::lerp(a.p.z, b.p.z, t) },
-			std::lerp(a.u, b.u, t), std::lerp(a.v, b.v, t), std::lerp(a.alpha, b.alpha, t) };
+			std::lerp(a.u, b.u, t), std::lerp(a.v, b.v, t), std::lerp(a.alpha, b.alpha, t),
+			std::lerp(a.baryU, b.baryU, t), std::lerp(a.baryV, b.baryV, t) };
 	}
 
 	struct AlphaBakeMesh
@@ -198,6 +201,8 @@ namespace DX12
 		std::vector<float3> positions;
 		std::vector<uint32_t> indices;
 		Util::ContentHash::Hash128 key{};
+		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
+		std::shared_ptr<const NativeGeometry::AlphaProvenance> provenance;
 	};
 
 	// Adaptive boundary tessellation retains uniform triangles and approximates mixed leaves at a bounded resolution.
@@ -208,6 +213,8 @@ namespace DX12
 		const size_t maxTriangles;
 		const unsigned maxDepth;
 		AlphaBakeMesh mesh;
+		std::shared_ptr<NativeGeometry::AlphaProvenance> provenance;
+		std::array<uint16_t, 3> sourceIndices{};
 		bool overflow = false;
 
 		float Sample(const AlphaBakeVertex& v) const { return image.Sample(v.u, v.v, material.clampMode) * v.alpha * material.materialAlpha; }
@@ -227,11 +234,14 @@ namespace DX12
 				return;
 			if (mesh.positions.capacity() - mesh.positions.size() < 3u || mesh.indices.capacity() - mesh.indices.size() < 3u) {
 				const size_t capacity = std::min(maxTriangles * 3u, std::max<size_t>(mesh.positions.size() + 3u, std::max<size_t>(192u, mesh.positions.capacity() * 2u)));
-				PreparationMemoryReservation memory(uint64_t(capacity) * (sizeof(float3) + sizeof(uint32_t)));
+				PreparationMemoryReservation memory(uint64_t(capacity) * (sizeof(float3) + sizeof(uint32_t)) +
+					(provenance ? uint64_t(capacity / 3u) * sizeof(NativeGeometry::AlphaTriangleProvenance) : 0u));
 				if (!memory)
 					throw PreparationMemoryDeferred{};
 				mesh.positions.reserve(capacity);
 				mesh.indices.reserve(capacity);
+				if (provenance)
+					provenance->triangles.reserve(capacity / 3u);
 			}
 			const auto first = uint32_t(mesh.positions.size());
 			mesh.positions.push_back(a.p);
@@ -240,6 +250,11 @@ namespace DX12
 			mesh.indices.push_back(first);
 			mesh.indices.push_back(first + 1);
 			mesh.indices.push_back(first + 2);
+			if (provenance) {
+				using NativeGeometry::PackAlphaBarycentrics;
+				provenance->triangles.push_back(NativeGeometry::MakeAlphaProvenance(sourceIndices,
+					{ PackAlphaBarycentrics(a.baryU, a.baryV), PackAlphaBarycentrics(b.baryU, b.baryV), PackAlphaBarycentrics(c.baryU, c.baryV) }));
+			}
 		}
 
 		void Clip(const AlphaBakeVertex& a, const AlphaBakeVertex& b, const AlphaBakeVertex& c)
@@ -310,12 +325,23 @@ namespace DX12
 		};
 
 	public:
-		AlphaTessellator(const AlphaBakeImage& i, const AlphaBakeMaterial& m, size_t limit, unsigned depth) :
-			image(i), material(m), maxTriangles(limit), maxDepth(depth) {}
+		AlphaTessellator(const AlphaBakeImage& i, const AlphaBakeMaterial& m, size_t limit, unsigned depth,
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes) :
+			image(i), material(m), maxTriangles(limit), maxDepth(depth)
+		{
+			mesh.attributes = std::move(attributes);
+			if (mesh.attributes)
+				provenance = std::make_shared<NativeGeometry::AlphaProvenance>();
+		}
 		std::shared_ptr<const AlphaBakeMesh> Run(std::span<const AlphaBakeVertex> vertices, std::span<const uint16_t> indices)
 		{
-			for (size_t i = 0; i < indices.size() && !overflow; i += 3)
-				Visit(vertices[indices[i]], vertices[indices[i + 1]], vertices[indices[i + 2]], 0);
+			for (size_t i = 0; i < indices.size() && !overflow; i += 3) {
+				sourceIndices = { indices[i], indices[i + 1], indices[i + 2] };
+				auto a = vertices[sourceIndices[0]], b = vertices[sourceIndices[1]], c = vertices[sourceIndices[2]];
+				b.baryU = 1.0f;
+				c.baryV = 1.0f;
+				Visit(a, b, c, 0);
+			}
 			if (overflow)
 				return {};
 			PreparationMemoryReservation memory(uint64_t(mesh.positions.size()) * (sizeof(float3) + 64u));
@@ -334,6 +360,7 @@ namespace DX12
 				index = it->second;
 			}
 			mesh.positions = std::move(unique);
+			mesh.provenance = std::move(provenance);
 			mesh.key = MeshKey(std::as_bytes(std::span(mesh.positions)), std::as_bytes(std::span(mesh.indices)));
 			return std::make_shared<const AlphaBakeMesh>(std::move(mesh));
 		}
@@ -361,9 +388,10 @@ namespace DX12
 				(m.vertexAlpha && m.colorOffset > raw.stride - 4u) ||
 				!std::ranges::all_of(raw.indices, [&](uint16_t i) { return i < raw.vertexCount; }))
 				return {};
-			const std::array<uint32_t, 12> params{ std::bit_cast<uint32_t>(m.scaleU), std::bit_cast<uint32_t>(m.scaleV),
+			const std::array<uint32_t, 17> params{ std::bit_cast<uint32_t>(m.scaleU), std::bit_cast<uint32_t>(m.scaleV),
 				std::bit_cast<uint32_t>(m.offsetU), std::bit_cast<uint32_t>(m.offsetV), std::bit_cast<uint32_t>(m.materialAlpha),
-				std::bit_cast<uint32_t>(m.threshold), m.comparison, m.clampMode, m.uvOffset, m.colorOffset, uint32_t(m.vertexAlpha), raw.stride };
+				std::bit_cast<uint32_t>(m.threshold), m.comparison, m.clampMode, m.uvOffset, m.colorOffset, uint32_t(m.vertexAlpha), raw.stride,
+				raw.attributes.uv, raw.attributes.normal, raw.attributes.tangent, raw.attributes.color, raw.attributes.bitangentX };
 			using namespace Util::ContentHash;
 			const auto key = CombineHashes(CombineHashes(HashString(m.path), HashBytes(params.data(), sizeof(params))),
 				CombineHashes(HashBytes(raw.vertices.data(), raw.vertices.size()), HashBytes(raw.indices.data(), raw.indices.size() * sizeof(uint16_t))));
@@ -378,7 +406,8 @@ namespace DX12
 					return {};
 				imageIt = images.emplace(m.path, std::move(image)).first;
 			}
-			PreparationMemoryReservation memory(uint64_t(raw.vertexCount) * sizeof(AlphaBakeVertex));
+			PreparationMemoryReservation memory(uint64_t(raw.vertexCount) * (sizeof(AlphaBakeVertex) +
+				(raw.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0u)));
 			if (!memory)
 				throw PreparationMemoryDeferred{};
 			std::vector<AlphaBakeVertex> vertices(raw.vertexCount);
@@ -394,10 +423,11 @@ namespace DX12
 				if (!std::isfinite(v.p.x) || !std::isfinite(v.p.y) || !std::isfinite(v.p.z) || !std::isfinite(v.u) || !std::isfinite(v.v))
 					return {};
 			}
+			const auto attributes = NativeGeometry::DecodeAttributes(raw.vertices.data(), raw.vertexCount, raw.stride, raw.attributes);
 			// Bound expansion by coarsening contours, not by discarding geometry at the triangle allowance.
 			const size_t limit = std::max<size_t>(1024u, raw.indices.size() / 3u * 32u);
 			for (unsigned depth = 7;; --depth) {
-				AlphaTessellator tess(*imageIt->second, m, limit, depth);
+				AlphaTessellator tess(*imageIt->second, m, limit, depth, attributes);
 				if (auto mesh = tess.Run(vertices, raw.indices)) {
 					meshes.emplace(key, mesh);
 					return mesh;
@@ -453,7 +483,8 @@ namespace DX12
 							continue;
 						}
 					}
-					const uint64_t bytes = uint64_t(mesh->positions.size()) * sizeof(float3) + uint64_t(mesh->indices.size()) * sizeof(uint32_t);
+					const uint64_t bytes = uint64_t(mesh->positions.size()) * sizeof(float3) + uint64_t(mesh->indices.size()) * sizeof(uint32_t) +
+						(mesh->attributes ? mesh->attributes->Bytes() : 0u) + (mesh->provenance ? mesh->provenance->Bytes() : 0u) + input.renderingMaterial.Bytes();
 					PreparationMemoryReservation memory(bytes + sizeof(Shape) + sizeof(std::shared_ptr<const Shape>));
 					if (!memory)
 						throw PreparationMemoryDeferred{};
@@ -464,6 +495,13 @@ namespace DX12
 					shape->indices = mesh->indices;
 					shape->mesh = mesh->key;
 					shape->alphaBaked = true;
+					shape->attributes = mesh->attributes;
+					shape->alphaProvenance = mesh->provenance;
+					shape->material = input.renderingMaterial;
+					if (shape->attributes) {
+						shape->previousTransform = input.transform;
+						shape->previousTransformValid = true;
+					}
 					shape->primaryReceiver = input.primaryReceiver;
 					shape->shadowCaster = input.shadowCaster;
 					shapes.push_back(std::move(shape));

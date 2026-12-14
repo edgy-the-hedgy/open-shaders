@@ -1135,6 +1135,24 @@ TEST_CASE("A full set of the held shape cache gives up one slot at a time", "[dx
 	CHECK(cache.Holds(sameSet[HeldGeometryCache::kWays], scope));
 }
 
+TEST_CASE("Baked alpha triangles retain unwelded source indices and corner barycentrics", "[dx12][alpha-bake]")
+{
+	using namespace NativeGeometry;
+	constexpr auto a = PackAlphaBarycentrics(0.0f, 0.0f);
+	constexpr auto b = PackAlphaBarycentrics(1.0f, 0.0f);
+	constexpr auto c = PackAlphaBarycentrics(0.0f, 1.0f);
+	constexpr auto p = MakeAlphaProvenance({ 12, 65534, 73 }, { a, b, c });
+	CHECK(sizeof(AlphaTriangleProvenance) == 20);
+	CHECK((p.source01 & 65535u) == 12u);
+	CHECK((p.source01 >> 16u) == 65534u);
+	CHECK(p.source2 == 73u);
+	CHECK(p.barycentrics[0] == 0u);
+	CHECK(p.barycentrics[1] == 65535u);
+	CHECK(p.barycentrics[2] == 0xffff0000u);
+	CHECK(PackAlphaBarycentrics(0.5f, 0.25f) == 0x40008000u);
+	CHECK(PackAlphaBarycentrics(-1.0f, 2.0f) == 0xffff0000u);
+}
+
 TEST_CASE("Alpha baking keeps uniform coverage and isolates mixed coverage", "[dx12][alpha-bake]")
 {
 	using namespace DX12;

@@ -37,6 +37,7 @@ namespace NativeGeometry
 		std::vector<winrt::com_ptr<ID3D12Resource>> buffers;
 		std::unordered_map<ID3D12Resource*, uint32_t> bufferIndices;
 		std::vector<std::shared_ptr<const AttributeMesh>> attributeMeshes;
+		std::vector<std::shared_ptr<const AlphaProvenance>> alphaProvenance;
 		std::vector<uint32_t> attributeRecords;
 		std::vector<std::string> diffusePaths;
 		std::unordered_map<std::string, uint32_t> materialIndices;

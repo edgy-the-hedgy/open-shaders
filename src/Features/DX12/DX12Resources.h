@@ -60,8 +60,9 @@ namespace DX12
 		std::array<float, 12> transform{}, previousTransform{};
 		bool previousTransformValid = false;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
+		std::shared_ptr<const NativeGeometry::AlphaProvenance> alphaProvenance;
 		NativeGeometry::MaterialSource material;
-		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
+		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + material.Bytes(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 	};

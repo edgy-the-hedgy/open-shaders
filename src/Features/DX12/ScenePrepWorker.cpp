@@ -206,9 +206,10 @@ namespace DX12
 			a_out.firstIndex = firstIndex;
 			a_out.indexCount = indexCount;
 			a_out.stride = stride;
-			if (globals::features::dx12Control.GetExecutionPolicy().fullNative && !a_out.alpha) {
+			if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
 				a_out.attributes = NativeGeometry::CaptureLayout(desc);
-				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr);
+				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
+					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{});
 			}
 			return GeometryInspectResult::Accepted;
 		}
@@ -291,12 +292,12 @@ namespace DX12
 			}
 			// Only owned bytes cross the worker boundary.
 			if (extracted.alpha) {
-				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + extracted.alpha->path.size());
+				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + extracted.alpha->path.size() + extracted.material.Bytes());
 				if (!reservation) {
 					a_request.captureBudgetExceeded = true;
 					return;
 				}
-				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster });
+				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 				return;
 			}
 			a_request.attachedShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
@@ -333,6 +334,7 @@ namespace DX12
 				AffineTransform toModel;
 				AlphaBakeMaterial material;
 				bool primaryReceiver, shadowCaster;
+				NativeGeometry::MaterialSource renderingMaterial;
 			};
 			std::vector<AlphaModelShape> alphaShapes;
 			uint32_t missing = 0;
@@ -384,17 +386,18 @@ namespace DX12
 			if (extracted.alpha) {
 				const uint64_t vertexBytes = uint64_t(extracted.vertexCount) * extracted.stride;
 				const uint64_t bytes = vertexBytes + uint64_t(extracted.indexCount) * sizeof(uint16_t);
-				PreparationMemoryReservation reservation(bytes + sizeof(CapturedMeshSlice) + sizeof(CachedModelExtraction::AlphaModelShape) + extracted.alpha->path.size());
+				PreparationMemoryReservation reservation(bytes + sizeof(CapturedMeshSlice) + sizeof(CachedModelExtraction::AlphaModelShape) + extracted.alpha->path.size() + extracted.material.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
 				auto owned = std::make_shared<CapturedMeshSlice>();
 				owned->vertexCount = extracted.vertexCount;
 				owned->stride = extracted.stride;
+				owned->attributes = extracted.attributes;
 				owned->vertices.assign(extracted.rawVertices, extracted.rawVertices + size_t(vertexBytes));
 				const auto* first = extracted.rawIndices + extracted.firstIndex;
 				owned->indices.assign(first, first + extracted.indexCount);
-				a_out.bytes += bytes;
-				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster });
+				a_out.bytes += bytes + extracted.material.Bytes() + extracted.alpha->path.size();
+				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 				return;
 			}
 			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * (sizeof(float3) + (extracted.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
@@ -1387,10 +1390,10 @@ namespace DX12
 					RecordRejection(pub.rejectionReasons, pub.failedShapes, "invalid alpha placement");
 					continue;
 				}
-				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size());
+				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size() + alpha.renderingMaterial.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
-				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster });
+				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial });
 			}
 			for (const auto& modelShape : extraction->shapes) {
 				const auto worldAffine = ComposeAffine(placement.transform, modelShape.toModel);

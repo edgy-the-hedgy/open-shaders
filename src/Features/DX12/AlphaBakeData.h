@@ -33,6 +33,7 @@ namespace DX12
 		std::array<float, 12> transform{};
 		AlphaBakeMaterial material;
 		bool primaryReceiver = true, shadowCaster = true;
+		NativeGeometry::MaterialSource renderingMaterial;
 	};
 
 	struct AlphaBakeStats

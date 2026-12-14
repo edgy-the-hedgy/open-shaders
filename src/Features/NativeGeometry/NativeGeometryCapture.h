@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 
 namespace NativeGeometry
 {
@@ -71,11 +72,11 @@ namespace NativeGeometry
 		return result->flags ? result : nullptr;
 	}
 
-	inline MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material)
+	inline MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {})
 	{
 		MaterialSource result;
 		if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
-			material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault)
+			(material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault && alphaDiffusePath.empty()))
 			return result;
 		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(material);
 		uint64_t hash = 14695981039346656037ull;
@@ -95,8 +96,18 @@ namespace NativeGeometry
 					result.normalPath = path;
 			}
 		}
-		if (!Util::IsValidTexturePath(result.diffusePath))
-			result.diffusePath.clear();
+		if (!Util::IsValidTexturePath(result.diffusePath)) {
+			result.diffusePath = Util::NormalizeTexturePath(alphaDiffusePath);
+			if (!Util::IsValidTexturePath(result.diffusePath))
+				result.diffusePath.clear();
+			for (const unsigned char byte : result.diffusePath)
+				add(byte);
+		}
+		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
+			const auto feature = uint32_t(material->GetFeature());
+			for (uint32_t shift = 0; shift < 32; shift += 8)
+				add(uint8_t(feature >> shift));
+		}
 		result.uvTransform = { lighting.texCoordScale[0].x, lighting.texCoordScale[0].y,
 			lighting.texCoordOffset[0].x, lighting.texCoordOffset[0].y };
 		for (float value : result.uvTransform)

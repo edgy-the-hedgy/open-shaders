@@ -18,7 +18,7 @@ namespace NativeGeometry
 		uint32_t attributeBuffer = 0, attributeOffset = 0, materialIndex = UINT32_MAX, clampMode = 3;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		std::array<float, 12> previousTransform{};
-		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, reserved[2]{};
+		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, alphaProvenanceOffset = 0, attributeVertexCount = 0;
 	};
 	static_assert(sizeof(SurfaceRecord) == 176 && offsetof(SurfaceRecord, transform) == 32);
 }
@@ -35,7 +35,7 @@ struct NativeGeometrySurface
 	float4 uvTransform;
 	float4 previousRow0, previousRow1, previousRow2;
 	uint materialIdentityLow, materialIdentityHigh;
-	uint2 reserved;
+	uint alphaProvenanceOffset, attributeVertexCount;
 };
 #endif
 
