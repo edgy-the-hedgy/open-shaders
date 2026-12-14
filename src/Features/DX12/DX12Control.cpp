@@ -62,8 +62,15 @@ bool DX12Control::HasAnyPendingRestart() const
 	return globals::state && GetSelectedMode() != GetActiveMode();
 }
 
+bool DX12Control::SuppressesFeature(std::string_view feature) const
+{
+	return DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature) || (feature == "LightLimitFix" && UsesNativeLLF());
+}
+
 const char* DX12Control::GetSettingsLockReason(std::string_view feature) const
 {
+	if (DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature))
+		return T("menu.dx12.master.baseline_suppressed", "Full Native disables this baseline feature for the current session.");
 	return feature == "LightLimitFix" && UsesNativeLLF() ? T("menu.dx12.master.llf_replaced", "NativeLLF replaces Light Limit Fix for this session.") : nullptr;
 }
 
@@ -96,7 +103,7 @@ void DX12Control::DrawModeSelector()
 	if (HasAnyPendingRestart())
 		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; the current renderer remains active until then."));
 	if (GetSelectedMode() == RendererMode::FullNative)
-		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Experimental foundation: currently uses the existing native rendering pipeline."));
+		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Experimental foundation: baseline features are disabled at boot; DX12 and upscaling remain available."));
 }
 
 void DX12Control::DrawSimpleSettings()
@@ -229,7 +236,8 @@ void DX12Control::RegisterUxActions()
 			const auto& control = globals::features::dx12Control;
 			return { { "active", std::string(DX12Native::RendererModeName(control.GetActiveMode())) },
 				{ "selected", std::string(DX12Native::RendererModeName(control.GetSelectedMode())) },
-				{ "restartPending", control.HasAnyPendingRestart() } };
+				{ "restartPending", control.HasAnyPendingRestart() },
+				{ "loadedFeatures", Feature::GetLoadedFeatureNames() } };
 		}));
 	if (!IsActive())
 		return;

@@ -2,6 +2,7 @@
 #include <algorithm>
 
 #include <codecvt>
+#include <fmt/ranges.h>
 
 #include <pystring/pystring.h>
 
@@ -531,7 +532,8 @@ void State::Reset()
 
 void State::Setup()
 {
-	globals::features::truePBR.SetupResources();
+	if (globals::features::dx12Control.GetActiveMode() != DX12Native::RendererMode::FullNative)
+		globals::features::truePBR.SetupResources();
 	SetupResources();
 	globals::hiZPyramid->SetupResources();
 
@@ -826,7 +828,8 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 		// Load core settings (Menu, Advanced, General, Replace Original Shaders)
 		logger::info("Loading core settings");
 		LoadFromJson(settings);
-		for (auto* feature : Feature::GetFeatureList()) {
+		auto& dx12 = globals::features::dx12Control;
+		const auto loadFeature = [&](Feature* feature) {
 			try {
 				const std::string featureName = feature->GetShortName();
 				// Resolved here rather than in Feature::Load so features disabled at boot,
@@ -837,13 +840,16 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				if (ec)
 					logger::warn("Could not determine install state for feature '{}': {}", featureName, ec.message());
 				feature->installed = ec || iniExists;
-				if (featureName == "LightLimitFix" && globals::features::dx12Control.UsesNativeLLF()) {
+				if (dx12.SuppressesFeature(featureName)) {
 					feature->loaded = false;
-					continue;
+					if (!restoring && !restoringDefaults)
+						logger::info("Feature '{}' suppressed by DX12 renderer mode.", featureName);
+					return;
 				}
 				if ((restoring || restoringDefaults) && !feature->loaded)
-					continue;
-				bool isDisabled = !feature->IsAlwaysEnabled() && ((disabledFeatures.contains(featureName) && disabledFeatures[featureName]) || !feature->conflictMessage.empty());
+					return;
+				const bool requiresUpscaling = DX12Native::RequiresUpscaling(dx12.GetActiveMode(), featureName);
+				const bool isDisabled = !feature->IsAlwaysEnabled() && ((!requiresUpscaling && disabledFeatures.contains(featureName) && disabledFeatures[featureName]) || !feature->conflictMessage.empty());
 				if (!isDisabled) {
 					logger::info("Loading Feature: '{}'", featureName);
 
@@ -861,6 +867,21 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				                                   (feature->failedLoadedMessage + "\n" + feature->GetDisplayName() + " failed to load. Check OpenShaders.log");
 				logger::warn("Error loading setting for feature '{}': {}", feature->GetShortName(), e.what());
 			}
+		};
+		const bool loadNativeFirst = !restoring && !restoringDefaults && !globals::game::isVR &&
+		                             dx12.GetSelectedMode() == DX12Native::RendererMode::FullNative;
+		if (loadNativeFirst)
+			loadFeature(&dx12);
+		for (auto* feature : Feature::GetFeatureList()) {
+			if (!loadNativeFirst || feature != &dx12)
+				loadFeature(feature);
+		}
+		if (loadNativeFirst && dx12.GetActiveMode() != DX12Native::RendererMode::FullNative)
+			logger::warn("Full Native could not initialize; baseline feature boot preferences were retained.");
+		if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative && !restoring && !restoringDefaults) {
+			logger::info("Full Native boot feature set: {}", fmt::join(Feature::GetLoadedFeatureNames(), ", "));
+			if (!globals::features::upscaling.loaded)
+				logger::warn("Full Native requires Upscaling, but it could not be loaded.");
 		}
 
 		json appliedSettings;
@@ -1730,7 +1751,7 @@ void State::SaveToJson(nlohmann::json& settings)
 	// Save feature settings
 	for (auto* feature : Feature::GetFeatureList()) {
 		const std::string featureSettingsName = feature->GetName();
-		if (feature->GetShortName() == "LightLimitFix" && globals::features::dx12Control.UsesNativeLLF()) {
+		if (globals::features::dx12Control.SuppressesFeature(feature->GetShortName())) {
 			if (!settings.contains(featureSettingsName) || !settings[featureSettingsName].is_object()) {
 				const auto& base = SettingsOverrideManager::GetSingleton()->GetBaseSettings();
 				settings[featureSettingsName] = base.value(featureSettingsName, json::object());

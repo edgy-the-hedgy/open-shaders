@@ -45,6 +45,19 @@ TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default
 	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
 }
 
+TEST_CASE("Full Native excludes baseline features without affecting other renderer modes", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	for (const auto name : { "DX12", "Upscaling", "TruePBR", "ReverseZ", "LightLimitFix", "DynamicCubemaps", "PostProcessing", "NewFeature" }) {
+		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::Off, name));
+		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::RTShadows, name));
+		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (std::string_view(name) != "DX12" && std::string_view(name) != "Upscaling"));
+		CHECK(RequiresUpscaling(RendererMode::FullNative, name) == (std::string_view(name) == "Upscaling"));
+		CHECK_FALSE(RequiresUpscaling(RendererMode::Off, name));
+		CHECK_FALSE(RequiresUpscaling(RendererMode::RTShadows, name));
+	}
+}
+
 TEST_CASE("Renderer mode remains boot-latched when the next-boot choice changes", "[dx12][mode]")
 {
 	using namespace DX12Native;

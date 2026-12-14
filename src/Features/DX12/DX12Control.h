@@ -40,6 +40,8 @@ struct DX12Control final : OverlayFeature
 	DX12Native::RendererMode GetSelectedMode() const;
 	/** @brief Renderer ownership latched for the current session. */
 	DX12Native::RendererMode GetActiveMode() const;
+	/** @brief Baseline features excluded from this session before their initialization. */
+	bool SuppressesFeature(std::string_view feature) const;
 	const char* GetSettingsLockReason(std::string_view feature) const override;
 	bool SupportsVR() override { return false; }
 	std::string_view GetShaderDefineName() override { return "LIGHT_LIMIT_FIX"; }

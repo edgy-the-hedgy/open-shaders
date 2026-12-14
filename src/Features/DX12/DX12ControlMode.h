@@ -37,6 +37,16 @@ namespace DX12Native
 		return enabled ? preference : RendererMode::Off;
 	}
 
+	constexpr bool SuppressesBaselineFeature(RendererMode mode, std::string_view feature)
+	{
+		return mode == RendererMode::FullNative && feature != "DX12" && feature != "Upscaling";
+	}
+
+	constexpr bool RequiresUpscaling(RendererMode mode, std::string_view feature)
+	{
+		return mode == RendererMode::FullNative && feature == "Upscaling";
+	}
+
 	struct RendererModeSettings
 	{
 		RendererMode mode = RendererMode::RTShadows;
