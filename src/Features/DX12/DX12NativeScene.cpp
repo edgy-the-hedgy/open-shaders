@@ -191,7 +191,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -526,7 +526,11 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	auto characters = GetPublishedCharacters();
 	if (!scope || !characters || !characters->Submitted(camera->identity.frame, scope))
 		characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : nullptr;
-	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode);
+	NativeTextures::DiffuseResolver diffuse;
+	if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticTextured)
+		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
+			diffuse = catalog->CaptureDiffuseResolver();
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode, std::move(diffuse));
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)

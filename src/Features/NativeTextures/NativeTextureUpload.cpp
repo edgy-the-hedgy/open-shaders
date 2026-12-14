@@ -32,31 +32,52 @@ namespace NativeTextures
 		}
 	}
 
-	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	static bool SourceDimensionsEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
 	{
-		return sourceBytes && sourceBytes <= kMaxSourceBytes && NormalFormatEligible(metadata.format) &&
+		return sourceBytes && sourceBytes <= kMaxSourceBytes &&
 			NormalMetadataEligible(metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D, metadata.IsCubemap(),
 				metadata.arraySize, metadata.width, metadata.height, metadata.mipLevels) &&
 			metadata.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
 			metadata.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && metadata.mipLevels <= D3D12_REQ_MIP_LEVELS;
 	}
 
-	std::shared_ptr<TextureUpload> UploadOriginalNormal(ID3D12Device* device, ID3D12CommandQueue* queue,
+	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	{
+		return SourceDimensionsEligible(metadata, sourceBytes) && NormalFormatEligible(metadata.format);
+	}
+
+	bool DiffuseSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	{
+		if (!SourceDimensionsEligible(metadata, sourceBytes))
+			return false;
+		switch (DirectX::MakeLinear(metadata.format)) {
+		case DXGI_FORMAT_BC1_UNORM:
+		case DXGI_FORMAT_BC2_UNORM:
+		case DXGI_FORMAT_BC3_UNORM:
+		case DXGI_FORMAT_BC7_UNORM:
+		case DXGI_FORMAT_R8G8B8A8_UNORM:
+		case DXGI_FORMAT_B8G8R8A8_UNORM:
+		case DXGI_FORMAT_B8G8R8X8_UNORM:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
 		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred)
 	{
 		ZoneScopedN("NativeTextures::UploadOriginal");
 		deferred = false;
 		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-			!NormalFormatEligible(expected.format) || DX12Native::GpuDeviceRemoved(device))
-			return {};
-		if (!NormalSourceEligible(expected, 1))
+			!DiffuseSourceEligible(expected, 1) || DX12Native::GpuDeviceRemoved(device))
 			return {};
 
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
 			!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
 			return {};
-		const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(expected.format, expected.width,
+		const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DirectX::MakeTypeless(expected.format), expected.width,
 			uint32_t(expected.height), 1, uint16_t(expected.mipLevels));
 		const uint32_t count = uint32_t(expected.mipLevels);
 		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);

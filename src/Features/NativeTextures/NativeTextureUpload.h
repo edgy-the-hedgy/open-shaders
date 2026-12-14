@@ -19,6 +19,7 @@ namespace NativeTextures
 
 	bool NormalFormatEligible(DXGI_FORMAT format);
 	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes);
-	std::shared_ptr<TextureUpload> UploadOriginalNormal(ID3D12Device* device, ID3D12CommandQueue* queue,
+	bool DiffuseSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes);
+	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
 		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred);
 }

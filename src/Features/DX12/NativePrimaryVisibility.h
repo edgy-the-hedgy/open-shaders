@@ -3,6 +3,7 @@
 #include "NativeCamera.h"
 #include "DX12NativeAcceleration.h"
 #include "Features/NativeComposite/NativeComposite.h"
+#include "../NativeTextures/NativeTextures.h"
 
 #include <memory>
 #include <optional>
@@ -17,7 +18,7 @@ namespace DX12Native
 	public:
 		void Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-			DXGI_FORMAT format, uint32_t mode);
+			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {});
 		std::optional<NativeComposite::Output> Take(const NativeCameraSnapshot& camera, uint32_t mode);
 		void Reset() { state.reset(); }
 

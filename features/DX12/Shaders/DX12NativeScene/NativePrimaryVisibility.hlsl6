@@ -10,6 +10,8 @@ RaytracingAccelerationStructure Scene : register(t0);
 RaytracingAccelerationStructure DynamicScene : register(t1);
 StructuredBuffer<NativeGeometrySurface> Surfaces : register(t2);
 ByteAddressBuffer GeometryBuffers[] : register(t3);
+Texture2D<float4> DiffuseTextures[] : register(t0, space1);
+SamplerState DiffuseSampler : register(s0);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 
@@ -24,7 +26,8 @@ cbuffer PrimaryInputs : register(b0)
     row_major float4x4 ViewProjection;
     uint SceneDomains;
     uint SurfaceCount;
-    uint2 Reserved;
+    uint DiffuseCount;
+    uint Reserved;
 };
 
 struct PrimaryPayload
@@ -211,6 +214,32 @@ void PrimaryRayGen()
                 }
                 else
                     color = UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticTextured)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasUV, surface, a, b, c, weights) &&
+                surface.materialIndex < DiffuseCount)
+            {
+                float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
+                    UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
+                const uint material = NonUniformResourceIndex(surface.materialIndex);
+                uint width, height;
+                DiffuseTextures[material].GetDimensions(width, height);
+                if (width > 0u && height > 0u && all(isfinite(uv)))
+                {
+                    // Initial unlit diagnostic samples authored color at mip zero.
+                    // Preserve the material's clamp axes, leaving wrap to the sampler.
+                    if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);
+                    if ((surface.clampMode & 1u) == 0u) uv.y = clamp(uv.y, 0.5f / height, 1.0f - 0.5f / height);
+                    color = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, 0.0f).rgb;
+                    if ((surface.flags & kGeometryHasColor) != 0u)
+                        color *= UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+                }
             }
         }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)

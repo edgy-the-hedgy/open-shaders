@@ -34,7 +34,7 @@ namespace NativeTextures
 			HeaderState header = HeaderState::Queued;
 			uint64_t bytes = 0;
 			DirectX::TexMetadata metadata{};
-			bool substituted = false, originalObserved = false, residencyQueued = false, residencyFailed = false;
+			bool substituted = false, diffuseRequested = false, originalObserved = false, residencyQueued = false, residencyFailed = false;
 			Clock::time_point touched{};
 			std::shared_ptr<const ResidentTexture> resident;
 		};
@@ -87,7 +87,9 @@ namespace NativeTextures
 
 		void QueueResidency(const std::string& path, Source& source)
 		{
-			if (source.substituted && source.header == HeaderState::Ready && NormalSourceEligible(source.metadata, source.bytes) &&
+			if (source.header == HeaderState::Ready &&
+				((source.substituted && NormalSourceEligible(source.metadata, source.bytes)) ||
+				 (source.diffuseRequested && DiffuseSourceEligible(source.metadata, source.bytes))) &&
 				!source.resident && !source.residencyQueued && !source.residencyFailed) {
 				pendingResidency.push_back(path);
 				source.residencyQueued = true;
@@ -129,7 +131,7 @@ namespace NativeTextures
 			std::shared_ptr<TextureUpload> result;
 			bool deferred = false;
 			try {
-				result = UploadOriginalNormal(device.get(), queue.get(), path, metadata, deferred);
+				result = UploadOriginalTexture(device.get(), queue.get(), path, metadata, deferred);
 			} catch (...) {
 			}
 			std::scoped_lock lock(mutex);
@@ -312,7 +314,42 @@ namespace NativeTextures
 		if (current->retired)
 			return {};
 		const auto found = current->sources.find(std::string(path));
-		return found == current->sources.end() ? nullptr : found->second.resident;
+		if (found == current->sources.end())
+			return {};
+		found->second.touched = Clock::now();
+		current->QueueResidency(found->first, found->second);
+		return found->second.resident;
+	}
+
+	DiffuseResolver Catalog::CaptureDiffuseResolver() const
+	{
+		const auto current = state.load(std::memory_order_acquire);
+		return [current](std::span<const std::string> paths, uint32_t scope) {
+			DiffuseSnapshot result(paths.size());
+			if (!current || !scope)
+				return result;
+			std::scoped_lock lock(current->mutex);
+			if (current->retired || (current->scope && current->scope != scope))
+				return result;
+			current->scope = scope;
+			const auto now = Clock::now();
+			for (size_t i = 0; i < paths.size(); ++i) {
+				const auto& path = paths[i];
+				if (!Util::IsValidTexturePath(path) || path.starts_with(kDummyPrefix))
+					continue;
+				const auto [found, inserted] = current->sources.try_emplace(path);
+				auto& source = found->second;
+				source.roles |= 1u;
+				source.diffuseRequested = true;
+				source.touched = now;
+				if (inserted)
+					current->pending.push_back(path);
+				current->QueueResidency(path, source);
+				if (source.resident && DiffuseSourceEligible(source.metadata, source.bytes))
+					result[i] = source.resident;
+			}
+			return result;
+		};
 	}
 
 	void Catalog::Pump(ID3D12Device* device, ID3D12CommandQueue* queue)
@@ -367,11 +404,13 @@ namespace NativeTextures
 		std::scoped_lock lock(current->mutex);
 		size_t ready = 0, unavailable = 0, candidates = 0, verified = 0;
 		uint64_t sourceBytes = 0, residentBytes = 0;
-		size_t substituted = 0, resident = 0, possibleDuplicate = 0;
+		size_t substituted = 0, resident = 0, possibleDuplicate = 0, diffuseRequested = 0, diffuseResident = 0;
 		for (const auto& [path, source] : current->sources) {
 			const bool candidate = NormalCandidate(path, source.roles, source.ordinaryMaterial);
 			candidates += candidate;
 			substituted += source.substituted;
+			diffuseRequested += source.diffuseRequested;
+			diffuseResident += source.diffuseRequested && bool(source.resident);
 			possibleDuplicate += source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
 			if (source.resident) {
 				++resident;
@@ -392,6 +431,7 @@ namespace NativeTextures
 			{ "substitutionRequests", substitutionRequests.load(std::memory_order_relaxed) },
 			{ "pooledDummyResources", NormalDummyReady() ? 1 : 0 }, { "dummyLogicalTexelBytes", NormalDummyReady() ? 4 : 0 },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
+			{ "diagnosticDiffuseRequests", diffuseRequested }, { "diagnosticDiffuseResident", diffuseResident },
 			{ "residentTextures", resident }, { "residentAllocationBytes", residentBytes },
 			{ "pendingResidency", current->pendingResidency.size() },
 			{ "pendingTextureBytes", current->upload ? current->upload->texture->allocationBytes : 0 },

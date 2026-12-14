@@ -5,6 +5,9 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <functional>
+#include <span>
 #include <d3d12.h>
 #include <winrt/base.h>
 #include <nlohmann/json.hpp>
@@ -26,6 +29,9 @@ namespace NativeTextures
 
 	void InstallNormalSubstitution();
 	bool NormalDummyReady();
+	using DiffuseSnapshot = std::vector<std::shared_ptr<const ResidentTexture>>;
+	using DiffuseResolver = std::function<DiffuseSnapshot(std::span<const std::string>, uint32_t)>;
+
 	class Catalog
 	{
 	public:
@@ -41,6 +47,8 @@ namespace NativeTextures
 		// Called only before a verified material-local normal binding is replaced.
 		bool RecordNormalSubstitution(const std::string& path);
 		std::shared_ptr<const ResidentTexture> Acquire(std::string_view path) const;
+		// Captures the current epoch, not the Catalog object or an engine pointer.
+		DiffuseResolver CaptureDiffuseResolver() const;
 
 		/** @brief Retires the current scene catalog without waiting for workers. */
 		void Reset();

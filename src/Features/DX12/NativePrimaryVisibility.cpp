@@ -11,6 +11,7 @@
 #include "Utils/TracyZones.h"
 
 #include <algorithm>
+#include <DirectXTex.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -32,7 +33,7 @@ namespace DX12Native
 			float4 positionAdjust;
 			uint32_t width, height, projectionMode, diagnosticMode;
 			Matrix viewProjection;
-			uint32_t sceneDomains, surfaceCount, reserved[2]{};
+			uint32_t sceneDomains, surfaceCount, diffuseCount, reserved{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(sizeof(Constants) == 240 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -47,9 +48,10 @@ namespace DX12Native
 			{
 				D3D12_DESCRIPTOR_RANGE ranges[]{
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 },
-					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 }
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 },
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0 }
 				};
-				D3D12_ROOT_PARAMETER params[7]{};
+				D3D12_ROOT_PARAMETER params[8]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -61,7 +63,15 @@ namespace DX12Native
 				params[5].Descriptor.ShaderRegister = 2;
 				params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 				params[6].DescriptorTable = { 1, &ranges[1] };
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 7, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				params[7].DescriptorTable = { 1, &ranges[2] };
+				D3D12_STATIC_SAMPLER_DESC sampler{};
+				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+				sampler.MaxLOD = D3D12_FLOAT32_MAX;
+				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 8, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
@@ -136,15 +146,19 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene;
 			std::shared_ptr<const CharacterCasterFrame> characters;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
+			NativeTextures::DiffuseSnapshot diffuseTextures;
 		};
 
-		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry)
+		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry,
+			NativeTextures::DiffuseSnapshot diffuse = {})
 		{
 			const size_t bufferCount = geometry ? geometry->buffers.size() : 0;
-			if (bufferCount >= D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+			const size_t geometryCount = std::max<size_t>(1, bufferCount);
+			const size_t diffuseCount = std::max<size_t>(1, diffuse.size());
+			if (geometryCount + diffuseCount + 1 > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
 				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				frame.traversal ? uint32_t(1 + std::max<size_t>(1, bufferCount)) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+				frame.traversal ? uint32_t(1 + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
 			auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
@@ -165,9 +179,20 @@ namespace DX12Native
 					raw.Buffer.NumElements = resource ? uint32_t(resource->GetDesc().Width / sizeof(uint32_t)) : 1u;
 					device->CreateShaderResourceView(resource, &raw, handle);
 				}
+				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
+				colorView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				for (size_t i = 0; i < diffuseCount; ++i) {
+					handle.ptr += step;
+					const auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
+					colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+					colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
+					device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
+				}
 			}
 			frame.descriptors = std::move(descriptors);
 			frame.descriptorGeometry = geometry;
+			frame.diffuseTextures = std::move(diffuse);
 		}
 
 		std::shared_ptr<Frame> CreateFrame(const GraphicsBackend& backend, NativeComposite::Extent extent,
@@ -254,7 +279,8 @@ namespace DX12Native
 		}
 
 		void Run(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene,
-			std::shared_ptr<const CharacterCasterFrame> characters, DXGI_FORMAT format, uint32_t mode)
+			std::shared_ptr<const CharacterCasterFrame> characters, DXGI_FORMAT format, uint32_t mode,
+			const NativeTextures::DiffuseResolver& resolveDiffuse)
 		{
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
@@ -303,8 +329,11 @@ namespace DX12Native
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
-				if (frame->descriptorGeometry != geometry)
-					WriteGeometryDescriptors(device, *frame, geometry);
+				NativeTextures::DiffuseSnapshot diffuse;
+				if (mode == kPrimaryDiagnosticTextured && geometry && frame->scene && resolveDiffuse)
+					diffuse = resolveDiffuse(geometry->diffusePaths, frame->scene->scope);
+				if (frame->descriptorGeometry != geometry || frame->diffuseTextures != diffuse)
+					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse));
 				frame->pipeline = traversal ? pipeline : nullptr;
 				frame->readyValue = 0;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -321,7 +350,7 @@ namespace DX12Native
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
 						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
-						geometry ? geometry->surfaces : 0u };
+						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()) };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -334,6 +363,10 @@ namespace DX12Native
 					auto geometryHandle = gpu;
 					geometryHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 					commands->SetComputeRootDescriptorTable(6, geometryHandle);
+					auto diffuseHandle = geometryHandle;
+					diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
+						std::max<size_t>(1, geometry ? geometry->buffers.size() : 0);
+					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
@@ -391,9 +424,9 @@ namespace DX12Native
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-		DXGI_FORMAT format, uint32_t mode)
+		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticVertexColor || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticTextured || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)
@@ -407,8 +440,8 @@ namespace DX12Native
 		const auto revision = camera->revision;
 		const auto scheduler = DX12::GetTaskScheduler();
 		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
-			[current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters), format, mode] {
-				current->Run(*camera, scene, characters, format, mode);
+			[current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters), format, mode, diffuse = std::move(diffuse)] {
+				current->Run(*camera, scene, characters, format, mode, diffuse);
 			})) {
 			current->offeredRevision = revision;
 			current->offeredMode = mode;
