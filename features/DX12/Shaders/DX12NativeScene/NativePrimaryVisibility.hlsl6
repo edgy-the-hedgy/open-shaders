@@ -12,6 +12,7 @@ StructuredBuffer<NativeGeometrySurface> Surfaces : register(t2);
 ByteAddressBuffer GeometryBuffers[] : register(t3);
 Texture2D<float4> DiffuseTextures[] : register(t0, space1);
 SamplerState DiffuseSampler : register(s0);
+ByteAddressBuffer DiffuseReady : register(t0, space2);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 
@@ -97,7 +98,7 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
     if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u || hit.surface >= SurfaceCount)
         return false;
     surface = Surfaces[hit.surface];
-    if ((surface.flags & required) != required || (surface.flags & kGeometryAlphaBaked) != 0u ||
+    if ((surface.flags & (required | kGeometryHasTriangles)) != (required | kGeometryHasTriangles) || (surface.flags & kGeometryAlphaBaked) != 0u ||
         hit.primitive >= surface.triangleCount)
         return false;
     const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
@@ -182,7 +183,13 @@ void PrimaryRayGen()
     {
         if (DiagnosticMode == kPrimaryDiagnosticIdentity)
         {
-            const uint hash = (payload.surface + 1u) * 0x9e3779b9u;
+            uint identity = payload.surface + 1u;
+            if ((payload.surface & kPrimaryDynamicSurfaceBit) == 0u && payload.surface < SurfaceCount)
+            {
+                const NativeGeometrySurface surface = Surfaces[payload.surface];
+                identity = surface.stableIdentityLow ^ surface.stableIdentityHigh;
+            }
+            const uint hash = identity * 0x9e3779b9u;
             color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
         }
         else if (DiagnosticMode == kPrimaryDiagnosticNormals)
@@ -227,11 +234,12 @@ void PrimaryRayGen()
             {
                 float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
                     UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
-                const uint material = NonUniformResourceIndex(surface.materialIndex);
-                uint width, height;
-                DiffuseTextures[material].GetDimensions(width, height);
-                if (width > 0u && height > 0u && all(isfinite(uv)))
+                // Never query or sample a missing descriptor; the pinned CPU snapshot owns readiness.
+                if (DiffuseReady.Load(surface.materialIndex * 4u) != 0u && all(isfinite(uv)))
                 {
+                    const uint material = NonUniformResourceIndex(surface.materialIndex);
+                    uint width, height;
+                    DiffuseTextures[material].GetDimensions(width, height);
                     // Initial unlit diagnostic samples authored color at mip zero.
                     // Preserve the material's clamp axes, leaving wrap to the sampler.
                     if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);

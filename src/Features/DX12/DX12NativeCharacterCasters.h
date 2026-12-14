@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <memory>
 #include <ranges>
 #include <stdexcept>
@@ -1580,8 +1581,13 @@ namespace DX12Native
 					instance.InstanceMask = kDynamicReceiver | kDynamicCaster;
 					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 					instances.push_back(instance);
-					if (renderingMetadata)
-						next->surfaces.push_back(actor->surfaces.front());
+					if (renderingMetadata) {
+						if (!actor->surfaces.empty())
+							next->surfaces.push_back(actor->surfaces.front());
+						else
+							next->surfaces.push_back({ actor == player ? CharacterSurface::Kind::PlayerGroup : CharacterSurface::Kind::NPCGroup,
+								actor->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } });
+					}
 					next->bounds.Include(actor->bounds);
 				}
 				std::vector<std::pair<std::shared_ptr<RigidMesh>, winrt::com_ptr<ID3D12Resource>>> built;

@@ -156,15 +156,15 @@ namespace NativeComposite
 			return false;
 		const auto* source = std::get_if<winrt::com_ptr<ID3D11Texture2D>>(&output.resource);
 		const auto* producer = std::get_if<winrt::com_ptr<ID3D11Fence>>(&output.fence);
-		if (!source || !*source || !producer || !*producer || !output.fenceValue)
+		if (!source || !*source || !producer || !*producer || !output.fenceValue || output.fenceValue == UINT64_MAX || output.consumerFenceValue == UINT64_MAX)
 			return false;
 		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
 		D3D11_TEXTURE2D_DESC src{}, dst{};
 		(*source)->GetDesc(&src);
 		destination->GetDesc(&dst);
-		if (src.Format != dst.Format || src.SampleDesc.Count != 1 || dst.SampleDesc.Count != 1 ||
-			src.Width != output.extent.width || src.Height != output.extent.height ||
-			src.ArraySize != 1 || src.MipLevels != 1)
+		if (source->get() == destination || src.Format != dst.Format || src.SampleDesc.Count != 1 || dst.SampleDesc.Count != 1 ||
+			src.SampleDesc.Quality != dst.SampleDesc.Quality || src.Width != output.extent.width || src.Height != output.extent.height ||
+			dst.Width < src.Width || dst.Height < src.Height || src.ArraySize != 1 || src.MipLevels != 1 || dst.ArraySize != 1)
 			return false;
 		winrt::com_ptr<ID3D11DeviceContext4> context;
 		winrt::com_ptr<ID3D12Device> device;

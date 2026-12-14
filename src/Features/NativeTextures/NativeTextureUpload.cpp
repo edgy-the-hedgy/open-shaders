@@ -3,6 +3,7 @@
 #include "TextureSourcePolicy.h"
 #include "Features/DX12/VideoMemoryBudget.h"
 #include "Features/DX12/DX12GpuRetirement.h"
+#include "Features/DX12/NativeResourceUpload.h"
 #include "RE/B/BSResourceNiBinaryStream.h"
 #include "Utils/TracyZones.h"
 
@@ -105,6 +106,8 @@ namespace NativeTextures
 		RE::BSResourceNiBinaryStream stream(path);
 		if (!stream.good() || !stream.stream || !stream.stream->totalSize || stream.stream->totalSize > kMaxSourceBytes)
 			return {};
+		if (!DiffuseSourceEligible(expected, stream.stream->totalSize))
+			return {};
 		std::vector<uint8_t> bytes(size_t(stream.stream->totalSize));
 		if (!stream.read(bytes.data(), uint32_t(bytes.size())))
 			return {};
@@ -136,12 +139,8 @@ namespace NativeTextures
 		texture.allocationBytes = textureBytes;
 		batch->stagingBytes = stagingBytes;
 		batch->queue.copy_from(queue);
-		const auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-		const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-		DX::ThrowIfFailed(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(texture.resource.put())));
-		DX::ThrowIfFailed(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc,
-			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(batch->staging.put())));
+		texture.resource = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COPY_DEST, L"NativeTextures::OriginalDDS");
+		batch->staging = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeTextures::DDSUpload");
 		void* mapped = nullptr;
 		const D3D12_RANGE noRead{};
 		DX::ThrowIfFailed(batch->staging->Map(0, &noRead, &mapped));

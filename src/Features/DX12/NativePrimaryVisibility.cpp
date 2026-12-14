@@ -52,7 +52,11 @@ namespace DX12Native
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 },
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0 }
 				};
-				D3D12_ROOT_PARAMETER params[8]{};
+				D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
+					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
+				D3D12_ROOT_PARAMETER params[9]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -66,6 +70,8 @@ namespace DX12Native
 				params[6].DescriptorTable = { 1, &ranges[1] };
 				params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 				params[7].DescriptorTable = { 1, &ranges[2] };
+				params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[8].Descriptor.RegisterSpace = 2;
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -73,9 +79,12 @@ namespace DX12Native
 				sampler.MaxLOD = D3D12_FLOAT32_MAX;
 				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 8, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 9, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
-				DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
+				const auto serializedResult = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put());
+				if (FAILED(serializedResult) && errors)
+					logger::error("[NativeVisibility] Root signature: {}", static_cast<const char*>(errors->GetBufferPointer()));
+				DX::ThrowIfFailed(serializedResult);
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
 
 				const auto bytes = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / "NativePrimaryVisibility.dxil", kMaxBytecodeBytes);
@@ -140,7 +149,7 @@ namespace DX12Native
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
@@ -157,6 +166,13 @@ namespace DX12Native
 #endif
 		};
 
+		// Resources from a different native device must never be bound by GPU address.
+		bool SameDevice(ID3D12DeviceChild* child, ID3D12Device* expected)
+		{
+			winrt::com_ptr<ID3D12Device> owner;
+			return child && expected && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(owner.put()))) && owner.get() == expected;
+		}
+
 		void WriteGeometryDescriptors(ID3D12Device* device, Frame& frame, const std::shared_ptr<const NativeGeometry::Publication>& geometry,
 			NativeTextures::DiffuseSnapshot diffuse = {})
 		{
@@ -167,13 +183,18 @@ namespace DX12Native
 				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				frame.traversal ? uint32_t(1 + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-			winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
-			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
+			// Update only changed texture slots when the geometry publication and heap shape are unchanged.
+			const bool reuse = frame.descriptors && frame.descriptorGeometry == geometry &&
+				frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
+			winrt::com_ptr<ID3D12DescriptorHeap> descriptors = reuse ? frame.descriptors : nullptr;
+			if (!descriptors)
+				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
 			auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
 			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 			view.Format = frame.format;
 			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-			device->CreateUnorderedAccessView(frame.color->resource.get(), nullptr, &view, handle);
+			if (!reuse)
+				device->CreateUnorderedAccessView(frame.color->resource.get(), nullptr, &view, handle);
 			if (frame.traversal) {
 				const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 				D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
@@ -185,18 +206,37 @@ namespace DX12Native
 					handle.ptr += step;
 					auto* resource = bufferCount ? geometry->buffers[i].get() : nullptr;
 					raw.Buffer.NumElements = resource ? uint32_t(resource->GetDesc().Width / sizeof(uint32_t)) : 1u;
-					device->CreateShaderResourceView(resource, &raw, handle);
+					if (!reuse)
+						device->CreateShaderResourceView(resource, &raw, handle);
 				}
 				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
 				colorView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				std::vector<uint32_t> ready(diffuseCount, 0u);
 				for (size_t i = 0; i < diffuseCount; ++i) {
 					handle.ptr += step;
-					const auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
+					auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
+					if (texture && !SameDevice(texture->resource.get(), device)) {
+						diffuse[i].reset();
+						texture.reset();
+					}
+					ready[i] = texture ? 1u : 0u;
+					const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
+					if (reuse && texture == previous)
+						continue;
 					colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 					colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
 					device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
 				}
+				const auto bytes = uint64_t(ready.size()) * sizeof(uint32_t);
+				if (!frame.diffuseReady || frame.diffuseReady->GetDesc().Width < bytes) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+					const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					if (!allocation || allocation == UINT64_MAX || allocation > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
+						throw std::runtime_error("Native diffuse readiness table exceeds memory budget");
+					frame.diffuseReady = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+				}
+				Util::WriteNativeUpload(frame.diffuseReady.get(), ready.data(), size_t(bytes));
 			}
 			frame.descriptors = std::move(descriptors);
 			frame.descriptorGeometry = geometry;
@@ -207,6 +247,9 @@ namespace DX12Native
 			DXGI_FORMAT format, bool traversal, uint64_t tracked)
 		{
 			auto* device = backend.d3d12Device.get();
+			if (!extent.Valid() || extent.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || extent.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+				backend.commandQueue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || !SameDevice(backend.commandQueue.get(), device))
+				return {};
 			D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
 			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
 				!(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) ||
@@ -288,8 +331,8 @@ namespace DX12Native
 		std::atomic<bool> busy{ false };
 		uint64_t offeredRevision = 0;
 		uint32_t offeredMode = 0;
-		bool warned = false;
-		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 };
+		bool warned = false, pipelineUnavailable = false;
+		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
 		std::atomic<double> lastGpuMs{ 0.0 };
@@ -312,8 +355,11 @@ namespace DX12Native
 		{
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
+			std::shared_ptr<Frame>* attempted = nullptr;
 			try {
 				const bool traversal = mode != kPrimaryDiagnosticClear;
+				if (traversal && pipelineUnavailable)
+					return;
 				{
 					std::scoped_lock lock(mutex);
 					mailbox.reset();
@@ -321,6 +367,14 @@ namespace DX12Native
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
 					return;
+				if (scene && scene->acceleration && !SameDevice(scene->acceleration.get(), device)) {
+					++deviceMismatch;
+					scene.reset();
+				}
+				if (characters && characters->acceleration && !SameDevice(characters->acceleration.get(), device)) {
+					++deviceMismatch;
+					characters.reset();
+				}
 				if (scene && (!scene->acceleration || !scene->inputs || !scene->producerFence ||
 					!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue)))
 					scene.reset();
@@ -333,6 +387,11 @@ namespace DX12Native
 				}
 				std::shared_ptr<Frame>* available = nullptr;
 				for (auto& slot : slots) {
+					if (slot && slot->readyValue == UINT64_MAX && !GpuDeviceRemoved(device)) {
+						const auto rescue = slot->ready.Next();
+						if (SUCCEEDED(backend.commandQueue->Signal(slot->ready.fence12.get(), rescue)))
+							slot->readyValue = rescue;
+					}
 #ifdef TRACY_ENABLE
 					if (slot && slot->timingPending && slot->readyValue &&
 						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
@@ -361,6 +420,7 @@ namespace DX12Native
 					++slotDeferred;
 					return;
 				}
+				attempted = available;
 				auto& frame = *available;
 				if (!frame || frame->extent != camera.renderExtent || frame->format != format || frame->traversal != traversal) {
 					frame.reset();
@@ -375,10 +435,16 @@ namespace DX12Native
 					}
 				}
 				if (traversal && !pipeline) {
-					winrt::com_ptr<ID3D12Device5> dxr;
-					DX::ThrowIfFailed(device->QueryInterface(IID_PPV_ARGS(dxr.put())));
-					pipeline = std::make_shared<Pipeline>(dxr.get());
+					try {
+						winrt::com_ptr<ID3D12Device5> dxr;
+						DX::ThrowIfFailed(device->QueryInterface(IID_PPV_ARGS(dxr.put())));
+						pipeline = std::make_shared<Pipeline>(dxr.get());
+					} catch (...) {
+						pipelineUnavailable = true; // Retry only after explicit diagnostic/session reset.
+						throw;
+					}
 				}
+				frame->readyValue = 0; // Slot ownership and prior producer completion were checked above.
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
@@ -388,7 +454,6 @@ namespace DX12Native
 				if (frame->descriptorGeometry != geometry || frame->diffuseTextures != diffuse)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse));
 				frame->pipeline = traversal ? pipeline : nullptr;
-				frame->readyValue = 0;
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
 				auto* commands = frame->commands.get();
@@ -420,6 +485,7 @@ namespace DX12Native
 					diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
 						std::max<size_t>(1, geometry ? geometry->buffers.size() : 0);
 					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
+					commands->SetComputeRootShaderResourceView(8, frame->diffuseReady->GetGPUVirtualAddress());
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 #ifdef TRACY_ENABLE
@@ -449,13 +515,13 @@ namespace DX12Native
 					const auto& dynamic = *frame->characters;
 					const auto completed = dynamic.readyFence->GetCompletedValue();
 					if (completed == UINT64_MAX)
-						return;
+						throw std::runtime_error("Native dynamic scene fence removed");
 					if (completed < dynamic.readyValue)
 						DX::ThrowIfFailed(backend.commandQueue->Wait(dynamic.readyFence.get(), dynamic.readyValue));
 				}
 				ID3D12CommandList* lists[]{ commands };
+				frame->readyValue = UINT64_MAX; // Submission owns the slot even if its following signal fails.
 				backend.commandQueue->ExecuteCommandLists(1, lists);
-				frame->readyValue = UINT64_MAX;
 				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
 				frame->readyValue = ready;
 #ifdef TRACY_ENABLE
@@ -497,6 +563,9 @@ namespace DX12Native
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
 			} catch (const std::exception& error) {
+				// A failed recording can leave a command list open. Discard only an unsubmitted slot.
+				if (attempted && *attempted && !(*attempted)->readyValue)
+					attempted->reset();
 				++failures;
 				if (!warned) {
 					logger::warn("[NativeVisibility] Diagnostic preparation failed: {}", error.what());
@@ -566,6 +635,7 @@ namespace DX12Native
 			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
 			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
+			{ "deviceMismatch", current->deviceMismatch.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
 			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };

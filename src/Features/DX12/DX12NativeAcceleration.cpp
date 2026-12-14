@@ -405,8 +405,6 @@ namespace DX12Native
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
 
-		if (geometryBuilder)
-			top->renderGeometry = geometryBuilder->Finish(device.get());
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
 		a_build.sourceUpload = Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD,
 			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::InstanceUpload");
@@ -428,6 +426,9 @@ namespace DX12Native
 			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::TLAS");
 		a_build.scratch = Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::TLASScratch");
+		// Reserve the required TLAS and scratch first; optional shading metadata must not starve intersection publication.
+		if (geometryBuilder)
+			top->renderGeometry = geometryBuilder->Finish(device.get());
 		a_build.top = std::move(top);
 		Begin(a_build);
 		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};

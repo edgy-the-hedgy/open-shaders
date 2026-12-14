@@ -393,7 +393,9 @@ void DX12Control::OnPreUpscale()
 			upscale.GetFrameGenMethod() == Upscaling::FrameGenMethod::kNone;
 		const auto* nativeCamera = GetNativeCamera();
 		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
-		if (diagnostic && view)
+		if (!diagnostic)
+			Scene().ResetPrimaryDiagnostic();
+		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount())
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
 		composite->Execute(view ? view->revision : 0, diagnostic);
 		if (auto* camera = GetNativeCamera()) {

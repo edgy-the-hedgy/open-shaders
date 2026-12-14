@@ -31,6 +31,7 @@ namespace NativeTextures
 		};
 		thread_local LoadContext loadContext;
 		thread_local bool protectedLoad = false;
+		thread_local bool loadingDummy = false;
 		std::atomic<bool> dummyReady{ false };
 
 		bool ValidSet(RE::BSTextureSet* set)
@@ -71,6 +72,9 @@ namespace NativeTextures
 				if (pool->normal)
 					return pool->normal;
 			}
+			if (loadingDummy)
+				return {};
+			struct Guard { Guard() { loadingDummy = true; } ~Guard() { loadingDummy = false; } } guard;
 			RE::NiPointer<RE::NiTexture> texture;
 			// Use the original trampoline to avoid recursively redirecting the dummy request.
 			TextureRequest::func(kNormalDummyAsset, true, texture, false);
@@ -103,19 +107,20 @@ namespace NativeTextures
 			if (!loadContext.material)
 				return false;
 			const auto& material = *loadContext.material;
-			// A temporary smart pointer is permitted only with an exact TXST
-			// witness; never redirect another known material field.
+			// A temporary destination is accepted only from the verified normal-slot vfunc.
+			// The generic engine request needs the exact normal field address.
 			return out != static_cast<const void*>(&material.diffuseTexture) &&
 				out != static_cast<const void*>(&material.rimSoftLightingTexture) &&
 				out != static_cast<const void*>(&material.specularBackLightingTexture);
 		}
 
-		Pointer TryNormal(std::string_view request, const void* destination)
+		Pointer TryNormal(std::string_view request, const void* destination, bool verifiedSlot)
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
-			if (!catalog || protectedLoad || !loadContext.material || !loadContext.set ||
+			if (!catalog || loadingDummy || protectedLoad || !loadContext.material || !loadContext.set ||
 				loadContext.material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault ||
-				!NormalDestination(destination))
+				!NormalDestination(destination) ||
+				(!verifiedSlot && destination != static_cast<const void*>(&loadContext.material->normalTexture)))
 				return {};
 			const auto path = Util::NormalizeTexturePath(request);
 			if (!Util::IsValidTexturePath(path))
@@ -136,7 +141,7 @@ namespace NativeTextures
 		{
 			try {
 				if (path && !isHeightMap) {
-					if (auto dummy = TryNormal(path, &out)) {
+					if (auto dummy = TryNormal(path, &out, false)) {
 						out = dummy;
 						return;
 					}
@@ -155,11 +160,15 @@ namespace NativeTextures
 				const auto previous = loadContext;
 				struct Restore { LoadContext previous; ~Restore() { loadContext = previous; } } restore{ previous };
 				loadContext = {};
-				if (!protectedLoad && material && globals::features::dx12Control.GetNativeTextures() &&
-					material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault) {
-					auto* source = ValidSet(set) ? set : material->textureSet.get();
-					if (ValidSet(source))
-						loadContext = { material, source };
+				try {
+					if (!protectedLoad && !loadingDummy && material && globals::features::dx12Control.GetNativeTextures() &&
+						material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault) {
+						auto* source = ValidSet(set) ? set : material->textureSet.get();
+						if (ValidSet(source))
+							loadContext = { material, source };
+					}
+				} catch (...) {
+					loadContext = {};
 				}
 				func(material, argument, set);
 			}
@@ -175,7 +184,7 @@ namespace NativeTextures
 					if (set && set == loadContext.set && uint32_t(slot) == kNormalSlot) {
 						const auto* authored = set->GetTexturePath(slot);
 						if (authored) {
-							if (auto dummy = TryNormal(authored, &out)) {
+							if (auto dummy = TryNormal(authored, &out, true)) {
 								// TXST and its original path remain untouched.
 								out = std::move(dummy);
 								return;

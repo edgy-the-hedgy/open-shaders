@@ -2,7 +2,7 @@
 
 #include "Features/DX12/DX12NativeAcceleration.h"
 #include "Features/DX12/VideoMemoryBudget.h"
-#include "NativeResourceUpload.h"
+#include "Features/DX12/NativeResourceUpload.h"
 #include "Utils/TracyZones.h"
 
 #include <directx/d3dx12.h>
@@ -25,7 +25,9 @@ namespace NativeGeometry
 			record.flags |= kGeometryAlphaBaked;
 			++alpha;
 		}
-		if (!bottom.renderGeometry || shape.positions.empty() || shape.indices.empty() ||
+		if (!bottom.renderGeometry || !bottom.shape || bottom.shape->mesh != shape.mesh ||
+			bottom.shape->positions.size() != shape.positions.size() || bottom.shape->indices.size() != shape.indices.size() ||
+			shape.positions.empty() || shape.indices.empty() ||
 			shape.positions.size() > UINT32_MAX || shape.indices.size() > UINT32_MAX)
 			return;
 		const auto size = bottom.renderGeometry->GetDesc().Width;
@@ -90,7 +92,7 @@ namespace NativeGeometry
 			if (attributeBytes) {
 				const auto attrDesc = CD3DX12_RESOURCE_DESC::Buffer(attributeBytes);
 				const auto attrAllocation = device->GetResourceAllocationInfo(0, 1, &attrDesc).SizeInBytes;
-				if (attrAllocation != UINT64_MAX && attrAllocation <= DX12Native::VideoMemoryBudget{}.Query(device, 0).effectiveBytes) {
+				if (attrAllocation && attrAllocation != UINT64_MAX && attrAllocation <= DX12Native::VideoMemoryBudget{}.Query(device, 0).effectiveBytes) {
 					auto attributes = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, attrDesc,
 						D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::Attributes");
 					Util::NativeUploadMapping mapping(attributes.get());

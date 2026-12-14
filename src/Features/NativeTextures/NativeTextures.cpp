@@ -59,7 +59,7 @@ namespace NativeTextures
 			const auto size = static_cast<uint32_t>(std::min<uint64_t>(result.bytes, buffer.size()));
 			if (size < 4 + 124 || !stream.read(buffer.data(), size))
 				return result;
-			result.valid = SUCCEEDED(DirectX::GetMetadataFromDDSMemory(buffer.data(), size, DirectX::DDS_FLAGS_NONE, result.metadata));
+			result.valid = SUCCEEDED(DirectX::GetMetadataFromDDSMemory(buffer.data(), size, DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION, result.metadata));
 			return result;
 		}
 	}
@@ -99,7 +99,14 @@ namespace NativeTextures
 
 		void RetireUpload()
 		{
-			if (!upload || !DX12Native::GpuFenceRetired(upload->fence.get(), upload->readyValue))
+			if (!upload)
+				return;
+			if (upload->readyValue == UINT64_MAX && !DX12Native::GpuDeviceRemoved(uploadDevice.get())) {
+				// A failed completion signal must not permanently block the bounded upload lane.
+				if (SUCCEEDED(upload->queue->Signal(upload->fence.get(), 1)))
+					upload->readyValue = 1;
+			}
+			if (!DX12Native::GpuFenceRetired(upload->fence.get(), upload->readyValue))
 				return;
 			if (auto found = sources.find(upload->texture->path); found != sources.end()) {
 				auto& source = found->second;
