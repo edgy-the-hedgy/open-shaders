@@ -547,7 +547,9 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	auto scene = GetPublishedScene();
 	if (!scope || (scene && scene->scope != scope))
 		scene.reset();
-	// Use already submitted poses only; do not capture unfinished engine animation state at camera publication.
+	// Harvest completed preparation only; never capture unfinished animation at camera publication.
+	if (scope && characterCasters)
+		characterCasters->HarvestForRendering(scope);
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
@@ -1182,6 +1184,8 @@ json DX12NativeScene::GetStatus() const
 		status["characterCasters"] = { { "submitted", bool(casters) }, { "parts", casters ? casters->parts : 0u },
 			{ "triangles", casters ? casters->triangles : 0u }, { "rigidInstances", casters ? casters->rigidInstances : 0u },
 			{ "updateInterval", 1u },
+			{ "npcPoseAge", characterCasters->PoseAge(0, frame, nativeSceneScope.load(std::memory_order_acquire)) },
+			{ "playerPoseAge", characterCasters->PoseAge(1, frame, nativeSceneScope.load(std::memory_order_acquire)) },
 			{ "rejectedParts", characterCasters->RejectedParts() }, { "failure", characterCasters->Failure() } };
 	}
 	if (globals::features::dx12Control.UsesNativeLLF()) {

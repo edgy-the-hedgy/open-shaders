@@ -7,6 +7,13 @@
 
 namespace DX12Native
 {
+	// Rendering tolerates short producer gaps; shadow visibility retains its existing age policy.
+	inline constexpr uint32_t kFullNativeCharacterPoseAge = 3;
+	constexpr bool CharacterPoseWithinAge(uint32_t frame, uint32_t poseFrame, uint32_t allowedAge)
+	{
+		return frame - poseFrame <= allowedAge;
+	}
+
 	// Partition indices are local to the shared vertex stream; invalid vertices and degenerate triangles remain excluded.
 	inline std::vector<uint16_t> ValidateCharacterTriangles(std::span<const uint16_t> source, const std::vector<bool>& validVertices)
 	{

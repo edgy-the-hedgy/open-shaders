@@ -1639,3 +1639,14 @@ TEST_CASE("Dynamic surface ranges remain local to the associated BLAS", "[dx12][
 	CHECK_FALSE(ValidDynamicRange(11, 1, 10));
 	CHECK_FALSE(ValidDynamicRange(UINT32_MAX - 1, 4, UINT32_MAX));
 }
+
+TEST_CASE("Full Native character pose retention remains bounded", "[dx12][geometry]")
+{
+	using DX12Native::CharacterPoseWithinAge;
+	using DX12Native::kFullNativeCharacterPoseAge;
+	CHECK(CharacterPoseWithinAge(20, 20, kFullNativeCharacterPoseAge));
+	CHECK(CharacterPoseWithinAge(23, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(24, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(19, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(22, 20, 1));
+}

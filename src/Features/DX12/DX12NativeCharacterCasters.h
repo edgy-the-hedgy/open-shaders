@@ -126,6 +126,7 @@ namespace DX12Native
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
+		bool validateSourceAge = false;
 		std::vector<uint32_t> topologyIndices;
 		std::vector<CharacterSurface> surfaces; // Exactly TLAS instance order, one BLAS geometry per record.
 		CasterBounds bounds;
@@ -140,8 +141,10 @@ namespace DX12Native
 
 		bool Submitted(uint32_t expectedFrame, uint32_t expectedScope) const
 		{
-			return expectedFrame - frame <= allowedAge && scope == expectedScope && acceleration && readyFence &&
-			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX;
+			return CharacterPoseWithinAge(expectedFrame, frame, allowedAge) && scope == expectedScope && acceleration && readyFence &&
+			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX &&
+			       (!validateSourceAge || ((!actorSource || actorSource->Submitted(expectedFrame, expectedScope)) &&
+			                                  (!playerSource || playerSource->Submitted(expectedFrame, expectedScope))));
 		}
 	};
 
@@ -392,7 +395,7 @@ namespace DX12Native
 			Snapshot snapshot;
 			std::vector<ActorPartInput> pendingParts;
 			size_t slot = 0;
-			uint32_t interval = 0, rejected = 0;
+			uint32_t interval = 0, rejected = 0, observedActors = 0;
 			bool attempted = false, admitted = false, empty = false;
 			std::shared_ptr<CharacterCasterFrame> result;
 			std::string failure;
@@ -835,6 +838,7 @@ namespace DX12Native
 				});
 				TracyPlot("DX12.Characters.NPCActorsCaptured", int64_t(actors));
 			}
+			input.observedActors = actors;
 			TracyPlot("DX12.Characters.StagedBytes", int64_t(stagedBytes));
 		}
 
@@ -1052,14 +1056,26 @@ namespace DX12Native
 		}
 		std::shared_ptr<const CharacterCasterFrame> Get(uint32_t frame, uint32_t scope) const
 		{
-			if (combined && combined->Submitted(frame, scope))
+			const bool playerAvailable = renderingMetadata && actorFrames[1] && actorFrames[1]->Submitted(frame, scope);
+			if (combined && combined->Submitted(frame, scope) && (!playerAvailable || combined->playerSource))
 				return combined;
-			if (renderingMetadata && actorFrames[1] && actorFrames[1]->Submitted(frame, scope))
+			if (playerAvailable)
 				return actorFrames[1];
 			for (const auto& actor : actorFrames)
 				if (actor && actor->Submitted(frame, scope))
 					return actor;
 			return nullptr;
+		}
+		// Render-owner handoff: accept already submitted worker results without touching engine animation.
+		void HarvestForRendering(uint32_t scope)
+		{
+			if (renderingMetadata && scope)
+				HarvestActorWork(scope);
+		}
+		int64_t PoseAge(uint32_t group, uint32_t frame, uint32_t scope) const
+		{
+			const auto& actor = actorFrames[group];
+			return actor && actor->Submitted(frame, scope) ? int64_t(frame - actor->frame) : -1;
 		}
 		const std::string& Failure() const { return failure; }
 		uint32_t RejectedParts() const { return rejectedParts; }
@@ -1070,17 +1086,17 @@ namespace DX12Native
 			if (!scope || (attemptedActorFrame == frame && attemptedActorScope == scope))
 				return;
 			HarvestActorWork(scope);
-			if (pendingActors)
-				return;
-			attemptedActorFrame = frame;
-			attemptedActorScope = scope;
-			rejectedParts = 0;
 			for (auto& slot : moverSlots)
 				if (slot && slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
 					slot->actorSource.reset();
 					slot->playerSource.reset();
 					slot->rigidResources.clear();
 				}
+			if (pendingActors)
+				return;
+			attemptedActorFrame = frame;
+			attemptedActorScope = scope;
+			rejectedParts = 0;
 			std::array<bool, 2> capture{};
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
@@ -1152,8 +1168,8 @@ namespace DX12Native
 			if (!renderingMetadata || (combined && !combined->Submitted(frame, scope)))
 				combined.reset();
 			TracyPlot("DX12.Characters.PendingPreparation", int64_t(pendingActors != nullptr));
-			TracyPlot("DX12.Characters.NPCPoseAge", actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? int64_t(frame - actorFrames[0]->frame) : int64_t(-1));
-			TracyPlot("DX12.Characters.PlayerPoseAge", actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? int64_t(frame - actorFrames[1]->frame) : int64_t(-1));
+			TracyPlot("DX12.Characters.NPCPoseAge", PoseAge(0, frame, scope));
+			TracyPlot("DX12.Characters.PlayerPoseAge", PoseAge(1, frame, scope));
 			PublishMovers(backend, frame, scope);
 			std::erase_if(moverMeshes, [&](const auto& entry) { return frame - entry.second->lastFrame > kMoverRetentionFrames; });
 		}
@@ -1337,8 +1353,8 @@ namespace DX12Native
 					rejectedParts += input.rejected;
 					failure = std::move(input.failure);
 					if (input.result || input.empty) {
-						// A transient empty player capture must not erase a still-valid pose.
-						if (renderingMetadata && group == 1u && input.empty && !input.result &&
+						// Keep an admitted pose through a transient empty capture, not through an empty NPC population.
+						if (renderingMetadata && (group == 1u || input.observedActors != 0) && input.empty && !input.result &&
 							actorFrames[group] && actorFrames[group]->Submitted(work->frame, scope))
 							continue;
 						actorFrames[group] = std::move(input.result);
@@ -1478,8 +1494,9 @@ namespace DX12Native
 					next->surfaces.front().renderAttributes : nullptr;
 				next->frame = frame;
 				next->scope = scope;
-				// Never retain a character pose beyond one frame of asynchronous latency.
-				next->allowedAge = DX12::kMaximumCharacterPoseAge;
+				// Full Native is responsible for image continuity, not only shadow freshness.
+				next->allowedAge = renderingMetadata ? kFullNativeCharacterPoseAge : DX12::kMaximumCharacterPoseAge;
+				next->validateSourceAge = false;
 				next->parts = snapshot.parts;
 				next->vertices = uint32_t(snapshot.vertices.size());
 				next->triangles = uint32_t(snapshot.indices.size() / 3);
@@ -1602,6 +1619,10 @@ namespace DX12Native
 					combined.reset();
 				return;
 			}
+			// Actor-only TLAS is immutable while its source poses remain unchanged.
+			if (renderingMetadata && !hasMovers && combined && !combined->rigidInstances &&
+				combined->actorSource == npc && combined->playerSource == player && combined->Submitted(frame, scope))
+				return;
 			std::shared_ptr<CharacterCasterFrame>* attempted = nullptr;
 			try {
 				Initialize(backend);
@@ -1626,7 +1647,8 @@ namespace DX12Native
 				next->readyValue = 0;
 				next->frame = frame;
 				next->scope = scope;
-				next->allowedAge = renderingMetadata ? DX12::kMaximumCharacterPoseAge : 0u;
+				next->allowedAge = renderingMetadata ? (hasMovers ? DX12::kMaximumCharacterPoseAge : kFullNativeCharacterPoseAge) : 0u;
+				next->validateSourceAge = renderingMetadata;
 				next->actorSource = npc;
 				next->playerSource = player;
 				next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u);

@@ -161,7 +161,7 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene;
 			std::shared_ptr<const CharacterCasterFrame> characters;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
-			std::shared_ptr<const CharacterCasterFrame> descriptorCharacters;
+			bool dynamicDescriptors = false;
 			winrt::com_ptr<ID3D12Resource> dynamicPartTable;
 			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
@@ -280,7 +280,7 @@ namespace DX12Native
 			// A new actor pose must not rewrite the unchanged static world descriptors.
 			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
 			const bool sameStatic = frame.descriptorGeometry == geometry;
-			const bool sameDynamic = sameStatic && frame.descriptorCharacters == characters;
+			const bool sameDynamic = sameStatic && !characters && !frame.dynamicDescriptors;
 			const bool sameTextureSlots = reuseHeap && std::max<size_t>(1, frame.geometryBufferCount) == geometryCount;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors = reuseHeap ? frame.descriptors : nullptr;
 			if (!descriptors)
@@ -356,7 +356,7 @@ namespace DX12Native
 			frame.geometryBufferCount = uint32_t(bufferCount);
 			frame.descriptors = std::move(descriptors);
 			frame.descriptorGeometry = geometry;
-			frame.descriptorCharacters = characters;
+			frame.dynamicDescriptors = bool(characters);
 			frame.diffuseTextures = std::move(diffuse);
 		}
 
@@ -506,6 +506,10 @@ namespace DX12Native
 						if (SUCCEEDED(backend.commandQueue->Signal(slot->ready.fence12.get(), rescue)))
 							slot->readyValue = rescue;
 					}
+					// The compositor needs only the color image. Release actor/BLAS ownership as soon
+					// as the DXR producer retires, even when DX11 still owns the output slot.
+					if (slot && slot->characters && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))
+						slot->characters.reset();
 #ifdef TRACY_ENABLE
 					if (slot && slot->timingPending && slot->readyValue &&
 						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
@@ -566,7 +570,7 @@ namespace DX12Native
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (mode == kPrimaryDiagnosticTextured && resolveDiffuse && !dynamicBindings.paths.empty())
 					diffuse = resolveDiffuse(dynamicBindings.paths, frame->scene ? frame->scene->scope : frame->characters->scope);
-				if (frame->descriptorGeometry != geometry || frame->descriptorCharacters != frame->characters || frame->diffuseTextures != diffuse)
+				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
