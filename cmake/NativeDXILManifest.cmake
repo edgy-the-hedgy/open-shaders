@@ -4,6 +4,7 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     CharacterSkinning
     BuildLightClusters
     BuildStaticLightGuide
+    NativePrimaryVisibility
 )
 set(NATIVE_DXIL_RELATIVE_PATHS)
 foreach(_native_name IN LISTS NATIVE_DXIL_OUTPUT_NAMES)

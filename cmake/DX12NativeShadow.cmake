@@ -31,6 +31,8 @@ if(NATIVE_SHADOW_DXC)
     foreach(_name IN LISTS NATIVE_DXIL_OUTPUT_NAMES)
         set(_source_name "${_name}")
         set(_contracts)
+        set(_profile cs_6_5)
+        set(_entry -E main)
         if(_name STREQUAL "ShadowRTRawSlices")
             set(_source_name "ShadowRT")
             set(_contracts ${_shadow_contracts})
@@ -44,6 +46,13 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
             )
+        elseif(_name STREQUAL "NativePrimaryVisibility")
+            set(_profile lib_6_5)
+            set(_entry)
+            set(_contracts
+                "${_native_source_dir}/NativePrimaryRay.hlsli"
+                "${_native_common_dir}/NativeGeometryMasks.hlsli"
+            )
         elseif(_name STREQUAL "BuildLightClusters")
             set(_contracts "${_native_common_dir}/NativeClusterLayout.hlsli")
         endif()
@@ -53,7 +62,7 @@ if(NATIVE_SHADOW_DXC)
             OUTPUT "${_dxil}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
             COMMAND
-                "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3
+                "${NATIVE_SHADOW_DXC}" -T ${_profile} ${_entry} -HV 2021 -O3
                 ${NATIVE_SHADER_VALIDATION_FLAGS} -I
                 "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo "${_dxil}"
                 "${_source}"

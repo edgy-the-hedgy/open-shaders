@@ -1,0 +1,71 @@
+#include "NativePrimaryRay.hlsli"
+#include "Common/NativeGeometryMasks.hlsli"
+
+// Publication-local surface indices address the exact static TLAS input array.
+// Current static BLAS builds contain one geometry descriptor per mesh.
+static const uint kMissSurface = 0xffffffffu;
+static const uint kUnavailableSurface = 0xfffffffeu;
+static const uint kMaxInstanceIndex = 0x00ffffffu;
+
+RaytracingAccelerationStructure Scene : register(t0);
+RWStructuredBuffer<uint4> Visibility : register(u0);
+
+cbuffer PrimaryInputs : register(b0)
+{
+    row_major float4x4 InverseProjection;
+    row_major float4x4 InverseView;
+    float4 PositionAdjust;
+    uint2 Size;
+    uint ProjectionMode;
+    uint Reserved;
+};
+
+struct PrimaryPayload
+{
+    uint surface;
+    uint primitive;
+    uint barycentrics;
+    float distance;
+};
+
+[shader("miss")]
+void PrimaryMiss(inout PrimaryPayload payload)
+{
+    payload.surface = kMissSurface;
+    payload.primitive = 0u;
+    payload.barycentrics = 0u;
+    payload.distance = -1.0f;
+}
+
+[shader("closesthit")]
+void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
+{
+    const uint instance = InstanceIndex();
+    payload.surface = GeometryIndex() == 0u && instance <= kMaxInstanceIndex
+        ? instance : kUnavailableSurface;
+    payload.primitive = PrimitiveIndex();
+    const uint2 barycentrics = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
+    payload.barycentrics = barycentrics.x | (barycentrics.y << 16u);
+    payload.distance = RayTCurrent();
+}
+
+[shader("raygeneration")]
+void PrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size))
+        return;
+
+    PrimaryPayload payload = { kUnavailableSurface, 0u, 0u, -1.0f };
+    RayDesc ray;
+    float3 origin;
+    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin))
+    {
+        // Initial static diagnostic traversal uses the existing receiver mask.
+        // Alpha-baked geometry is intersection-only until its primitive mapping is retained.
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, payload);
+    }
+    Visibility[pixel.y * Size.x + pixel.x] = uint4(
+        payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
+}
