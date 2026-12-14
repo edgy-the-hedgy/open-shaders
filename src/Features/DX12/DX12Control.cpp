@@ -45,9 +45,21 @@ namespace globals::features
 	DX12NativeScene& dx12NativeScene() { return dx12Control.Scene(); }
 }
 
+DX12Native::RendererMode DX12Control::GetSelectedMode() const
+{
+	return DX12Native::ResolveRendererMode(globals::state && !globals::state->IsFeatureDisabled("DX12"), GetPreferredMode());
+}
+
+DX12Native::RendererMode DX12Control::GetActiveMode() const
+{
+	if (!UsesNativeLLF())
+		return DX12Native::RendererMode::Off;
+	return modeBootSnapshot.Boot(&DX12Native::RendererModeSettings::mode);
+}
+
 bool DX12Control::HasAnyPendingRestart() const
 {
-	return globals::state && (!globals::state->IsFeatureDisabled("DX12") != UsesNativeLLF());
+	return globals::state && GetSelectedMode() != GetActiveMode();
 }
 
 const char* DX12Control::GetSettingsLockReason(std::string_view feature) const
@@ -57,21 +69,38 @@ const char* DX12Control::GetSettingsLockReason(std::string_view feature) const
 
 void DX12Control::DrawUnloadedUI()
 {
-	DrawSimpleSettings();
+	DrawModeSelector();
 	if (!failedLoadedMessage.empty())
 		Feature::DrawUnloadedUI();
 }
 
+void DX12Control::DrawModeSelector()
+{
+	using DX12Native::RendererMode;
+	const char* modes[] = {
+		T("menu.dx12.master.mode_off", "Off"),
+		T("menu.dx12.master.mode_rt_shadows", "RT Shadows"),
+		T("menu.dx12.master.mode_full_native", "Full Native")
+	};
+	int selected = static_cast<int>(GetSelectedMode());
+	if (ImGui::Combo(T("menu.dx12.master.mode", "DX12 Mode"), &selected, modes, IM_ARRAYSIZE(modes))) {
+		const auto requested = static_cast<RendererMode>(selected);
+		const auto preferred = requested == RendererMode::Off ? GetPreferredMode() : requested;
+		const json preferences{ { "General", { { "DX12 Mode", std::string(DX12Native::RendererModeName(preferred)) } } } };
+		if (globals::state->SetFeatureBootEnabled(GetShortName(), requested != RendererMode::Off, preferences)) {
+			SetPreferredMode(preferred);
+			globals::state->CheckSettingsChanged({ { "General", { { "DX12 Mode", true } } }, { "Disable at Boot", { { GetShortName(), true } } } });
+		}
+	}
+	ImGui::TextDisabled(T("menu.dx12.master.active_mode", "Current session: %s"), modes[static_cast<int>(GetActiveMode())]);
+	if (HasAnyPendingRestart())
+		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; the current renderer remains active until then."));
+	if (GetSelectedMode() == RendererMode::FullNative)
+		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Experimental foundation: currently uses the existing native rendering pipeline."));
+}
+
 void DX12Control::DrawSimpleSettings()
 {
-	bool enabled = !globals::state->IsFeatureDisabled(GetShortName());
-	if (ImGui::Checkbox(T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"), &enabled))
-		globals::state->SetFeatureBootEnabled(GetShortName(), enabled);
-	if (HasAnyPendingRestart())
-		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; DX12 Resources retains its boot state until then."));
-	if (!IsActive())
-		return;
-
 	ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
 	bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
 	ImGui::BeginDisabled(!settings.Budget.enabled);
@@ -85,10 +114,9 @@ void DX12Control::DrawSimpleSettings()
 
 void DX12Control::DrawSettings()
 {
-	if (!IsActive()) {
-		DrawSimpleSettings();
+	DrawModeSelector();
+	if (!IsActive())
 		return;
-	}
 	const bool developerMode = globals::state && globals::state->IsDeveloperMode();
 	if (!Util::BeginPillTabBar("##DX12Tabs"))
 		return;
@@ -157,7 +185,9 @@ void DX12Control::LoadSettings(json& input)
 		candidate->lighting.LoadSettings(native);
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		services = std::move(candidate);
+		modeBootSnapshot.LatchIfNeeded(modeSettings);
 		session.store(SessionState::Active, std::memory_order_release);
+		logger::info("DX12 renderer mode: {}", DX12Native::RendererModeName(GetActiveMode()));
 	} else {
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		Lighting().LoadSettings(native);
@@ -194,6 +224,13 @@ void DX12Control::OnRuntimeDisabled()
 
 void DX12Control::RegisterUxActions()
 {
+	FEATURE_QUERY("mode", "Current and next-boot DX12 renderer modes. Params: none.",
+		([](const Feature*, const json&) -> json {
+			const auto& control = globals::features::dx12Control;
+			return { { "active", std::string(DX12Native::RendererModeName(control.GetActiveMode())) },
+				{ "selected", std::string(DX12Native::RendererModeName(control.GetSelectedMode())) },
+				{ "restartPending", control.HasAnyPendingRestart() } };
+		}));
 	if (!IsActive())
 		return;
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid and published TLAS counts. Params: none.",

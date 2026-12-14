@@ -2,9 +2,50 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string_view>
+
+#include "Utils/BootSnapshot.h"
 
 namespace DX12Native
 {
+	enum class RendererMode
+	{
+		Off,
+		RTShadows,
+		FullNative
+	};
+
+	constexpr std::string_view RendererModeName(RendererMode mode)
+	{
+		switch (mode) {
+		case RendererMode::Off:
+			return "off";
+		case RendererMode::FullNative:
+			return "full_native";
+		default:
+			return "rt_shadows";
+		}
+	}
+
+	constexpr RendererMode PreferredRendererMode(std::string_view name)
+	{
+		return name == RendererModeName(RendererMode::FullNative) ? RendererMode::FullNative : RendererMode::RTShadows;
+	}
+
+	constexpr RendererMode ResolveRendererMode(bool enabled, RendererMode preference)
+	{
+		return enabled ? preference : RendererMode::Off;
+	}
+
+	struct RendererModeSettings
+	{
+		RendererMode mode = RendererMode::RTShadows;
+	};
+
+	inline constexpr Util::Settings::RestartTable<RendererModeSettings, 1> kRendererRestartFields{ {
+		UTIL_RESTART_FIELD(RendererModeSettings, mode, "DX12 Mode"),
+	} };
+
 	inline constexpr float kOverdriveStaticShadowReach = 1.2f;
 
 	struct ShadowExecutionPolicy

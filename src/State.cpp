@@ -1689,6 +1689,7 @@ void State::SaveCoreToJson(json& settings)
 	general["Enable Async"] = shaderCache->IsAsync();
 	general["Language"] = I18n::GetSingleton()->GetCurrentLocale();
 	PostProcessingMode::Save(general);
+	general["DX12 Mode"] = std::string(DX12Native::RendererModeName(globals::features::dx12Control.GetPreferredMode()));
 
 	settings["General"] = general;
 
@@ -1818,6 +1819,8 @@ void State::LoadFromJson(nlohmann::json& settings)
 	if (settings.contains("General") && settings["General"].is_object()) {
 		json& general = settings["General"];
 		PostProcessingMode::Load(general);
+		const auto mode = general.find("DX12 Mode");
+		globals::features::dx12Control.SetPreferredMode(mode != general.end() && mode->is_string() ? DX12Native::PreferredRendererMode(mode->get_ref<const std::string&>()) : DX12Native::RendererMode::RTShadows);
 		if (general.contains("Enable Shaders") && general["Enable Shaders"].is_boolean())
 			shaderCache->SetEnabled(general["Enable Shaders"]);
 		if (general.contains("Enable Disk Cache") && general["Enable Disk Cache"].is_boolean())
@@ -2047,9 +2050,10 @@ bool State::SaveFeaturePreference(const json& patch, bool trackInSnapshot)
 	}
 }
 
-bool State::SetFeatureBootEnabled(const std::string& featureName, bool enabled)
+bool State::SetFeatureBootEnabled(const std::string& featureName, bool enabled, json preferences)
 {
-	if (!SaveFeaturePreference(json{ { "Disable at Boot", { { featureName, !enabled } } } }))
+	preferences["Disable at Boot"][featureName] = !enabled;
+	if (!SaveFeaturePreference(preferences))
 		return false;
 	userBootPreferences[featureName] = !enabled;
 	SetFeatureDisabled(featureName, !enabled);

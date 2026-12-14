@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AdaptiveWorkloadBudget.h"
+#include "DX12ControlMode.h"
 #include "../OverlayFeature.h"
 
 #include <atomic>
@@ -31,6 +32,14 @@ struct DX12Control final : OverlayFeature
 	bool AllowsPresetBootPreference() const override { return false; }
 	bool HasCustomBootUI() const override { return true; }
 	bool HasAnyPendingRestart() const override;
+	/** @brief Persisted renderer preference, independent of the DX12 master gate. */
+	DX12Native::RendererMode GetPreferredMode() const { return modeSettings.mode; }
+	/** @brief Update the next-boot preference without changing the running renderer. */
+	void SetPreferredMode(DX12Native::RendererMode mode) { modeSettings.mode = mode; }
+	/** @brief Effective next-boot renderer, including the master gate. */
+	DX12Native::RendererMode GetSelectedMode() const;
+	/** @brief Renderer ownership latched for the current session. */
+	DX12Native::RendererMode GetActiveMode() const;
 	const char* GetSettingsLockReason(std::string_view feature) const override;
 	bool SupportsVR() override { return false; }
 	std::string_view GetShaderDefineName() override { return "LIGHT_LIMIT_FIX"; }
@@ -73,7 +82,10 @@ private:
 	};
 	std::atomic<SessionState> session{ SessionState::Inactive };
 	NativeLLF::LightingFeature& Lighting();
+	void DrawModeSelector();
 	void DrawSimpleSettings();
+	DX12Native::RendererModeSettings modeSettings;
+	Util::Settings::BootSnapshot<DX12Native::RendererModeSettings> modeBootSnapshot{ DX12Native::kRendererRestartFields };
 	Settings settings;
 	struct Services;
 	std::unique_ptr<Services> services;

@@ -32,6 +32,33 @@
 #include <unordered_set>
 #include <vector>
 
+TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	CHECK(PreferredRendererMode("") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("invalid") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("off") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode(RendererModeName(RendererMode::FullNative)) == RendererMode::FullNative);
+	CHECK(ResolveRendererMode(false, RendererMode::RTShadows) == RendererMode::Off);
+	CHECK(ResolveRendererMode(false, RendererMode::FullNative) == RendererMode::Off);
+	CHECK(ResolveRendererMode(true, RendererMode::RTShadows) == RendererMode::RTShadows);
+	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
+}
+
+TEST_CASE("Renderer mode remains boot-latched when the next-boot choice changes", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	RendererModeSettings settings;
+	Util::Settings::BootSnapshot<RendererModeSettings> boot{ kRendererRestartFields };
+	boot.LatchIfNeeded(settings);
+	settings.mode = RendererMode::FullNative;
+	boot.LatchIfNeeded(settings);
+	CHECK(boot.Boot(&RendererModeSettings::mode) == RendererMode::RTShadows);
+	CHECK(boot.HasPendingChange(settings, &RendererModeSettings::mode));
+	settings.mode = RendererMode::RTShadows;
+	CHECK_FALSE(boot.HasPendingChange(settings, &RendererModeSettings::mode));
+}
+
 TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-task]")
 {
 	using DX12::TaskWorkerCount;
