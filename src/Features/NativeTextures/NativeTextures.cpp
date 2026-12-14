@@ -439,12 +439,25 @@ namespace NativeTextures
 		size_t ready = 0, unavailable = 0, candidates = 0, verified = 0;
 		uint64_t sourceBytes = 0, residentBytes = 0, diffuseCompatibilityBytes = 0, possibleDuplicateBytes = 0;
 		size_t substituted = 0, resident = 0, possibleDuplicate = 0, diffuseRequested = 0, diffuseResident = 0;
+		size_t diffuseHeaderPending = 0, diffuseHeaderUnavailable = 0, diffuseIneligible = 0, diffuseUploadFailed = 0, diffuseAwaitingResidency = 0;
 		for (const auto& [path, source] : current->sources) {
 			const bool candidate = NormalCandidate(path, source.roles, source.ordinaryMaterial);
 			candidates += candidate;
 			substituted += source.substituted;
 			diffuseRequested += source.diffuseRequested;
 			diffuseResident += source.diffuseRequested && bool(source.resident);
+			if (source.diffuseRequested && !source.resident) {
+				if (source.header == HeaderState::Queued)
+					++diffuseHeaderPending;
+				else if (source.header == HeaderState::Unavailable)
+					++diffuseHeaderUnavailable;
+				else if (!DiffuseSourceEligible(source.metadata, source.bytes))
+					++diffuseIneligible;
+				else if (source.residencyFailed)
+					++diffuseUploadFailed;
+				else
+					++diffuseAwaitingResidency;
+			}
 			const bool duplicate = source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
 			possibleDuplicate += duplicate;
 			if (source.resident) {
@@ -470,6 +483,9 @@ namespace NativeTextures
 			{ "pooledDummyResources", NormalDummyReady() ? 1 : 0 }, { "dummyLogicalTexelBytes", NormalDummyReady() ? 4 : 0 },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
 			{ "diagnosticDiffuseRequests", diffuseRequested }, { "diagnosticDiffuseResident", diffuseResident },
+			{ "diagnosticDiffuseHeaderPending", diffuseHeaderPending }, { "diagnosticDiffuseHeaderUnavailable", diffuseHeaderUnavailable },
+			{ "diagnosticDiffuseIneligible", diffuseIneligible }, { "diagnosticDiffuseUploadFailed", diffuseUploadFailed },
+			{ "diagnosticDiffuseAwaitingResidency", diffuseAwaitingResidency },
 			{ "diagnosticDiffuseCompatibilityAllocationBytes", diffuseCompatibilityBytes }, { "possibleDuplicateNativeAllocationBytes", possibleDuplicateBytes },
 			{ "residentTextures", resident }, { "residentAllocationBytes", residentBytes },
 			{ "pendingResidency", current->pendingResidency.size() },

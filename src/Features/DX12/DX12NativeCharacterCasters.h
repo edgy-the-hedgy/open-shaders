@@ -505,7 +505,7 @@ namespace DX12Native
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(runtime.shaderProperty ? runtime.shaderProperty->material : nullptr, {}, true);
+				part.material = NativeGeometry::CaptureMaterial(runtime.shaderProperty ? runtime.shaderProperty->material : nullptr);
 				out.partRecords.push_back(std::move(part));
 			}
 			out.indices.insert(out.indices.end(), indices.begin(), indices.end());
@@ -593,7 +593,7 @@ namespace DX12Native
 				part.bindPose = true;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr, {}, true);
+				part.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr);
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
