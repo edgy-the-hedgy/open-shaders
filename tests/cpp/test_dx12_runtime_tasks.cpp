@@ -17,6 +17,7 @@
 #include "Features/DX12/SpatialGrid.h"
 #include "Features/DX12/TilePreparationPolicy.h"
 #include "Features/NativeLLF/NativeLightDeliveryPolicy.h"
+#include "Features/NativeTextures/TextureSourcePolicy.h"
 #include "Features/NativeLLF/NativeLightSpatialPolicy.h"
 
 #include <array>
@@ -1528,4 +1529,19 @@ TEST_CASE("Native light publication does not inherit the DX11 capacity", "[dx12]
 	CHECK_FALSE(AdmitRecord(true, 1024, 1024));
 	CHECK(AdmitRecord(false, 1024, 1024));
 	CHECK(AdmitRecord(false, 4096, 1024));
+}
+
+TEST_CASE("NativeTextures only preflights unshared ordinary world normals", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole | 1u, true));
+	CHECK_FALSE(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole, false));
+	CHECK_FALSE(NormalCandidate("textures\\interface\\icon_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\effects\\flame_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\communityshaders\\nativepbr\\dummy_normal.dds", kNormalRole, true));
+	CHECK(NormalMetadataEligible(true, false, 1, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, true, 6, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, false, 2, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, false, 1, 0, 2048, 12));
 }

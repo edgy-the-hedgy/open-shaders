@@ -1,6 +1,7 @@
 #include "DX12Control.h"
 #include "../NativeComposite/NativeComposite.h"
 #include "../NativeLLF/NativeLLF.h"
+#include "../NativeTextures/NativeTextures.h"
 #include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
@@ -22,6 +23,7 @@ struct DX12Control::Services
 	DX12NativeScene scene;
 	std::unique_ptr<NativeComposite::Composite> composite;
 	std::unique_ptr<DX12Native::NativeCamera> camera;
+	std::unique_ptr<NativeTextures::Catalog> textures;
 };
 
 DX12Control::DX12Control() = default;
@@ -212,6 +214,7 @@ void DX12Control::LoadSettings(json& input)
 		if (GetPreferredMode() == DX12Native::RendererMode::FullNative) {
 			candidate->composite = std::make_unique<NativeComposite::Composite>();
 			candidate->camera = std::make_unique<DX12Native::NativeCamera>();
+			candidate->textures = std::make_unique<NativeTextures::Catalog>();
 		}
 		DX12::WorkloadBudget().Configure(settings.Budget);
 		services = std::move(candidate);
@@ -249,6 +252,8 @@ void DX12Control::OnRuntimeDisabled()
 	if (!session.compare_exchange_strong(expected, SessionState::Stopped, std::memory_order_acq_rel))
 		return;
 	ShutdownComposite();
+	if (services->textures)
+		services->textures->Reset();
 	NativeLLF::Get().Reset();
 	Scene().OnRuntimeDisabled();
 	Resources().OnRuntimeDisabled();
@@ -296,6 +301,13 @@ void DX12Control::RegisterUxActions()
 					{ "consumedOutputs", 0 }, { "compositionDispatches", 0 }, { "interopCopies", 0 } };
 			}));
 	}
+	if (GetNativeTextures()) {
+		FEATURE_QUERY("textures", "Full Native authored texture source diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* catalog = globals::features::dx12Control.GetNativeTextures();
+				return catalog ? catalog->GetStatus() : json{ { "active", false } };
+			}));
+	}
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid and published TLAS counts. Params: none.",
 		[](const Feature*, const json&) -> json { return globals::features::dx12NativeScene().GetStatus(); });
 	FEATURE_QUERY("inventory", "Returns the current native light inventory counts and frame. Params: none.",
@@ -337,6 +349,11 @@ NativeComposite::Composite* DX12Control::GetComposite() const
 DX12Native::NativeCamera* DX12Control::GetNativeCamera() const
 {
 	return IsActive() ? services->camera.get() : nullptr;
+}
+
+NativeTextures::Catalog* DX12Control::GetNativeTextures() const
+{
+	return IsActive() ? services->textures.get() : nullptr;
 }
 
 void DX12Control::ObserveNativeCamera(const DX12Native::CameraStateEntry& entry)
@@ -429,6 +446,8 @@ void DX12Control::PreShadowMaps()
 	if (IsActive()) {
 		Resources().PreShadowMaps();
 		Scene().PreShadowMaps();
+		if (auto* textures = GetNativeTextures())
+			textures->Pump();
 	}
 }
 
@@ -451,6 +470,8 @@ void DX12Control::OnLoadingMenuEvent(bool opening)
 		composite->SetLoading(opening);
 	if (auto* camera = GetNativeCamera())
 		camera->SetLoading(opening);
+	if (auto* textures = GetNativeTextures(); opening && textures)
+		textures->Reset();
 	Resources().OnLoadingMenuEvent(opening);
 	Scene().OnLoadingMenuEvent(opening);
 }

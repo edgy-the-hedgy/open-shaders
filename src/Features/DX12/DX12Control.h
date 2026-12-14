@@ -18,6 +18,10 @@ namespace DX12Native
 	class NativeCamera;
 	struct CameraStateEntry;
 }
+namespace NativeTextures
+{
+	class Catalog;
+}
 namespace NativeLLF
 {
 	class LightingFeature;
@@ -77,6 +81,7 @@ struct DX12Control final : OverlayFeature
 	/** @brief Returns the Full Native compositor only while the boot session is active. */
 	NativeComposite::Composite* GetComposite() const;
 	DX12Native::NativeCamera* GetNativeCamera() const;
+	NativeTextures::Catalog* GetNativeTextures() const;
 	void ObserveNativeCamera(const DX12Native::CameraStateEntry& entry);
 	void PublishNativeCamera();
 	/** @brief Invokes the shared pre-upscaling boundary. */

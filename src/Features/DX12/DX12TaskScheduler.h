@@ -38,6 +38,7 @@ namespace DX12
 		SurfaceVisibility,
 		AlphaBake,
 		CharacterPrepare,
+		TextureMetadata,
 		Count
 	};
 
@@ -74,7 +75,8 @@ namespace DX12
 		DX12_TASK_POLICY(StaticGuide, 10000, Background, true, false),
 		DX12_TASK_POLICY(SurfaceVisibility, 500, Deadline, false, false),
 		DX12_TASK_POLICY(AlphaBake, 48000, Background, true, true),
-		DX12_TASK_POLICY(CharacterPrepare, 1000, Deadline, false, true)
+		DX12_TASK_POLICY(CharacterPrepare, 1000, Deadline, false, true),
+		DX12_TASK_POLICY(TextureMetadata, 48000, Background, true, true)
 	}};
 #undef DX12_TASK_POLICY
 

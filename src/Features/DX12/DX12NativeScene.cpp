@@ -7,6 +7,7 @@
 #include "RE/T/TESWorldSpace.h"
 
 #include "../NativeLLF/NativeLLF.h"
+#include "../NativeTextures/NativeTextures.h"
 #include "../NativeLLF/NativeLightRenderer.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12Control.h"
@@ -892,6 +893,11 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	candidate.transform[3] = pose[1];
 	candidate.transform[7] = pose[2];
 	candidate.transform[11] = pose[3];
+	if (auto* catalog = globals::features::dx12Control.GetNativeTextures()) {
+		const auto* property = geometryRuntime.shaderProperty.get();
+		if (property && property->material)
+			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
+	}
 	runtime->geometryCapture.Observe(candidate, frame, grid);
 }
 
