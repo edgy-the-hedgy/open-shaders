@@ -12,6 +12,11 @@
 
 namespace NativeTextures
 {
+	namespace
+	{
+		constexpr uint64_t kMaxSourceBytes = 128 * DX12Native::VideoMemoryBudget::kMiB;
+		constexpr uint64_t kMaxStagingBytes = 128 * DX12Native::VideoMemoryBudget::kMiB;
+	}
 	bool NormalFormatEligible(DXGI_FORMAT format)
 	{
 		// All these formats have ordinary unsigned RGBA sampling semantics.
@@ -27,6 +32,15 @@ namespace NativeTextures
 		}
 	}
 
+	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	{
+		return sourceBytes && sourceBytes <= kMaxSourceBytes && NormalFormatEligible(metadata.format) &&
+			NormalMetadataEligible(metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D, metadata.IsCubemap(),
+				metadata.arraySize, metadata.width, metadata.height, metadata.mipLevels) &&
+			metadata.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+			metadata.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && metadata.mipLevels <= D3D12_REQ_MIP_LEVELS;
+	}
+
 	std::shared_ptr<TextureUpload> UploadOriginalNormal(ID3D12Device* device, ID3D12CommandQueue* queue,
 		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred)
 	{
@@ -35,12 +49,7 @@ namespace NativeTextures
 		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
 			!NormalFormatEligible(expected.format) || DX12Native::GpuDeviceRemoved(device))
 			return {};
-		constexpr uint64_t kMaxSourceBytes = 128 * DX12Native::VideoMemoryBudget::kMiB;
-		constexpr uint64_t kMaxStagingBytes = 128 * DX12Native::VideoMemoryBudget::kMiB;
-		if (!NormalMetadataEligible(expected.dimension == DirectX::TEX_DIMENSION_TEXTURE2D,
-			expected.IsCubemap(), expected.arraySize, expected.width, expected.height, expected.mipLevels) ||
-			expected.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-			expected.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || expected.mipLevels > D3D12_REQ_MIP_LEVELS)
+		if (!NormalSourceEligible(expected, 1))
 			return {};
 
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };

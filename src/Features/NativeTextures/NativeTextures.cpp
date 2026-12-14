@@ -87,7 +87,7 @@ namespace NativeTextures
 
 		void QueueResidency(const std::string& path, Source& source)
 		{
-			if (source.substituted && source.header == HeaderState::Ready && NormalFormatEligible(source.metadata.format) &&
+			if (source.substituted && source.header == HeaderState::Ready && NormalSourceEligible(source.metadata, source.bytes) &&
 				!source.resident && !source.residencyQueued && !source.residencyFailed) {
 				pendingResidency.push_back(path);
 				source.residencyQueued = true;
@@ -179,7 +179,7 @@ namespace NativeTextures
 				std::scoped_lock lock(mutex);
 				if (retired)
 					break;
-				if (const auto entry = sources.find(path); entry != sources.end()) {
+				if (const auto entry = sources.find(path); entry != sources.end() && entry->second.header != HeaderState::Ready) {
 					entry->second.header = result.valid ? HeaderState::Ready : HeaderState::Unavailable;
 					entry->second.metadata = result.metadata;
 					entry->second.bytes = result.bytes;
@@ -284,9 +284,7 @@ namespace NativeTextures
 		if (!result.valid)
 			result = InspectHeader(path);
 		const auto& meta = result.metadata;
-		if (!result.valid || !NormalFormatEligible(meta.format) ||
-			!NormalMetadataEligible(meta.dimension == DirectX::TEX_DIMENSION_TEXTURE2D, meta.IsCubemap(),
-				meta.arraySize, meta.width, meta.height, meta.mipLevels))
+		if (!result.valid || !NormalSourceEligible(meta, result.bytes))
 			return false;
 		std::scoped_lock lock(current->mutex);
 		if (current->retired)
@@ -392,6 +390,7 @@ namespace NativeTextures
 			{ "headersReady", ready }, { "headersUnavailable", unavailable }, { "headersPending", current->sources.size() - ready - unavailable },
 			{ "normalCandidates", candidates }, { "headerEligibleNormalCandidates", verified }, { "sourceFileBytes", sourceBytes },
 			{ "substitutionRequests", substitutionRequests.load(std::memory_order_relaxed) },
+			{ "pooledDummyResources", NormalDummyReady() ? 1 : 0 }, { "dummyLogicalTexelBytes", NormalDummyReady() ? 4 : 0 },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
 			{ "residentTextures", resident }, { "residentAllocationBytes", residentBytes },
 			{ "pendingResidency", current->pendingResidency.size() },

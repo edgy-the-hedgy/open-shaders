@@ -25,6 +25,7 @@ namespace NativeTextures
 	};
 
 	void InstallNormalSubstitution();
+	bool NormalDummyReady();
 	class Catalog
 	{
 	public:

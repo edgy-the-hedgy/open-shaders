@@ -15,6 +15,7 @@
 #include "Utils/D3D.h"
 #include "Utils/StringUtils.h"
 
+#include <atomic>
 #include <mutex>
 
 namespace NativeTextures
@@ -30,6 +31,19 @@ namespace NativeTextures
 		};
 		thread_local LoadContext loadContext;
 		thread_local bool protectedLoad = false;
+		std::atomic<bool> dummyReady{ false };
+
+		bool ValidSet(RE::BSTextureSet* set)
+		{
+			const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
+			return set && expected && set->GetRTTI() && set->GetRTTI()->IsKindOf(expected);
+		}
+
+		struct TextureRequest
+		{
+			static void thunk(const char* path, bool demand, RE::NiPointer<RE::NiTexture>& out, bool isHeightMap);
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
 
 		bool ProtectedModel(std::string_view path)
 		{
@@ -57,10 +71,9 @@ namespace NativeTextures
 				if (pool->normal)
 					return pool->normal;
 			}
-			using Request = void(const char*, bool, RE::NiPointer<RE::NiTexture>&, bool);
-			static REL::Relocation<Request> request{ REL::RelocationID(98986, 105640) };
 			RE::NiPointer<RE::NiTexture> texture;
-			request(kNormalDummyAsset, true, texture, false);
+			// Use the original trampoline to avoid recursively redirecting the dummy request.
+			TextureRequest::func(kNormalDummyAsset, true, texture, false);
 			auto* source = texture ? netimmerse_cast<RE::NiSourceTexture*>(texture.get()) : nullptr;
 			if (!source || !source->name.c_str() || Util::NormalizeTexturePath(source->name.c_str()) != kNormalDummyAsset ||
 				!source->rendererTexture || !source->rendererTexture->resourceView)
@@ -81,7 +94,57 @@ namespace NativeTextures
 			std::scoped_lock lock(pool->mutex);
 			if (!pool->normal)
 				pool->normal = Pointer(source);
+			dummyReady.store(true, std::memory_order_release);
 			return pool->normal;
+		}
+
+		bool NormalDestination(const void* out)
+		{
+			if (!loadContext.material)
+				return false;
+			const auto& material = *loadContext.material;
+			// A temporary smart pointer is permitted only with an exact TXST
+			// witness; never redirect another known material field.
+			return out != static_cast<const void*>(&material.diffuseTexture) &&
+				out != static_cast<const void*>(&material.rimSoftLightingTexture) &&
+				out != static_cast<const void*>(&material.specularBackLightingTexture);
+		}
+
+		Pointer TryNormal(std::string_view request, const void* destination)
+		{
+			auto* catalog = globals::features::dx12Control.GetNativeTextures();
+			if (!catalog || protectedLoad || !loadContext.material || !loadContext.set ||
+				loadContext.material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault ||
+				!NormalDestination(destination))
+				return {};
+			const auto path = Util::NormalizeTexturePath(request);
+			if (!Util::IsValidTexturePath(path))
+				return {};
+			uint32_t roles = 0;
+			for (uint32_t index = 0; index < kAuthoredSlots; ++index) {
+				const auto* other = loadContext.set->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(index));
+				if (other && Util::NormalizeTexturePath(other) == path)
+					roles |= 1u << index;
+			}
+			if (!NormalCandidate(path, roles, true))
+				return {};
+			auto dummy = NormalDummy();
+			return dummy && catalog->RecordNormalSubstitution(path) ? dummy : Pointer{};
+		}
+
+		void TextureRequest::thunk(const char* path, bool demand, RE::NiPointer<RE::NiTexture>& out, bool isHeightMap)
+		{
+			try {
+				if (path && !isHeightMap) {
+					if (auto dummy = TryNormal(path, &out)) {
+						out = dummy;
+						return;
+					}
+				}
+			} catch (...) {
+				// Engine loading remains authoritative on failed admission.
+			}
+			func(path, demand, out, isHeightMap);
 		}
 
 		template <class T>
@@ -94,9 +157,9 @@ namespace NativeTextures
 				loadContext = {};
 				if (!protectedLoad && material && globals::features::dx12Control.GetNativeTextures() &&
 					material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault) {
-					const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
-					if (set && expected && set->GetRTTI() && set->GetRTTI()->IsKindOf(expected))
-						loadContext = { material, set };
+					auto* source = ValidSet(set) ? set : material->textureSet.get();
+					if (ValidSet(source))
+						loadContext = { material, source };
 				}
 				func(material, argument, set);
 			}
@@ -109,22 +172,11 @@ namespace NativeTextures
 			static void thunk(RE::BSTextureSet* set, RE::BSTextureSet::Texture slot, Pointer& out)
 			{
 				try {
-					auto* catalog = globals::features::dx12Control.GetNativeTextures();
-					if (catalog && !protectedLoad && loadContext.material && set == loadContext.set &&
-						uint32_t(slot) == kNormalSlot && &out == &loadContext.material->normalTexture) {
+					if (set && set == loadContext.set && uint32_t(slot) == kNormalSlot) {
 						const auto* authored = set->GetTexturePath(slot);
-						const auto path = authored ? Util::NormalizeTexturePath(authored) : std::string{};
-						uint32_t roles = 0;
-						for (uint32_t index = 0; index < kAuthoredSlots; ++index) {
-							const auto* other = set->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(index));
-							if (other && Util::NormalizeTexturePath(other) == path)
-								roles |= 1u << index;
-						}
-						if (Util::IsValidTexturePath(path) && NormalCandidate(path, roles, true)) {
-							auto dummy = NormalDummy();
-							if (dummy && catalog->RecordNormalSubstitution(path)) {
-								// TXST and its original path remain untouched. Only this
-								// destination field receives the shared neutral resource.
+						if (authored) {
+							if (auto dummy = TryNormal(authored, &out)) {
+								// TXST and its original path remain untouched.
 								out = std::move(dummy);
 								return;
 							}
@@ -144,17 +196,27 @@ namespace NativeTextures
 			static void thunk(Property* property, RE::NiStream& stream)
 			{
 				struct Restore { bool previous; ~Restore() { protectedLoad = previous; } } restore{ protectedLoad };
-				protectedLoad = protectedLoad || ProtectedModel(stream.inputFilePath);
+				try {
+					protectedLoad = protectedLoad || ProtectedModel(stream.inputFilePath);
+				} catch (...) {
+					protectedLoad = true;
+				}
 				func(property, stream);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 	}
 
+	bool NormalDummyReady()
+	{
+		return dummyReady.load(std::memory_order_acquire);
+	}
+
 	void InstallNormalSubstitution()
 	{
 		static std::once_flag once;
 		std::call_once(once, [] {
+			stl::detour_thunk<TextureRequest>(REL::RelocationID(98986, 105640));
 			stl::write_vfunc<0x26, SetTexture<RE::BSShaderTextureSet>>(RE::BSShaderTextureSet::VTABLE[0]);
 			stl::write_vfunc<0x26, SetTexture<RE::BGSTextureSet>>(RE::BGSTextureSet::VTABLE[1]);
 			stl::write_vfunc<0x08, LoadMaterial<RE::BSLightingShaderMaterialBase>>(RE::BSLightingShaderMaterialBase::VTABLE[0]);
