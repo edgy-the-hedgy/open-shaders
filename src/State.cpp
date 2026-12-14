@@ -879,7 +879,7 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 		if (loadNativeFirst && dx12.GetActiveMode() != DX12Native::RendererMode::FullNative)
 			logger::warn("Full Native could not initialize; baseline feature boot preferences were retained.");
 		if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative && !restoring && !restoringDefaults) {
-			logger::info("Full Native boot feature set: {}", fmt::join(Feature::GetLoadedFeatureNames(), ", "));
+			logger::info("Full Native boot feature set: {}", fmt::format("{}", fmt::join(Feature::GetLoadedFeatureNames(), ", ")));
 			if (!globals::features::upscaling.loaded)
 				logger::warn("Full Native requires Upscaling, but it could not be loaded.");
 		}
