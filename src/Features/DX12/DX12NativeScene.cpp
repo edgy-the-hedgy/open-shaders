@@ -1,5 +1,6 @@
 #include "DX12NativeScene.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
+#include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
 #include "Features/ReverseZ.h"
@@ -188,11 +189,12 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
-			primaryVisibility.Reset();
+			if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticOff)
+				primaryVisibility.Reset();
 		}
 		ImGui::TextDisabled("Diagnostic color only: disable upscaling, TAA and frame generation.");
 	}

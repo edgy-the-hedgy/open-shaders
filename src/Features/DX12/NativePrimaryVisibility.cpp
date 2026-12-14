@@ -1,4 +1,5 @@
 #include "NativePrimaryVisibility.h"
+#include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
@@ -20,8 +21,6 @@ namespace DX12Native
 {
 	namespace
 	{
-		constexpr uint32_t kClearMode = 1;
-		constexpr uint64_t kVisibilityRecordBytes = 16;
 		constexpr uint64_t kMaxBytecodeBytes = 4 * VideoMemoryBudget::kMiB;
 		constexpr uint64_t kTableAlignment = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
 		struct Constants
@@ -29,8 +28,10 @@ namespace DX12Native
 			Matrix inverseProjection, inverseView;
 			float4 positionAdjust;
 			uint32_t width, height, projectionMode, diagnosticMode;
+			Matrix viewProjection;
 		};
-		static_assert(sizeof(Constants) == 160);
+		static_assert(offsetof(Constants, viewProjection) == 160);
+		static_assert(sizeof(Constants) == 224 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
 		struct Pipeline
 		{
@@ -63,7 +64,7 @@ namespace DX12Native
 				hit.HitGroupExport = L"PrimaryHitGroup";
 				hit.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
 				hit.ClosestHitShaderImport = L"PrimaryClosestHit";
-				const D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{ uint32_t(kVisibilityRecordBytes), 2 * sizeof(float) };
+				const D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{ uint32_t(kPrimaryVisibilityRecordBytes), 2 * sizeof(float) };
 				const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{ root.get() };
 				const D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{ 1 };
 				const D3D12_STATE_SUBOBJECT subobjects[]{
@@ -133,7 +134,7 @@ namespace DX12Native
 				throw std::runtime_error("Native diagnostic target format has no typed UAV store");
 			const auto textureDesc = CD3DX12_RESOURCE_DESC::Tex2D(format, extent.width, extent.height, 1, 1, 1, 0,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
-			const auto visibilityDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(extent.width) * extent.height * kVisibilityRecordBytes,
+			const auto visibilityDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(extent.width) * extent.height * kPrimaryVisibilityRecordBytes,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 			const auto colorBytes = device->GetResourceAllocationInfo(0, 1, &textureDesc).SizeInBytes;
 			const auto visibilityBytes = traversal ? device->GetResourceAllocationInfo(0, 1, &visibilityDesc).SizeInBytes : 0;
@@ -212,7 +213,7 @@ namespace DX12Native
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
 			try {
-				const bool traversal = mode != kClearMode;
+				const bool traversal = mode != kPrimaryDiagnosticClear;
 				{
 					std::scoped_lock lock(mutex);
 					mailbox.reset();
@@ -263,7 +264,7 @@ namespace DX12Native
 				if (traversal) {
 					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
-						camera.renderExtent.width, camera.renderExtent.height, 0, mode };
+						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose() };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -318,10 +319,10 @@ namespace DX12Native
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode)
 	{
-		if (!camera || !camera->renderExtent.Valid() || !mode || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticDepth || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
-		if (mode != kClearMode && !scene)
+		if (mode != kPrimaryDiagnosticClear && !scene)
 			return;
 		if (!state)
 			state = std::make_shared<State>(backend);

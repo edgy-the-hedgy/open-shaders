@@ -1,11 +1,9 @@
 #include "NativePrimaryRay.hlsli"
 #include "Common/NativeGeometryMasks.hlsli"
+#include "Common/NativePrimaryVisibilityABI.hlsli"
 
 // Publication-local surface indices address the exact static TLAS input array.
 // Current static BLAS builds contain one geometry descriptor per mesh.
-static const uint kMissSurface = 0xffffffffu;
-static const uint kUnavailableSurface = 0xfffffffeu;
-static const uint kMaxInstanceIndex = 0x00ffffffu;
 
 RaytracingAccelerationStructure Scene : register(t0);
 RWStructuredBuffer<uint4> Visibility : register(u0);
@@ -19,6 +17,7 @@ cbuffer PrimaryInputs : register(b0)
     uint2 Size;
     uint ProjectionMode;
     uint DiagnosticMode;
+    row_major float4x4 ViewProjection;
 };
 
 struct PrimaryPayload
@@ -32,7 +31,7 @@ struct PrimaryPayload
 [shader("miss")]
 void PrimaryMiss(inout PrimaryPayload payload)
 {
-    payload.surface = kMissSurface;
+    payload.surface = kPrimaryMissSurface;
     payload.primitive = 0u;
     payload.barycentrics = 0u;
     payload.distance = -1.0f;
@@ -42,8 +41,8 @@ void PrimaryMiss(inout PrimaryPayload payload)
 void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
     const uint instance = InstanceIndex();
-    payload.surface = GeometryIndex() == 0u && instance <= kMaxInstanceIndex
-        ? instance : kUnavailableSurface;
+    payload.surface = GeometryIndex() == 0u && instance <= kPrimaryMaxInstanceIndex
+        ? instance : kPrimaryUnavailableSurface;
     payload.primitive = PrimitiveIndex();
     const uint2 barycentrics = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     payload.barycentrics = barycentrics.x | (barycentrics.y << 16u);
@@ -57,7 +56,7 @@ void PrimaryRayGen()
     if (any(pixel >= Size))
         return;
 
-    PrimaryPayload payload = { kUnavailableSurface, 0u, 0u, -1.0f };
+    PrimaryPayload payload = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
     RayDesc ray;
     float3 origin;
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
@@ -71,17 +70,27 @@ void PrimaryRayGen()
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
 
     float3 color = 0.0f;
-    if (payload.surface == kUnavailableSurface)
+    if (payload.surface == kPrimaryUnavailableSurface)
         color = float3(1.0f, 0.0f, 1.0f);
-    else if (payload.surface != kMissSurface)
+    else if (payload.surface != kPrimaryMissSurface)
     {
-        if (DiagnosticMode == 3u)
+        if (DiagnosticMode == kPrimaryDiagnosticIdentity)
         {
             const uint hash = (payload.surface + 1u) * 0x9e3779b9u;
             color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
         }
-        else if (DiagnosticMode == 4u)
+        else if (DiagnosticMode == kPrimaryDiagnosticDistance)
             color = saturate(log2(1.0f + payload.distance) / 16.0f);
+        else if (DiagnosticMode == kPrimaryDiagnosticDepth)
+        {
+            // Engine camera matrices use position-adjusted world coordinates.
+            const float3 world = ray.Origin + ray.Direction * payload.distance - PositionAdjust.xyz;
+            const float4 clip = mul(ViewProjection, float4(world, 1.0f));
+            if (all(isfinite(clip)) && clip.w > 0.0f)
+                color = saturate(clip.z / clip.w);
+            else
+                color = float3(1.0f, 0.0f, 1.0f);
+        }
         else
             color = 1.0f;
     }

@@ -57,7 +57,7 @@ namespace NativeComposite
 	class Composite
 	{
 	public:
-		/** @brief Observes the existing engine inputs at the pre-upscaling boundary without changing them. */
+		/** @brief Consumes compatible diagnostic color at the pre-upscaling boundary. */
 		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
 		uint64_t PrepareFrame(FrameContext context);
