@@ -191,7 +191,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness", "DXR world-space tangents" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -211,7 +211,8 @@ void DX12NativeScene::DrawDevSettings()
 			"RGB = interpolated vertex color.",
 			"RGB = authored diffuse color, without lighting.",
 			"Hashed colors = authored material identities.",
-			"Green = positive tangent handedness; orange = negative handedness."
+			"Green = positive tangent handedness; orange = negative handedness.",
+			"RGB = interpolated world-space tangent, mapped from [-1, 1] to [0, 1]."
 		};
 		ImGui::TextWrapped("%s", descriptions[primaryDiagnosticMode < IM_ARRAYSIZE(descriptions) ? primaryDiagnosticMode : 0u]);
 		if (primaryDiagnosticMode >= DX12Native::kPrimaryDiagnosticNormals)
@@ -1160,7 +1161,7 @@ json DX12NativeScene::GetStatus() const
 					bytes += part.Bytes();
 			}
 		status["nativeCharacterGeometry"] = { { "frame", characters->frame }, { "instances", characters->surfaces.size() },
-			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "bind_pose_or_local" } };
+			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "posed_world_or_rigid_local" } };
 	}
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
 		status["primaryVisibility"] = primaryVisibility.GetStatus();

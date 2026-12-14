@@ -23,6 +23,7 @@ namespace DX12Native
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticTextured = 11u;
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticMaterial = 12u;
 	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticHandedness = 13u;
+	NATIVE_VISIBILITY_CONST kPrimaryDiagnosticTangents = 14u;
 
 	// Surface indices are local to their exact pinned static/dynamic TLAS publication.
 	NATIVE_VISIBILITY_CONST kPrimaryStaticScene = 1u;

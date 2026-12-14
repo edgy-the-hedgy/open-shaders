@@ -1621,6 +1621,7 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
 	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 176);
 	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 208);
+	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
 	const NativeGeometry::DynamicPartRecord opaquePart;
 	CHECK(opaquePart.alphaTest == 0);
 	CHECK(opaquePart.materialAlpha == 1.0f);

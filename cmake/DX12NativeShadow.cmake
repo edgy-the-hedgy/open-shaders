@@ -33,6 +33,7 @@ if(NATIVE_SHADOW_DXC)
         set(_contracts)
         set(_profile cs_6_5)
         set(_entry -E main)
+        set(_defines)
         if(_name STREQUAL "ShadowRTRawSlices")
             set(_source_name "ShadowRT")
             set(_contracts ${_shadow_contracts})
@@ -41,6 +42,9 @@ if(NATIVE_SHADOW_DXC)
                 ${_shadow_contracts}
                 "${_native_source_dir}/ShadowRT.hlsl6"
             )
+        elseif(_name STREQUAL "CharacterSkinningNative")
+            set(_source_name "CharacterSkinning")
+            set(_defines -D NATIVE_POSED_ATTRIBUTES=1)
         elseif(_name STREQUAL "BuildStaticLightGuide")
             set(_contracts
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
@@ -65,7 +69,7 @@ if(NATIVE_SHADOW_DXC)
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
             COMMAND
                 "${NATIVE_SHADOW_DXC}" -T ${_profile} ${_entry} -HV 2021 -O3
-                ${NATIVE_SHADER_VALIDATION_FLAGS} -I
+                ${NATIVE_SHADER_VALIDATION_FLAGS} ${_defines} -I
                 "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo "${_dxil}"
                 "${_source}"
             DEPENDS "${_source}" ${_contracts}

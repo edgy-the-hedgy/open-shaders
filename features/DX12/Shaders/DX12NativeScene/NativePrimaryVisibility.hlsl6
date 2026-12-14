@@ -245,6 +245,12 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
 
 bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c, float3 weights, out float3 normal)
 {
+    if ((surface.flags & kGeometryPosedAttributes) != 0u &&
+        any((uint3(a.y, b.y, c.y) >> 24u) == 0u))
+    {
+        normal = 0.0f;
+        return false;
+    }
     const float3 local = (UnpackRGBA(a.y).xyz * weights.x + UnpackRGBA(b.y).xyz * weights.y +
         UnpackRGBA(c.y).xyz * weights.z) * 2.0f - 1.0f;
     const float3 r0 = surface.row0.xyz, r1 = surface.row1.xyz, r2 = surface.row2.xyz;
@@ -372,6 +378,24 @@ void PrimaryRayGen()
                 }
             }
         }
+        else if (DiagnosticMode == kPrimaryDiagnosticTangents)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasTangent, surface, a, b, c, weights) &&
+                ((surface.flags & kGeometryPosedAttributes) == 0u ||
+                    all((uint3(a.z, b.z, c.z) & 0x00ffffffu) != 0u)))
+            {
+                const float3 local = (UnpackRGBA(a.z).xyz * weights.x + UnpackRGBA(b.z).xyz * weights.y +
+                    UnpackRGBA(c.z).xyz * weights.z) * 2.0f - 1.0f;
+                const float3 world = TransformEdge(surface, local);
+                const float lengthSquared = dot(world, world);
+                if (isfinite(lengthSquared) && lengthSquared > 1e-16f)
+                    color = world * rsqrt(lengthSquared) * 0.5f + 0.5f;
+            }
+        }
         else if (DiagnosticMode == kPrimaryDiagnosticHandedness)
         {
             NativeGeometrySurface surface;
@@ -380,8 +404,12 @@ void PrimaryRayGen()
             color = float3(1.0f, 0.0f, 1.0f);
             if (ReadAttributes(payload, kGeometryHasTangent | kGeometryHasHandedness, surface, a, b, c, weights))
             {
-                const float handedness = UnpackRGBA(a.z).w * weights.x + UnpackRGBA(b.z).w * weights.y + UnpackRGBA(c.z).w * weights.z;
-                color = handedness > 0.5f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.3f, 0.0f);
+                const uint3 orientations = uint3(a.z, b.z, c.z) >> 24u;
+                if (all((orientations == 0u) | (orientations == 255u)))
+                {
+                    const float handedness = UnpackRGBA(a.z).w * weights.x + UnpackRGBA(b.z).w * weights.y + UnpackRGBA(c.z).w * weights.z;
+                    color = handedness > 0.5f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.3f, 0.0f);
+                }
             }
         }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)

@@ -247,10 +247,12 @@ namespace DX12Native
 						record.attributeBuffer = bufferIndex(source.renderAttributes->buffer.get());
 						record.attributeOffset = source.renderAttributes->offsets[i];
 						record.attributeVertexCount = part.vertexCount;
-						// Actor vertices are already posed in world space. Bind-pose
-						// normals/tangents must not be presented as posed shading data.
+						// Actor directions are transformed by the same GPU skinning dispatch as their positions.
+						const bool posed = source.renderAttributes->posed;
 						record.flags |= part.attributes->flags &
-							(source.kind == CharacterSurface::Kind::RigidMover ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
+							(source.kind == CharacterSurface::Kind::RigidMover || posed ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
+						if (posed)
+							record.flags |= kGeometryPosedAttributes;
 						if (!part.material.diffusePath.empty()) {
 							const auto [found, inserted] = materialIndices.try_emplace(part.material.diffusePath, uint32_t(result.paths.size()));
 							if (inserted)
@@ -722,7 +724,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticHandedness || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticTangents || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (mode != kPrimaryDiagnosticClear && !scene && !characters)
