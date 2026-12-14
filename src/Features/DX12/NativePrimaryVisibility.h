@@ -9,12 +9,15 @@
 
 namespace DX12Native
 {
-	// Owns the initial static-only Full Native diagnostic producer. No shadow or light inputs.
+	struct CharacterCasterFrame;
+
+	// Full Native primary traversal of independently published static and dynamic geometry.
 	class PrimaryVisibility
 	{
 	public:
 		void Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
-			std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode);
+			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
+			DXGI_FORMAT format, uint32_t mode);
 		std::optional<NativeComposite::Output> Take(const NativeCameraSnapshot& camera, uint32_t mode);
 		void Reset() { state.reset(); }
 

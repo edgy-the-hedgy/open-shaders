@@ -2,6 +2,7 @@
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
+#include "DX12NativeCharacterCasters.h"
 #include "DX12TaskScheduler.h"
 #include "GraphicsInterop.h"
 #include "NativeResourceUpload.h"
@@ -29,9 +30,10 @@ namespace DX12Native
 			float4 positionAdjust;
 			uint32_t width, height, projectionMode, diagnosticMode;
 			Matrix viewProjection;
+			uint32_t sceneDomains, reserved[3]{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
-		static_assert(sizeof(Constants) == 224 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(sizeof(Constants) == 240 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
 		struct Pipeline
 		{
@@ -42,13 +44,15 @@ namespace DX12Native
 			explicit Pipeline(ID3D12Device5* device)
 			{
 				D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 };
-				D3D12_ROOT_PARAMETER params[4]{};
+				D3D12_ROOT_PARAMETER params[5]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 				params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 				params[3].DescriptorTable = { 1, &range };
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 4, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[4].Descriptor.ShaderRegister = 1;
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 5, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
@@ -121,6 +125,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 			std::shared_ptr<const Pipeline> pipeline;
 			std::shared_ptr<const TopLevel> scene;
+			std::shared_ptr<const CharacterCasterFrame> characters;
 		};
 
 		std::shared_ptr<Frame> CreateFrame(const GraphicsBackend& backend, NativeComposite::Extent extent,
@@ -208,7 +213,8 @@ namespace DX12Native
 			}
 		}
 
-		void Run(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode)
+		void Run(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene,
+			std::shared_ptr<const CharacterCasterFrame> characters, DXGI_FORMAT format, uint32_t mode)
 		{
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
@@ -221,8 +227,13 @@ namespace DX12Native
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
 					return;
-				if (traversal && (!scene || !scene->acceleration || !scene->inputs || !scene->producerFence ||
-					scene->producerFence->GetCompletedValue() == UINT64_MAX || scene->producerFence->GetCompletedValue() < scene->producerValue))
+				if (scene && (!scene->acceleration || !scene->inputs || !scene->producerFence ||
+					!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue)))
+					scene.reset();
+				if (characters && (!characters->Submitted(camera.identity.frame, characters->scope) ||
+					characters->surfaces.empty() || (scene && characters->scope != scene->scope)))
+					characters.reset();
+				if (traversal && !scene && !characters)
 					return;
 				std::shared_ptr<Frame>* available = nullptr;
 				for (auto& slot : slots) {
@@ -250,6 +261,7 @@ namespace DX12Native
 					pipeline = std::make_shared<Pipeline>(dxr.get());
 				}
 				frame->scene = traversal ? std::move(scene) : nullptr;
+				frame->characters = traversal ? std::move(characters) : nullptr;
 				frame->pipeline = traversal ? pipeline : nullptr;
 				frame->readyValue = 0;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -264,11 +276,16 @@ namespace DX12Native
 				if (traversal) {
 					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
-						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose() };
+						camera.renderExtent.width, camera.renderExtent.height, 0, mode, camera.entry.viewData.viewProjMat.Transpose(),
+						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u) };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
-					commands->SetComputeRootShaderResourceView(1, frame->scene->acceleration->GetGPUVirtualAddress());
+					const auto staticAddress = frame->scene ? frame->scene->acceleration->GetGPUVirtualAddress() : 0;
+					const auto dynamicAddress = frame->characters ? frame->characters->acceleration->GetGPUVirtualAddress() : 0;
+					// Bind a valid TLAS in each slot; the domain flags forbid traversing an absent one.
+					commands->SetComputeRootShaderResourceView(1, staticAddress ? staticAddress : dynamicAddress);
+					commands->SetComputeRootShaderResourceView(4, dynamicAddress ? dynamicAddress : staticAddress);
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
@@ -284,6 +301,14 @@ namespace DX12Native
 				DX::ThrowIfFailed(commands->Close());
 				const auto ready = frame->ready.Next();
 				const auto consumed = frame->consumed.Next();
+				if (frame->characters) {
+					const auto& dynamic = *frame->characters;
+					const auto completed = dynamic.readyFence->GetCompletedValue();
+					if (completed == UINT64_MAX)
+						return;
+					if (completed < dynamic.readyValue)
+						DX::ThrowIfFailed(backend.commandQueue->Wait(dynamic.readyFence.get(), dynamic.readyValue));
+				}
 				ID3D12CommandList* lists[]{ commands };
 				backend.commandQueue->ExecuteCommandLists(1, lists);
 				frame->readyValue = UINT64_MAX;
@@ -317,12 +342,13 @@ namespace DX12Native
 	};
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
-		std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format, uint32_t mode)
+		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
+		DXGI_FORMAT format, uint32_t mode)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticDepth || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticDomain || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
-		if (mode != kPrimaryDiagnosticClear && !scene)
+		if (mode != kPrimaryDiagnosticClear && !scene && !characters)
 			return;
 		if (!state)
 			state = std::make_shared<State>(backend);
@@ -333,8 +359,8 @@ namespace DX12Native
 		const auto revision = camera->revision;
 		const auto scheduler = DX12::GetTaskScheduler();
 		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
-			[current, camera = std::move(camera), scene = std::move(scene), format, mode] {
-				current->Run(*camera, scene, format, mode);
+			[current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters), format, mode] {
+				current->Run(*camera, scene, characters, format, mode);
 			})) {
 			current->offeredRevision = revision;
 			current->offeredMode = mode;

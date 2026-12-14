@@ -2,10 +2,11 @@
 #include "Common/NativeGeometryMasks.hlsli"
 #include "Common/NativePrimaryVisibilityABI.hlsli"
 
-// Publication-local surface indices address the exact static TLAS input array.
-// Current static BLAS builds contain one geometry descriptor per mesh.
+// Publication-local surface indices address the exact TLAS input arrays.
+// Static and current dynamic BLAS builds use one geometry descriptor per instance.
 
 RaytracingAccelerationStructure Scene : register(t0);
+RaytracingAccelerationStructure DynamicScene : register(t1);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 
@@ -18,6 +19,8 @@ cbuffer PrimaryInputs : register(b0)
     uint ProjectionMode;
     uint DiagnosticMode;
     row_major float4x4 ViewProjection;
+    uint SceneDomains;
+    uint3 Reserved;
 };
 
 struct PrimaryPayload
@@ -62,9 +65,24 @@ void PrimaryRayGen()
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin))
     {
-        // Initial static diagnostic traversal uses the existing receiver mask.
-        // Alpha-baked geometry is intersection-only until its primitive mapping is retained.
-        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, payload);
+        payload.surface = kPrimaryMissSurface;
+        // Alpha-baked triangles remain intersection-only until original primitive mapping is retained.
+        if ((SceneDomains & kPrimaryStaticScene) != 0u)
+            TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, payload);
+        if ((SceneDomains & kPrimaryDynamicScene) != 0u)
+        {
+            RayDesc movingRay = ray;
+            if (payload.distance >= 0.0f)
+                movingRay.TMax = min(movingRay.TMax, payload.distance);
+            PrimaryPayload moving = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+            TraceRay(DynamicScene, RAY_FLAG_FORCE_OPAQUE, kDynamicReceiver, 0u, 0u, 0u, movingRay, moving);
+            if (moving.distance >= 0.0f && (payload.distance < 0.0f || moving.distance < payload.distance))
+            {
+                if (moving.surface != kPrimaryUnavailableSurface)
+                    moving.surface |= kPrimaryDynamicSurfaceBit;
+                payload = moving;
+            }
+        }
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
@@ -79,6 +97,8 @@ void PrimaryRayGen()
             const uint hash = (payload.surface + 1u) * 0x9e3779b9u;
             color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
         }
+        else if (DiagnosticMode == kPrimaryDiagnosticDomain)
+            color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);
         else if (DiagnosticMode == kPrimaryDiagnosticDistance)
             color = saturate(log2(1.0f + payload.distance) / 16.0f);
         else if (DiagnosticMode == kPrimaryDiagnosticDepth)

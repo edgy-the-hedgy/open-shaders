@@ -189,7 +189,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -513,11 +513,18 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		!globals::state || !globals::state->IsDeveloperMode() || globals::features::dx12Resources().IsLoading() ||
 		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId())
 		return;
-	auto scene = GetPublishedScene();
+	if (!camera)
+		return;
 	const auto location = Util::GetPlayerSpatialLocation();
-	if (!location || !location->cell || (scene && scene->scope != (location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID())))
+	const auto scope = location && location->cell ? (location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID()) : 0u;
+	auto scene = GetPublishedScene();
+	if (!scope || (scene && scene->scope != scope))
 		scene.reset();
-	primaryVisibility.Offer(*backend, camera, std::move(scene), format, primaryDiagnosticMode);
+	// Use already submitted poses only; do not capture unfinished engine animation state at camera publication.
+	auto characters = GetPublishedCharacters();
+	if (!scope || !characters || !characters->Submitted(camera->identity.frame, scope))
+		characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : nullptr;
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode);
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
@@ -682,7 +689,7 @@ void DX12NativeScene::PrepareNativeFrame()
 		if (legacy)
 			PrewarmShadowResources(frame, scope);
 		if (!characterCasters)
-			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
+			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(!legacy);
 		characterCasters->Prepare(*backend, frame, scope,
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}

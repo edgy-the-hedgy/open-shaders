@@ -42,13 +42,22 @@
 
 namespace DX12Native
 {
-	// A frame-local world-space caster-only scene. No material IDs are shared with the static TLAS, and this scene cannot supply primary receivers.
+	// Frame-local world-space acceleration publication. Rendering metadata is optional and only captured in Full Native.
+	struct CharacterSurface
+	{
+		enum class Kind : uint8_t { NPCGroup, PlayerGroup, RigidMover };
+		Kind kind = Kind::NPCGroup;
+		uint32_t triangleCount = 0;
+		uintptr_t objectIdentity = 0; // Opaque session identity, never dereferenced by a consumer.
+		std::array<float, 12> transform{};
+	};
 	struct CharacterCasterFrame
 	{
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
 		std::vector<uint32_t> topologyIndices;
+		std::vector<CharacterSurface> surfaces; // Exactly TLAS instance order, one BLAS geometry per record.
 		CasterBounds bounds;
 		std::shared_ptr<const CharacterCasterFrame> actorSource, playerSource;
 		std::vector<winrt::com_ptr<ID3D12Resource>> rigidResources;
@@ -752,6 +761,8 @@ namespace DX12Native
 		}
 
 	public:
+		explicit NativeCharacterCasters(bool rendering = false) : renderingMetadata(rendering) {}
+
 		~NativeCharacterCasters()
 		{
 			CancelActorWork();
@@ -816,6 +827,7 @@ namespace DX12Native
 					mesh->localBounds.IncludePoint(vertex.position);
 				}
 				mesh->indices = std::move(snapshot.indices);
+				mesh->triangleCount = uint32_t(mesh->indices.size() / 3);
 				found = moverMeshes.emplace(key, std::move(mesh)).first;
 				++newMoverMeshes;
 			}
@@ -1346,6 +1358,9 @@ namespace DX12Native
 				next->parts = snapshot.parts;
 				next->vertices = uint32_t(snapshot.vertices.size());
 				next->triangles = uint32_t(snapshot.indices.size() / 3);
+				if (renderingMetadata)
+					next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup : CharacterSurface::Kind::PlayerGroup,
+						next->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } } };
 				next->bounds = snapshot.Bounds();
 				TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
 				if (!reuse)
@@ -1474,6 +1489,7 @@ namespace DX12Native
 				next->vertices = (npc ? npc->vertices : 0u) + (player ? player->vertices : 0u);
 				next->triangles = (npc ? npc->triangles : 0u) + (player ? player->triangles : 0u);
 				next->rigidResources.clear();
+				next->surfaces.clear();
 				next->rigidInstances = 0;
 				next->bounds = {};
 				constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1504,6 +1520,8 @@ namespace DX12Native
 					instance.InstanceMask = kDynamicReceiver | kDynamicCaster;
 					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 					instances.push_back(instance);
+					if (renderingMetadata)
+						next->surfaces.push_back(actor->surfaces.front());
 					next->bounds.Include(actor->bounds);
 				}
 				std::vector<std::pair<std::shared_ptr<RigidMesh>, winrt::com_ptr<ID3D12Resource>>> built;
@@ -1561,6 +1579,9 @@ namespace DX12Native
 					instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 					instance.AccelerationStructure = blas->GetGPUVirtualAddress();
 					instances.push_back(instance);
+					if (renderingMetadata)
+						next->surfaces.push_back({ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
+							reinterpret_cast<uintptr_t>(mesh.geometry.get()), mover.transform });
 					next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
 					++next->rigidInstances;
 				}
@@ -1623,6 +1644,7 @@ namespace DX12Native
 			CasterBounds localBounds;
 			std::vector<uint32_t> indices;
 			winrt::com_ptr<ID3D12Resource> blas;
+			uint32_t triangleCount = 0;
 			uint32_t lastFrame = 0, lastTransformFrame = 0, lastMask = 0, lastSkipFrame = UINT32_MAX;
 			Bone lastTransform{}, lastObservedTransform{};
 			uint32_t lastOwnerValidation = 0, lastObservedMask = 0;
@@ -1636,6 +1658,7 @@ namespace DX12Native
 			Bone transform;
 			uint32_t mask = kDynamicReceiver | kDynamicCaster;
 		};
+		const bool renderingMetadata;
 		std::map<MeshKey, std::shared_ptr<RigidMesh>> moverMeshes;
 		std::vector<RigidInstance> movers;
 		std::array<std::shared_ptr<CharacterCasterFrame>, 4> moverSlots;
