@@ -4,6 +4,7 @@
 
 #include "../../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "AdaptiveWorkloadBudget.h"
+#include "AlphaBakeCapture.h"
 #include "CharacterTopologyPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
@@ -52,6 +53,8 @@ namespace DX12Native
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		NativeGeometry::MaterialSource material;
 		bool bindPose = false; // UV/color are valid; normals still require pose transformation.
+		bool alphaTest = false, vertexAlpha = false;
+		float alphaThreshold = 0, materialAlpha = 1;
 		uint64_t Bytes() const { return sizeof(CharacterPart) + (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
 	};
 
@@ -126,7 +129,7 @@ namespace DX12Native
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
-		bool validateSourceAge = false;
+		bool validateSourceAge = false, nonOpaqueActor = false;
 		std::vector<uint32_t> topologyIndices;
 		std::vector<CharacterSurface> surfaces; // Exactly TLAS instance order, one BLAS geometry per record.
 		CasterBounds bounds;
@@ -314,6 +317,7 @@ namespace DX12Native
 		struct ActorBuildSizing
 		{
 			uint32_t vertices = 0, indices = 0, bones = 0;
+			bool nonOpaque = false;
 			D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO bottom{}, top{};
 			uint64_t scratchBytes = 0, allocationBytes = 0;
 		};
@@ -451,6 +455,26 @@ namespace DX12Native
 			return std::isfinite(tolerance) && x * x + y * y + z * z <= tolerance * tolerance;
 		}
 
+		// Reuse the static alpha capture convention; animated cutouts are evaluated at ray hits.
+		static void CaptureRenderingMaterial(CharacterPart& part, const RE::BSShaderMaterial* material,
+			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc)
+		{
+			part.material = NativeGeometry::CaptureMaterial(material);
+			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
+				return;
+			const auto coverage = DX12::CaptureAlphaBakeMaterial(*alpha,
+				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc);
+			if (!coverage || !part.attributes || !(part.attributes->flags & NativeGeometry::kGeometryHasUV))
+				return;
+			part.material = NativeGeometry::CaptureMaterial(material, coverage->path);
+			if (part.material.diffusePath.empty())
+				return;
+			part.alphaTest = true;
+			part.vertexAlpha = coverage->vertexAlpha && (part.attributes->flags & NativeGeometry::kGeometryHasColor);
+			part.alphaThreshold = coverage->threshold;
+			part.materialAlpha = coverage->materialAlpha;
+		}
+
 		static bool CaptureRigid(RE::BSGeometry& geometry, Snapshot& out, bool captureBounds, bool rendering = false)
 		{
 			auto* tri = geometry.AsTriShape();
@@ -508,7 +532,8 @@ namespace DX12Native
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(runtime.shaderProperty ? runtime.shaderProperty->material : nullptr);
+				CaptureRenderingMaterial(part, runtime.shaderProperty ? runtime.shaderProperty->material : nullptr,
+					runtime.alphaProperty.get(), desc);
 				out.partRecords.push_back(std::move(part));
 			}
 			out.indices.insert(out.indices.end(), indices.begin(), indices.end());
@@ -521,7 +546,7 @@ namespace DX12Native
 			if (!geometry)
 				return false;
 			const auto& runtime = geometry->GetGeometryRuntimeData();
-			const auto participation = ClassifyGeometryWithRuntime(*geometry, runtime, false, !mover, UINT32_MAX);
+			const auto participation = ClassifyGeometryWithRuntime(*geometry, runtime, rendering && !mover, !mover, UINT32_MAX);
 			if (!participation || (!mover && (!participation.receiver || !participation.caster)))
 				return false;
 			const auto* property = runtime.shaderProperty.get();
@@ -596,7 +621,7 @@ namespace DX12Native
 				part.bindPose = true;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				part.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr);
+				CaptureRenderingMaterial(part, property ? property->material : nullptr, runtime.alphaProperty.get(), desc);
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
@@ -1402,7 +1427,9 @@ namespace DX12Native
 					throw std::runtime_error("DXR device unavailable");
 				D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 				geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-				geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+				const bool nonOpaque = renderingMetadata && std::ranges::any_of(snapshot.partRecords,
+					[](const CharacterPart& part) { return part.alphaTest; });
+				geometry.Flags = nonOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 				geometry.Triangles.VertexCount = UINT(snapshot.vertices.size());
 				geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
 				geometry.Triangles.VertexBuffer.StrideInBytes = 12;
@@ -1428,7 +1455,7 @@ namespace DX12Native
 				const uint64_t positionBytes = snapshot.vertices.size() * 12ull;
 				constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 				auto& sizing = actorSizing[group];
-				if (sizing.vertices != vertexCount || sizing.indices != indexCount || sizing.bones != boneCount) {
+				if (sizing.vertices != vertexCount || sizing.indices != indexCount || sizing.bones != boneCount || sizing.nonOpaque != nonOpaque) {
 					ActorBuildSizing nextSizing{};
 					device->GetRaytracingAccelerationStructurePrebuildInfo(&bottomInput, &nextSizing.bottom);
 					device->GetRaytracingAccelerationStructurePrebuildInfo(&topInput, &nextSizing.top);
@@ -1455,6 +1482,7 @@ namespace DX12Native
 					nextSizing.vertices = vertexCount;
 					nextSizing.indices = indexCount;
 					nextSizing.bones = boneCount;
+					nextSizing.nonOpaque = nonOpaque;
 					sizing = nextSizing;
 				}
 				const auto& bottomInfo = sizing.bottom;
@@ -1487,7 +1515,7 @@ namespace DX12Native
 				constexpr uint32_t kMaxActorRefits = 16;
 				const bool refit = reuse && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
 				                   (*selected)->vertices == snapshot.vertices.size() && (*selected)->topologyIndices == snapshot.indices &&
-				                   (*selected)->actorRefits < kMaxActorRefits;
+				                   (*selected)->nonOpaqueActor == nonOpaque && (*selected)->actorRefits < kMaxActorRefits;
 				reusedUnsubmitted = reuse;
 				auto next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
 				const auto reusableAttributes = renderingMetadata && reuse && !next->surfaces.empty() ?
@@ -1497,6 +1525,7 @@ namespace DX12Native
 				// Full Native is responsible for image continuity, not only shadow freshness.
 				next->allowedAge = renderingMetadata ? kFullNativeCharacterPoseAge : DX12::kMaximumCharacterPoseAge;
 				next->validateSourceAge = false;
+				next->nonOpaqueActor = nonOpaque;
 				next->parts = snapshot.parts;
 				next->vertices = uint32_t(snapshot.vertices.size());
 				next->triangles = uint32_t(snapshot.indices.size() / 3);

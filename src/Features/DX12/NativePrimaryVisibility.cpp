@@ -95,13 +95,15 @@ namespace DX12Native
 				const D3D12_EXPORT_DESC exports[]{
 					{ L"PrimaryRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
-				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, 3, exports };
+				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
 				hit.HitGroupExport = L"PrimaryHitGroup";
 				hit.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
 				hit.ClosestHitShaderImport = L"PrimaryClosestHit";
+				hit.AnyHitShaderImport = L"PrimaryAnyHit";
 				const D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{ uint32_t(kPrimaryVisibilityRecordBytes), 2 * sizeof(float) };
 				const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{ root.get() };
 				const D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{ 1 };
@@ -185,6 +187,7 @@ namespace DX12Native
 			std::vector<NativeGeometry::DynamicPartRecord> parts;
 			std::vector<ID3D12Resource*> buffers;
 			std::vector<std::string> paths;
+			std::vector<uint32_t> alphaPaths;
 		};
 
 		DynamicBindings CollectDynamicBindings(const NativeGeometry::Publication* geometry, const CharacterCasterFrame* characters)
@@ -255,6 +258,13 @@ namespace DX12Native
 							record.materialIndex = found->second;
 							record.clampMode = part.material.clampMode;
 							record.uvTransform = part.material.uvTransform;
+							if (part.alphaTest && (record.flags & kGeometryHasUV)) {
+								entry.alphaTest = 1;
+								entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
+								entry.alphaThreshold = part.alphaThreshold;
+								entry.materialAlpha = part.materialAlpha;
+								result.alphaPaths.push_back(record.materialIndex);
+							}
 						}
 					}
 				}
@@ -568,8 +578,18 @@ namespace DX12Native
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
 				const auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get());
 				NativeTextures::DiffuseSnapshot diffuse;
-				if (mode == kPrimaryDiagnosticTextured && resolveDiffuse && !dynamicBindings.paths.empty())
-					diffuse = resolveDiffuse(dynamicBindings.paths, frame->scene ? frame->scene->scope : frame->characters->scope);
+				if (resolveDiffuse && !dynamicBindings.paths.empty()) {
+					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
+					if (mode == kPrimaryDiagnosticTextured)
+						diffuse = resolveDiffuse(dynamicBindings.paths, scope);
+					else if (!dynamicBindings.alphaPaths.empty()) {
+						// Keep descriptor indices stable without requesting unrelated diffuse textures.
+						std::vector<std::string> coveragePaths(dynamicBindings.paths.size());
+						for (const auto index : dynamicBindings.alphaPaths)
+							coveragePaths[index] = dynamicBindings.paths[index];
+						diffuse = resolveDiffuse(coveragePaths, scope);
+					}
+				}
 				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->pipeline = traversal ? pipeline : nullptr;

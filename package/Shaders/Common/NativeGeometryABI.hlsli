@@ -27,8 +27,10 @@ namespace NativeGeometry
 	{
 		SurfaceRecord surface;
 		uint32_t instance = 0, firstPrimitive = 0, firstVertex = 0, indexBuffer = 0;
+		uint32_t alphaTest = 0, vertexAlpha = 0;
+		float alphaThreshold = 0, materialAlpha = 1;
 	};
-	static_assert(sizeof(DynamicPartRecord) == 192 && offsetof(DynamicPartRecord, instance) == 176);
+	static_assert(sizeof(DynamicPartRecord) == 208 && offsetof(DynamicPartRecord, instance) == 176 && offsetof(DynamicPartRecord, alphaTest) == 192);
 	constexpr bool ValidDynamicRange(uint32_t first, uint32_t count, uint32_t total)
 	{
 		return count != 0 && first <= total && count <= total - first;
@@ -53,6 +55,8 @@ struct NativeDynamicPart
 {
 	NativeGeometrySurface surface;
 	uint instance, firstPrimitive, firstVertex, indexBuffer;
+	uint alphaTest, vertexAlpha;
+	float alphaThreshold, materialAlpha;
 };
 #endif
 

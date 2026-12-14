@@ -1620,7 +1620,10 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
 	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 176);
-	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 192);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 208);
+	const NativeGeometry::DynamicPartRecord opaquePart;
+	CHECK(opaquePart.alphaTest == 0);
+	CHECK(opaquePart.materialAlpha == 1.0f);
 	CHECK((kPrimaryMaxInstanceIndex & kPrimaryDynamicSurfaceBit) == 0);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryMissSurface);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryUnavailableSurface);

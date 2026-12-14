@@ -218,6 +218,7 @@ void DX12NativeScene::DrawDevSettings()
 			ImGui::TextDisabled("Black = miss; magenta = unavailable or unsupported surface data.");
 		ImGui::TextDisabled("Works with upscaling and frame generation. Engine depth/motion remain raster-based.");
 		ImGui::TextDisabled("Temporal artifacts are possible; native depth/motion are not yet published.");
+		ImGui::TextDisabled("Dynamic cutouts use resident source alpha; unavailable alpha remains opaque.");
 	}
 	bool audit = coverageAudit.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox(T("menu.dx12.scene.audit_caster_coverage", "Audit exact caster coverage"), &audit))
@@ -554,7 +555,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
 	NativeTextures::DiffuseResolver diffuse;
-	if (primaryDiagnosticMode == DX12Native::kPrimaryDiagnosticTextured)
+	if (primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticClear)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode, std::move(diffuse));
