@@ -133,22 +133,22 @@ namespace DX12Native
 	void NativeCamera::Publish(uint64_t generation)
 	{
 		ZoneScopedN("NativeCamera::Publish");
-		if (!WorldContext() || !globals::game::shadowState)
+		if (!globals::state || !globals::game::graphicsState || globals::game::isVR ||
+			globals::state->IsMainOrLoadingMenuOpen() || globals::state->isMapMenuOpen)
 			return;
 		std::scoped_lock lock(mutex);
 		if (loading || stopped)
 			return;
 		auto* graphics = globals::game::graphicsState;
-		const auto entry = GetWorldCameraStateEntry();
+		const auto frame = graphics->GetFrameCount();
+		// The typed world-camera cache is authoritative, regardless of the currently bound
+		// raster pass or its projection conversion. Fall back to the early world pose.
+		auto entry = GetWorldCameraStateEntry();
+		if (!entry)
+			if (const auto early = GetPose(); early && early->identity.frame == frame)
+				entry = early->entry;
 		if (!entry)
 			return;
-		const auto& actual = Util::GetCameraData(0);
-		const auto eye = Util::GetEyePosition(0);
-		if (std::memcmp(&entry->viewData.viewMat, &actual.viewMat, sizeof(actual.viewMat)) != 0 ||
-		    std::memcmp(&entry->viewData.viewProjMat, &actual.viewProjMat, sizeof(actual.viewProjMat)) != 0 ||
-		    !SamePosition(entry->posAdjust, eye))
-			return;
-		const auto frame = graphics->GetFrameCount();
 		const auto output = globals::state->screenSize;
 		const auto extent = Util::ConvertToDynamic(output, true);
 		if (!std::isfinite(extent.x) || !std::isfinite(extent.y) || !std::isfinite(output.x) || !std::isfinite(output.y) ||
@@ -157,8 +157,6 @@ namespace DX12Native
 		const NativeComposite::Extent renderExtent{ uint32_t(extent.x), uint32_t(extent.y) };
 		const NativeComposite::Extent outputExtent{ uint32_t(output.x), uint32_t(output.y) };
 		const auto jitterX = graphics->projectionPosScaleX, jitterY = graphics->projectionPosScaleY;
-		if (!entry->useJitter && (jitterX != 0.0f || jitterY != 0.0f))
-			return;
 		const auto current = Get();
 		const NativeComposite::FrameIdentity identity{ frame, generation };
 		if (const auto early = GetPose(); !early || early->identity != identity)

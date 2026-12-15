@@ -59,7 +59,7 @@ struct DX12NativeScene final
 	void OnFrameJitterReady();
 	void OnWorldCameraBuilt(const DX12Native::CameraStateEntry& entry, bool jittered);
 	void OnWorldCameraPublished();
-	void OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format);
+	void OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required = false);
 	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
 	bool WantsPrimaryDiagnostic() const;
 	void ResetPrimaryDiagnostic() { primaryVisibility.Reset(); }

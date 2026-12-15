@@ -116,13 +116,15 @@ void DX12Control::DrawModeSelector()
 
 void DX12Control::DrawSimpleSettings()
 {
-	ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
-	bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
-	ImGui::BeginDisabled(!settings.Budget.enabled);
-	changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, 30, 165);
-	ImGui::EndDisabled();
-	if (changed)
-		DX12::WorkloadBudget().Configure(settings.Budget);
+	if (GetExecutionPolicy().legacyShadows) {
+		ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
+		bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
+		ImGui::BeginDisabled(!settings.Budget.enabled);
+		changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, 30, 165);
+		ImGui::EndDisabled();
+		if (changed)
+			DX12::WorkloadBudget().Configure(settings.Budget);
+	}
 	ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
 	Scene().DrawSettings();
 }
@@ -216,7 +218,7 @@ void DX12Control::LoadSettings(json& input)
 			candidate->camera = std::make_unique<DX12Native::NativeCamera>();
 			candidate->textures = std::make_unique<NativeTextures::Catalog>();
 		}
-		DX12::WorkloadBudget().Configure(settings.Budget);
+		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetPreferredMode() == DX12Native::RendererMode::FullNative));
 		services = std::move(candidate);
 		modeBootSnapshot.LatchIfNeeded(modeSettings);
 		session.store(SessionState::Active, std::memory_order_release);
@@ -224,7 +226,7 @@ void DX12Control::LoadSettings(json& input)
 		if (services->composite)
 			logger::info("NativeComposite initialized (experimental diagnostic integration)");
 	} else {
-		DX12::WorkloadBudget().Configure(settings.Budget);
+		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetExecutionPolicy().fullNative));
 		Lighting().LoadSettings(native);
 		Resources().LoadSettings(resources);
 		Scene().LoadSettings(scene, GetExecutionPolicy().legacyShadows);
@@ -365,7 +367,7 @@ void DX12Control::ObserveNativeCamera(const DX12Native::CameraStateEntry& entry)
 		camera->ObserveBuilt(entry, services->composite->GetStatistics().identity.generation);
 }
 
-void DX12Control::PublishNativeCamera()
+void DX12Control::PublishNativeCamera(bool required)
 {
 	if (auto* camera = GetNativeCamera())
 	{
@@ -376,10 +378,11 @@ void DX12Control::PublishNativeCamera()
 			playerCamera ? reinterpret_cast<uintptr_t>(playerCamera->currentState.get()) : 0u,
 			static_cast<uint32_t>(globals::features::upscaling.GetUpscaleMethod())
 		};
-		camera->Publish(services->composite->PrepareFrame(context));
+		camera->Publish(services->composite->PrepareFrame(context, required));
 		const auto snapshot = camera->Get();
-		if (snapshot && globals::game::graphicsState && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount())
-			Scene().OfferPrimaryDiagnostic(snapshot, services->composite->GetStatistics().colorFormat);
+		if (snapshot && globals::game::graphicsState && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount() &&
+			services->composite->NeedsFrame(snapshot->identity))
+			Scene().OfferPrimaryDiagnostic(snapshot, services->composite->GetStatistics().colorFormat, required);
 	}
 }
 
@@ -387,11 +390,14 @@ void DX12Control::OnPreUpscale()
 {
 	if (auto* composite = GetComposite()) {
 		const bool diagnostic = Scene().WantsPrimaryDiagnostic();
+		if (diagnostic)
+			PublishNativeCamera(true);
 		const auto* nativeCamera = GetNativeCamera();
 		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
 		if (!diagnostic)
 			Scene().ResetPrimaryDiagnostic();
-		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount())
+		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&
+			composite->NeedsFrame(view->identity))
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
 		// Native debug color follows the existing upscale and frame-generation pipeline.
 		// Engine depth and motion vectors are deliberately not replaced by diagnostics.

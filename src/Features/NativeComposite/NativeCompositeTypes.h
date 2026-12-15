@@ -36,6 +36,13 @@ namespace NativeComposite
 		constexpr bool operator==(const FrameIdentity&) const = default;
 	};
 
+	// Native output must match its original camera and engine frame; never relabel a late image.
+	constexpr bool MatchesDiagnostic(FrameIdentity offered, uint64_t offeredCamera, Extent offeredExtent,
+		FrameIdentity expected, uint64_t expectedCamera, Extent expectedExtent)
+	{
+		return offered == expected && offeredCamera == expectedCamera && offeredExtent == expectedExtent;
+	}
+
 	struct FrameContext
 	{
 		uint32_t cell = 0;
@@ -46,7 +53,7 @@ namespace NativeComposite
 
 	constexpr bool ContextChanged(const std::optional<FrameContext>& previous, FrameContext next)
 	{
-		return previous && *previous != next;
+		return previous && (previous->cameraState != next.cameraState || previous->upscaleMethod != next.upscaleMethod);
 	}
 
 	// Graphics frame counters wrap; ordering is only defined within half the counter range.

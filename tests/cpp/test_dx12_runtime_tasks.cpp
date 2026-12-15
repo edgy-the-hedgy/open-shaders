@@ -1533,15 +1533,42 @@ TEST_CASE("Native scheduling metadata preserves critical lane policy", "[dx12][r
 	CHECK(TaskLaneLimit(TaskLane::RuntimeGeometry, 8) == 8);
 }
 
-TEST_CASE("NativeComposite detects scene and camera-mode epoch changes", "[dx12][composite]")
+TEST_CASE("NativeComposite ignores cell-only changes but detects camera and upscale changes", "[dx12][composite]")
 {
 	using namespace NativeComposite;
 	const FrameContext context{ 12, 34, 1 };
 	CHECK_FALSE(ContextChanged(std::nullopt, context));
 	CHECK_FALSE(ContextChanged(context, context));
-	CHECK(ContextChanged(context, { 13, 34, 1 }));
+	CHECK_FALSE(ContextChanged(context, { 13, 34, 1 }));
 	CHECK(ContextChanged(context, { 12, 35, 1 }));
 	CHECK(ContextChanged(context, { 12, 34, 2 }));
+}
+
+TEST_CASE("Full Native diagnostic identity cannot be relabelled", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameIdentity frame{ 12, 4 };
+	const Extent extent{ 1920, 1080 };
+	CHECK(MatchesDiagnostic(frame, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic({ 11, 4 }, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic({ 12, 3 }, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic(frame, 6, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic(frame, 7, { 1280, 720 }, frame, 7, extent));
+}
+
+TEST_CASE("Full Native disables FPS-driven workload reductions", "[dx12][budget]")
+{
+	const DX12::AdaptiveBudgetSettings settings{ true, 60 };
+	CHECK(DX12::BudgetForRenderer(settings, false).enabled);
+	CHECK_FALSE(DX12::BudgetForRenderer(settings, true).enabled);
+	CHECK(DX12::BudgetForRenderer(settings, true).targetFps == 60);
+	DX12::AdaptiveWorkloadBudget budget;
+	budget.Configure(DX12::BudgetForRenderer(settings, true));
+	for (uint32_t frame = 1; frame <= 100; ++frame)
+		budget.ObserveFrame(frame, int64_t(frame) * 50, 1000);
+	CHECK(budget.Stage() == 0);
+	CHECK(budget.AppliedPressure() == 0.0);
+	CHECK(budget.AdmitEngineWork(DX12::EngineWork::RigidRefresh, 1, 100, 99, 5000.0));
 }
 
 TEST_CASE("Native light publication does not inherit the DX11 capacity", "[dx12][lights]")

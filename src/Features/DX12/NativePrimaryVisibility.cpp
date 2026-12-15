@@ -19,6 +19,8 @@
 #include <cstring>
 #include <directx/d3dx12.h>
 #include <mutex>
+#include <chrono>
+#include <thread>
 #include <stdexcept>
 #include <utility>
 #include <unordered_map>
@@ -458,9 +460,7 @@ namespace DX12Native
 		std::optional<NativeComposite::Output> mailbox;
 		uint32_t mailboxMode = 0;
 		std::atomic<bool> busy{ false };
-		std::atomic<uint64_t> publishedRevision{ 0 };
-		std::atomic<uint32_t> publishedMode{ 0 };
-		bool warned = false, pipelineUnavailable = false;
+		bool warned = false, pipelineUnavailable = false, retrySlot = false;
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
@@ -483,12 +483,14 @@ namespace DX12Native
 			const NativeTextures::DiffuseResolver& resolveDiffuse)
 		{
 			ZoneScopedN("NativeVisibility::Record");
-			struct Finish { std::atomic<bool>& flag; ~Finish() { flag.store(false, std::memory_order_release); } } finish{ busy };
+			struct Finish {
+				std::atomic<bool>& flag;
+				~Finish() { flag.store(false, std::memory_order_release); flag.notify_all(); }
+			} finish{ busy };
+			retrySlot = false;
 			std::shared_ptr<Frame>* attempted = nullptr;
 			try {
-				const bool traversal = mode != kPrimaryDiagnosticClear;
-				if (traversal && pipelineUnavailable)
-					return;
+				const bool requestedTraversal = mode != kPrimaryDiagnosticClear;
 				// Keep the previous submitted image until consumption or replacement.
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
@@ -507,10 +509,10 @@ namespace DX12Native
 				if (characters && (!characters->Submitted(camera.identity.frame, characters->scope) ||
 					characters->surfaces.empty() || (scene && characters->scope != scene->scope)))
 					characters.reset();
-				if (traversal && !scene && !characters) {
+				// Missing scene data is an explicit native diagnostic image, not raster fallback.
+				const bool traversal = requestedTraversal && !pipelineUnavailable && (scene || characters);
+				if (requestedTraversal && !traversal)
 					++unavailable;
-					return;
-				}
 				std::shared_ptr<Frame>* available = nullptr;
 				for (auto& slot : slots) {
 					if (slot && slot->readyValue == UINT64_MAX && !GpuDeviceRemoved(device)) {
@@ -547,6 +549,7 @@ namespace DX12Native
 					}
 				}
 				if (!available) {
+					retrySlot = true;
 					++slotDeferred;
 					return;
 				}
@@ -645,7 +648,7 @@ namespace DX12Native
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
 					commands->ResourceBarrier(1, &barrier);
 				} else {
-					const float clear[]{ 0.15f, 0.35f, 0.70f, 1.0f };
+					const float clear[]{ requestedTraversal ? 1.0f : 0.15f, requestedTraversal ? 0.0f : 0.35f, requestedTraversal ? 1.0f : 0.70f, 1.0f };
 					commands->ClearUnorderedAccessViewFloat(gpu, frame->clearDescriptors->GetCPUDescriptorHandleForHeapStart(),
 						color, clear, 0, nullptr);
 				}
@@ -702,8 +705,6 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				mailbox = std::move(output);
 				mailboxMode = mode;
-				publishedMode.store(mode, std::memory_order_relaxed);
-				publishedRevision.store(camera.revision, std::memory_order_release);
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -722,34 +723,74 @@ namespace DX12Native
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse)
+		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, bool required)
 	{
 		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticTangents || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
-		if (mode != kPrimaryDiagnosticClear && !scene && !characters)
+		if (!required && mode != kPrimaryDiagnosticClear && !scene && !characters)
 			return;
 		auto current = state.load(std::memory_order_acquire);
 		if (!current) {
 			current = std::make_shared<State>(backend);
 			state.store(current, std::memory_order_release);
 		}
-		if (current->publishedRevision.load(std::memory_order_acquire) == camera->revision &&
-			current->publishedMode.load(std::memory_order_relaxed) == mode)
-			return;
-		if (current->busy.exchange(true, std::memory_order_acq_rel)) {
-			++current->busySkipped;
-			return;
-		}
-		const auto scheduler = DX12::GetTaskScheduler();
-		if (scheduler && scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
-			[current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters), format, mode, diffuse = std::move(diffuse)] {
+		// Early offers overlap engine rendering. The final offer is mandatory and waits only
+		// for CPU submission; NC supplies the GPU-side producer fence dependency.
+		const auto matches = [&] {
+			return current->mailbox && current->mailboxMode == mode &&
+				NativeComposite::MatchesDiagnostic(current->mailbox->identity, current->mailbox->cameraRevision,
+					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
+				current->mailbox->format == format;
+		};
+		for (;;) {
+			if (required)
+				current->busy.wait(true, std::memory_order_acquire);
+			if (globals::game::quitGame || GpuDeviceRemoved(backend.d3d12Device.get()) || state.load(std::memory_order_acquire) != current)
+				return;
+			{
+				std::scoped_lock lock(current->mutex);
+				if (matches())
+					return;
+				// A superseded image cannot be consumed and must not occupy an output slot.
+				if (required && !current->busy.load(std::memory_order_acquire))
+					current->mailbox.reset();
+			}
+			if (current->busy.exchange(true, std::memory_order_acq_rel)) {
+				if (!required)
+					return;
+				continue;
+			}
+			const auto scheduler = DX12::GetTaskScheduler();
+			auto task = [current, camera, scene, characters, format, mode, diffuse] {
 				current->Run(*camera, scene, characters, format, mode, diffuse);
-			})) {
-			// The worker marks the revision only after successful publication.
-		} else {
-			++current->rejected;
-			current->busy.store(false, std::memory_order_release);
+			};
+			if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, task)) {
+				++current->rejected;
+				if (required) {
+					// No queued task owns this recording. Finish on the render owner rather than dropping the frame.
+					task();
+				} else {
+					current->busy.store(false, std::memory_order_release);
+					current->busy.notify_all();
+					return;
+				}
+			}
+			if (!required)
+				return;
+			current->busy.wait(true, std::memory_order_acquire);
+			{
+				std::scoped_lock lock(current->mutex);
+				if (matches())
+					return;
+			}
+			if (!current->retrySlot)
+				return; // Terminal recording/allocation failure: NC displays unavailable color.
+			// Keep the existing two slots. Let submitted DX11 consumption retire before retrying.
+			// Never hold the mailbox mutex or a worker slot while waiting for retirement.
+			if (backend.d3d11Context)
+				backend.d3d11Context->Flush();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 	}
 
@@ -762,17 +803,10 @@ namespace DX12Native
 		auto result = std::exchange(current->mailbox, std::nullopt);
 		if (!result)
 			return {};
-		// Diagnostic-only tolerance for one late frame or a newer same-frame camera revision.
-		// Consume each submission once; never carry across resource generations or extents.
-		if (current->mailboxMode != mode || result->identity.generation != camera.identity.generation ||
-			result->extent != camera.renderExtent || camera.identity.frame - result->identity.frame > 1u) {
+		if (current->mailboxMode != mode || !NativeComposite::MatchesDiagnostic(result->identity, result->cameraRevision,
+			result->extent, camera.identity, camera.revision, camera.renderExtent)) {
 			++current->stale;
 			return {};
-		}
-		if (result->identity != camera.identity || result->cameraRevision != camera.revision) {
-			++current->lateDiagnostic;
-			result->identity = camera.identity;
-			result->cameraRevision = camera.revision;
 		}
 		++current->consumed;
 		return result;

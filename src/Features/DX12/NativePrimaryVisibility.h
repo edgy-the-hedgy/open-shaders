@@ -19,7 +19,7 @@ namespace DX12Native
 	public:
 		void Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {});
+			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {}, bool required = false);
 		std::optional<NativeComposite::Output> Take(const NativeCameraSnapshot& camera, uint32_t mode);
 		void Reset() { state.store({}, std::memory_order_release); }
 		nlohmann::json GetStatus() const;

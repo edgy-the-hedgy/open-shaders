@@ -113,8 +113,10 @@ namespace DX12
 		previousCpu = cpu;
 		const bool compiling = globals::shaderCache && globals::shaderCache->GetDispatchedCompilationCount() != 0;
 		const auto unified = WorkloadBudget().ObserveEnginePressure(pressure, compiling, elapsed / 1000.0);
-		[[maybe_unused]] const auto backgroundLimit = scheduler.SetPressure(unified.cpuFraction, unified.compiling,
-			(globals::features::dx12Control.ExecutesLegacyShadows() && globals::features::dx12NativeScene().RTShadowsOverdrive()), unified.requestedStage);
+		const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+		[[maybe_unused]] const auto backgroundLimit = fullNative ? scheduler.SetPressure(0.0, false, false, 0) :
+			scheduler.SetPressure(unified.cpuFraction, unified.compiling,
+				(globals::features::dx12Control.ExecutesLegacyShadows() && globals::features::dx12NativeScene().RTShadowsOverdrive()), unified.requestedStage);
 		TracyPlot("DX12.BackgroundWorkerLimit", int64_t(backgroundLimit));
 		TracyPlot("DX12.EngineThreadCPUFraction", pressure);
 		TracyPlot("DX12.EngineThreadCPUFractionSmoothed", unified.cpuFraction);

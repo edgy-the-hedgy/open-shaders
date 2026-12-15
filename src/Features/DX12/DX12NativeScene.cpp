@@ -537,12 +537,12 @@ bool DX12NativeScene::WantsPrimaryDiagnostic() const
 	       globals::state && globals::state->IsDeveloperMode();
 }
 
-void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format)
+void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)
 {
-	if (!backend || !WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
-		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId())
+	if (!WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
+		(!required && renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId()))
 		return;
-	if (!camera)
+	if (!camera || (!backend && (!required || !EnsureGeometryBackend())))
 		return;
 	const auto location = Util::GetPlayerSpatialLocation();
 	const auto scope = location && location->cell ? (location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID()) : 0u;
@@ -559,7 +559,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticClear)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
-	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode, std::move(diffuse));
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode, std::move(diffuse), required);
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)

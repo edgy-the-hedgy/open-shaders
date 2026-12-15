@@ -60,7 +60,8 @@ namespace NativeComposite
 		/** @brief Consumes compatible diagnostic color before upscaling and frame-generation input capture. */
 		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
-		uint64_t PrepareFrame(FrameContext context);
+		uint64_t PrepareFrame(FrameContext context, bool refresh = false);
+		bool NeedsFrame(FrameIdentity identity) const;
 
 		/** @brief Rejects stale output after resource creation or recreation. */
 		void Invalidate();

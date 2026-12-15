@@ -244,7 +244,7 @@ namespace NativeComposite
 		return true;
 	}
 
-	uint64_t Composite::PrepareFrame(FrameContext context)
+	uint64_t Composite::PrepareFrame(FrameContext context, bool refresh)
 	{
 		std::scoped_lock lock(mutex);
 		if (stats.stopped || stats.loading || !globals::game::graphicsState)
@@ -252,12 +252,18 @@ namespace NativeComposite
 		const auto frame = globals::game::graphicsState->GetFrameCount();
 		if (ContextChanged(frameContext, context))
 			InvalidateLocked();
-		if (!preparedFrame || *preparedFrame != frame) {
+		if (refresh || !preparedFrame || *preparedFrame != frame) {
 			RefreshInputsLocked();
 			preparedFrame = frame;
 		}
 		frameContext = context;
 		return tracker.Generation();
+	}
+
+	bool Composite::NeedsFrame(FrameIdentity identity) const
+	{
+		std::scoped_lock lock(mutex);
+		return !stats.stopped && !stats.loading && stats.resourcesReady && tracker.CanPublish(identity);
 	}
 
 	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic)
@@ -282,7 +288,18 @@ namespace NativeComposite
 		++stats.executions;
 		const auto previous = stats.consumedOutputs;
 		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic);
-		if (stats.consumedOutputs == previous)
+		if (stats.consumedOutputs == previous) {
 			++stats.skipped;
+			if (allowDiagnostic) {
+				// Terminal failure or unavailable camera: show explicit unavailable color instead
+				// of leaking the baseline image. Normal load waits for the native submission.
+				auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
+				winrt::com_ptr<ID3D11RenderTargetView> target;
+				if (SUCCEEDED(globals::d3d::device->CreateRenderTargetView(destination, nullptr, target.put()))) {
+					const float unavailable[]{ 1.0f, 0.0f, 1.0f, 1.0f };
+					globals::d3d::context->ClearRenderTargetView(target.get(), unavailable);
+				}
+			}
+		}
 	}
 }
