@@ -1,5 +1,6 @@
 #pragma once
 #include "AlphaBakeData.h"
+#include "../NativeTextures/TextureSourcePolicy.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiAlphaProperty.h"
@@ -34,6 +35,9 @@ namespace DX12
 			return std::nullopt;
 		if (!result.path.starts_with("textures\\"))
 			result.path.insert(0, "textures\\");
+		// Never bake alpha from a pooled placeholder when no original path survived.
+		if (result.path.starts_with(NativeTextures::kDummyPrefix))
+			return std::nullopt;
 		result.scaleU = material.texCoordScale[0].x;
 		result.scaleV = material.texCoordScale[0].y;
 		result.offsetU = material.texCoordOffset[0].x;

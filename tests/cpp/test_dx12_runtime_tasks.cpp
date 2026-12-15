@@ -1595,18 +1595,29 @@ TEST_CASE("NativeTextures only preflights unshared ordinary world normals", "[dx
 	CHECK_FALSE(NormalMetadataEligible(true, false, 1, 0, 2048, 12));
 }
 
-TEST_CASE("Native material duds preserve explicit authored roles and protected assets", "[dx12][textures]")
+TEST_CASE("Native material duds cover shared authored roles and protected assets", "[dx12][textures]")
 {
 	using namespace NativeTextures;
 	CHECK(MaterialCandidate("textures\\architecture\\stone.dds", 1u, true));
 	CHECK(MaterialCandidate("textures\\custommod\\stone_n.dds", kNormalRole, true));
 	CHECK(MaterialCandidate("textures\\clutter\\stone_g.dds", 1u << 2, true));
-	CHECK_FALSE(MaterialCandidate("textures\\clutter\\shared.dds", 3u, true));
+	CHECK(MaterialCandidate("textures\\clutter\\shared.dds", 3u, true));
 	CHECK_FALSE(MaterialCandidate("textures\\clutter\\stone.dds", 1u, false));
 	CHECK_FALSE(MaterialCandidate("textures\\interface\\icon.dds", 1u, true));
-	CHECK_FALSE(MaterialCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", 1u, true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", false));
 	CHECK_FALSE(MaterialCandidate(kWhiteDummyAsset, 1u, true));
-	CHECK_FALSE(MaterialCandidate("textures\\water\\water.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\water\\water.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\custompbr\\stone_rmaos.dds", 1u << 5, true));
+	CHECK(DirectWorldCandidate("textures\\water\\water.dds", false));
+	CHECK(DirectWorldCandidate("textures\\cubemaps\\ice.dds", false));
+	CHECK(DirectWorldCandidate("textures\\customland\\soil.dds", true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\customland\\soil.dds", false));
+	CHECK_FALSE(DirectWorldCandidate("textures\\terrain\\worldmap\\map.dds", true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\interface\\icon.dds", true));
+	CHECK(DirectSlot("textures\\landscape\\snow_n.dds", false) == kNormalSlot);
+	CHECK(DirectSlot("textures\\custompbr\\stone.dds", true) == 3u);
+	CHECK(DirectSlot("textures\\custompbr\\stone_rmaos.dds", false) == 3u);
 	CHECK(DummyForSlot(kDiffuseSlot) == DummyKind::White);
 	CHECK(DummyForSlot(kNormalSlot) == DummyKind::Normal);
 	CHECK(DummyForSlot(2u) == DummyKind::Black);

@@ -243,6 +243,16 @@ namespace NativeTextures
 		if (retired) {
 			auto next = std::make_shared<State>();
 			next->scope = scope;
+			{
+				std::scoped_lock history(substitutionMutex);
+				for (const auto& [path, roles] : directPaths) {
+					auto& source = next->sources[path];
+					source.roles = roles;
+					source.substituted = true;
+					source.touched = Clock::now();
+					next->pending.push_back(path);
+				}
+			}
 			if (!state.compare_exchange_strong(current, next, std::memory_order_acq_rel))
 				return;
 			current = std::move(next);
@@ -282,9 +292,9 @@ namespace NativeTextures
 				if (const auto found = substitutedPaths.find(path); found != substitutedPaths.end())
 					source.substituted |= (found->second & roles) != 0;
 			}
-			if (path == authoredNormal && dummyBound && MaterialCandidate(path, roles, ordinary))
+			if (path == authoredNormal && dummyBound && MaterialCandidate(path, roles, true))
 				source.substituted = true;
-			if (path == authoredDiffuse && boundDiffuse == kWhiteDummyAsset && MaterialCandidate(path, roles, ordinary))
+			if (path == authoredDiffuse && boundDiffuse == kWhiteDummyAsset && MaterialCandidate(path, roles, true))
 				source.substituted = true;
 			if (path == authoredNormal && !boundNormal.empty())
 				source.originalObserved |= boundNormal == path;
@@ -296,9 +306,9 @@ namespace NativeTextures
 		}
 	}
 
-	bool Catalog::RecordSubstitution(const std::string& path, uint32_t roles)
+	bool Catalog::RecordSubstitution(const std::string& path, uint32_t roles, bool direct, const std::function<bool(bool)>& bindDummy)
 	{
-		if (!Util::IsValidTexturePath(path) || !MaterialCandidate(path, roles, true))
+		if (!bindDummy || !Util::IsValidTexturePath(path) || !MaterialCandidate(path, roles, true))
 			return false;
 		const auto current = state.load(std::memory_order_acquire);
 		if (!current)
@@ -309,8 +319,6 @@ namespace NativeTextures
 			if (current->retired)
 				return false;
 			if (auto found = current->sources.find(path); found != current->sources.end()) {
-				if (!MaterialCandidate(path, found->second.roles | roles, found->second.ordinaryMaterial))
-					return false;
 				if (found->second.header == HeaderState::Ready)
 					result = { found->second.bytes, found->second.metadata, true };
 			}
@@ -318,14 +326,12 @@ namespace NativeTextures
 		if (!result.valid)
 			result = InspectHeader(path);
 		const auto& meta = result.metadata;
-		if (!result.valid || !MaterialSourceEligible(meta, result.bytes))
+		if (!result.valid || !MaterialSourceEligible(meta, result.bytes) || !bindDummy(meta.IsCubemap()))
 			return false;
 		std::scoped_lock lock(current->mutex);
 		if (current->retired)
 			return false;
 		auto& source = current->sources[path];
-		if (!MaterialCandidate(path, source.roles | roles, source.ordinaryMaterial))
-			return false;
 		source.roles |= roles;
 		source.header = HeaderState::Ready;
 		source.metadata = meta;
@@ -335,6 +341,8 @@ namespace NativeTextures
 		{
 			std::scoped_lock history(substitutionMutex);
 			substitutedPaths[path] |= roles;
+			if (direct)
+				directPaths[path] |= roles;
 		}
 		current->QueueResidency(path, source);
 		substitutionRequests.fetch_add(1, std::memory_order_relaxed);
@@ -349,9 +357,23 @@ namespace NativeTextures
 		std::scoped_lock lock(current->mutex);
 		if (current->retired)
 			return {};
-		const auto found = current->sources.find(std::string(path));
-		if (found == current->sources.end())
-			return {};
+		auto found = current->sources.find(std::string(path));
+		if (found == current->sources.end()) {
+			// Direct resources and cached engine materials can outlive a scene epoch.
+			// Rehydrate by original path on native demand, never by dummy filename.
+			uint32_t roles = 0;
+			{
+				std::scoped_lock history(substitutionMutex);
+				if (const auto recorded = substitutedPaths.find(std::string(path)); recorded != substitutedPaths.end())
+					roles = recorded->second;
+			}
+			if (!roles)
+				return {};
+			found = current->sources.try_emplace(std::string(path)).first;
+			found->second.roles = roles;
+			found->second.substituted = true;
+			current->pending.push_back(found->first);
+		}
 		found->second.touched = Clock::now();
 		current->QueueResidency(found->first, found->second);
 		return found->second.resident;
@@ -442,6 +464,8 @@ namespace NativeTextures
 
 	void Catalog::Reset()
 	{
+		// Retain the session's source identities, but let direct resources be
+		// re-requested after an explicit load/reset rather than pinning old scenes.
 		const auto old = state.exchange(std::make_shared<State>(), std::memory_order_acq_rel);
 		if (old) {
 			std::scoped_lock lock(old->mutex);
@@ -477,7 +501,7 @@ namespace NativeTextures
 				else
 					++diffuseAwaitingResidency;
 			}
-			const bool duplicate = source.substituted && (source.originalObserved || !MaterialCandidate(path, source.roles, source.ordinaryMaterial));
+			const bool duplicate = source.substituted && (source.originalObserved);
 			possibleDuplicate += duplicate;
 			if (source.resident) {
 				++resident;
@@ -499,7 +523,7 @@ namespace NativeTextures
 			{ "headersReady", ready }, { "headersUnavailable", unavailable }, { "headersPending", current->sources.size() - ready - unavailable },
 			{ "normalCandidates", candidates }, { "headerEligibleNormalCandidates", verified }, { "sourceFileBytes", sourceBytes },
 			{ "substitutionRequests", substitutionRequests.load(std::memory_order_relaxed) },
-			{ "pooledDummyResources", DummyCount() }, { "dummyLogicalTexelBytes", DummyCount() * 4u },
+			{ "pooledDummyResources", DummyCount() }, { "dummyLogicalTexelBytes", DummyLogicalBytes() },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
 			{ "diagnosticDiffuseRequests", diffuseRequested }, { "diagnosticDiffuseResident", diffuseResident },
 			{ "diagnosticDiffuseHeaderPending", diffuseHeaderPending }, { "diagnosticDiffuseHeaderUnavailable", diffuseHeaderUnavailable },

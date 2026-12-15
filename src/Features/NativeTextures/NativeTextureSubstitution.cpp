@@ -10,6 +10,7 @@
 #include "RE/B/BSGrassShaderProperty.h"
 #include "RE/B/BSShaderTextureSet.h"
 #include "RE/B/BGSTextureSet.h"
+#include "RE/T/TESObjectLAND.h"
 #include "RE/N/NiSourceTexture.h"
 #include "RE/N/NiStream.h"
 #include "Utils/D3D.h"
@@ -33,7 +34,8 @@ namespace NativeTextures
 		thread_local LoadContext loadContext;
 		thread_local bool protectedLoad = false;
 		thread_local bool loadingDummy = false;
-		std::atomic<unsigned> dummyCount{ 0 };
+		thread_local bool landscapeLoad = false;
+		std::atomic<unsigned> dummyCount{ 0 }, dummyBytes{ 0 };
 
 		bool ValidSet(RE::BSTextureSet* set)
 		{
@@ -50,8 +52,7 @@ namespace NativeTextures
 		bool ProtectedModel(std::string_view path)
 		{
 			const auto normalized = Util::NormalizeMeshPath(path);
-			for (const auto prefix : { "meshes\\effects\\", "meshes\\particles\\", "meshes\\magic\\",
-				 "meshes\\decals\\", "meshes\\interface\\", "meshes\\menus\\", "meshes\\sky\\" })
+			for (const auto prefix : { "meshes\\interface\\", "meshes\\menus\\" })
 				if (normalized.starts_with(prefix))
 					return true;
 			return normalized.find("worldmap") != std::string::npos || normalized.find("mapmenu") != std::string::npos;
@@ -66,7 +67,9 @@ namespace NativeTextures
 		Pointer GetDummy(DummyKind kind)
 		{
 			const auto index = static_cast<size_t>(kind);
-			const char* asset = kind == DummyKind::White ? kWhiteDummyAsset : kind == DummyKind::Normal ? kNormalDummyAsset : kBlackDummyAsset;
+			const bool cube = kind == DummyKind::Cube;
+			const char* asset = cube ? kCubeDummyAsset : kind == DummyKind::White ? kWhiteDummyAsset :
+				kind == DummyKind::Normal ? kNormalDummyAsset : kBlackDummyAsset;
 			// A single engine-owned intrusive pointer must not be released after
 			// Skyrim's memory manager shuts down. No material ownership is retained.
 			static auto* pool = new DummyPool;
@@ -91,59 +94,82 @@ namespace NativeTextures
 			winrt::com_ptr<ID3D11Resource> resource;
 			winrt::com_ptr<ID3D11Texture2D> texture2D;
 			srv->GetResource(resource.put());
-			if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+			if (view.ViewDimension != (cube ? D3D11_SRV_DIMENSION_TEXTURECUBE : D3D11_SRV_DIMENSION_TEXTURE2D) ||
+				(view.Format != DXGI_FORMAT_R8G8B8A8_UNORM && view.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
 				!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(texture2D.put()))))
 				return {};
 			D3D11_TEXTURE2D_DESC desc{};
 			texture2D->GetDesc(&desc);
-			if (desc.Width != 1 || desc.Height != 1 || desc.ArraySize != 1 || desc.MipLevels != 1)
+			if (desc.Width != 1 || desc.Height != 1 || desc.ArraySize != (cube ? 6u : 1u) || desc.MipLevels != 1 ||
+				(cube && !(desc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)))
 				return {};
 			std::scoped_lock lock(pool->mutex);
 			if (!pool->textures[index]) {
 				pool->textures[index] = Pointer(source);
 				dummyCount.fetch_add(1, std::memory_order_release);
+				dummyBytes.fetch_add(cube ? 24u : 4u, std::memory_order_release);
 			}
 			return pool->textures[index];
 		}
 
-		Pointer TryMaterial(std::string_view request, const void* destination, uint32_t slot, bool verifiedSlot)
+		uint32_t AuthoredRoles(RE::BSTextureSet* set, std::string_view path)
+		{
+			if (!set)
+				return 0;
+			uint32_t roles = 0;
+			for (uint32_t slot = 0; slot < kAuthoredSlots; ++slot) {
+				const auto* authored = set->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot));
+				if (authored && Util::NormalizeTexturePath(authored) == path)
+					roles |= 1u << slot;
+			}
+			return roles;
+		}
+
+		Pointer TrySource(const std::string& path, uint32_t slot, bool direct = false)
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
-			if (!catalog || loadingDummy || protectedLoad || !loadContext.material || !loadContext.set ||
-				loadContext.material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault || slot >= kAuthoredSlots)
+			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
+				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true))
 				return {};
-			const auto& material = *loadContext.material;
-			// The generic engine request is admitted only at a known material field.
-			// The texture-set vfunc supplies an explicit authored slot, including temporary destinations.
-			if (!verifiedSlot && !((slot == kDiffuseSlot && destination == static_cast<const void*>(&material.diffuseTexture)) ||
-					(slot == kNormalSlot && destination == static_cast<const void*>(&material.normalTexture))))
+			Pointer dummy;
+			// Inspect the original DDS before choosing the correct resource dimension.
+			// A cubemap must never bind a 2D SRV to an engine cube sampler.
+			if (!catalog->RecordSubstitution(path, 1u << slot, direct, [&](bool cube) {
+					dummy = GetDummy(cube ? DummyKind::Cube : DummyForSlot(slot));
+					return bool(dummy);
+				}))
 				return {};
-			if ((destination == static_cast<const void*>(&material.diffuseTexture) && slot != kDiffuseSlot) ||
-				(destination == static_cast<const void*>(&material.normalTexture) && slot != kNormalSlot))
-				return {};
-			const auto path = Util::NormalizeTexturePath(request);
-			if (!Util::IsValidTexturePath(path))
-				return {};
-			uint32_t roles = 0;
-			for (uint32_t index = 0; index < kAuthoredSlots; ++index) {
-				const auto* other = loadContext.set->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(index));
-				if (other && Util::NormalizeTexturePath(other) == path)
-					roles |= 1u << index;
-			}
-			if (roles != (1u << slot) || !MaterialCandidate(path, roles, true))
-				return {};
-			auto dummy = GetDummy(DummyForSlot(slot));
-			return dummy && catalog->RecordSubstitution(path, roles) ? dummy : Pointer{};
+			return dummy;
 		}
 
 		void TextureRequest::thunk(const char* path, bool demand, RE::NiPointer<RE::NiTexture>& out, bool isHeightMap)
 		{
 			try {
-				if (path && !isHeightMap) {
-					const uint32_t slot = loadContext.material && static_cast<const void*>(&out) == static_cast<const void*>(&loadContext.material->diffuseTexture) ? kDiffuseSlot : kNormalSlot;
-					if (auto dummy = TryMaterial(path, &out, slot, false)) {
-						out = dummy;
-						return;
+				if (path && !protectedLoad && !loadingDummy && globals::features::dx12Control.GetNativeTextures()) {
+					const auto normalized = Util::NormalizeTexturePath(path);
+					const auto roles = AuthoredRoles(loadContext.set, normalized);
+					const auto* material = loadContext.material;
+					uint32_t slot = DirectSlot(normalized, isHeightMap);
+					bool authored = roles != 0;
+					if (authored) {
+						if (material && static_cast<const void*>(&out) == static_cast<const void*>(&material->diffuseTexture) &&
+							(roles & (1u << kDiffuseSlot)))
+							slot = kDiffuseSlot;
+						else if (material && static_cast<const void*>(&out) == static_cast<const void*>(&material->normalTexture) &&
+							(roles & (1u << kNormalSlot)))
+							slot = kNormalSlot;
+						else if (!(roles & (1u << slot))) {
+							for (slot = 0; slot < kAuthoredSlots && !(roles & (1u << slot)); ++slot) {}
+						}
+					}
+					// Height-map requests and specialized material requests are no longer
+					// limited to the two base material fields.
+					if (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
+						(isHeightMap && material && WorldDDS(normalized))) {
+						if (auto dummy = TrySource(normalized, slot, !authored)) {
+							out = dummy;
+							return;
+						}
 					}
 				}
 			} catch (...) {
@@ -161,8 +187,7 @@ namespace NativeTextures
 				struct Restore { LoadContext previous; ~Restore() { loadContext = previous; } } restore{ previous };
 				loadContext = {};
 				try {
-					if (!protectedLoad && !loadingDummy && material && globals::features::dx12Control.GetNativeTextures() &&
-						material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault) {
+					if (!protectedLoad && !loadingDummy && material && globals::features::dx12Control.GetNativeTextures()) {
 						auto* source = ValidSet(set) ? set : material->textureSet.get();
 						if (ValidSet(source))
 							loadContext = { material, source };
@@ -181,10 +206,13 @@ namespace NativeTextures
 			static void thunk(RE::BSTextureSet* set, RE::BSTextureSet::Texture slot, Pointer& out)
 			{
 				try {
-					if (set && set == loadContext.set && uint32_t(slot) < kAuthoredSlots) {
+					// A typed texture-set call provides its own authored identity, including
+					// derived material and landscape loaders that bypass the base vfunc.
+					if (!protectedLoad && !loadingDummy && globals::features::dx12Control.GetNativeTextures() &&
+						set && uint32_t(slot) < kAuthoredSlots) {
 						const auto* authored = set->GetTexturePath(slot);
 						if (authored) {
-							if (auto dummy = TryMaterial(authored, &out, uint32_t(slot), true)) {
+							if (auto dummy = TrySource(Util::NormalizeTexturePath(authored), uint32_t(slot))) {
 								// TXST and its original path remain untouched.
 								out = std::move(dummy);
 								return;
@@ -195,6 +223,39 @@ namespace NativeTextures
 					// Unsupported or failed admission always preserves engine loading.
 				}
 				func(set, slot, out);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		// The engine's property-level texture-set load wraps derived material overrides,
+		// including parallax, environment, skin and multilayer materials.
+		struct PropertyLoad
+		{
+			static void thunk(RE::BSLightingShaderProperty* property, void* argument)
+			{
+				struct Restore { LoadContext previous; ~Restore() { loadContext = previous; } } restore{ loadContext };
+				try {
+					if (!protectedLoad && !loadingDummy && property && property->material &&
+						property->material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
+						auto* material = static_cast<Material*>(property->material);
+						auto* set = material->textureSet.get();
+						loadContext = { material, ValidSet(set) ? set : nullptr };
+					}
+				} catch (...) {
+					loadContext = {};
+				}
+				func(property, argument);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		struct LandscapeLoad
+		{
+			static bool thunk(RE::TESObjectLAND* land)
+			{
+				struct Restore { bool previous; ~Restore() { landscapeLoad = previous; } } restore{ landscapeLoad };
+				landscapeLoad = true;
+				return func(land);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -221,11 +282,20 @@ namespace NativeTextures
 		return dummyCount.load(std::memory_order_acquire);
 	}
 
+	unsigned DummyLogicalBytes()
+	{
+		return dummyBytes.load(std::memory_order_acquire);
+	}
+
 	void InstallMaterialSubstitution()
 	{
 		static std::once_flag once;
 		std::call_once(once, [] {
 			stl::detour_thunk<TextureRequest>(REL::RelocationID(98986, 105640));
+			// These are the same engine boundaries used by the existing TruePBR feature,
+			// which is suppressed in Full Native sessions.
+			stl::detour_thunk<PropertyLoad>(REL::RelocationID(99865, 106510));
+			stl::detour_thunk<LandscapeLoad>(REL::RelocationID(18368, 18791));
 			stl::write_vfunc<0x26, SetTexture<RE::BSShaderTextureSet>>(RE::BSShaderTextureSet::VTABLE[0]);
 			stl::write_vfunc<0x26, SetTexture<RE::BGSTextureSet>>(RE::BGSTextureSet::VTABLE[1]);
 			stl::write_vfunc<0x08, LoadMaterial<RE::BSLightingShaderMaterialBase>>(RE::BSLightingShaderMaterialBase::VTABLE[0]);

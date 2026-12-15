@@ -92,6 +92,22 @@ namespace NativeTextures
 		case DXGI_FORMAT_BC5_SNORM:
 		case DXGI_FORMAT_R8_UNORM:
 		case DXGI_FORMAT_R8G8_UNORM:
+		case DXGI_FORMAT_R8_SNORM:
+		case DXGI_FORMAT_R8G8_SNORM:
+		case DXGI_FORMAT_R16_UNORM:
+		case DXGI_FORMAT_R16_SNORM:
+		case DXGI_FORMAT_R16_FLOAT:
+		case DXGI_FORMAT_R16G16_UNORM:
+		case DXGI_FORMAT_R16G16_FLOAT:
+		case DXGI_FORMAT_R16G16B16A16_UNORM:
+		case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		case DXGI_FORMAT_R32_FLOAT:
+		case DXGI_FORMAT_R32G32_FLOAT:
+		case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		case DXGI_FORMAT_R10G10B10A2_UNORM:
+		case DXGI_FORMAT_R11G11B10_FLOAT:
+		case DXGI_FORMAT_BC6H_UF16:
+		case DXGI_FORMAT_BC6H_SF16:
 			return true;
 		default:
 			return false;
@@ -100,7 +116,27 @@ namespace NativeTextures
 
 	bool MaterialSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
 	{
-		return MaterialFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
+		if (!MaterialFormatEligible(metadata.format) || sourceBytes > kMaxSourceBytes)
+			return false;
+		if (!metadata.IsCubemap())
+			return SourceLayoutEligible(metadata, sourceBytes);
+		// Single cube: six complete 2D mip chains, each with conservative staging allowance.
+		if (metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.arraySize != 6 ||
+			metadata.width != metadata.height || sourceBytes < kDDSMinimumHeaderBytes)
+			return false;
+		auto face = metadata;
+		face.arraySize = 1;
+		face.miscFlags &= ~DirectX::TEX_MISC_TEXTURECUBE;
+		const auto faceBytes = (sourceBytes - kDDSMinimumHeaderBytes) / 6u + kDDSMinimumHeaderBytes;
+		return SourceDimensionsEligible(face) && DDSMipChainFits(face.width, face.height, face.mipLevels,
+			faceBytes, kMaxSourceBytes, kMaxStagingBytes / 6u - D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+			D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+			[format = face.format](uint64_t width, uint64_t height) {
+				size_t row = 0, slice = 0;
+				if (FAILED(DirectX::ComputePitch(format, size_t(width), size_t(height), row, slice)))
+					return std::pair<uint64_t, uint64_t>{};
+				return std::pair<uint64_t, uint64_t>{ row, slice };
+			});
 	}
 
 	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
@@ -109,7 +145,9 @@ namespace NativeTextures
 		ZoneScopedN("NativeTextures::UploadOriginal");
 		deferred = false;
 		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-			!MaterialFormatEligible(expected.format) || !SourceDimensionsEligible(expected) || DX12Native::GpuDeviceRemoved(device))
+			!MaterialFormatEligible(expected.format) ||
+			(!expected.IsCubemap() && !SourceDimensionsEligible(expected)) ||
+			(expected.IsCubemap() && expected.arraySize != 6) || DX12Native::GpuDeviceRemoved(device))
 			return {};
 
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };
@@ -117,8 +155,9 @@ namespace NativeTextures
 			!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
 			return {};
 		const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DirectX::MakeTypeless(expected.format), expected.width,
-			uint32_t(expected.height), 1, uint16_t(expected.mipLevels));
-		const uint32_t count = uint32_t(expected.mipLevels);
+			uint32_t(expected.height), uint16_t(expected.arraySize), uint16_t(expected.mipLevels));
+		const uint32_t mips = uint32_t(expected.mipLevels);
+		const uint32_t count = mips * uint32_t(expected.arraySize);
 		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
 		std::vector<UINT> rows(count);
 		std::vector<UINT64> rowBytes(count);
@@ -154,10 +193,11 @@ namespace NativeTextures
 			return {};
 		const auto& loaded = image.GetMetadata();
 		if (loaded.format != expected.format || loaded.width != expected.width || loaded.height != expected.height ||
-			loaded.mipLevels != expected.mipLevels || loaded.arraySize != 1 || loaded.IsCubemap())
+			loaded.mipLevels != expected.mipLevels || loaded.arraySize != expected.arraySize ||
+			loaded.IsCubemap() != expected.IsCubemap())
 			return {};
 		for (uint32_t mip = 0; mip < count; ++mip) {
-			const auto* sub = image.GetImage(mip, 0, 0);
+			const auto* sub = image.GetImage(mip % mips, mip / mips, 0);
 			if (!sub || sub->rowPitch < rowBytes[mip] || sub->slicePitch < sub->rowPitch * rows[mip])
 				return {};
 		}
@@ -173,7 +213,9 @@ namespace NativeTextures
 		texture.format = expected.format;
 		texture.width = uint32_t(expected.width);
 		texture.height = uint32_t(expected.height);
-		texture.mips = count;
+		texture.mips = mips;
+		texture.arraySize = uint32_t(expected.arraySize);
+		texture.cube = expected.IsCubemap();
 		texture.allocationBytes = textureBytes;
 		batch->stagingBytes = stagingBytes;
 		batch->queue.copy_from(queue);
@@ -183,7 +225,7 @@ namespace NativeTextures
 		const D3D12_RANGE noRead{};
 		DX::ThrowIfFailed(batch->staging->Map(0, &noRead, &mapped));
 		for (uint32_t mip = 0; mip < count; ++mip) {
-			const auto* sub = image.GetImage(mip, 0, 0);
+			const auto* sub = image.GetImage(mip % mips, mip / mips, 0);
 			const auto& footprint = footprints[mip];
 			for (uint32_t row = 0; row < rows[mip]; ++row)
 				std::memcpy(static_cast<uint8_t*>(mapped) + size_t(footprint.Offset) + size_t(row) * footprint.Footprint.RowPitch,
@@ -197,9 +239,12 @@ namespace NativeTextures
 		DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(texture.descriptor.put())));
 		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
 		view.Format = texture.format;
-		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.ViewDimension = texture.cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2D;
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		view.Texture2D.MipLevels = count;
+		if (texture.cube)
+			view.TextureCube.MipLevels = mips;
+		else
+			view.Texture2D.MipLevels = mips;
 		device->CreateShaderResourceView(texture.resource.get(), &view, texture.descriptor->GetCPUDescriptorHandleForHeapStart());
 
 		DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(batch->allocator.put())));

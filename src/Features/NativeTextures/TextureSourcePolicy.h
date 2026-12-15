@@ -17,36 +17,60 @@ namespace NativeTextures
 	inline constexpr const char* kNormalDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_normal.dds";
 	inline constexpr const char* kWhiteDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_white.dds";
 	inline constexpr const char* kBlackDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_black.dds";
+	inline constexpr const char* kCubeDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_cube.dds";
 	inline constexpr std::string_view kDummyPrefix = "textures\\communityshaders\\nativepbr\\dummy_";
 
-	enum class DummyKind : uint8_t { White, Normal, Black, Count };
+	enum class DummyKind : uint8_t { White, Normal, Black, Cube, Count };
 
 	constexpr DummyKind DummyForSlot(uint32_t slot)
 	{
 		return slot == kDiffuseSlot ? DummyKind::White : slot == kNormalSlot ? DummyKind::Normal : DummyKind::Black;
 	}
 
-	constexpr bool MaterialCandidate(std::string_view path, uint32_t roles, bool ordinaryMaterial)
+	// Protect presentation assets independently of the material's feature or texture role.
+	constexpr bool WorldDDS(std::string_view path)
 	{
-		if (!ordinaryMaterial || !roles || (roles & (roles - 1u)) || roles >= (1u << kAuthoredSlots) ||
-			!path.starts_with("textures\\") || !path.ends_with(".dds") || path.starts_with(kDummyPrefix))
+		if (!path.starts_with("textures\\") || !path.ends_with(".dds") || path.starts_with(kDummyPrefix))
 			return false;
-		// These consumers still belong to the engine, not the native world-material pipeline.
-		constexpr std::array protectedPrefixes{
-			std::string_view{ "textures\\interface\\" }, std::string_view{ "textures\\menus\\" },
-			std::string_view{ "textures\\effects\\" }, std::string_view{ "textures\\particles\\" },
-			std::string_view{ "textures\\magic\\" }, std::string_view{ "textures\\sky\\" },
-			std::string_view{ "textures\\cubemaps\\" }, std::string_view{ "textures\\water\\" },
-			std::string_view{ "textures\\decals\\" }, std::string_view{ "textures\\lod\\" },
-			std::string_view{ "textures\\terrain\\worldmap\\" }
-		};
-		for (const auto prefix : protectedPrefixes)
+		for (const auto prefix : { std::string_view{ "textures\\interface\\" }, std::string_view{ "textures\\menus\\" },
+				 std::string_view{ "textures\\terrain\\worldmap\\" } })
 			if (path.starts_with(prefix))
 				return false;
-		return path.find("facegendata") == std::string_view::npos &&
-			path.find("tintmasks") == std::string_view::npos &&
-			path.find("worldmap") == std::string_view::npos &&
-			path.find("mapmenu") == std::string_view::npos;
+		return path.find("worldmap") == std::string_view::npos && path.find("mapmenu") == std::string_view::npos;
+	}
+
+	constexpr bool MaterialCandidate(std::string_view path, uint32_t roles, bool worldOwner)
+	{
+		return worldOwner && roles && roles < (1u << kAuthoredSlots) && WorldDDS(path);
+	}
+
+	// Requests outside a texture set have no durable material binding. Only admit
+	// independently named world resources whose original path is sufficient for a native producer.
+	constexpr bool DirectWorldCandidate(std::string_view path, bool landscapeOwner)
+	{
+		if (!WorldDDS(path))
+			return false;
+		if (landscapeOwner)
+			return true;
+		for (const auto prefix : { std::string_view{ "textures\\water\\" }, std::string_view{ "textures\\sky\\" },
+				 std::string_view{ "textures\\cubemaps\\" }, std::string_view{ "textures\\effects\\" },
+				 std::string_view{ "textures\\particles\\" }, std::string_view{ "textures\\magic\\" },
+				 std::string_view{ "textures\\lod\\" }, std::string_view{ "textures\\terrain\\" },
+				 std::string_view{ "textures\\landscape\\" }, std::string_view{ "textures\\decals\\" } })
+			if (path.starts_with(prefix))
+				return true;
+		return false;
+	}
+
+	constexpr uint32_t DirectSlot(std::string_view path, bool heightMap)
+	{
+		if (heightMap || path.ends_with("_p.dds") || path.ends_with("_h.dds") || path.ends_with("_height.dds") ||
+			path.ends_with("_rmaos.dds") || path.ends_with("_rma.dds") || path.ends_with("_m.dds") ||
+			path.ends_with("_s.dds") || path.ends_with("_g.dds") || path.ends_with("_e.dds"))
+			return 3u;
+		if (path.ends_with("_n.dds") || path.ends_with("_msn.dds") || path.ends_with("_normal.dds"))
+			return kNormalSlot;
+		return kDiffuseSlot;
 	}
 
 	/** @brief Initial substitution candidates are unshared normal maps of ordinary world materials. */
