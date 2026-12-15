@@ -289,8 +289,8 @@ namespace NativeTextures
 			// session registry rather than relying on a replaced NiSourceTexture name.
 			{
 				std::scoped_lock history(substitutionMutex);
-				if (const auto found = substitutedPaths.find(path); found != substitutedPaths.end())
-					source.substituted |= (found->second & roles) != 0;
+				if (const auto recorded = substitutedPaths.find(path); recorded != substitutedPaths.end())
+					source.substituted |= (recorded->second & roles) != 0;
 			}
 			if (path == authoredNormal && dummyBound && MaterialCandidate(path, roles, true))
 				source.substituted = true;
