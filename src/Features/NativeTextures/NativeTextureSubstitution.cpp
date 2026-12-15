@@ -3,6 +3,7 @@
 
 #include "Features/DX12/DX12Control.h"
 #include "Globals.h"
+#include "State.h"
 #include "Hooks.h"
 #include "RE/B/BSLightingShaderMaterial.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
@@ -52,10 +53,12 @@ namespace NativeTextures
 		bool ProtectedModel(std::string_view path)
 		{
 			const auto normalized = Util::NormalizeMeshPath(path);
-			for (const auto prefix : { "meshes\\interface\\", "meshes\\menus\\" })
+			for (const auto prefix : { "meshes\\interface\\", "meshes\\menus\\", "meshes\\loadscreen\\",
+				 "meshes\\loadscreenart\\", "meshes\\loadscreens\\", "meshes\\mainmenu\\" })
 				if (normalized.starts_with(prefix))
 					return true;
-			return normalized.find("worldmap") != std::string::npos || normalized.find("mapmenu") != std::string::npos;
+			return normalized.find("worldmap") != std::string::npos || normalized.find("mapmenu") != std::string::npos ||
+				normalized.find("loadscreen") != std::string::npos || normalized.find("mainmenu") != std::string::npos;
 		}
 
 		struct DummyPool
@@ -129,6 +132,7 @@ namespace NativeTextures
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
 			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
+				(globals::state && globals::state->isMainMenuOpen && !landscapeLoad) ||
 				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true))
 				return {};
 			Pointer dummy;
@@ -164,8 +168,9 @@ namespace NativeTextures
 					}
 					// Height-map requests and specialized material requests are no longer
 					// limited to the two base material fields.
-					if (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
-						(isHeightMap && material && WorldDDS(normalized))) {
+					const bool menuDirect = globals::state && globals::state->IsMainOrLoadingMenuOpen() && !material && !landscapeLoad;
+					if (!menuDirect && (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
+						(isHeightMap && material && WorldDDS(normalized)))) {
 						if (auto dummy = TrySource(normalized, slot, !authored)) {
 							out = dummy;
 							return;

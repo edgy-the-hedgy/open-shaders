@@ -6,6 +6,7 @@
 #include "Deferred.h"
 #include "Features/DX12/DX12Control.h"
 #include "Features/DX12/DX12NativeScene.h"
+#include "Features/NativeComposite/NativeComposite.h"
 #include "HDRDisplay.h"
 #include "Hooks.h"
 #include "Menu.h"
@@ -1698,6 +1699,14 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 	return static_cast<UpscaleMethod>(settings.upscaleMethod);
 }
 
+bool Upscaling::ShouldUseNativeFsrInputRoute() const
+{
+	return loaded && !globals::game::isVR && globals::state &&
+		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
+		GetUpscaleMethod() == UpscaleMethod::kFSR && !settings.neuralRenderingEnabled &&
+		fidelityFX.IsRuntimeUpscalerPresent();
+}
+
 bool Upscaling::PerfModePrerequisitesMet() const
 {
 	if (!loaded)
@@ -2330,6 +2339,7 @@ void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 
 	// Get full screen size
 	auto state = globals::state;
+	const bool nativeMenuCompatibility = ShouldUseNativeFsrInputRoute() && state->IsMainOrLoadingMenuOpen();
 	auto screenSize = state->screenSize;
 
 	auto screenWidth = static_cast<int>(screenSize.x);
@@ -2363,7 +2373,7 @@ void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 			auto phaseCount = GetJitterPhaseCount(renderWidth, displayWidth);
 			GetJitterOffset(&jitter.x, &jitter.y, state->frameCount, phaseCount);
 			// Loading screens reset the upscaler every frame; unintegrated jitter only wobbles the image.
-			if (globals::state->isLoadingMenuOpen)
+			if (globals::state->isLoadingMenuOpen || nativeMenuCompatibility)
 				jitter = float2{ 0.0f, 0.0f };
 
 			if (globals::game::isVR)
@@ -2388,7 +2398,7 @@ void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 
 			GetJitterOffset(&jitter.x, &jitter.y, state->frameCount, phaseCount);
 			// Loading screens reset the upscaler every frame; unintegrated jitter only wobbles the image.
-			if (globals::state->isLoadingMenuOpen)
+			if (globals::state->isLoadingMenuOpen || nativeMenuCompatibility)
 				jitter = float2{ 0.0f, 0.0f };
 
 			if (globals::game::isVR)
@@ -3102,6 +3112,37 @@ void Upscaling::Upscale()
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
 
+	// Full Native keeps the existing FSR selection, quality and sharpness UI. The
+	// runtime provider reads the exact DXR frame directly; menus instead receive
+	// non-RT color and neutral DX12 guides with a history reset.
+	const bool fullNativeFsr = upscaleMethod == UpscaleMethod::kFSR && !globals::game::isVR &&
+		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	if (fullNativeFsr) {
+		const bool prepareFG = ShouldPrepareFrameGeneration();
+		const bool compatibility = globals::state->IsMainOrLoadingMenuOpen();
+		auto* composite = globals::features::dx12Control.GetComposite();
+		auto native = composite && !compatibility ?
+			composite->TakeUpscaleFrame(globals::game::graphicsState->GetFrameCount()) : std::nullopt;
+		const auto display = globals::state->screenSize;
+		const auto render = Util::ConvertToDynamic(display, true);
+		auto* color = Util::AsReal(main.texture);
+		bool nativeFGPrepared = false;
+		if (ShouldUseNativeFsrInputRoute() && (compatibility || native) &&
+			fidelityFX.UpscaleNativeFrame(native ? &*native : nullptr, color, color,
+				uint32_t(render.x), uint32_t(render.y), uint32_t(display.x), uint32_t(display.y),
+				settings.sharpnessFSR, compatibility, prepareFG, nativeFGPrepared)) {
+			// The existing presentation/FG stage still receives its original resource
+			// contract. Unsupported native FG formats and menus use the old bridge.
+			frameGenerationPrepared = prepareFG && (nativeFGPrepared || CopySharedD3D12Resources());
+			menuCameraMVsValid = false;
+			FoveatedRenderImpl::Bridge::routeHandledThisFrame = false;
+			return;
+		}
+		if (native)
+			composite->ResolveUpscaleFallback(std::move(*native));
+		frameGenerationPrepared = prepareFG && CopySharedD3D12Resources();
+	}
+
 	// Camera-only synthesized MVs are only valid for a static flat menu background.
 	// Loading screens and any real scene rendered behind a menu (VR Playroom) have
 	// their own motion the camera-derived MVs can't represent, so keep the reset.
@@ -3665,7 +3706,11 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	upscaling.neuralRendering.CaptureBeforeUpscaling();
 
 	const bool prepareFrameGeneration = upscaling.ShouldPrepareFrameGeneration();
-	upscaling.frameGenerationPrepared = prepareFrameGeneration && upscaling.CopySharedD3D12Resources();
+	// The Full Native FSR path prepares its own guides before upscaling, then
+	// populates the same FG resources on DX12. Other modes keep the old order.
+	const bool deferNativeFsrFG = control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
+		upscaleMethod == UpscaleMethod::kFSR && !globals::game::isVR;
+	upscaling.frameGenerationPrepared = prepareFrameGeneration && !deferNativeFsrFG && upscaling.CopySharedD3D12Resources();
 
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
 		upscaling.PerformUpscaling();

@@ -16,6 +16,10 @@ ByteAddressBuffer DiffuseReady : register(t0, space2);
 StructuredBuffer<NativeDynamicPart> DynamicParts : register(t0, space3);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
+RWTexture2D<float> UpscaleDepth : register(u2);
+RWTexture2D<float2> UpscaleMotion : register(u3);
+RWTexture2D<float> UpscaleReactive : register(u4);
+RWTexture2D<float> UpscaleComposition : register(u5);
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -32,6 +36,11 @@ cbuffer PrimaryInputs : register(b0)
     uint GeometryBufferCount;
     uint DynamicPartCount;
     uint3 Padding;
+    row_major float4x4 UnjitteredViewProjection;
+    row_major float4x4 PreviousViewProjection;
+    float4 PreviousPositionAdjust;
+    uint GuideFlags;
+    uint3 GuidePadding;
 };
 
 struct PrimaryPayload
@@ -265,6 +274,66 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
     return all(isfinite(normal));
 }
 
+// FSR wants current device depth and previous-minus-current motion in normalized
+// screen UV. Reconstruct both from the same primary hit that supplied scene color.
+void WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
+{
+    float depth = (GuideFlags & 2u) != 0u ? 0.0f : 1.0f;
+    float2 motion = 0.0f;
+    float reactive = hit.surface == kPrimaryUnavailableSurface ? 1.0f : 0.0f;
+    if (hit.distance >= 0.0f && hit.surface != kPrimaryUnavailableSurface && hit.surface != kPrimaryMissSurface)
+    {
+        const float3 world = ray.Origin + ray.Direction * hit.distance;
+        const float4 clip = mul(ViewProjection, float4(world - PositionAdjust.xyz, 1.0f));
+        if (all(isfinite(clip)) && clip.w > 0.0f)
+            depth = saturate(clip.z / clip.w);
+        else
+            reactive = 1.0f;
+
+        float3 previousWorld = world;
+        if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u)
+        {
+            NativeGeometrySurface surface;
+            uint3 indices;
+            uint firstVertex;
+            if (ReadTriangle(hit, kGeometryHasPreviousTransform | kGeometryRigidMover, surface, indices, firstVertex))
+            {
+                const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
+                const float3 weights = DecodeBarycentrics(hit.barycentrics);
+                const float3 local = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u)) * weights.x +
+                    asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u)) * weights.y +
+                    asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.z * 12u)) * weights.z;
+                const float4 p = float4(local, 1.0f);
+                previousWorld = float3(dot(surface.previousRow0, p), dot(surface.previousRow1, p), dot(surface.previousRow2, p));
+            }
+            else
+                reactive = 1.0f; // Deforming skin has no previous vertex stream yet.
+        }
+        if ((GuideFlags & 1u) != 0u)
+        {
+            const float4 currentClip = mul(UnjitteredViewProjection, float4(world - PositionAdjust.xyz, 1.0f));
+            const float4 previousClip = mul(PreviousViewProjection, float4(previousWorld - PreviousPositionAdjust.xyz, 1.0f));
+            if (all(isfinite(currentClip)) && all(isfinite(previousClip)) && currentClip.w > 0.0f && previousClip.w > 0.0f)
+            {
+                motion = float2(-0.5f, 0.5f) * (currentClip.xy / currentClip.w - previousClip.xy / previousClip.w);
+                // Half-float motion is the existing FG-compatible texture contract.
+                if (!all(isfinite(motion)) || any(abs(motion) > 65504.0f))
+                {
+                    motion = 0.0f;
+                    reactive = 1.0f;
+                }
+            }
+            else
+                reactive = 1.0f;
+        }
+    }
+    UpscaleDepth[pixel] = depth;
+    UpscaleMotion[pixel] = motion;
+    UpscaleReactive[pixel] = reactive;
+    // The current primary producer is opaque/cutout only, not a transparency integrator.
+    UpscaleComposition[pixel] = 0.0f;
+}
+
 [shader("raygeneration")]
 void PrimaryRayGen()
 {
@@ -430,4 +499,5 @@ void PrimaryRayGen()
             color = 1.0f;
     }
     Diagnostic[pixel] = float4(color, 1.0f);
+    WriteUpscaleGuides(pixel, payload, ray);
 }

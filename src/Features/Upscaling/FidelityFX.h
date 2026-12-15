@@ -25,6 +25,8 @@
 #include "DX12SwapChain.h"
 #include "Utils/Logging.h"
 
+namespace NativeComposite { struct Output; }
+
 /** @brief Manages FidelityFX upscaling and frame generation with host FSR3 fallback and runtime provider discovery. */
 class FidelityFX
 {
@@ -82,6 +84,11 @@ public:
 	// a_colorOut, if non-null, redirects the upscaled result to a displayRes target instead
 	// of writing back into a_upscalingTexture (needed when kMAIN is renderRes, e.g. PerfMode).
 	void Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_depth, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors, float a_sharpness, ID3D11Resource* a_colorOut = nullptr);
+
+	/** @brief DX12-native FSR input route, with a non-RT compatibility route for menus. */
+	bool UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3D11Resource* a_color, ID3D11Resource* a_output,
+		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
+		float a_sharpness, bool a_compatibility, bool a_prepareFG, bool& a_fgPrepared);
 
 	/** @brief True if the active adapter is an AMD GPU. */
 	bool IsAmdAdapterDetected() const;
@@ -164,6 +171,8 @@ private:
 	D3D11_TEXTURE2D_DESC runtimeReactiveSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeTransparencySharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeOutputSharedDesc{};
+	bool runtimeNativeOnlyResources = false;
+	bool runtimeLastNativeDispatch = false, runtimeLastCompatibilityDispatch = false;
 	ffx::Context runtimeUpscalerContexts[2]{};
 
 	SharedFence runtimeFence;
@@ -177,6 +186,7 @@ private:
 		winrt::com_ptr<ID3D12CommandAllocator> commandAllocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commandList;
 		uint64_t fenceValue = 0;
+		winrt::com_ptr<ID3D12DescriptorHeap> compatibilityCpuUavs, compatibilityGpuUavs;
 	};
 	std::array<RuntimeCommandContext, kRuntimeCommandContextCount> runtimeCommandContexts;
 	uint32_t runtimeCommandContextCursor = 0;
@@ -249,11 +259,13 @@ private:
 		const D3D11_TEXTURE2D_DESC& a_motionDesc,
 		const D3D11_TEXTURE2D_DESC& a_reactiveDesc,
 		const D3D11_TEXTURE2D_DESC& a_transparencyDesc,
-		const D3D11_TEXTURE2D_DESC& a_outputDesc);
+		const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly = false, bool a_compatibility = false);
 	bool DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Resource* a_color, ID3D11Resource* a_depth, ID3D11Resource* a_motionVectors,
 		ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_output,
 		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
-		float a_motionVectorScaleX, float a_motionVectorScaleY, float a_sharpness);
+		float a_motionVectorScaleX, float a_motionVectorScaleY, float a_sharpness,
+		const NativeComposite::Output* a_native = nullptr, bool a_compatibility = false,
+		bool a_prepareFG = false, bool* a_fgPrepared = nullptr);
 	void DestroyRuntimeUpscalerContexts(bool a_waitForIdle = true);
 	void DestroyRuntimeUpscalerResources(bool a_waitForIdle = true);
 };

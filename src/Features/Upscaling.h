@@ -304,6 +304,7 @@ public:
 	PostProcessingInput GetPostProcessingInput() const override;
 
 	UpscaleMethod GetUpscaleMethod() const;
+	bool ShouldUseNativeFsrInputRoute() const;
 	/** @brief Returns cached OpenComposite upscaling ownership; render thread only. */
 	bool IsOpenCompositeUpscalingActive() const { return GetOpenCompositeUpscalingBlocker().active; }
 	FrameGenMethod GetFrameGenMethod() const;

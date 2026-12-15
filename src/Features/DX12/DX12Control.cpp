@@ -389,6 +389,14 @@ void DX12Control::PublishNativeCamera(bool required)
 void DX12Control::OnPreUpscale()
 {
 	if (auto* composite = GetComposite()) {
+		const bool compatibility = globals::state && globals::state->IsMainOrLoadingMenuOpen();
+		if (composite->SetCompatibility(compatibility)) {
+			Scene().ResetPrimaryDiagnostic();
+			if (auto* camera = GetNativeCamera())
+				camera->Invalidate();
+		}
+		if (compatibility)
+			return; // Menu color belongs to the non-RT compatibility producer.
 		const bool diagnostic = Scene().WantsPrimaryDiagnostic();
 		if (diagnostic)
 			PublishNativeCamera(true);
@@ -399,9 +407,10 @@ void DX12Control::OnPreUpscale()
 		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&
 			composite->NeedsFrame(view->identity))
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
-		// Native debug color follows the existing upscale and frame-generation pipeline.
-		// Engine depth and motion vectors are deliberately not replaced by diagnostics.
-		composite->Execute(view ? view->revision : 0, diagnostic);
+		// Native runtime FSR takes ownership without a DX11 color round trip.
+		// Unsupported routes retain the original compositor copy.
+		composite->Execute(view ? view->revision : 0, diagnostic,
+			globals::features::upscaling.ShouldUseNativeFsrInputRoute());
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();
 			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)

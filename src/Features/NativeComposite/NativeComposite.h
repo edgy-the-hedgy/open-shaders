@@ -17,6 +17,17 @@ namespace NativeComposite
 	using Resource = std::variant<winrt::com_ptr<ID3D11Texture2D>, winrt::com_ptr<ID3D12Resource>>;
 	using Fence = std::variant<std::monostate, winrt::com_ptr<ID3D11Fence>, winrt::com_ptr<ID3D12Fence>>;
 
+	// One exact-frame native guide set. All resources are in COMMON after the
+	// submitted producer fence; their lifetime is owned by Output's frame lease.
+	enum class UpscaleInput : uint8_t { Color, Depth, Motion, Reactive, Composition, Count };
+	inline constexpr size_t kUpscaleInputCount = static_cast<size_t>(UpscaleInput::Count);
+	struct UpscaleInputs
+	{
+		std::array<winrt::com_ptr<ID3D12Resource>, kUpscaleInputCount> resources;
+		winrt::com_ptr<ID3D12Fence> ready;
+		bool resetHistory = true;
+	};
+
 	struct Output
 	{
 		Semantic semantic = Semantic::SceneColor;
@@ -31,6 +42,7 @@ namespace NativeComposite
 		std::shared_ptr<const void> lifetime;
 		uint64_t cameraRevision = 0;
 		bool diagnosticOnly = false;
+		std::optional<UpscaleInputs> upscale;
 		// Shared producer-owned completion fence for DX11 GPU consumption.
 		winrt::com_ptr<ID3D11Fence> consumerFence11;
 		winrt::com_ptr<ID3D12Fence> consumerFence12;
@@ -58,10 +70,16 @@ namespace NativeComposite
 	{
 	public:
 		/** @brief Consumes compatible diagnostic color before upscaling and frame-generation input capture. */
-		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false);
+		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
 		uint64_t PrepareFrame(FrameContext context, bool refresh = false);
 		bool NeedsFrame(FrameIdentity identity) const;
+		// Transfer the exact accepted frame to the existing runtime FSR dispatch.
+		std::optional<Output> TakeUpscaleFrame(uint32_t frame);
+		void ResolveUpscaleFallback(Output output);
+		// Main/loading menus have no world camera. Keep their compatibility route
+		// separate from the mandatory DXR image path.
+		bool SetCompatibility(bool active);
 
 		/** @brief Rejects stale output after resource creation or recreation. */
 		void Invalidate();
@@ -98,8 +116,9 @@ namespace NativeComposite
 		static std::optional<EngineInputs> ReadEngineInputs();
 		void InvalidateLocked();
 		bool RefreshInputsLocked();
-		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic);
-		bool ConsumeDiagnostic(Output& output);
+		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale);
+		bool ConsumeDiagnostic(Output& output, bool count = true);
+		void ClearUnavailableLocked();
 
 		mutable std::mutex mutex;
 		FrameTracker tracker;
@@ -107,6 +126,8 @@ namespace NativeComposite
 		std::optional<FrameContext> frameContext;
 		std::optional<uint32_t> preparedFrame;
 		std::array<std::optional<Output>, static_cast<size_t>(Semantic::Count)> outputs;
+		std::optional<Output> upscaleFrame;
+		bool compatibility = false;
 		Statistics stats{ .identity = { 0, 1 } };
 	};
 }

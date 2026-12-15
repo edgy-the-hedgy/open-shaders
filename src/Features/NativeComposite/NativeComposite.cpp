@@ -86,6 +86,7 @@ namespace NativeComposite
 				++stats.invalidated;
 			output.reset();
 		}
+		upscaleFrame.reset();
 		tracker.Invalidate();
 		engineInputs.reset();
 		frameContext.reset();
@@ -113,6 +114,34 @@ namespace NativeComposite
 		}
 	}
 
+	bool Composite::SetCompatibility(bool active)
+	{
+		std::scoped_lock lock(mutex);
+		if (stats.stopped || compatibility == active)
+			return false;
+		compatibility = active;
+		InvalidateLocked();
+		return true;
+	}
+
+	std::optional<Output> Composite::TakeUpscaleFrame(uint32_t frame)
+	{
+		std::scoped_lock lock(mutex);
+		auto result = std::exchange(upscaleFrame, std::nullopt);
+		if (result && result->identity == FrameIdentity{ frame, tracker.Generation() })
+			return result;
+		return {};
+	}
+
+	void Composite::ResolveUpscaleFallback(Output output)
+	{
+		std::scoped_lock lock(mutex);
+		if (!stats.stopped && !stats.loading && !compatibility && engineInputs && output.identity == stats.identity) {
+			if (!ConsumeDiagnostic(output, false))
+				ClearUnavailableLocked();
+		}
+	}
+
 	void Composite::Shutdown()
 	{
 		std::scoped_lock lock(mutex);
@@ -132,7 +161,7 @@ namespace NativeComposite
 	{
 		std::scoped_lock lock(mutex);
 		const auto index = static_cast<size_t>(output.semantic);
-		if (stats.stopped || stats.loading || !stats.resourcesReady || index >= outputs.size() ||
+		if (stats.stopped || stats.loading || compatibility || !stats.resourcesReady || index >= outputs.size() ||
 			!tracker.CanPublish(output.identity) || !output.extent.Valid() || output.format == DXGI_FORMAT_UNKNOWN ||
 			!HasResource(output.resource) || !output.lifetime ||
 			(output.fence.index() != 0 && !HasFence(output.fence)) || (output.fenceValue != 0 && !HasFence(output.fence))) {
@@ -148,7 +177,7 @@ namespace NativeComposite
 		return true;
 	}
 
-	bool Composite::ConsumeDiagnostic(Output& output)
+	bool Composite::ConsumeDiagnostic(Output& output, bool count)
 	{
 		if (!engineInputs || output.semantic != Semantic::SceneColor || output.composition != Composition::Replace ||
 			output.extent != engineInputs->extent || output.format != engineInputs->textures[0].format ||
@@ -188,12 +217,13 @@ namespace NativeComposite
 			stats.interopLogicalBytes += slicePitch;
 		const auto dependency = DX12Native::FencePoint(output.consumerFence12.get(), SUCCEEDED(hr) ? output.consumerFenceValue : UINT64_MAX);
 		DX12Native::RetireAfterFences(std::move(output), std::move(device), { dependency });
-		++stats.consumedOutputs;
+		if (count)
+			++stats.consumedOutputs;
 		++stats.interopCopies;
 		return true;
 	}
 
-	void Composite::AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic)
+	void Composite::AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale)
 	{
 		ZoneScopedN("NativeComposite::AcquireOutputs");
 		stats.readyOutputs = stats.pendingOutputs = 0;
@@ -220,8 +250,15 @@ namespace NativeComposite
 			}
 			if ((state == OutputState::Ready || state == OutputState::Pending) && allowDiagnostic &&
 				slot->diagnosticOnly && cameraRevision && slot->cameraRevision == cameraRevision) {
-				if (!ConsumeDiagnostic(*slot))
+				if (preferNativeUpscale && slot->upscale && slot->semantic == Semantic::SceneColor &&
+					slot->extent == engineInputs->extent && slot->format == engineInputs->textures[0].format) {
+					// FSR is the first consumer of the native image. Do not copy it into
+					// DX11 unless the direct runtime route fails.
+					upscaleFrame = std::move(*slot);
+					++stats.consumedOutputs;
+				} else if (!ConsumeDiagnostic(*slot)) {
 					++stats.invalidated;
+				}
 			}
 			slot.reset();
 		}
@@ -247,7 +284,7 @@ namespace NativeComposite
 	uint64_t Composite::PrepareFrame(FrameContext context, bool refresh)
 	{
 		std::scoped_lock lock(mutex);
-		if (stats.stopped || stats.loading || !globals::game::graphicsState)
+		if (stats.stopped || stats.loading || compatibility || !globals::game::graphicsState)
 			return tracker.Generation();
 		const auto frame = globals::game::graphicsState->GetFrameCount();
 		if (ContextChanged(frameContext, context))
@@ -263,14 +300,26 @@ namespace NativeComposite
 	bool Composite::NeedsFrame(FrameIdentity identity) const
 	{
 		std::scoped_lock lock(mutex);
-		return !stats.stopped && !stats.loading && stats.resourcesReady && tracker.CanPublish(identity);
+		return !stats.stopped && !stats.loading && !compatibility && stats.resourcesReady && tracker.CanPublish(identity);
 	}
 
-	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic)
+	void Composite::ClearUnavailableLocked()
+	{
+		if (!engineInputs)
+			return;
+		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
+		winrt::com_ptr<ID3D11RenderTargetView> target;
+		if (SUCCEEDED(globals::d3d::device->CreateRenderTargetView(destination, nullptr, target.put()))) {
+			const float unavailable[]{ 1.0f, 0.0f, 1.0f, 1.0f };
+			globals::d3d::context->ClearRenderTargetView(target.get(), unavailable);
+		}
+	}
+
+	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale)
 	{
 		ZoneScopedN("NativeComposite::Execute");
 		std::scoped_lock lock(mutex);
-		if (stats.stopped || stats.loading) {
+		if (stats.stopped || stats.loading || compatibility) {
 			++stats.skipped;
 			return;
 		}
@@ -285,21 +334,14 @@ namespace NativeComposite
 			return;
 		}
 		stats.identity = { frame, tracker.Generation() };
+		upscaleFrame.reset();
 		++stats.executions;
 		const auto previous = stats.consumedOutputs;
-		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic);
+		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic, preferNativeUpscale);
 		if (stats.consumedOutputs == previous) {
 			++stats.skipped;
-			if (allowDiagnostic) {
-				// Terminal failure or unavailable camera: show explicit unavailable color instead
-				// of leaking the baseline image. Normal load waits for the native submission.
-				auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
-				winrt::com_ptr<ID3D11RenderTargetView> target;
-				if (SUCCEEDED(globals::d3d::device->CreateRenderTargetView(destination, nullptr, target.put()))) {
-					const float unavailable[]{ 1.0f, 0.0f, 1.0f, 1.0f };
-					globals::d3d::context->ClearRenderTargetView(target.get(), unavailable);
-				}
-			}
+			if (allowDiagnostic)
+				ClearUnavailableLocked();
 		}
 	}
 }

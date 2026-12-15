@@ -33,7 +33,9 @@ namespace NativeTextures
 		if (!path.starts_with("textures\\") || !path.ends_with(".dds") || path.starts_with(kDummyPrefix))
 			return false;
 		for (const auto prefix : { std::string_view{ "textures\\interface\\" }, std::string_view{ "textures\\menus\\" },
-				 std::string_view{ "textures\\terrain\\worldmap\\" } })
+				 std::string_view{ "textures\\terrain\\worldmap\\" }, std::string_view{ "textures\\loadscreen\\" },
+				 std::string_view{ "textures\\loadscreenart\\" }, std::string_view{ "textures\\loadscreens\\" },
+				 std::string_view{ "textures\\mainmenu\\" } })
 			if (path.starts_with(prefix))
 				return false;
 		return path.find("worldmap") == std::string_view::npos && path.find("mapmenu") == std::string_view::npos;

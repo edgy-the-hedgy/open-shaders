@@ -31,6 +31,11 @@ namespace DX12Native
 	{
 		constexpr uint64_t kMaxBytecodeBytes = 4 * VideoMemoryBudget::kMiB;
 		constexpr uint64_t kTableAlignment = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+		constexpr uint32_t kGuideCount = 4;
+		constexpr uint32_t kImageUavCount = 1 + kGuideCount;
+		constexpr std::array<DXGI_FORMAT, kGuideCount> kGuideFormats{
+			DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM
+		};
 		struct Constants
 		{
 			Matrix inverseProjection, inverseView;
@@ -39,9 +44,15 @@ namespace DX12Native
 			Matrix viewProjection;
 			uint32_t sceneDomains, surfaceCount, diffuseCount, geometryBufferCount;
 			uint32_t dynamicPartCount, padding[3]{};
+			Matrix unjitteredViewProjection, previousViewProjection;
+			float4 previousPositionAdjust;
+			uint32_t guideFlags, guidePadding[3]{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
-		static_assert(sizeof(Constants) == 256 && sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
+		static_assert(sizeof(Constants) == 416);
+		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
 		struct Pipeline
 		{
@@ -52,7 +63,7 @@ namespace DX12Native
 			explicit Pipeline(ID3D12Device5* device)
 			{
 				D3D12_DESCRIPTOR_RANGE ranges[]{
-					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0 },
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kImageUavCount, 1, 0, 0 },
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 },
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0 }
 				};
@@ -158,6 +169,7 @@ namespace DX12Native
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
 			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady;
+			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
@@ -242,6 +254,8 @@ namespace DX12Native
 					record.previousTransform = source.previousTransform;
 					if (source.previousTransformValid)
 						record.flags |= kGeometryHasPreviousTransform;
+					if (source.kind == CharacterSurface::Kind::RigidMover)
+						record.flags |= kGeometryRigidMover;
 					record.materialIdentityLow = uint32_t(part.material.identity);
 					record.materialIdentityHigh = uint32_t(part.material.identity >> 32);
 					if (source.renderAttributes && source.renderAttributes->buffer && part.attributes &&
@@ -287,10 +301,10 @@ namespace DX12Native
 			const size_t bufferCount = staticCount + dynamic.buffers.size();
 			const size_t geometryCount = std::max<size_t>(1, bufferCount);
 			const size_t diffuseCount = std::max<size_t>(1, diffuse.size());
-			if (geometryCount + diffuseCount + 1 > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+			if (geometryCount + diffuseCount + kImageUavCount > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
 				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				frame.traversal ? uint32_t(1 + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+				frame.traversal ? uint32_t(kImageUavCount + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 			// A new actor pose must not rewrite the unchanged static world descriptors.
 			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
 			const bool sameStatic = frame.descriptorGeometry == geometry;
@@ -307,6 +321,13 @@ namespace DX12Native
 				device->CreateUnorderedAccessView(frame.color->resource.get(), nullptr, &view, handle);
 			if (frame.traversal) {
 				const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				for (size_t i = 0; i < frame.guides.size(); ++i) {
+					handle.ptr += step;
+					if (!reuseHeap) {
+						view.Format = kGuideFormats[i];
+						device->CreateUnorderedAccessView(frame.guides[i].get(), nullptr, &view, handle);
+					}
+				}
 				D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
 				raw.Format = DXGI_FORMAT_R32_TYPELESS;
 				raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -396,11 +417,22 @@ namespace DX12Native
 			if (!colorBytes || colorBytes == UINT64_MAX || visibilityBytes == UINT64_MAX ||
 				colorBytes > allowance || visibilityBytes > allowance - colorBytes || tracked > allowance - colorBytes - visibilityBytes)
 				return {};
+			uint64_t guideBytes = 0;
+			if (traversal) {
+				for (const auto guideFormat : kGuideFormats) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(guideFormat, extent.width, extent.height, 1, 1, 1, 0,
+						D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+					const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					if (!bytes || bytes == UINT64_MAX || bytes > allowance - colorBytes - visibilityBytes - tracked - guideBytes)
+						return {};
+					guideBytes += bytes;
+				}
+			}
 			auto frame = std::make_shared<Frame>();
 			frame->extent = extent;
 			frame->format = format;
 			frame->traversal = traversal;
-			frame->allocationBytes = colorBytes + visibilityBytes;
+			frame->allocationBytes = colorBytes + visibilityBytes + guideBytes;
 			D3D11_TEXTURE2D_DESC shared{};
 			shared.Width = extent.width;
 			shared.Height = extent.height;
@@ -415,7 +447,12 @@ namespace DX12Native
 			if (traversal) {
 				frame->visibility = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, visibilityDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				frame->constants = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
-					CD3DX12_RESOURCE_DESC::Buffer(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT), D3D12_RESOURCE_STATE_GENERIC_READ);
+					CD3DX12_RESOURCE_DESC::Buffer(kConstantBytes), D3D12_RESOURCE_STATE_GENERIC_READ);
+				for (size_t i = 0; i < frame->guides.size(); ++i) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(kGuideFormats[i], extent.width, extent.height, 1, 1, 1, 0,
+						D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+					frame->guides[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COMMON);
+				}
 			}
 			WriteGeometryDescriptors(device, *frame, {});
 			if (!traversal) {
@@ -608,12 +645,20 @@ namespace DX12Native
 				commands->ResourceBarrier(1, &start);
 				const auto gpu = frame->descriptors->GetGPUDescriptorHandleForHeapStart();
 				if (traversal) {
+					for (const auto& guide : frame->guides) {
+						const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(guide.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+						commands->ResourceBarrier(1, &barrier);
+					}
 					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
 						camera.renderExtent.width, camera.renderExtent.height, ProjectionMode(camera.inverseProjection.Transpose()), mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
 						geometry ? geometry->surfaces : 0u, uint32_t(frame->diffuseTextures.size()),
-						frame->geometryBufferCount, frame->dynamicPartCount };
+						frame->geometryBufferCount, frame->dynamicPartCount, {},
+						camera.entry.viewData.viewProjMatrixUnjittered.Transpose(),
+						camera.entry.viewData.previousViewProjMatrixUnjittered.Transpose(),
+						float4(camera.entry.previousPosAdjust.x, camera.entry.previousPosAdjust.y, camera.entry.previousPosAdjust.z, 0),
+						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -624,7 +669,7 @@ namespace DX12Native
 					commands->SetComputeRootShaderResourceView(4, dynamicAddress ? dynamicAddress : staticAddress);
 					commands->SetComputeRootShaderResourceView(5, geometry ? geometry->table->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
 					auto geometryHandle = gpu;
-					geometryHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					geometryHandle.ptr += kImageUavCount * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 					commands->SetComputeRootDescriptorTable(6, geometryHandle);
 					auto diffuseHandle = geometryHandle;
 					diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
@@ -647,6 +692,10 @@ namespace DX12Native
 #endif
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
 					commands->ResourceBarrier(1, &barrier);
+					for (const auto& guide : frame->guides) {
+						const auto finished = CD3DX12_RESOURCE_BARRIER::Transition(guide.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+						commands->ResourceBarrier(1, &finished);
+					}
 				} else {
 					const float clear[]{ requestedTraversal ? 1.0f : 0.15f, requestedTraversal ? 0.0f : 0.35f, requestedTraversal ? 1.0f : 0.70f, 1.0f };
 					commands->ClearUnorderedAccessViewFloat(gpu, frame->clearDescriptors->GetCPUDescriptorHandleForHeapStart(),
@@ -697,6 +746,14 @@ namespace DX12Native
 				output.lifetime = frame;
 				output.cameraRevision = camera.revision;
 				output.diagnosticOnly = true;
+				if (traversal) {
+					auto& inputs = output.upscale.emplace();
+					inputs.resources[0] = frame->color->resource;
+					for (size_t i = 0; i < frame->guides.size(); ++i)
+						inputs.resources[i + 1] = frame->guides[i];
+					inputs.ready = frame->ready.fence12;
+					inputs.resetHistory = !camera.historyValid;
+				}
 				output.consumerFence11 = frame->consumed.fence11;
 				output.consumerFence12 = frame->consumed.fence12;
 				output.consumerFenceValue = consumerFenceValue;

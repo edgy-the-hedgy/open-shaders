@@ -9,7 +9,7 @@ namespace NativeGeometry
 {
 	inline constexpr uint32_t kGeometryHasTriangles = 1u;
 	inline constexpr uint32_t kGeometryAlphaBaked = 2u;
-	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u;
+	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u;
 	struct SurfaceRecord
 	{
 		uint32_t bufferIndex = 0, vertexOffset = 0, indexOffset = 0, triangleCount = 0;
@@ -39,7 +39,7 @@ namespace NativeGeometry
 #else
 static const uint kGeometryHasTriangles = 1u;
 static const uint kGeometryAlphaBaked = 2u;
-static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u;
+static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u;
 struct NativeGeometrySurface
 {
 	uint bufferIndex, vertexOffset, indexOffset, triangleCount;

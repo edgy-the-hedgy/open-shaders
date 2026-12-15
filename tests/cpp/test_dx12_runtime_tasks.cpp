@@ -1615,6 +1615,9 @@ TEST_CASE("Native material duds cover shared authored roles and protected assets
 	CHECK_FALSE(DirectWorldCandidate("textures\\customland\\soil.dds", false));
 	CHECK_FALSE(DirectWorldCandidate("textures\\terrain\\worldmap\\map.dds", true));
 	CHECK_FALSE(DirectWorldCandidate("textures\\interface\\icon.dds", true));
+	CHECK_FALSE(MaterialCandidate("textures\\loadscreenart\\dragon.dds", 1u, true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\loadscreens\\background.dds", true));
+	CHECK_FALSE(MaterialCandidate("textures\\mainmenu\\logo.dds", 1u, true));
 	CHECK(DirectSlot("textures\\landscape\\snow_n.dds", false) == kNormalSlot);
 	CHECK(DirectSlot("textures\\custompbr\\stone.dds", true) == 3u);
 	CHECK(DirectSlot("textures\\custompbr\\stone_rmaos.dds", false) == 3u);
