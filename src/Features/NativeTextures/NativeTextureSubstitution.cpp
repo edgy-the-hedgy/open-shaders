@@ -15,6 +15,7 @@
 #include "Utils/D3D.h"
 #include "Utils/StringUtils.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 
@@ -32,7 +33,7 @@ namespace NativeTextures
 		thread_local LoadContext loadContext;
 		thread_local bool protectedLoad = false;
 		thread_local bool loadingDummy = false;
-		std::atomic<bool> dummyReady{ false };
+		std::atomic<unsigned> dummyCount{ 0 };
 
 		bool ValidSet(RE::BSTextureSet* set)
 		{
@@ -59,27 +60,29 @@ namespace NativeTextures
 		struct DummyPool
 		{
 			std::mutex mutex;
-			Pointer normal;
+			std::array<Pointer, static_cast<size_t>(DummyKind::Count)> textures;
 		};
 
-		Pointer NormalDummy()
+		Pointer GetDummy(DummyKind kind)
 		{
+			const auto index = static_cast<size_t>(kind);
+			const char* asset = kind == DummyKind::White ? kWhiteDummyAsset : kind == DummyKind::Normal ? kNormalDummyAsset : kBlackDummyAsset;
 			// A single engine-owned intrusive pointer must not be released after
 			// Skyrim's memory manager shuts down. No material ownership is retained.
 			static auto* pool = new DummyPool;
 			{
 				std::scoped_lock lock(pool->mutex);
-				if (pool->normal)
-					return pool->normal;
+				if (pool->textures[index])
+					return pool->textures[index];
 			}
 			if (loadingDummy)
 				return {};
 			struct Guard { Guard() { loadingDummy = true; } ~Guard() { loadingDummy = false; } } guard;
 			RE::NiPointer<RE::NiTexture> texture;
 			// Use the original trampoline to avoid recursively redirecting the dummy request.
-			TextureRequest::func(kNormalDummyAsset, true, texture, false);
+			TextureRequest::func(asset, true, texture, false);
 			auto* source = texture ? netimmerse_cast<RE::NiSourceTexture*>(texture.get()) : nullptr;
-			if (!source || !source->name.c_str() || Util::NormalizeTexturePath(source->name.c_str()) != kNormalDummyAsset ||
+			if (!source || !source->name.c_str() || Util::NormalizeTexturePath(source->name.c_str()) != asset ||
 				!source->rendererTexture || !source->rendererTexture->resourceView)
 				return {};
 			auto* srv = Util::AsReal(source->rendererTexture->resourceView);
@@ -96,31 +99,27 @@ namespace NativeTextures
 			if (desc.Width != 1 || desc.Height != 1 || desc.ArraySize != 1 || desc.MipLevels != 1)
 				return {};
 			std::scoped_lock lock(pool->mutex);
-			if (!pool->normal)
-				pool->normal = Pointer(source);
-			dummyReady.store(true, std::memory_order_release);
-			return pool->normal;
+			if (!pool->textures[index]) {
+				pool->textures[index] = Pointer(source);
+				dummyCount.fetch_add(1, std::memory_order_release);
+			}
+			return pool->textures[index];
 		}
 
-		bool NormalDestination(const void* out)
-		{
-			if (!loadContext.material)
-				return false;
-			const auto& material = *loadContext.material;
-			// A temporary destination is accepted only from the verified normal-slot vfunc.
-			// The generic engine request needs the exact normal field address.
-			return out != static_cast<const void*>(&material.diffuseTexture) &&
-				out != static_cast<const void*>(&material.rimSoftLightingTexture) &&
-				out != static_cast<const void*>(&material.specularBackLightingTexture);
-		}
-
-		Pointer TryNormal(std::string_view request, const void* destination, bool verifiedSlot)
+		Pointer TryMaterial(std::string_view request, const void* destination, uint32_t slot, bool verifiedSlot)
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
 			if (!catalog || loadingDummy || protectedLoad || !loadContext.material || !loadContext.set ||
-				loadContext.material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault ||
-				!NormalDestination(destination) ||
-				(!verifiedSlot && destination != static_cast<const void*>(&loadContext.material->normalTexture)))
+				loadContext.material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault || slot >= kAuthoredSlots)
+				return {};
+			const auto& material = *loadContext.material;
+			// The generic engine request is admitted only at a known material field.
+			// The texture-set vfunc supplies an explicit authored slot, including temporary destinations.
+			if (!verifiedSlot && !((slot == kDiffuseSlot && destination == static_cast<const void*>(&material.diffuseTexture)) ||
+					(slot == kNormalSlot && destination == static_cast<const void*>(&material.normalTexture))))
+				return {};
+			if ((destination == static_cast<const void*>(&material.diffuseTexture) && slot != kDiffuseSlot) ||
+				(destination == static_cast<const void*>(&material.normalTexture) && slot != kNormalSlot))
 				return {};
 			const auto path = Util::NormalizeTexturePath(request);
 			if (!Util::IsValidTexturePath(path))
@@ -131,17 +130,18 @@ namespace NativeTextures
 				if (other && Util::NormalizeTexturePath(other) == path)
 					roles |= 1u << index;
 			}
-			if (!NormalCandidate(path, roles, true))
+			if (roles != (1u << slot) || !MaterialCandidate(path, roles, true))
 				return {};
-			auto dummy = NormalDummy();
-			return dummy && catalog->RecordNormalSubstitution(path) ? dummy : Pointer{};
+			auto dummy = GetDummy(DummyForSlot(slot));
+			return dummy && catalog->RecordSubstitution(path, roles) ? dummy : Pointer{};
 		}
 
 		void TextureRequest::thunk(const char* path, bool demand, RE::NiPointer<RE::NiTexture>& out, bool isHeightMap)
 		{
 			try {
 				if (path && !isHeightMap) {
-					if (auto dummy = TryNormal(path, &out, false)) {
+					const uint32_t slot = loadContext.material && static_cast<const void*>(&out) == static_cast<const void*>(&loadContext.material->diffuseTexture) ? kDiffuseSlot : kNormalSlot;
+					if (auto dummy = TryMaterial(path, &out, slot, false)) {
 						out = dummy;
 						return;
 					}
@@ -181,10 +181,10 @@ namespace NativeTextures
 			static void thunk(RE::BSTextureSet* set, RE::BSTextureSet::Texture slot, Pointer& out)
 			{
 				try {
-					if (set && set == loadContext.set && uint32_t(slot) == kNormalSlot) {
+					if (set && set == loadContext.set && uint32_t(slot) < kAuthoredSlots) {
 						const auto* authored = set->GetTexturePath(slot);
 						if (authored) {
-							if (auto dummy = TryNormal(authored, &out, true)) {
+							if (auto dummy = TryMaterial(authored, &out, uint32_t(slot), true)) {
 								// TXST and its original path remain untouched.
 								out = std::move(dummy);
 								return;
@@ -216,12 +216,12 @@ namespace NativeTextures
 		};
 	}
 
-	bool NormalDummyReady()
+	unsigned DummyCount()
 	{
-		return dummyReady.load(std::memory_order_acquire);
+		return dummyCount.load(std::memory_order_acquire);
 	}
 
-	void InstallNormalSubstitution()
+	void InstallMaterialSubstitution()
 	{
 		static std::once_flag once;
 		std::call_once(once, [] {
@@ -234,7 +234,7 @@ namespace NativeTextures
 			stl::write_vfunc<0x19, NifLoad<RE::BSLightingShaderProperty, 0x19>>(RE::BSLightingShaderProperty::VTABLE[0]);
 			stl::write_vfunc<0x18, NifLoad<RE::BSGrassShaderProperty, 0x18>>(RE::BSGrassShaderProperty::VTABLE[0]);
 			stl::write_vfunc<0x19, NifLoad<RE::BSGrassShaderProperty, 0x19>>(RE::BSGrassShaderProperty::VTABLE[0]);
-			logger::info("[NativeTextures] Material-local normal substitution hooks installed");
+			logger::info("[NativeTextures] Material-local 1x1 substitution hooks installed");
 		});
 	}
 }

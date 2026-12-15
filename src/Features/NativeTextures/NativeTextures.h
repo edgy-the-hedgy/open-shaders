@@ -8,6 +8,8 @@
 #include <vector>
 #include <functional>
 #include <span>
+#include <mutex>
+#include <unordered_map>
 #include <d3d12.h>
 #include <winrt/base.h>
 #include <nlohmann/json.hpp>
@@ -27,8 +29,8 @@ namespace NativeTextures
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptor;
 	};
 
-	void InstallNormalSubstitution();
-	bool NormalDummyReady();
+	void InstallMaterialSubstitution();
+	unsigned DummyCount();
 	using DiffuseSnapshot = std::vector<std::shared_ptr<const ResidentTexture>>;
 	using DiffuseResolver = std::function<DiffuseSnapshot(std::span<const std::string>, uint32_t)>;
 
@@ -44,8 +46,8 @@ namespace NativeTextures
 		/** @brief Schedules bounded DDS header inspection on the native executor. */
 		void Pump(ID3D12Device* device, ID3D12CommandQueue* queue);
 
-		// Called only before a verified material-local normal binding is replaced.
-		bool RecordNormalSubstitution(const std::string& path);
+		// Called before a verified material-local binding is replaced; keep authored identity across scene resets.
+		bool RecordSubstitution(const std::string& path, uint32_t roles);
 		std::shared_ptr<const ResidentTexture> Acquire(std::string_view path) const;
 		// Captures the current epoch, not the Catalog object or an engine pointer.
 		DiffuseResolver CaptureDiffuseResolver() const;
@@ -60,5 +62,7 @@ namespace NativeTextures
 		struct State;
 		std::atomic<std::shared_ptr<State>> state;
 		std::atomic<uint64_t> substitutionRequests{ 0 };
+		std::mutex substitutionMutex;
+		std::unordered_map<std::string, uint32_t> substitutedPaths;
 	};
 }

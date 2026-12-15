@@ -91,7 +91,7 @@ namespace NativeTextures
 				return;
 			const bool diffuse = source.diffuseRequested && Clock::now() - source.lastDiffuseRequest < kDiagnosticIdle &&
 				DiffuseSourceEligible(source.metadata, source.bytes);
-			if (!diffuse && (!source.substituted || !NormalSourceEligible(source.metadata, source.bytes)))
+			if (!diffuse && (!source.substituted || !MaterialSourceEligible(source.metadata, source.bytes)))
 				return;
 			if (diffuse && prioritize)
 				pendingResidency.push_front(path);
@@ -248,6 +248,10 @@ namespace NativeTextures
 			current = std::move(next);
 		}
 		const bool ordinary = lighting.GetFeature() == RE::BSShaderMaterial::Feature::kDefault;
+		const auto diffusePath = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(kDiffuseSlot));
+		const auto boundDiffuse = lighting.diffuseTexture && lighting.diffuseTexture->name.c_str() ?
+			Util::NormalizeTexturePath(lighting.diffuseTexture->name.c_str()) : std::string{};
+		const auto authoredDiffuse = diffusePath ? Util::NormalizeTexturePath(diffusePath) : std::string{};
 		const auto normalPath = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(kNormalSlot));
 		const auto boundNormal = lighting.normalTexture && lighting.normalTexture->name.c_str() ?
 			Util::NormalizeTexturePath(lighting.normalTexture->name.c_str()) : std::string{};
@@ -271,19 +275,30 @@ namespace NativeTextures
 			auto& source = found->second;
 			source.ordinaryMaterial &= ordinary;
 			source.touched = Clock::now();
-			if (path == authoredNormal && dummyBound && NormalCandidate(path, roles, ordinary))
+			// Engine materials survive cell changes. Recover original identities from the
+			// session registry rather than relying on a replaced NiSourceTexture name.
+			{
+				std::scoped_lock history(substitutionMutex);
+				if (const auto found = substitutedPaths.find(path); found != substitutedPaths.end())
+					source.substituted |= (found->second & roles) != 0;
+			}
+			if (path == authoredNormal && dummyBound && MaterialCandidate(path, roles, ordinary))
 				source.substituted = true;
-			else if (path == authoredNormal && !boundNormal.empty())
+			if (path == authoredDiffuse && boundDiffuse == kWhiteDummyAsset && MaterialCandidate(path, roles, ordinary))
+				source.substituted = true;
+			if (path == authoredNormal && !boundNormal.empty())
 				source.originalObserved |= boundNormal == path;
+			if (path == authoredDiffuse && !boundDiffuse.empty())
+				source.originalObserved |= boundDiffuse == path;
 			if (inserted)
 				current->pending.push_back(path);
 			current->QueueResidency(path, source);
 		}
 	}
 
-	bool Catalog::RecordNormalSubstitution(const std::string& path)
+	bool Catalog::RecordSubstitution(const std::string& path, uint32_t roles)
 	{
-		if (!Util::IsValidTexturePath(path) || !NormalCandidate(path, kNormalRole, true))
+		if (!Util::IsValidTexturePath(path) || !MaterialCandidate(path, roles, true))
 			return false;
 		const auto current = state.load(std::memory_order_acquire);
 		if (!current)
@@ -294,7 +309,7 @@ namespace NativeTextures
 			if (current->retired)
 				return false;
 			if (auto found = current->sources.find(path); found != current->sources.end()) {
-				if (!NormalCandidate(path, found->second.roles | kNormalRole, found->second.ordinaryMaterial))
+				if (!MaterialCandidate(path, found->second.roles | roles, found->second.ordinaryMaterial))
 					return false;
 				if (found->second.header == HeaderState::Ready)
 					result = { found->second.bytes, found->second.metadata, true };
@@ -303,20 +318,24 @@ namespace NativeTextures
 		if (!result.valid)
 			result = InspectHeader(path);
 		const auto& meta = result.metadata;
-		if (!result.valid || !NormalSourceEligible(meta, result.bytes))
+		if (!result.valid || !MaterialSourceEligible(meta, result.bytes))
 			return false;
 		std::scoped_lock lock(current->mutex);
 		if (current->retired)
 			return false;
 		auto& source = current->sources[path];
-		if (!NormalCandidate(path, source.roles | kNormalRole, source.ordinaryMaterial))
+		if (!MaterialCandidate(path, source.roles | roles, source.ordinaryMaterial))
 			return false;
-		source.roles |= kNormalRole;
+		source.roles |= roles;
 		source.header = HeaderState::Ready;
 		source.metadata = meta;
 		source.bytes = result.bytes;
 		source.substituted = true;
 		source.touched = Clock::now();
+		{
+			std::scoped_lock history(substitutionMutex);
+			substitutedPaths[path] |= roles;
+		}
 		current->QueueResidency(path, source);
 		substitutionRequests.fetch_add(1, std::memory_order_relaxed);
 		return true;
@@ -458,7 +477,7 @@ namespace NativeTextures
 				else
 					++diffuseAwaitingResidency;
 			}
-			const bool duplicate = source.substituted && (source.originalObserved || source.roles != kNormalRole || !source.ordinaryMaterial);
+			const bool duplicate = source.substituted && (source.originalObserved || !MaterialCandidate(path, source.roles, source.ordinaryMaterial));
 			possibleDuplicate += duplicate;
 			if (source.resident) {
 				++resident;
@@ -480,7 +499,7 @@ namespace NativeTextures
 			{ "headersReady", ready }, { "headersUnavailable", unavailable }, { "headersPending", current->sources.size() - ready - unavailable },
 			{ "normalCandidates", candidates }, { "headerEligibleNormalCandidates", verified }, { "sourceFileBytes", sourceBytes },
 			{ "substitutionRequests", substitutionRequests.load(std::memory_order_relaxed) },
-			{ "pooledDummyResources", NormalDummyReady() ? 1 : 0 }, { "dummyLogicalTexelBytes", NormalDummyReady() ? 4 : 0 },
+			{ "pooledDummyResources", DummyCount() }, { "dummyLogicalTexelBytes", DummyCount() * 4u },
 			{ "substitutedSources", substituted }, { "possibleDuplicateSources", possibleDuplicate },
 			{ "diagnosticDiffuseRequests", diffuseRequested }, { "diagnosticDiffuseResident", diffuseResident },
 			{ "diagnosticDiffuseHeaderPending", diffuseHeaderPending }, { "diagnosticDiffuseHeaderUnavailable", diffuseHeaderUnavailable },

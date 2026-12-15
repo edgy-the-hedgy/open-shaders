@@ -11,10 +11,43 @@ namespace NativeTextures
 	inline constexpr uint32_t kAuthoredSlots = 8;
 	inline constexpr uint64_t kDDSMinimumHeaderBytes = 4 + 124;
 	inline constexpr uint64_t kDDSMaximumHeaderBytes = kDDSMinimumHeaderBytes + 20;
+	inline constexpr uint32_t kDiffuseSlot = 0;
 	inline constexpr uint32_t kNormalSlot = 1;
 	inline constexpr uint32_t kNormalRole = 1u << kNormalSlot;
 	inline constexpr const char* kNormalDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_normal.dds";
+	inline constexpr const char* kWhiteDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_white.dds";
+	inline constexpr const char* kBlackDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_black.dds";
 	inline constexpr std::string_view kDummyPrefix = "textures\\communityshaders\\nativepbr\\dummy_";
+
+	enum class DummyKind : uint8_t { White, Normal, Black, Count };
+
+	constexpr DummyKind DummyForSlot(uint32_t slot)
+	{
+		return slot == kDiffuseSlot ? DummyKind::White : slot == kNormalSlot ? DummyKind::Normal : DummyKind::Black;
+	}
+
+	constexpr bool MaterialCandidate(std::string_view path, uint32_t roles, bool ordinaryMaterial)
+	{
+		if (!ordinaryMaterial || !roles || (roles & (roles - 1u)) || roles >= (1u << kAuthoredSlots) ||
+			!path.starts_with("textures\\") || !path.ends_with(".dds") || path.starts_with(kDummyPrefix))
+			return false;
+		// These consumers still belong to the engine, not the native world-material pipeline.
+		constexpr std::array protectedPrefixes{
+			std::string_view{ "textures\\interface\\" }, std::string_view{ "textures\\menus\\" },
+			std::string_view{ "textures\\effects\\" }, std::string_view{ "textures\\particles\\" },
+			std::string_view{ "textures\\magic\\" }, std::string_view{ "textures\\sky\\" },
+			std::string_view{ "textures\\cubemaps\\" }, std::string_view{ "textures\\water\\" },
+			std::string_view{ "textures\\decals\\" }, std::string_view{ "textures\\lod\\" },
+			std::string_view{ "textures\\terrain\\worldmap\\" }
+		};
+		for (const auto prefix : protectedPrefixes)
+			if (path.starts_with(prefix))
+				return false;
+		return path.find("facegendata") == std::string_view::npos &&
+			path.find("tintmasks") == std::string_view::npos &&
+			path.find("worldmap") == std::string_view::npos &&
+			path.find("mapmenu") == std::string_view::npos;
+	}
 
 	/** @brief Initial substitution candidates are unshared normal maps of ordinary world materials. */
 	constexpr bool NormalCandidate(std::string_view path, uint32_t roles, bool ordinaryMaterial)

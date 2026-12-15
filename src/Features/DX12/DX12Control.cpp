@@ -335,7 +335,7 @@ void DX12Control::PostPostLoad()
 	if (GetComposite())
 		Upscaling::InstallPreUpscaleHook();
 	if (GetNativeTextures())
-		NativeTextures::InstallNormalSubstitution();
+		NativeTextures::InstallMaterialSubstitution();
 }
 
 void DX12Control::DataLoaded()

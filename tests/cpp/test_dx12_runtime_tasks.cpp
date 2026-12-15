@@ -1595,6 +1595,23 @@ TEST_CASE("NativeTextures only preflights unshared ordinary world normals", "[dx
 	CHECK_FALSE(NormalMetadataEligible(true, false, 1, 0, 2048, 12));
 }
 
+TEST_CASE("Native material duds preserve explicit authored roles and protected assets", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(MaterialCandidate("textures\\architecture\\stone.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\custommod\\stone_n.dds", kNormalRole, true));
+	CHECK(MaterialCandidate("textures\\clutter\\stone_g.dds", 1u << 2, true));
+	CHECK_FALSE(MaterialCandidate("textures\\clutter\\shared.dds", 3u, true));
+	CHECK_FALSE(MaterialCandidate("textures\\clutter\\stone.dds", 1u, false));
+	CHECK_FALSE(MaterialCandidate("textures\\interface\\icon.dds", 1u, true));
+	CHECK_FALSE(MaterialCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", 1u, true));
+	CHECK_FALSE(MaterialCandidate(kWhiteDummyAsset, 1u, true));
+	CHECK_FALSE(MaterialCandidate("textures\\water\\water.dds", 1u, true));
+	CHECK(DummyForSlot(kDiffuseSlot) == DummyKind::White);
+	CHECK(DummyForSlot(kNormalSlot) == DummyKind::Normal);
+	CHECK(DummyForSlot(2u) == DummyKind::Black);
+}
+
 TEST_CASE("Native camera projection classification preserves finite and infinite reverse-Z modes", "[dx12][camera]")
 {
 	struct MatrixFields

@@ -81,13 +81,35 @@ namespace NativeTextures
 		return DiffuseFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
 	}
 
+	static bool MaterialFormatEligible(DXGI_FORMAT format)
+	{
+		if (DiffuseFormatEligible(format) || NormalFormatEligible(format))
+			return true;
+		switch (format) {
+		case DXGI_FORMAT_BC4_UNORM:
+		case DXGI_FORMAT_BC5_UNORM:
+		case DXGI_FORMAT_BC4_SNORM:
+		case DXGI_FORMAT_BC5_SNORM:
+		case DXGI_FORMAT_R8_UNORM:
+		case DXGI_FORMAT_R8G8_UNORM:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool MaterialSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
+	{
+		return MaterialFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
+	}
+
 	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
 		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred)
 	{
 		ZoneScopedN("NativeTextures::UploadOriginal");
 		deferred = false;
 		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-			!DiffuseFormatEligible(expected.format) || !SourceDimensionsEligible(expected) || DX12Native::GpuDeviceRemoved(device))
+			!MaterialFormatEligible(expected.format) || !SourceDimensionsEligible(expected) || DX12Native::GpuDeviceRemoved(device))
 			return {};
 
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };
@@ -122,7 +144,7 @@ namespace NativeTextures
 		RE::BSResourceNiBinaryStream stream(path);
 		if (!stream.good() || !stream.stream || !stream.stream->totalSize || stream.stream->totalSize > kMaxSourceBytes)
 			return {};
-		if (!DiffuseSourceEligible(expected, stream.stream->totalSize))
+		if (!MaterialSourceEligible(expected, stream.stream->totalSize))
 			return {};
 		std::vector<uint8_t> bytes(size_t(stream.stream->totalSize));
 		if (!stream.read(bytes.data(), uint32_t(bytes.size())))
