@@ -133,6 +133,8 @@ private:
 	std::atomic<uint32_t> shadowDiagnosticMode{ 0 }, shadowDiagnosticLight{ 0 }, shadowDiagnosticGeometry{ 0 };
 	std::atomic<bool> shadowDiagnosticReceiverOnly{ false };
 	std::array<std::atomic<uint64_t>, 8> geometryRejectionCounts{};
+	// Diagnostic counts on the existing uncached owner walk, not admission policy.
+	std::array<std::atomic<uint64_t>, 4> placementObservations{};
 	std::atomic<uint32_t> runtimeUnificationRadius{ SettingsDefaults::runtimeRadius };
 	std::atomic<uint32_t> preparedExclusionRadius{ SettingsDefaults::preparedRadius };
 	std::atomic<bool> coverageAudit{ false };

@@ -922,16 +922,29 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			reinterpret_cast<uintptr_t>(geometry.parent), reinterpret_cast<uintptr_t>(geometryRuntime.shaderProperty.get()) },
 		stride);
 	const auto grid = globals::features::dx12Resources().GetGrid();
-	if (grid && runtime->geometryCapture.Holds(heldKey, *grid))
+	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+	if (grid && runtime->geometryCapture.Holds(heldKey, *grid, fullNative ? frame : UINT32_MAX))
 		return;
 	if (characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
 								nativeSceneScope.load(std::memory_order_acquire), participation))
 		return;
 	// A drawn BSTriShape often has no user data of its own; Skyrim keeps the placed reference on an ancestor NiNode. Walk only the existing parent chain.
 	bool ancestryRead = false;
-	const auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead);
+	auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead);
 	if (!ancestryRead)
 		return;
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state->IsDeveloperMode()) {
+		// Unknown, actor, potential static, potentially movable. No class changes
+		// any producer, geometry admission or placement refresh decision.
+		size_t observed = 0;
+		if (reference) {
+			const auto* base = reference->GetBaseObject();
+			observed = reference->IsActor() ? 1u :
+				base && !reference->IsDynamicForm() && !reference->HasVMAD() &&
+				base->Is(RE::FormType::Static, RE::FormType::StaticCollection) ? 2u : 3u;
+		}
+		placementObservations[observed].fetch_add(1, std::memory_order_relaxed);
+	}
 	if (grid && grid->wholeCell && reference) {
 		const auto* cell = reference->GetParentCell();
 		if (cell && cell->GetFormID() != grid->requested.front().scope)
@@ -969,6 +982,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	candidate.primaryReceiver = participation.receiver;
 	candidate.shadowCaster = participation.caster;
 	candidate.heldKey = heldKey;
+	candidate.coalesceFrameObservations = fullNative;
 	candidate.stride = stride;
 	candidate.vertexCount = counts.vertexCount;
 	candidate.triangleCount = counts.triangleCount;
@@ -1171,8 +1185,14 @@ json DX12NativeScene::GetStatus() const
 		status["nativeCharacterGeometry"] = { { "frame", characters->frame }, { "instances", characters->surfaces.size() },
 			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "posed_world_or_rigid_local" } };
 	}
-	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
 		status["primaryVisibility"] = primaryVisibility.GetStatus();
+		status["placementObservations"] = {
+			{ "unknown", placementObservations[0].load(std::memory_order_relaxed) },
+			{ "actor", placementObservations[1].load(std::memory_order_relaxed) },
+			{ "potentialStatic", placementObservations[2].load(std::memory_order_relaxed) },
+			{ "potentialMover", placementObservations[3].load(std::memory_order_relaxed) } };
+	}
 	status["casterCoverage"] = { { "coveredCasterChecks", coveredCasterChecks.load(std::memory_order_relaxed) },
 		{ "missingCasterChecks", missingCasterChecks.load(std::memory_order_relaxed) } };
 	if (runtime->shadows) {

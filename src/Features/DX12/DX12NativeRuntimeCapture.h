@@ -32,6 +32,7 @@ namespace DX12Native
 		uintptr_t parentIdentity = 0, propertyIdentity = 0;
 		NativeGeometry::AttributeLayout attributes;
 		NativeGeometry::MaterialSource material;
+		bool coalesceFrameObservations = false;
 	};
 
 	// Bounded CPU-only SCM capture, with ordered native-pool conversion/publication.
@@ -47,7 +48,7 @@ namespace DX12Native
 		void Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
 			const std::shared_ptr<const DX12::Grid>& grid);
 		// True when the shape with this HeldGeometryKey is already held under this grid, so the caller can skip building its candidate. Takes no lock.
-		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const;
+		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t observedFrame = UINT32_MAX) const;
 		void Flush();
 		void Reject(uintptr_t object);
 		void Reset();

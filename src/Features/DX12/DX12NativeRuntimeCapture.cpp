@@ -79,6 +79,19 @@ namespace DX12Native
 			return { epoch, center.scope, center.x, center.y, grid.size };
 		}
 
+		struct FrameObservation
+		{
+			HeldGeometryKey key;
+			HeldGeometryScope scope;
+			uint32_t frame = UINT32_MAX;
+		};
+
+		FrameObservation& ObservationSlot(const HeldGeometryKey& key)
+		{
+			static thread_local std::array<FrameObservation, 1024> entries{};
+			return entries[HeldGeometryKeyHash{}(key) % entries.size()];
+		}
+
 	}
 
 	RuntimeGeometryCapture::RuntimeGeometryCapture()
@@ -166,9 +179,15 @@ namespace DX12Native
 		holdEpoch.store(NextHoldEpoch(), std::memory_order_release);
 	}
 
-	bool RuntimeGeometryCapture::Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const
+	bool RuntimeGeometryCapture::Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t observedFrame) const
 	{
-		return ThreadHeldCache().Holds(heldKey, HoldScope(holdEpoch.load(std::memory_order_acquire), grid), grid.preparedGeometryRevision);
+		const auto scope = HoldScope(holdEpoch.load(std::memory_order_acquire), grid);
+		if (observedFrame != UINT32_MAX) {
+			const auto& entry = ObservationSlot(heldKey);
+			if (entry.frame == observedFrame && entry.scope == scope && entry.key == heldKey)
+				return true;
+		}
+		return ThreadHeldCache().Holds(heldKey, scope, grid.preparedGeometryRevision);
 	}
 
 	void RuntimeGeometryCapture::Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
@@ -302,6 +321,9 @@ namespace DX12Native
 				// Borrowed engine arrays have already been copied; only immutable packets enter the batch.
 				staged.push_back(std::move(packet));
 				transferred = true;
+				if (candidate.coalesceFrameObservations && candidate.heldKey && !candidate.material.diffusePath.empty())
+					ObservationSlot(*candidate.heldKey) = { *candidate.heldKey,
+						HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), frame };
 				flush = staged.size() >= kPacketsPerBatch;
 			}
 			if (flush)

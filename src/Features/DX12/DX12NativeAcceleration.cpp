@@ -118,6 +118,7 @@ namespace DX12Native
 	void AccelerationScene::Begin(Build& a_build)
 	{
 		a_build.generation = generation;
+		a_build.meshEpoch = meshEpoch;
 		DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a_build.allocator.put())));
 		DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a_build.allocator.get(), nullptr, IID_PPV_ARGS(a_build.commands.put())));
 	}
@@ -287,12 +288,15 @@ namespace DX12Native
 			return;
 		Compaction compaction;
 		for (size_t i = 0; i < a_build.bottomLevels.size(); ++i) {
+			if (renderingGeometry && !IsLive(a_build.bottomLevels[i]))
+				continue;
 			compaction.sources.push_back(a_build.bottomLevels[i]);
 			compaction.sizes.push_back(static_cast<const CompactedSize*>(mapped)[i].CompactedSizeInBytes);
 		}
 		const D3D12_RANGE noWrite{ 0, 0 };
 		a_build.compactedSizeReadback->Unmap(0, &noWrite);
-		compactions.push_back(std::move(compaction));
+		if (!compaction.sources.empty())
+			compactions.push_back(std::move(compaction));
 	}
 
 	bool AccelerationScene::BuildCompaction(Build& a_build, const Compaction& a_compaction)
@@ -463,6 +467,17 @@ namespace DX12Native
 				if (build.top)
 					published = build.top;
 				QueueCompaction(build);
+			} else if (renderingGeometry && build.meshEpoch == meshEpoch) {
+				// Position/indices do not depend on the TLAS placement revision.
+				// Reuse completed work only for meshes still wanted in this scene.
+				uint64_t reused = 0;
+				for (const auto& bottom : build.bottomLevels)
+					if (wantedMeshes.contains(bottom->shape->mesh) &&
+						bottoms.try_emplace(bottom->shape->mesh, bottom).second)
+						++reused;
+				if (reused)
+					QueueCompaction(build);
+				TracyPlot("DX12.Acceleration.ReusedAcrossRevisions", int64_t(reused));
 			}
 			build = {};
 		}
@@ -471,7 +486,9 @@ namespace DX12Native
 	void AccelerationScene::Reset()
 	{
 		++generation;
+		++meshEpoch;
 		target.reset();
+		wantedMeshes.clear();
 		bottoms.clear();
 		compactions.clear();
 		topStale = false;
@@ -496,17 +513,20 @@ namespace DX12Native
 				Reset();
 			else {
 				++generation;
-				published.reset();
+				// Full Native keeps the last completed image-producing scene until
+				// the replacement TLAS and its shading publication are GPU-ready.
+				if (!renderingGeometry)
+					published.reset();
 			}
 			target = std::move(a_inputs);
 			targetRevision = target->geometryRevision;
 			targetScope = scope;
-			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> wanted;
+			wantedMeshes.clear();
 			for (const auto& input : target->geometry)
 				if (input)
-					wanted.insert(input->mesh);
+					wantedMeshes.insert(input->mesh);
 			std::erase_if(bottoms, [&](const auto& pair) {
-				return !wanted.contains(pair.first);
+				return !wantedMeshes.contains(pair.first);
 			});
 			// A dead entry holds its batch's buffer until the scene is current, which a refused allocation can prevent.
 			std::erase_if(compactions, [&](const Compaction& pending) {
@@ -530,7 +550,8 @@ namespace DX12Native
 		try {
 			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> building, queued;
 			for (const auto& build : builds)
-				if (build.generation == generation)
+				if (build.generation == generation ||
+					(renderingGeometry && build.meshEpoch == meshEpoch && build.compacted.empty() && !build.top))
 					for (const auto& bottom : build.bottomLevels)
 						building.insert(bottom->shape->mesh);
 			std::vector<std::shared_ptr<const DX12::Shape>> missing;

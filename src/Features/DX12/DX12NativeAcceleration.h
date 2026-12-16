@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace NativeGeometry { struct Publication; }
@@ -79,7 +80,7 @@ namespace DX12Native
 			std::vector<std::shared_ptr<const BottomLevel>> compacted;
 			winrt::com_ptr<ID3D12Resource> compactedSizes, compactedSizeReadback;
 			std::shared_ptr<TopLevel> top;
-			uint64_t fence = 0, generation = 0;
+			uint64_t fence = 0, generation = 0, meshEpoch = 0;
 		};
 		// One built batch and the sizes its bottom levels compact to.
 		struct Compaction
@@ -111,6 +112,9 @@ namespace DX12Native
 		std::array<Build, 2> builds;
 		std::unordered_map<Util::ContentHash::Hash128, std::shared_ptr<const BottomLevel>, DX12::MeshKeyHash> bottoms;
 		std::vector<Compaction> compactions;
+		// Mesh residency is independent of placement revision. Reset/scope changes invalidate it.
+		std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> wantedMeshes;
+		uint64_t meshEpoch = 0;
 		// The published TLAS still points at bottom levels that compacted copies have replaced.
 		bool topStale = false;
 		std::shared_ptr<const SceneInputs> target;
