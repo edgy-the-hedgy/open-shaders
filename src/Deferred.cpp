@@ -306,8 +306,9 @@ void Deferred::EarlyPrepasses()
 
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);  // Run OMSetRenderTargets again
 
-	// Shadow maps have just been rendered — upload BSShadowDirectionalLight data to t98.
-	CopyShadowLightData();
+	// Native lighting owns its own inputs; the baseline cascade buffer is not consumed.
+	if (!globals::features::upscaling.UseNativeWorldPresentation())
+		CopyShadowLightData();
 
 	Feature::ForEachLoadedFeature("EarlyPrepass", [](Feature* feature) { feature->EarlyPrepass(); }, true);
 }
@@ -328,10 +329,13 @@ void Deferred::PrepassPasses()
 	// iterate their caches, so the clear can't race the menu/Prepass iteration.
 	Feature::DrainSceneTransitions();
 
-	globals::features::viewAtmosphere.Prepare();
+	const bool nativeWorld = globals::features::upscaling.UseNativeWorldPresentation();
+	if (!nativeWorld)
+		globals::features::viewAtmosphere.Prepare();
 	Feature::ForEachLoadedFeature("Prepass", [](Feature* feature) { feature->Prepass(); }, true);
 	Feature::ForEachLoadedFeature("PostPrepass", [](Feature* feature) { feature->PostPrepass(); }, true);
-	globals::features::viewAtmosphere.Render();
+	if (!nativeWorld)
+		globals::features::viewAtmosphere.Render();
 }
 
 void Deferred::StartDeferred()
@@ -410,6 +414,12 @@ void Deferred::StartDeferred()
 
 void Deferred::DeferredPasses()
 {
+	// Keep the opaque boundary even when there is no raster lighting consumer.
+	// EndDeferred still restores targets, blend state and engine dirty flags.
+	if (globals::features::upscaling.UseNativeWorldPresentation()) {
+		Feature::ApplyOpaqueRasterReadyHooks();
+		return;
+	}
 	CS_GPU_PASS("Deferred::DeferredPasses");
 
 	auto renderer = globals::game::renderer;

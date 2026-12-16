@@ -524,7 +524,8 @@ void DX12NativeScene::OnWorldCameraPublished()
 		if (!IsNativeFrameReady())
 			return;
 		NativeLLF::Get().ObserveFrame(frame);
-		if (NativeLLF::Get().AcquireFrame(frame, false))
+		// Full Native retains the light inventory, not the raster shadow receiver clusters.
+		if (globals::features::dx12Control.ExecutesLegacyShadows() && NativeLLF::Get().AcquireFrame(frame, false))
 			NativeLLF::GetRenderer().PrepareClusters();
 	}
 	DispatchNativeVisibility();

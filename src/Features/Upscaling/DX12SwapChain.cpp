@@ -781,15 +781,17 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	ID3D12CommandList* commandListsToExecute[] = { commandLists[frameIndex].get() };
 	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
-	if (nativeScene) {
+	if (nativeScene || upscaling.fidelityFX.HasNativeFrameGenerationLease()) {
 		// Release the producer slot as soon as the scene draw retires, not on
 		// back-buffer reuse. Both primary visibility slots may otherwise stay
 		// leased while the next mandatory NC publication waits for a slot.
 		const auto sceneDone = interopFence.Next();
 		const HRESULT hr = commandQueue->Signal(interopFence.fence12.get(), sceneDone);
 		frameFenceValues[frameIndex] = SUCCEEDED(hr) ? sceneDone : UINT64_MAX;
-		DX12Native::RetireAfterFences(std::exchange(inFlightNativeScenes[frameIndex], std::nullopt), d3d12Device,
-			{ DX12Native::FencePoint(interopFence.fence12.get(), frameFenceValues[frameIndex]) });
+		if (nativeScene)
+			DX12Native::RetireAfterFences(std::exchange(inFlightNativeScenes[frameIndex], std::nullopt), d3d12Device,
+				{ DX12Native::FencePoint(interopFence.fence12.get(), frameFenceValues[frameIndex]) });
+		upscaling.fidelityFX.RetireNativeFrameGeneration(interopFence.fence12.get(), frameFenceValues[frameIndex]);
 		DX::ThrowIfFailed(hr);
 	}
 	if constexpr (WithAntiLag2)
@@ -1100,8 +1102,11 @@ DX12SwapChain::BlurResources DX12SwapChain::GetBlurResources() const
 	return res;
 }
 
+
 void DX12SwapChain::CreateSharedResources()
 {
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		return; // Full Native FG leases NC's depth and motion directly.
 	auto renderer = globals::game::renderer;
 
 	// Create depth buffer
@@ -1114,7 +1119,5 @@ void DX12SwapChain::CreateSharedResources()
 	// Create motion vector buffer
 	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
 	motionVector.texture->GetDesc(Util::AsW32(&texDesc));
-	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
-		texDesc.Format = DXGI_FORMAT_R16G16_FLOAT; // Match NC's native motion contract.
 	motionVectorBufferShared12 = new WrappedResource(texDesc, d3d11Device.get(), d3d12Device.get(), "DX12SwapChain::MotionVectorBufferShared");
 }

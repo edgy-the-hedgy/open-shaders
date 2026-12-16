@@ -389,6 +389,8 @@ void DX12Control::PublishNativeCamera(bool required)
 void DX12Control::OnPreUpscale()
 {
 	auto& upscaling = globals::features::upscaling;
+	if (globals::game::graphicsState)
+		upscaling.fidelityFX.DiscardStaleNativeFrameGeneration(globals::game::graphicsState->GetFrameCount());
 	if (auto* composite = GetComposite()) {
 		const bool compatibility = upscaling.IsNativeCompatibilityView();
 		if (composite->SetCompatibility(compatibility)) {

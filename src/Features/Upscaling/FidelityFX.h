@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <string>
@@ -43,7 +44,7 @@ public:
 	HMODULE module = nullptr;
 
 	ffx::Context swapChainContext{};
-	ffx::Context frameGenContext;
+	ffx::Context frameGenContext{};
 	FfxFsr3Context fsrContext[2];
 
 	bool featureFSR3FG = false;
@@ -61,6 +62,7 @@ public:
 	// Track previous HDR parameters to detect changes that require FG reset
 	uint32_t nativeFGRenderWidth = 0, nativeFGRenderHeight = 0;
 	NativeComposite::TemporalParameters nativeFGTemporal;
+	std::shared_ptr<const NativeComposite::Output> nativeFGFrame;
 	bool nativeRuntimeFailed = false;
 	bool NativeRuntimeAvailable() const { return IsRuntimeUpscalerPresent() && !nativeRuntimeFailed && !runtimeUpscalerQuarantined && !runtimeUpscalerFailureLatched; }
 	bool prevHDRActive = false;
@@ -97,6 +99,9 @@ public:
 
 	/** @brief Prepare FG from an exact NC publication independently of upscaling. */
 	bool PrepareNativeFrameGeneration(const NativeComposite::Output& a_native);
+	void DiscardStaleNativeFrameGeneration(uint32_t frame);
+	bool HasNativeFrameGenerationLease() const { return bool(nativeFGFrame); }
+	void RetireNativeFrameGeneration(ID3D12Fence* fence, uint64_t value);
 
 	/** @brief True if the active adapter is an AMD GPU. */
 	bool IsAmdAdapterDetected() const;
@@ -180,6 +185,7 @@ private:
 	D3D11_TEXTURE2D_DESC runtimeTransparencySharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeOutputSharedDesc{};
 	bool runtimeNativeOnlyResources = false;
+	bool runtimeDirectOutputResources = false;
 	bool runtimeLastNativeDispatch = false, runtimeLastCompatibilityDispatch = false;
 	ffx::Context runtimeUpscalerContexts[2]{};
 
@@ -205,6 +211,7 @@ private:
 	WrappedResource* runtimeReactiveShared[2]{};
 	WrappedResource* runtimeTransparencyShared[2]{};
 	WrappedResource* runtimeOutputShared[2]{};
+	winrt::com_ptr<ID3D12Resource> runtimeOutputNative[2]{};
 
 	HMODULE frameGenerationModule = nullptr;
 	HMODULE runtimeUpscalerModule = nullptr;
@@ -267,7 +274,7 @@ private:
 		const D3D11_TEXTURE2D_DESC& a_motionDesc,
 		const D3D11_TEXTURE2D_DESC& a_reactiveDesc,
 		const D3D11_TEXTURE2D_DESC& a_transparencyDesc,
-		const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly = false, bool a_compatibility = false);
+		const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly = false, bool a_compatibility = false, bool a_directOutput = false);
 	bool DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Resource* a_color, ID3D11Resource* a_depth, ID3D11Resource* a_motionVectors,
 		ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_output,
 		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,

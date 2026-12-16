@@ -1,5 +1,6 @@
 #include "FidelityFX.h"
 #include "../DX12/DX12Control.h"
+#include "../NativeComposite/NativeComposite.h"
 #include "Features/ReverseZ.h"
 #include "Utils/Game.h"
 
@@ -217,6 +218,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	hdrPeakNits.store(peakNits, std::memory_order_seq_cst);
 	isHDRActive.store(a_isHDR, std::memory_order_seq_cst);
 	const bool nativeFrame = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	if (nativeFrame && (!nativeFGFrame || !nativeFGFrame->upscale))
+		a_useFrameGeneration = false;
 	const bool nativeResume = a_useFrameGeneration && !isFrameGenActive && nativeFrame;
 	needsReset.store(hdrParamsChanged || nativeResume, std::memory_order_seq_cst);
 
@@ -329,8 +332,22 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 
 		dispatchParameters.frameID = frameID;
 
-		dispatchParameters.depth = ffxApiGetResourceDX12(swapChain.depthBufferShared12->resource.get());
-		dispatchParameters.motionVectors = ffxApiGetResourceDX12(swapChain.motionVectorBufferShared12->resource.get());
+		std::array<D3D12_RESOURCE_BARRIER, 2> nativeGuideBarriers{};
+		if (nativeFrame) {
+			const auto& guides = *nativeFGFrame->upscale;
+			auto* depth = guides.resources[static_cast<size_t>(NativeComposite::UpscaleInput::Depth)].get();
+			auto* motion = guides.resources[static_cast<size_t>(NativeComposite::UpscaleInput::Motion)].get();
+			nativeGuideBarriers = {
+				CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+				CD3DX12_RESOURCE_BARRIER::Transition(motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+			};
+			swapChain.commandLists[swapChain.frameIndex]->ResourceBarrier(static_cast<UINT>(nativeGuideBarriers.size()), nativeGuideBarriers.data());
+			dispatchParameters.depth = ffxApiGetResourceDX12(depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+			dispatchParameters.motionVectors = ffxApiGetResourceDX12(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+		} else {
+			dispatchParameters.depth = ffxApiGetResourceDX12(swapChain.depthBufferShared12->resource.get());
+			dispatchParameters.motionVectors = ffxApiGetResourceDX12(swapChain.motionVectorBufferShared12->resource.get());
+		}
 
 		ffx::DispatchDescFrameGenerationPrepareCameraInfo cameraConfig{};
 
@@ -363,6 +380,11 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 
 		if (ffx::Dispatch(frameGenContext, dispatchParameters, cameraConfig) != ffx::ReturnCode::Ok) {
 			logger::critical("[FidelityFX] Failed to dispatch frame generation!");
+		}
+		if (nativeFrame) {
+			for (auto& barrier : nativeGuideBarriers)
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			swapChain.commandLists[swapChain.frameIndex]->ResourceBarrier(static_cast<UINT>(nativeGuideBarriers.size()), nativeGuideBarriers.data());
 		}
 	}
 

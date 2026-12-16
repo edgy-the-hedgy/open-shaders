@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include "../../../GpuPass.h"
 #include "../../../State.h"
@@ -777,6 +778,8 @@ void FidelityFX::DestroyRuntimeUpscalerResources(bool a_waitForIdle)
 	DeleteWrappedResourceArray(runtimeReactiveShared);
 	DeleteWrappedResourceArray(runtimeTransparencyShared);
 	DeleteWrappedResourceArray(runtimeOutputShared);
+	for (auto& output : runtimeOutputNative)
+		output = nullptr;
 
 	runtimeColorSharedDesc = {};
 	runtimeDepthSharedDesc = {};
@@ -785,6 +788,7 @@ void FidelityFX::DestroyRuntimeUpscalerResources(bool a_waitForIdle)
 	runtimeTransparencySharedDesc = {};
 	runtimeOutputSharedDesc = {};
 	runtimeNativeOnlyResources = false;
+	runtimeDirectOutputResources = false;
 }
 
 bool FidelityFX::HasRuntimeUpscalerResources() const
@@ -805,6 +809,8 @@ bool FidelityFX::HasRuntimeUpscalerResources() const
 		hasRuntimeResources = hasRuntimeResources || resource != nullptr;
 	for (auto* resource : runtimeOutputShared)
 		hasRuntimeResources = hasRuntimeResources || resource != nullptr;
+	for (const auto& resource : runtimeOutputNative)
+		hasRuntimeResources = hasRuntimeResources || bool(resource);
 	return hasRuntimeResources;
 }
 
@@ -1029,7 +1035,7 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 	const D3D11_TEXTURE2D_DESC& a_motionDesc,
 	const D3D11_TEXTURE2D_DESC& a_reactiveDesc,
 	const D3D11_TEXTURE2D_DESC& a_transparencyDesc,
-	const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly, bool a_compatibility)
+	const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly, bool a_compatibility, bool a_directOutput)
 {
 	if (!EnsureRuntimeUpscalerInterop())
 		return false;
@@ -1050,7 +1056,7 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 	};
 	bool missingRequiredResource = false;
 	for (uint32_t i = 0; i < a_contextCount; ++i) {
-		if (!valid(runtimeOutputShared[i]) || (!a_nativeOnly &&
+		if ((a_directOutput ? !runtimeOutputNative[i] : !valid(runtimeOutputShared[i])) || (!a_nativeOnly &&
 			(!valid(runtimeColorShared[i]) || !valid(runtimeDepthShared[i]) || !valid(runtimeMotionShared[i]) ||
 				!valid(runtimeReactiveShared[i]) || !valid(runtimeTransparencyShared[i])))) {
 			missingRequiredResource = true;
@@ -1059,7 +1065,7 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 	}
 
 	const bool needsRecreate =
-		missingRequiredResource || runtimeNativeOnlyResources != a_nativeOnly ||
+		missingRequiredResource || runtimeNativeOnlyResources != a_nativeOnly || runtimeDirectOutputResources != a_directOutput ||
 		(!a_nativeOnly && (!SameTextureDesc(runtimeColorSharedDesc, desiredColorDesc) ||
 			!SameTextureDesc(runtimeDepthSharedDesc, desiredDepthDesc) ||
 			!SameTextureDesc(runtimeMotionSharedDesc, desiredMotionDesc) ||
@@ -1081,6 +1087,7 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 			runtimeTransparencyShared[i] = nullptr;
 			delete runtimeOutputShared[i];
 			runtimeOutputShared[i] = nullptr;
+			runtimeOutputNative[i] = nullptr;
 		}
 		return true;
 	}
@@ -1098,7 +1105,16 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 				runtimeReactiveShared[i] = new WrappedResource(desiredReactiveDesc, swapChain.d3d11Device.get(), swapChain.d3d12Device.get(), std::format("RuntimeUpscaler::ReactiveShared{}", i));
 				runtimeTransparencyShared[i] = new WrappedResource(desiredTransparencyDesc, swapChain.d3d11Device.get(), swapChain.d3d12Device.get(), std::format("RuntimeUpscaler::TransparencyShared{}", i));
 			}
-			runtimeOutputShared[i] = new WrappedResource(desiredOutputDesc, swapChain.d3d11Device.get(), swapChain.d3d12Device.get(), std::format("RuntimeUpscaler::OutputShared{}", i));
+			if (a_directOutput) {
+				const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+				const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(desiredOutputDesc.Format, desiredOutputDesc.Width, desiredOutputDesc.Height,
+					1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+				DX::ThrowIfFailed(swapChain.d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(runtimeOutputNative[i].put())));
+				runtimeOutputNative[i]->SetName(L"RuntimeUpscaler::NativeOutput");
+			} else {
+				runtimeOutputShared[i] = new WrappedResource(desiredOutputDesc, swapChain.d3d11Device.get(), swapChain.d3d12Device.get(), std::format("RuntimeUpscaler::OutputShared{}", i));
+			}
 		}
 	} catch (const std::exception& e) {
 		logger::error("[FidelityFX] Runtime upscaler shared resource creation failed: {}", e.what());
@@ -1117,6 +1133,7 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 	runtimeTransparencySharedDesc = desiredTransparencyDesc;
 	runtimeOutputSharedDesc = desiredOutputDesc;
 	runtimeNativeOnlyResources = a_nativeOnly;
+	runtimeDirectOutputResources = a_directOutput;
 
 	return true;
 }
@@ -1164,6 +1181,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 		}
 	}
 
+	const bool directOutput = native && globals::features::upscaling.dx12SwapChain.IsNativeSceneFramePending(a_native->identity.frame);
 	if (!EnsureRuntimeUpscalerSharedResources(
 			runtimeUpscalerContextCount,
 			runtimeUpscalerMaxRenderWidth,
@@ -1175,7 +1193,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			motionDesc,
 			reactiveDesc,
 			transparencyDesc,
-			outputDesc, native != nullptr, a_compatibility)) {
+			outputDesc, native != nullptr, a_compatibility, directOutput)) {
 		return false;
 	}
 
@@ -1191,8 +1209,9 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	const auto validShared = [](const WrappedResource* resource) {
 		return resource && resource->resource11 && resource->resource;
 	};
-	if (!validShared(runtimeOutputShared[a_contextIndex]))
+	if (directOutput ? !runtimeOutputNative[a_contextIndex] : !validShared(runtimeOutputShared[a_contextIndex]))
 		return false;
+	auto* outputResource = directOutput ? runtimeOutputNative[a_contextIndex].get() : runtimeOutputShared[a_contextIndex]->resource.get();
 	std::array<ID3D12Resource*, NativeComposite::kUpscaleInputCount> inputs{};
 	if (native) {
 		if (a_native->extent != NativeComposite::Extent{ a_renderWidth, a_renderHeight } ||
@@ -1305,7 +1324,6 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 					gpu.ptr += step;
 				}
 			}
-			auto* outputResource = runtimeOutputShared[a_contextIndex]->resource.get();
 			std::array<D3D12_RESOURCE_BARRIER, NativeComposite::kUpscaleInputCount + 1> beginBarriers{};
 			for (size_t i = 0; i < inputs.size(); ++i)
 				beginBarriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(inputs[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1320,7 +1338,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			dispatchParameters.exposure = FfxApiResource({});
 			dispatchParameters.reactive = ffxApiGetResourceDX12(inputs[3], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.transparencyAndComposition = ffxApiGetResourceDX12(inputs[4], FFX_API_RESOURCE_STATE_COMPUTE_READ);
-			dispatchParameters.output = ffxApiGetResourceDX12(runtimeOutputShared[a_contextIndex]->resource.get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+			dispatchParameters.output = ffxApiGetResourceDX12(outputResource, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
 			dispatchParameters.jitterOffset.x = native ? native->temporal.jitterX : -upscaling.jitter.x;
 			dispatchParameters.jitterOffset.y = native ? native->temporal.jitterY : -upscaling.jitter.y;
 			dispatchParameters.motionVectorScale = { a_motionVectorScaleX, a_motionVectorScaleY };
@@ -1383,11 +1401,11 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			commandFenceTracked = true;
 			DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), d3d12SubmitFence));
 
-			if (dispatchOk && native && swapChain.IsNativeSceneFramePending(a_native->identity.frame)) {
+			if (dispatchOk && directOutput) {
 				// The present queue consumes the DX12 result directly; the engine's
 				// output texture was used only to describe the desired allocation.
 				dispatchOk = swapChain.PublishNativeScene(a_native->identity.frame,
-					runtimeOutputShared[a_contextIndex]->resource.get(), runtimeFence.fence12.get(), d3d12SubmitFence);
+					outputResource, runtimeFence.fence12.get(), d3d12SubmitFence);
 			} else if (dispatchOk) {
 				const uint32_t copyWidth = std::min({ a_displayWidth, outputDesc.Width, runtimeOutputSharedDesc.Width });
 				const uint32_t copyHeight = std::min({ a_displayHeight, outputDesc.Height, runtimeOutputSharedDesc.Height });
@@ -1447,101 +1465,59 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	return dispatchOk;
 }
 
+void FidelityFX::DiscardStaleNativeFrameGeneration(uint32_t frame)
+{
+	if (nativeFGFrame && nativeFGFrame->identity.frame != frame)
+		nativeFGFrame.reset(); // Not submitted: ownership transfers at the present boundary.
+}
+
 bool FidelityFX::PrepareNativeFrameGeneration(const NativeComposite::Output& a_native)
 {
 	auto& swapChain = globals::features::upscaling.dx12SwapChain;
 	const auto* guides = a_native.upscale ? &*a_native.upscale : nullptr;
+	nativeFGFrame.reset();
 	nativeFGRenderWidth = nativeFGRenderHeight = 0;
 	if (!guides || guides->resetHistory || !a_native.extent.Valid() ||
 		!guides->ready || !a_native.fenceValue || a_native.fenceValue == UINT64_MAX ||
 		guides->ready->GetCompletedValue() == UINT64_MAX ||
-		!swapChain.depthBufferShared12 || !swapChain.motionVectorBufferShared12 ||
 		!swapChain.d3d12Device || !swapChain.commandQueue)
 		return false;
 
-	// Use the existing presentation allocations, but never encode DX11 depth or
-	// motion. The native producer leaves these resources in COMMON.
+	// Use NC's producer-owned native guides directly. No duplicate display-sized
+	// interop textures, copy command list, or D3D11 synchronization is required.
 	const std::array sources{
 		guides->resources[static_cast<size_t>(NativeComposite::UpscaleInput::Depth)].get(),
 		guides->resources[static_cast<size_t>(NativeComposite::UpscaleInput::Motion)].get()
 	};
-	const std::array targets{ swapChain.depthBufferShared12->resource.get(), swapChain.motionVectorBufferShared12->resource.get() };
-	const auto width = a_native.extent.width, height = a_native.extent.height;
+	const std::array formats{ DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
 	for (size_t i = 0; i < sources.size(); ++i) {
 		auto* source = sources[i];
-		auto* target = targets[i];
-		winrt::com_ptr<ID3D12Device> sourceDevice, targetDevice;
-		if (!source || !target || source == target ||
-			FAILED(source->GetDevice(IID_PPV_ARGS(sourceDevice.put()))) ||
-			FAILED(target->GetDevice(IID_PPV_ARGS(targetDevice.put()))) ||
-			sourceDevice.get() != swapChain.d3d12Device.get() || targetDevice.get() != swapChain.d3d12Device.get())
+		winrt::com_ptr<ID3D12Device> owner;
+		if (!source || FAILED(source->GetDevice(IID_PPV_ARGS(owner.put()))) ||
+			owner.get() != swapChain.d3d12Device.get())
 			return false;
-		const auto src = source->GetDesc(), dst = target->GetDesc();
-		if (src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst.Dimension != src.Dimension ||
-			src.Format != dst.Format || src.Width != width || src.Height != height ||
-			dst.Width < width || dst.Height < height || src.SampleDesc.Count != 1 || dst.SampleDesc.Count != 1)
+		const auto desc = source->GetDesc();
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != formats[i] ||
+			desc.Width != a_native.extent.width || desc.Height != a_native.extent.height ||
+			desc.SampleDesc.Count != 1)
 			return false;
 	}
-
-	// Reuse the bounded DX12 command-context pool, not the upscaler provider.
-	// This route also works with the upscaler disabled.
-	if (!EnsureRuntimeUpscalerInterop() || runtimeFence.fence12->GetCompletedValue() == UINT64_MAX)
+	if (FAILED(swapChain.commandQueue->Wait(guides->ready.get(), a_native.fenceValue)))
 		return false;
-	auto* context = AcquireRuntimeCommandContext();
-	if (!context)
-		return false;
-	auto* commands = context->commandList.get();
-	bool submitted = false;
-	bool recording = false;
-	bool ordered = false;
-	try {
-		DX::ThrowIfFailed(context->commandAllocator->Reset());
-		DX::ThrowIfFailed(commands->Reset(context->commandAllocator.get(), nullptr));
-		recording = true;
-		for (size_t i = 0; i < sources.size(); ++i) {
-			D3D12_RESOURCE_BARRIER barriers[]{
-				CD3DX12_RESOURCE_BARRIER::Transition(sources[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-				CD3DX12_RESOURCE_BARRIER::Transition(targets[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
-			};
-			commands->ResourceBarrier(2, barriers);
-			const CD3DX12_TEXTURE_COPY_LOCATION src(sources[i], 0u), dst(targets[i], 0u);
-			const D3D12_BOX box{ 0, 0, 0, width, height, 1 };
-			commands->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-			for (auto& barrier : barriers)
-				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-			commands->ResourceBarrier(2, barriers);
-		}
-		DX::ThrowIfFailed(commands->Close());
-		recording = false;
-		DX::ThrowIfFailed(swapChain.commandQueue->Wait(guides->ready.get(), a_native.fenceValue));
-		const auto fenceValue = runtimeFence.Next();
-		ID3D12CommandList* lists[]{ commands };
-		context->fenceValue = UINT64_MAX;
-		swapChain.commandQueue->ExecuteCommandLists(1, lists);
-		submitted = true;
-		DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), fenceValue));
-		context->fenceValue = fenceValue;
-		// The runtime fence is shared by the D3D11 and DX12 timelines. Order any
-		// later D3D11 signal after this submission so it cannot retire the NC lease early.
-		DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), fenceValue));
-		ordered = true;
-	} catch (const std::exception& e) {
-		logger::error("[FidelityFX] Native FG guide preparation failed: {}", e.what());
-	} catch (...) {
-		logger::error("[FidelityFX] Native FG guide preparation failed");
-	}
-	if (recording)
-		(void)commands->Close();
-	if (submitted) {
-		DX12Native::RetireAfterFences(a_native, swapChain.d3d12Device,
-			{ DX12Native::FencePoint(runtimeFence.fence12.get(), context->fenceValue) });
-	}
-	if (!submitted || !ordered || context->fenceValue == UINT64_MAX)
-		return false;
-	nativeFGRenderWidth = width;
-	nativeFGRenderHeight = height;
+	nativeFGFrame = std::make_shared<const NativeComposite::Output>(a_native);
+	nativeFGRenderWidth = a_native.extent.width;
+	nativeFGRenderHeight = a_native.extent.height;
 	nativeFGTemporal = guides->temporal;
 	return true;
+}
+
+void FidelityFX::RetireNativeFrameGeneration(ID3D12Fence* fence, uint64_t value)
+{
+	if (nativeFGFrame) {
+		auto& swapChain = globals::features::upscaling.dx12SwapChain;
+		DX12Native::RetireAfterFences(std::exchange(nativeFGFrame, std::shared_ptr<const NativeComposite::Output>{}), swapChain.d3d12Device,
+			{ DX12Native::FencePoint(fence, value) });
+	}
 }
 
 bool FidelityFX::UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3D11Resource* a_color, ID3D11Resource* a_output,

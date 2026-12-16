@@ -266,7 +266,8 @@ void State::Draw(bool a_isCompute)
 
 		if (currentShader && updateShader) {
 			if (currentShader->shaderType.get() == RE::BSShader::Type::Utility) {
-				if (currentPixelDescriptor & static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmask)) {
+				if ((currentPixelDescriptor & static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmask)) &&
+					!globals::features::upscaling.UseNativeWorldPresentation()) {
 					globals::deferred->CaptureDirectionalShadowMap();
 				}
 			}
