@@ -1042,7 +1042,8 @@ bool FidelityFX::EnsureRuntimeUpscalerSharedResources(uint32_t a_contextCount, u
 	const D3D11_TEXTURE2D_DESC desiredMotionDesc = MakeSharedTextureDesc(a_motionDesc, a_fullRenderWidth, a_fullRenderHeight, guideBindFlags);
 	const D3D11_TEXTURE2D_DESC desiredReactiveDesc = MakeSharedTextureDesc(a_reactiveDesc, a_fullRenderWidth, a_fullRenderHeight, guideBindFlags);
 	const D3D11_TEXTURE2D_DESC desiredTransparencyDesc = MakeSharedTextureDesc(a_transparencyDesc, a_fullRenderWidth, a_fullRenderHeight, guideBindFlags);
-	const D3D11_TEXTURE2D_DESC desiredOutputDesc = MakeSharedTextureDesc(a_outputDesc, a_fullDisplayWidth, a_fullDisplayHeight, D3D11_BIND_UNORDERED_ACCESS);
+	const UINT outputBindFlags = D3D11_BIND_UNORDERED_ACCESS | (a_nativeOnly ? UINT(D3D11_BIND_SHADER_RESOURCE) : 0u);
+	const D3D11_TEXTURE2D_DESC desiredOutputDesc = MakeSharedTextureDesc(a_outputDesc, a_fullDisplayWidth, a_fullDisplayHeight, outputBindFlags);
 
 	const auto valid = [](const WrappedResource* resource) {
 		return resource && resource->resource11 && resource->resource;
@@ -1382,7 +1383,12 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			commandFenceTracked = true;
 			DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), d3d12SubmitFence));
 
-			if (dispatchOk) {
+			if (dispatchOk && native && swapChain.IsNativeSceneFramePending(a_native->identity.frame)) {
+				// The present queue consumes the DX12 result directly; the engine's
+				// output texture was used only to describe the desired allocation.
+				dispatchOk = swapChain.PublishNativeScene(a_native->identity.frame,
+					runtimeOutputShared[a_contextIndex]->resource.get(), runtimeFence.fence12.get(), d3d12SubmitFence);
+			} else if (dispatchOk) {
 				const uint32_t copyWidth = std::min({ a_displayWidth, outputDesc.Width, runtimeOutputSharedDesc.Width });
 				const uint32_t copyHeight = std::min({ a_displayHeight, outputDesc.Height, runtimeOutputSharedDesc.Height });
 				if (!copyWidth || !copyHeight) {

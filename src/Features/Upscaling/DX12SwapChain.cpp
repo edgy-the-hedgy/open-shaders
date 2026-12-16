@@ -7,6 +7,7 @@
 
 #include "../HDRDisplay.h"
 #include "../DX12/DX12Control.h"
+#include "../DX12/DX12GpuRetirement.h"
 #include "../ScreenshotFeature.h"
 #include "../Upscaling.h"
 #include "FidelityFX.h"
@@ -348,9 +349,11 @@ void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
 void DX12SwapChain::CreateNativeUIComposition(DXGI_FORMAT format)
 {
 	nativeUiPipeline = nullptr;
+	nativeScenePipeline = nullptr;
 	nativeUiRoot = nullptr;
 	nativeUiSrvHeap = nullptr;
 	nativeUiRtvHeap = nullptr;
+	nativeSceneSrvHeap = nullptr;
 	try {
 		constexpr uint64_t kMaxShaderBytes = 4 * 1024 * 1024;
 		const auto directory = Util::PathHelpers::GetShadersPath() / "DX12NativeScene";
@@ -398,8 +401,16 @@ void DX12SwapChain::CreateNativeUIComposition(DXGI_FORMAT format)
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		view.Texture2D.MipLevels = 1;
 		d3d12Device->CreateShaderResourceView(uiBufferWrapped->resource.get(), &view, nativeUiSrvHeap->GetCPUDescriptorHandleForHeapStart());
+		const auto scenePS = Util::FileHelpers::ReadBoundedBinary(directory / "NativeScenePS.dxil", kMaxShaderBytes);
+		pipeline.PS = { scenePS.data(), scenePS.size() };
+		pipeline.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		DX::ThrowIfFailed(d3d12Device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(nativeScenePipeline.put())));
+		const D3D12_DESCRIPTOR_HEAP_DESC sceneHeap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kMaxBackBuffers, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&sceneHeap, IID_PPV_ARGS(nativeSceneSrvHeap.put())));
 	} catch (const std::exception& e) {
-		logger::error("[DX12SwapChain] Native UI composition unavailable; retaining direct UI rendering: {}", e.what());
+		logger::error("[DX12SwapChain] Native presentation initialization failed; retaining compatibility rendering: {}", e.what());
+		nativeScenePipeline = nullptr;
+		nativeSceneSrvHeap = nullptr;
 		nativeUiPipeline = nullptr;
 		nativeUiRoot = nullptr;
 		nativeUiSrvHeap = nullptr;
@@ -418,11 +429,67 @@ void DX12SwapChain::CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D1
 		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
 	};
 	commands->ResourceBarrier(UINT(std::size(before)), before);
-	ID3D12DescriptorHeap* heaps[]{ nativeUiSrvHeap.get() };
+	DrawNativeFullscreen(commands, nativeUiPipeline.get(), nativeUiSrvHeap.get(), nativeUiSrvHeap->GetGPUDescriptorHandleForHeapStart(), rtv);
+	const D3D12_RESOURCE_BARRIER after[]{
+		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+		CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)
+	};
+	commands->ResourceBarrier(UINT(std::size(after)), after);
+}
+
+void DX12SwapChain::BeginNativeSceneFrame(uint32_t frame)
+{
+	if (!HasNativeScenePresentation())
+		return;
+	if (!pendingNativeScene || pendingNativeScene->frame != frame)
+		pendingNativeScene = NativeSceneImage{ .frame = frame };
+}
+
+void DX12SwapChain::CancelNativeSceneFrame()
+{
+	pendingNativeScene.reset();
+}
+
+bool DX12SwapChain::IsNativeSceneFramePending(uint32_t frame) const
+{
+	return pendingNativeScene && pendingNativeScene->frame == frame;
+}
+
+bool DX12SwapChain::PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
+	std::shared_ptr<const void> lease)
+{
+	if (!IsNativeSceneFramePending(frame) || !color || !ready || !value || value == UINT64_MAX ||
+		ready->GetCompletedValue() == UINT64_MAX)
+		return false;
+	winrt::com_ptr<ID3D12Device> owner, fenceOwner;
+	if (FAILED(color->GetDevice(IID_PPV_ARGS(owner.put()))) ||
+		FAILED(ready->GetDevice(IID_PPV_ARGS(fenceOwner.put()))) ||
+		owner.get() != d3d12Device.get() || fenceOwner.get() != d3d12Device.get())
+		return false;
+	const auto desc = color->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !desc.Width || !desc.Height ||
+		desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+		return false;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ desc.Format };
+	if (FAILED(d3d12Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+		!(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
+		return false;
+	auto& image = *pendingNativeScene;
+	image.color.copy_from(color);
+	image.ready.copy_from(ready);
+	image.value = value;
+	image.lease = std::move(lease);
+	return true;
+}
+
+void DX12SwapChain::DrawNativeFullscreen(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline,
+	ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+	ID3D12DescriptorHeap* heaps[]{ srvHeap };
 	commands->SetDescriptorHeaps(UINT(std::size(heaps)), heaps);
 	commands->SetGraphicsRootSignature(nativeUiRoot.get());
-	commands->SetPipelineState(nativeUiPipeline.get());
-	commands->SetGraphicsRootDescriptorTable(0, nativeUiSrvHeap->GetGPUDescriptorHandleForHeapStart());
+	commands->SetPipelineState(pipeline);
+	commands->SetGraphicsRootDescriptorTable(0, srv);
 	const D3D12_VIEWPORT viewport{ 0, 0, float(swapChainDesc.Width), float(swapChainDesc.Height), 0, 1 };
 	const D3D12_RECT rect{ 0, 0, LONG(swapChainDesc.Width), LONG(swapChainDesc.Height) };
 	commands->RSSetViewports(1, &viewport);
@@ -430,11 +497,39 @@ void DX12SwapChain::CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D1
 	commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
 	commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	commands->DrawInstanced(3, 1, 0, 0);
-	const D3D12_RESOURCE_BARRIER after[]{
-		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-		CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)
-	};
-	commands->ResourceBarrier(UINT(std::size(after)), after);
+}
+
+void DX12SwapChain::RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image)
+{
+	const auto rtv = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeUiRtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		INT(frameIndex), d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+	d3d12Device->CreateRenderTargetView(target, nullptr, rtv);
+	const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	commands->ResourceBarrier(1, &begin);
+	if (image.color && image.ready && image.ready->GetCompletedValue() != UINT64_MAX &&
+		SUCCEEDED(commandQueue->Wait(image.ready.get(), image.value))) {
+		const auto step = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const auto cpu = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetCPUDescriptorHandleForHeapStart(), INT(frameIndex), step);
+		const auto gpu = CD3DX12_GPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetGPUDescriptorHandleForHeapStart(), INT(frameIndex), step);
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = image.color->GetDesc().Format;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MipLevels = 1;
+		d3d12Device->CreateShaderResourceView(image.color.get(), &view, cpu);
+		const auto read = CD3DX12_RESOURCE_BARRIER::Transition(image.color.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		commands->ResourceBarrier(1, &read);
+		DrawNativeFullscreen(commands, nativeScenePipeline.get(), nativeSceneSrvHeap.get(), gpu, rtv);
+		const auto release = CD3DX12_RESOURCE_BARRIER::Transition(image.color.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+		commands->ResourceBarrier(1, &release);
+	} else {
+		// Missing or stale world data must never expose baseline raster color.
+		globals::features::upscaling.frameGenerationPrepared = false;
+		constexpr float unavailable[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+		commands->ClearRenderTargetView(rtv, unavailable, 0, nullptr);
+	}
+	const auto end = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+	commands->ResourceBarrier(1, &end);
 }
 
 DXGISwapChainProxy* DX12SwapChain::GetSwapChainProxy()
@@ -509,6 +604,9 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 		DX::ThrowIfFailed(commandQueue->Signal(interopFence.fence12.get(), presentDone));
 		if (!interopFence.CpuWait(presentDone, kFrameFenceTimeoutMs))
 			return DXGI_ERROR_WAS_STILL_DRAWING;
+		pendingNativeScene.reset();
+		for (auto& image : inFlightNativeScenes)
+			image.reset();
 	}
 
 	// These references are to FidelityFX replacement buffers. They must not keep
@@ -569,6 +667,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			// The outgoing world can reach the proxy before the first black fade is drawn.
 			constexpr float black[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
 			d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, black);
+			if (pendingNativeScene)
+				pendingNativeScene = NativeSceneImage{ .frame = pendingNativeScene->frame };
 			upscaling.frameGenerationPrepared = false;
 		}
 	}
@@ -603,6 +703,20 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		if (outcome == SharedFence::WaitOutcome::kFailed)
 			return waitError ? HRESULT_FROM_WIN32(waitError) : DXGI_ERROR_DEVICE_REMOVED;
 	}
+	// The prior slot's scene lease and descriptor can be reused only after its present fence.
+	inFlightNativeScenes[frameIndex].reset();
+	const bool nativeScene = HasNativeScenePresentation() && pendingNativeScene.has_value();
+	if (nativeScene) {
+		if (!globals::game::graphicsState || pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount()) {
+			pendingNativeScene = NativeSceneImage{};
+			upscaling.frameGenerationPrepared = false;
+		}
+		inFlightNativeScenes[frameIndex] = std::exchange(pendingNativeScene, std::nullopt);
+		if (!inFlightNativeScenes[frameIndex]->color)
+			upscaling.frameGenerationPrepared = false;
+	} else {
+		pendingNativeScene.reset();
+	}
 	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
 	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
 	ReleaseRetiredDLSSGInputCopies();
@@ -616,25 +730,21 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		// copy/present rather than pass a null resource to D3D12.
 		if (!realSwapChain)
 			return DXGI_ERROR_DEVICE_REMOVED;
-		{
-			const D3D12_RESOURCE_BARRIER barriers[] = {
-				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
-			};
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+		const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+		commandLists[frameIndex]->ResourceBarrier(1, &begin);
+		if (nativeScene) {
+			RecordNativeScene(commandLists[frameIndex].get(), realSwapChain, *inFlightNativeScenes[frameIndex]);
+		} else {
+			const auto read = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			commandLists[frameIndex]->ResourceBarrier(1, &read);
+			commandLists[frameIndex]->CopyResource(realSwapChain, fakeSwapChain);
+			const auto release = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+			commandLists[frameIndex]->ResourceBarrier(1, &release);
 		}
-
-		commandLists[frameIndex]->CopyResource(realSwapChain, fakeSwapChain);
 		if (!isHDR && HasNativeUIComposition() && !upscaling.ShouldUseFrameGenerationThisFrame())
 			CompositeNativeUI(commandLists[frameIndex].get(), realSwapChain);
-
-		{
-			const D3D12_RESOURCE_BARRIER barriers[] = {
-				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
-			};
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
-		}
+		const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+		commandLists[frameIndex]->ResourceBarrier(1, &finish);
 	}
 
 	if (useDLSSG) {
@@ -671,6 +781,17 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	ID3D12CommandList* commandListsToExecute[] = { commandLists[frameIndex].get() };
 	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
+	if (nativeScene) {
+		// Release the producer slot as soon as the scene draw retires, not on
+		// back-buffer reuse. Both primary visibility slots may otherwise stay
+		// leased while the next mandatory NC publication waits for a slot.
+		const auto sceneDone = interopFence.Next();
+		const HRESULT hr = commandQueue->Signal(interopFence.fence12.get(), sceneDone);
+		frameFenceValues[frameIndex] = SUCCEEDED(hr) ? sceneDone : UINT64_MAX;
+		DX12Native::RetireAfterFences(std::exchange(inFlightNativeScenes[frameIndex], std::nullopt), d3d12Device,
+			{ DX12Native::FencePoint(interopFence.fence12.get(), frameFenceValues[frameIndex]) });
+		DX::ThrowIfFailed(hr);
+	}
 	if constexpr (WithAntiLag2)
 		MarkAntiLag2EndOfFrame();
 

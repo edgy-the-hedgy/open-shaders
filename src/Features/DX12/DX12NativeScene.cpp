@@ -1,4 +1,5 @@
 #include "DX12NativeScene.h"
+#include "../Upscaling.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
@@ -538,7 +539,8 @@ uint32_t DX12NativeScene::EffectivePrimaryMode() const
 
 bool DX12NativeScene::WantsPrimaryDiagnostic() const
 {
-	return globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state;
+	return globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state &&
+		!globals::features::upscaling.IsNativeCompatibilityView();
 }
 
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)

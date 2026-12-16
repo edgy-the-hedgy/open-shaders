@@ -62,19 +62,16 @@ namespace NativeComposite
 			return std::nullopt;
 
 		const auto& targets = renderer->GetRuntimeData().renderTargets;
-		const auto& depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 		const auto viewport = Util::ConvertToDynamic(state->screenSize, true);
 		if (!std::isfinite(viewport.x) || !std::isfinite(viewport.y) || viewport.x <= 0.0f || viewport.y <= 0.0f)
 			return std::nullopt;
 		EngineInputs inputs{
-			{ Describe(Util::AsReal(targets[RE::RENDER_TARGETS::kMAIN].texture)),
-				Describe(Util::AsReal(depth.texture)),
-				Describe(Util::AsReal(targets[RE::RENDER_TARGETS::kMOTION_VECTOR].texture)) },
+			Describe(Util::AsReal(targets[RE::RENDER_TARGETS::kMAIN].texture)),
 			{ static_cast<uint32_t>(viewport.x), static_cast<uint32_t>(viewport.y) }
 		};
 		if (Util::IsMinimizedExtent(inputs.extent.width, inputs.extent.height))
 			return std::nullopt;
-		const auto& color = inputs.textures[0];
+		const auto& color = inputs.color;
 		if (!color.address || !color.extent.Valid() || inputs.extent.width > color.extent.width || inputs.extent.height > color.extent.height)
 			return std::nullopt;
 		return inputs;
@@ -153,19 +150,23 @@ namespace NativeComposite
 		auto native = menu ? std::optional<Output>{} : TakeUpscaleFrame(globals::game::graphicsState->GetFrameCount());
 		// A clear/unavailable diagnostic image has already been published to the
 		// engine target by NC. Use neutral DX12 guides, never raster guides.
+		const bool direct = upscaling.dx12SwapChain.IsNativeSceneFramePending(globals::game::graphicsState->GetFrameCount());
+		if (direct && !native)
+			return false; // Raw DX12 color (or an explicit clear) is already scheduled.
 		const bool neutral = menu || !native;
 		const auto display = globals::state->screenSize;
 		const auto render = Util::ConvertToDynamic(display, true);
 		auto& main = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 		auto* color = Util::AsReal(main.texture);
-		globals::d3d::context->OMSetRenderTargets(0, nullptr, nullptr);
+		if (!direct)
+			globals::d3d::context->OMSetRenderTargets(0, nullptr, nullptr);
 		if (upscaling.fidelityFX.UpscaleNativeFrame(native ? &*native : nullptr, color, color,
 			uint32_t(render.x), uint32_t(render.y), uint32_t(display.x), uint32_t(display.y),
 			upscaling.settings.sharpnessFSR, neutral))
 			return menu || native.has_value();
 		// Never submit baseline depth or motion to a host upscaler.
 		// Preserve the native image on this frame and select full resolution next frame.
-		if (native) {
+		if (native && !direct) {
 			std::scoped_lock lock(mutex);
 			if (!stats.stopped && !stats.loading && !compatibility && engineInputs && native->identity == stats.identity) {
 				ClearUnavailableLocked();
@@ -213,14 +214,14 @@ namespace NativeComposite
 	bool Composite::ConsumeDiagnostic(Output& output, bool count)
 	{
 		if (!engineInputs || output.semantic != Semantic::SceneColor || output.composition != Composition::Replace ||
-			output.extent != engineInputs->extent || output.format != engineInputs->textures[0].format ||
+			output.extent != engineInputs->extent || output.format != engineInputs->color.format ||
 			!output.consumerFence11 || !output.consumerFence12 || !output.consumerFenceValue)
 			return false;
 		const auto* source = std::get_if<winrt::com_ptr<ID3D11Texture2D>>(&output.resource);
 		const auto* producer = std::get_if<winrt::com_ptr<ID3D11Fence>>(&output.fence);
 		if (!source || !*source || !producer || !*producer || !output.fenceValue || output.fenceValue == UINT64_MAX || output.consumerFenceValue == UINT64_MAX)
 			return false;
-		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
+		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->color.address);
 		D3D11_TEXTURE2D_DESC src{}, dst{};
 		(*source)->GetDesc(&src);
 		destination->GetDesc(&dst);
@@ -284,7 +285,26 @@ namespace NativeComposite
 			if ((state == OutputState::Ready || state == OutputState::Pending) && allowDiagnostic &&
 				slot->diagnosticOnly && cameraRevision && slot->cameraRevision == cameraRevision) {
 				const bool nativeGuides = slot->upscale && slot->semantic == Semantic::SceneColor &&
-					slot->extent == engineInputs->extent && slot->format == engineInputs->textures[0].format;
+					slot->extent == engineInputs->extent && slot->format == engineInputs->color.format;
+				auto& swapChain = globals::features::upscaling.dx12SwapChain;
+				if (swapChain.IsNativeSceneFramePending(identity.frame)) {
+					// Retain the producer lease through presentation. The raw image is also
+					// the fallback if the runtime upscaler rejects this frame.
+					if (slot->semantic == Semantic::SceneColor && slot->composition == Composition::Replace &&
+						slot->extent == engineInputs->extent && slot->format == engineInputs->color.format &&
+						swapChain.PublishNativeScene(identity.frame, slot->nativeColor.get(), slot->nativeReady.get(),
+						slot->fenceValue, slot->lifetime)) {
+						if (captureFrameGeneration && nativeGuides)
+							frameGenerationFrame = *slot;
+						if (preferNativeUpscale && nativeGuides)
+							upscaleFrame = std::move(*slot);
+						++stats.consumedOutputs;
+					} else {
+						++stats.invalidated;
+					}
+					slot.reset();
+					continue;
+				}
 				if (captureFrameGeneration && nativeGuides)
 					frameGenerationFrame = *slot;
 				if (preferNativeUpscale && nativeGuides) {
@@ -314,7 +334,7 @@ namespace NativeComposite
 			InvalidateLocked();
 		engineInputs = inputs;
 		stats.extent = inputs->extent;
-		stats.colorFormat = inputs->textures[0].format;
+		stats.colorFormat = inputs->color.format;
 		stats.resourcesReady = true;
 		return true;
 	}
@@ -345,7 +365,7 @@ namespace NativeComposite
 	{
 		if (!engineInputs)
 			return;
-		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->textures[0].address);
+		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->color.address);
 		winrt::com_ptr<ID3D11RenderTargetView> target;
 		if (SUCCEEDED(globals::d3d::device->CreateRenderTargetView(destination, nullptr, target.put()))) {
 			const float unavailable[]{ 1.0f, 0.0f, 1.0f, 1.0f };
@@ -379,7 +399,7 @@ namespace NativeComposite
 		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic, preferNativeUpscale, captureFrameGeneration);
 		if (stats.consumedOutputs == previous) {
 			++stats.skipped;
-			if (allowDiagnostic)
+			if (allowDiagnostic && !globals::features::upscaling.dx12SwapChain.IsNativeSceneFramePending(frame))
 				ClearUnavailableLocked();
 		}
 		return true;

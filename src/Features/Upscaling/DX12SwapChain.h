@@ -139,6 +139,12 @@ public:
 	/** @brief Clears the UI buffer to transparent for the next frame's UI. */
 	void ClearUIBuffer();
 	bool HasNativeUIComposition() const { return nativeUiPipeline && nativeUiSrvHeap && nativeUiRtvHeap; }
+	bool HasNativeScenePresentation() const { return HasNativeUIComposition() && nativeScenePipeline && nativeSceneSrvHeap; }
+	void BeginNativeSceneFrame(uint32_t frame);
+	void CancelNativeSceneFrame();
+	bool IsNativeSceneFramePending(uint32_t frame) const;
+	bool PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
+		std::shared_ptr<const void> lease = {});
 
 	/** @brief DLSS-G inputs, in tag order: depth, motion vectors, HUD-less colour, UI colour and alpha. */
 	enum DLSSGInput : uint32_t
@@ -194,8 +200,21 @@ public:
 private:
 	bool lastPresentWasLoadingScreen = false;
 	winrt::com_ptr<ID3D12RootSignature> nativeUiRoot;
-	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline;
-	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap;
+	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline, nativeScenePipeline;
+	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap, nativeSceneSrvHeap;
+	struct NativeSceneImage
+	{
+		uint32_t frame = 0;
+		winrt::com_ptr<ID3D12Resource> color;
+		winrt::com_ptr<ID3D12Fence> ready;
+		uint64_t value = 0;
+		std::shared_ptr<const void> lease;
+	};
+	std::optional<NativeSceneImage> pendingNativeScene;
+	std::array<std::optional<NativeSceneImage>, kMaxBackBuffers> inFlightNativeScenes;
+	void DrawNativeFullscreen(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline,
+		ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv);
+	void RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void CreateNativeUIComposition(DXGI_FORMAT format);
 	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target);
 	std::unique_ptr<AMD::AntiLag2DX12::Context> antiLag2Context;

@@ -1719,6 +1719,19 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 	return static_cast<UpscaleMethod>(settings.upscaleMethod);
 }
 
+bool Upscaling::IsNativeCompatibilityView() const
+{
+	const auto* state = globals::state;
+	return !state || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
+}
+
+bool Upscaling::UseNativeWorldPresentation() const
+{
+	const auto& control = globals::features::dx12Control;
+	return loaded && control.IsActive() && control.GetExecutionPolicy().fullNative &&
+		d3d12SwapChainActive && dx12SwapChain.HasNativeScenePresentation() && !IsNativeCompatibilityView();
+}
+
 bool Upscaling::ShouldUseNativeFsrInputRoute() const
 {
 	return loaded && !globals::game::isVR && globals::state &&
@@ -2366,7 +2379,7 @@ void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 
 	// Get full screen size
 	auto state = globals::state;
-	const bool nativeMenuCompatibility = ShouldUseNativeFsrInputRoute() && state->IsMainOrLoadingMenuOpen();
+	const bool nativeMenuCompatibility = ShouldUseNativeFsrInputRoute() && IsNativeCompatibilityView();
 	auto screenSize = state->screenSize;
 
 	auto screenWidth = static_cast<int>(screenSize.x);
@@ -2594,6 +2607,8 @@ void Upscaling::OnDraw()
 	if (globals::state->currentShader->shaderType.get() != RE::BSShader::Type::Particle ||
 		globals::state->currentPixelDescriptor != static_cast<uint32_t>(SIE::ShaderCache::ParticleShaderTechniques::EnvCubeRain))
 		return;
+	if (UseNativeWorldPresentation())
+		return; // No baseline rain layer capture for the native world.
 	const auto method = GetUpscaleMethod();
 	if (method == UpscaleMethod::kDLSS || method == UpscaleMethod::kFSR)
 		rainLayer.CaptureDraw(perfMode.IsPresentingTestTexture() ?
@@ -3691,7 +3706,22 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	const bool fullNative = control.GetActiveMode() == DX12Native::RendererMode::FullNative;
 	const auto nativeMethod = fullNative ? globals::features::upscaling.GetUpscaleMethod() : UpscaleMethod::kNONE;
 	if (fullNative) {
+		auto& nativeUpscaling = globals::features::upscaling;
+		const bool direct = nativeUpscaling.UseNativeWorldPresentation() && globals::game::graphicsState;
+		if (direct)
+			nativeUpscaling.dx12SwapChain.BeginNativeSceneFrame(globals::game::graphicsState->GetFrameCount());
+		else
+			nativeUpscaling.dx12SwapChain.CancelNativeSceneFrame();
 		control.OnPreUpscale();
+		if (direct) {
+			// The native world has no image-space effects, raster depth upscaling,
+			// rain composite or baseline temporal processing. Preserve the engine's
+			// display-resolution state transition for subsequent UI and menu draws.
+			globals::game::graphicsState->GetRuntimeData().dynamicResolutionLock = 1;
+			UpdateCameraData();
+			Util::SetTemporal(false);
+			return;
+		}
 		if (!globals::features::upscaling.loaded) {
 			func(a_this, a3, a_target, a_4, a_5);
 			return;

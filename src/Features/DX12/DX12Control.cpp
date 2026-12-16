@@ -390,7 +390,7 @@ void DX12Control::OnPreUpscale()
 {
 	auto& upscaling = globals::features::upscaling;
 	if (auto* composite = GetComposite()) {
-		const bool compatibility = globals::state && globals::state->IsMainOrLoadingMenuOpen();
+		const bool compatibility = upscaling.IsNativeCompatibilityView();
 		if (composite->SetCompatibility(compatibility)) {
 			Scene().ResetPrimaryDiagnostic();
 			if (auto* camera = GetNativeCamera())

@@ -44,6 +44,9 @@ namespace NativeComposite
 		uint64_t cameraRevision = 0;
 		bool diagnosticOnly = false;
 		std::optional<UpscaleInputs> upscale;
+		// Color is available on DX12 even for clear-only diagnostic frames.
+		winrt::com_ptr<ID3D12Resource> nativeColor;
+		winrt::com_ptr<ID3D12Fence> nativeReady;
 		// Shared producer-owned completion fence for DX11 GPU consumption.
 		winrt::com_ptr<ID3D11Fence> consumerFence11;
 		winrt::com_ptr<ID3D12Fence> consumerFence12;
@@ -111,7 +114,7 @@ namespace NativeComposite
 
 		struct EngineInputs
 		{
-			std::array<TextureIdentity, 3> textures;
+			TextureIdentity color;
 			Extent extent;
 			bool operator==(const EngineInputs&) const = default;
 		};

@@ -305,6 +305,8 @@ public:
 
 	UpscaleMethod GetUpscaleMethod() const;
 	bool ShouldUseNativeFsrInputRoute() const;
+	bool UseNativeWorldPresentation() const;
+	bool IsNativeCompatibilityView() const;
 	/** @brief Returns cached OpenComposite upscaling ownership; render thread only. */
 	bool IsOpenCompositeUpscalingActive() const { return GetOpenCompositeUpscalingBlocker().active; }
 	FrameGenMethod GetFrameGenMethod() const;

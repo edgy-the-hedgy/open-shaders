@@ -746,6 +746,8 @@ namespace DX12Native
 				output.lifetime = frame;
 				output.cameraRevision = camera.revision;
 				output.diagnosticOnly = true;
+				output.nativeColor = frame->color->resource;
+				output.nativeReady = frame->ready.fence12;
 				if (traversal) {
 					auto& inputs = output.upscale.emplace();
 					inputs.resources[0] = frame->color->resource;
@@ -844,7 +846,7 @@ namespace DX12Native
 			}
 			if (!current->retrySlot)
 				return; // Terminal recording/allocation failure: NC displays unavailable color.
-			// Keep the existing two slots. Let submitted DX11 consumption retire before retrying.
+			// Keep the existing two slots. Let submitted native presentation or compatibility consumption retire before retrying.
 			// Never hold the mailbox mutex or a worker slot while waiting for retirement.
 			if (backend.d3d11Context)
 				backend.d3d11Context->Flush();
