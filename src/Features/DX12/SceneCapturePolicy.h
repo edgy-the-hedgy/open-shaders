@@ -12,17 +12,6 @@ namespace DX12
 		return formID && (sortedReferences.empty() || std::binary_search(sortedReferences.begin(), sortedReferences.end(), formID));
 	}
 
-	// Cold Full Native scene coverage takes precedence over transient frame rate.
-	inline constexpr uint32_t kNativeAcquisitionBurstFrames = 60u;
-	constexpr double NativeRuntimeCaptureSliceUs(bool warming)
-	{
-		return warming ? 8000.0 : 2000.0;
-	}
-	constexpr double NativeSceneCaptureSliceUs(bool loading, bool activeMissing)
-	{
-		return loading ? 20000.0 : activeMissing ? 12000.0 : 2000.0;
-	}
-
 	constexpr double EngineCaptureBudget(double requestedUs, double engineCpuFraction, bool shaderCompiling, unsigned requestedStage = 0)
 	{
 		const double cpuScale = 1.0 - 0.5 * std::clamp((engineCpuFraction - 0.70) / 0.20, 0.0, 1.0);

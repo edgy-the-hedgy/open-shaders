@@ -554,10 +554,9 @@ namespace DX12
 				if (!knownBounds)
 					request.unlocalizedRejections += request.failedShapes - beforeRejections;
 			});
-			const bool supportedStatic = nativeOnly ?
-				DX12Native::ClassifyFullNativePlacement(a_ref) == DX12Native::PlacementMobility::Static :
-				base->Is(RE::FormType::Static, RE::FormType::StaticCollection,
-					RE::FormType::Furniture, RE::FormType::MovableStatic);
+			const bool supportedStatic = base->Is(
+				RE::FormType::Static, RE::FormType::StaticCollection,
+				RE::FormType::Furniture, RE::FormType::MovableStatic);
 			if (request.consolidate && (supportedStatic || hasModelPath)) {
 				if (knownBounds) {
 					request.spatialBounds.Include(bounds.minX, bounds.minY);

@@ -137,5 +137,4 @@ private:
 	std::atomic<uint32_t> preparedExclusionRadius{ SettingsDefaults::preparedRadius };
 	std::atomic<bool> coverageAudit{ false };
 	mutable std::atomic<uint64_t> coveredCasterChecks{ 0 }, missingCasterChecks{ 0 };
-	std::atomic<uint64_t> incompleteCharacterCandidates{ 0 }, reconciledCharacterCandidates{ 0 };
 };

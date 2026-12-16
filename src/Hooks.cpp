@@ -53,9 +53,9 @@
 
 namespace
 {
-	// Keep engine render-pass execution for asset discovery, material/geometry
-	// preparation and state restoration. Suppress only the final verified GPU
-	// submission; the native world still owns the gameplay image.
+	// Suppress the final GPU submission, not the engine's render-pass execution.
+	// Keep the scope on the render thread and inside verified world geometry passes.
+	// Upload, animation, asset discovery and state restoration still run.
 	bool nativeWorldDrawHooksInstalled = false;
 	thread_local bool suppressNativeWorldDraw = false;
 	thread_local Hooks::NativeAuxiliaryRasterPass nativeAuxiliaryRasterPass = Hooks::NativeAuxiliaryRasterPass::None;

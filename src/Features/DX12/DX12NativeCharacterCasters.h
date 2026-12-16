@@ -1270,9 +1270,7 @@ namespace DX12Native
 				if (!read || !reference)
 					continue;
 				const auto [ownerEntry, inserted] = ownerRoots.try_emplace(reference, nullptr);
-				if (inserted && (renderingMetadata ?
-						ClassifyFullNativePlacement(reference) == PlacementMobility::RigidMover :
-						reference->IsDynamicForm() && !reference->IsActor()) && reference->Is3DLoaded()) {
+				if (inserted && reference->IsDynamicForm() && !reference->IsActor() && reference->Is3DLoaded()) {
 					const auto* cell = reference->GetParentCell();
 					const bool exterior = cell && cell->IsExteriorCell();
 					const auto* world = exterior ? reference->GetWorldspace() : nullptr;

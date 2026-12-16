@@ -2,12 +2,10 @@
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
-#include "SceneCapturePolicy.h"
 #include "SystemMemoryBudget.h"
 
 #include "Globals.h"
 #include "Utils/TracyZones.h"
-#include "Utils/PerfUtils.h"
 
 #include <algorithm>
 #include <bit>
@@ -60,11 +58,6 @@ namespace DX12Native
 			for (uint32_t value : { source.vertexCount, source.triangleCount, source.stride })
 				for (unsigned n = 0; n < 4; ++n)
 					add(static_cast<unsigned char>(value >> (n * 8)));
-			// A material can become available after the first observation without
-			// changing the geometry/property pointers. Replace that runtime record.
-			if (source.material.identity)
-				for (unsigned n = 0; n < 8; ++n)
-					add(static_cast<unsigned char>(source.material.identity >> (n * 8)));
 			return hash ? hash : 1;
 		}
 
@@ -110,11 +103,6 @@ namespace DX12Native
 		ResetCaptureLocked();
 		activeCenter = {};
 		activeSize = 0;
-		acquisitionRate = {};
-		acquisitionFrame = acquisitionBurstFrame = UINT32_MAX;
-		acquisitionTick = 0;
-		acquisitionBudgetUs = acquisitionSpentUs = 0;
-		acquisitionBytes = acquisitionDeferred = 0;
 	}
 
 	void RuntimeGeometryCapture::ResetCaptureLocked()
@@ -184,7 +172,7 @@ namespace DX12Native
 	}
 
 	void RuntimeGeometryCapture::Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
-		const std::shared_ptr<const DX12::Grid>& grid, bool budgetNewCapture)
+		const std::shared_ptr<const DX12::Grid>& grid)
 	{
 		if (!grid || !grid->requested.front().scope || !candidate.vertices || !candidate.indices ||
 			candidate.referenceKey.empty() || candidate.shapeName.empty() ||
@@ -201,7 +189,6 @@ namespace DX12Native
 		const uint64_t stableKey = StableObjectKey(candidate);
 		const uint64_t objectKey = stableKey ? stableKey : id;
 		uint64_t admittedGeneration = 0;
-		int64_t captureStarted = 0;
 		{
 			std::scoped_lock lock(mutex);
 			if (closing)
@@ -210,12 +197,6 @@ namespace DX12Native
 				ResetCaptureLocked();
 				activeCenter = center;
 				activeSize = grid->size;
-				acquisitionBurstFrame = frame;
-				acquisitionRate = {};
-				acquisitionFrame = UINT32_MAX;
-				acquisitionTick = 0;
-				acquisitionBudgetUs = acquisitionSpentUs = 0;
-				acquisitionBytes = acquisitionDeferred = 0;
 				for (const auto& item : grid->runtimeShapes) {
 					if (!item.shape || !item.shape->casterSource.geometry)
 						continue;
@@ -234,81 +215,40 @@ namespace DX12Native
 				return;
 			if (const auto held = captured.find(objectKey); held != captured.end() && held->second.identity == id &&
 				(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
-				// A missing material is provisional, not a permanent cache hit.
-				// Keep the unique geometry visible and allow the next observation
-				// to publish its material as soon as the engine supplies it.
-				if (candidate.heldKey && (!budgetNewCapture || !candidate.material.diffusePath.empty()))
+				if (candidate.heldKey)
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
-			// Capture ready static inputs immediately. Incomplete materials keep
-			// the original observation probation, without rejecting unique geometry.
-			if (!candidate.verifiedStaticPlacement || candidate.material.diffusePath.empty()) {
-				if (frame - lastObservationPrune > 120u) {
-					lastObservationPrune = frame;
-					std::erase_if(stableObservations, [frame](const auto& entry) {
-						return frame - entry.second.frame > 120u;
-					});
-				}
-				if (!stableObservations.contains(objectKey)) {
-					DX12::PreparationMemoryReservation metadata(sizeof(Observation) + sizeof(uint64_t) * 8u);
-					if (!metadata)
-						return;
-					try {
-						stableObservations.try_emplace(objectKey);
-					} catch (...) {
-						return;
-					}
-				}
-				auto& seen = stableObservations.at(objectKey);
-				if (seen.identity != id) {
-					seen = { id, frame, 1u };
-				} else if (seen.frame != frame) {
-					if (frame - seen.frame > 4u)
-						seen.count = 0;
-					seen.frame = frame;
-					seen.count = std::min(seen.count + 1u, 3u);
-				}
-				if (seen.count < 3u)
-					return;
+			if (frame - lastObservationPrune > 120u) {
+				lastObservationPrune = frame;
+				std::erase_if(stableObservations, [frame](const auto& entry) {
+					return frame - entry.second.frame > 120u;
+				});
 			}
+			if (!stableObservations.contains(objectKey)) {
+				DX12::PreparationMemoryReservation metadata(sizeof(Observation) + sizeof(uint64_t) * 8u);
+				if (!metadata)
+					return;
+				try {
+					stableObservations.try_emplace(objectKey);
+				} catch (...) {
+					return;
+				}
+			}
+			auto& seen = stableObservations.at(objectKey);
+			if (seen.identity != id) {
+				seen = { id, frame, 1u };
+			} else if (seen.frame != frame) {
+				if (frame - seen.frame > 4u)
+					seen.count = 0;
+				seen.frame = frame;
+				seen.count = std::min(seen.count + 1u, 3u);
+			}
+			if (seen.count < 3u)
+				return;
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
 				return;
-			if (budgetNewCapture) {
-				const auto tick = Util::GetQpcTicks();
-				if (acquisitionFrame != frame) {
-					if (acquisitionFrame != UINT32_MAX) {
-						TracyPlot("DX12.RuntimeGeometry.CaptureUs", acquisitionSpentUs);
-						TracyPlot("DX12.RuntimeGeometry.BudgetUs", acquisitionBudgetUs);
-						TracyPlot("DX12.RuntimeGeometry.Bytes", int64_t(acquisitionBytes));
-						TracyPlot("DX12.RuntimeGeometry.Deferred", int64_t(acquisitionDeferred));
-					}
-					const auto frequency = Util::GetQpcFrequency();
-					if (acquisitionFrame != UINT32_MAX && frame - acquisitionFrame == 1u && tick > acquisitionTick && frequency > 0)
-						acquisitionRate.Sample(double(tick - acquisitionTick) * 1000.0 / double(frequency),
-							DX12::WorkloadBudget().Snapshot().settings.targetFps);
-					else
-						acquisitionRate.ResetTiming();
-					acquisitionFrame = frame;
-					acquisitionTick = tick;
-					const bool warming = frame - acquisitionBurstFrame < DX12::kNativeAcquisitionBurstFrames;
-					const double requestedUs = DX12::NativeRuntimeCaptureSliceUs(warming);
-					// Cold acquisition deliberately favors coverage over transient FPS.
-					// Existing memory reservations and native queue bounds still apply.
-					acquisitionBudgetUs = warming ? requestedUs :
-						std::min(scheduler->CaptureBudgetUs(requestedUs),
-							DX12::EngineCaptureBudget(requestedUs, 0.0, false, acquisitionRate.requestedStage));
-					TracyPlot("DX12.RuntimeGeometry.Burst", int64_t(warming));
-					acquisitionSpentUs = 0;
-					acquisitionBytes = acquisitionDeferred = 0;
-				}
-				if (acquisitionSpentUs >= acquisitionBudgetUs) {
-					++acquisitionDeferred;
-					return;
-				}
-				captureStarted = tick;
-			}
 			DX12::PreparationMemoryReservation metadata(sizeof(uint64_t) * 16u);
 			if (!metadata)
 				return;
@@ -325,17 +265,6 @@ namespace DX12Native
 		}
 
 		bool transferred = false;
-		const SKSE::stl::scope_exit charge([&]() noexcept {
-			if (!captureStarted)
-				return;
-			const auto elapsed = Util::QpcElapsedUs(captureStarted, Util::GetQpcTicks(), Util::GetQpcFrequency());
-			std::scoped_lock lock(mutex);
-			if (acquisitionFrame == frame) {
-				acquisitionSpentUs += elapsed;
-				if (transferred)
-					acquisitionBytes += bytes;
-			}
-		});
 		const SKSE::stl::scope_exit reservation([&]() noexcept {
 			if (!transferred)
 				Complete(admittedGeneration, objectKey, id, {});

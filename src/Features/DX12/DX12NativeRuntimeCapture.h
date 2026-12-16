@@ -2,7 +2,6 @@
 
 #include "DX12Resources.h"
 #include "HeldGeometryPolicy.h"
-#include "AdaptiveWorkloadBudget.h"
 
 #include <array>
 #include <atomic>
@@ -27,8 +26,6 @@ namespace DX12Native
 		const uint16_t* indices = nullptr;
 		uint32_t stride = 0, vertexCount = 0, triangleCount = 0;
 		bool primaryReceiver = true, shadowCaster = true;
-		// Positively classified static placements need no multi-frame stability probation.
-		bool verifiedStaticPlacement = false;
 		uint64_t objectIdentity = 0;  // Per-session BSGeometry identity independent of NIF shape names.
 		// Key of the drawn shape, unset when not computed.
 		std::optional<HeldGeometryKey> heldKey;
@@ -48,12 +45,11 @@ namespace DX12Native
 
 		// No D3D calls, GPU readbacks or waits.
 		void Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
-			const std::shared_ptr<const DX12::Grid>& grid, bool budgetNewCapture = false);
+			const std::shared_ptr<const DX12::Grid>& grid);
 		// True when the shape with this HeldGeometryKey is already held under this grid, so the caller can skip building its candidate. Takes no lock.
 		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const;
 		void Flush();
 		void Reject(uintptr_t object);
-		bool MayHaveTracked(uintptr_t object) const noexcept { return MayTrack(object); }
 		void Reset();
 
 	private:
@@ -113,12 +109,5 @@ namespace DX12Native
 		DX12::SubcellKey activeCenter{};
 		uint32_t activeSize = 0;
 		uint64_t generation = 0;
-		// Full Native acquisition uses the existing scheduler's pressure policy and
-		// the engine-frame rate controller, without throttling required live poses.
-		DX12::FrameRateController acquisitionRate;
-		uint32_t acquisitionFrame = UINT32_MAX, acquisitionBurstFrame = UINT32_MAX;
-		int64_t acquisitionTick = 0;
-		double acquisitionBudgetUs = 0, acquisitionSpentUs = 0;
-		uint64_t acquisitionBytes = 0, acquisitionDeferred = 0;
 	};
 }
