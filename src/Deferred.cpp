@@ -150,7 +150,7 @@ void SetupRenderTarget(RE::RENDER_TARGET target, D3D11_TEXTURE2D_DESC texDesc, D
 	Util::SetResourceName(Util::AsReal(data.UAV), "%s UAV", name);
 }
 
-void Deferred::SetupResources()
+void Deferred::SetupTargets(bool a_gbuffer, bool a_water)
 {
 	auto renderer = globals::game::renderer;
 
@@ -201,23 +201,38 @@ void Deferred::SetupResources()
 			VRStereoOptimizations::SupportsGBufferFill())
 			gbufferBindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 
-		// Albedo
-		SetupRenderTarget(ALBEDO, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R10G10B10A2_UNORM, gbufferBindFlags, "Deferred::Albedo");
-		// Specular
-		SetupRenderTarget(SPECULAR, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Specular");
-		// Reflectance
-		SetupRenderTarget(REFLECTANCE, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Reflectance");
-		// Normal + Roughness
-		SetupRenderTarget(NORMALROUGHNESS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R10G10B10A2_UNORM, gbufferBindFlags, "Deferred::NormalRoughness");
-		// Masks
-		SetupRenderTarget(MASKS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Masks");
-		// Masks2 (vertexAO in r, material category in g; UNORM to allow blending)
-		SetupRenderTarget(MASKS2, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16_UNORM, gbufferBindFlags, "Deferred::Masks2");
+		if (a_gbuffer) {
+			// Albedo
+			SetupRenderTarget(ALBEDO, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R10G10B10A2_UNORM, gbufferBindFlags, "Deferred::Albedo");
+			// Specular
+			SetupRenderTarget(SPECULAR, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Specular");
+			// Reflectance
+			SetupRenderTarget(REFLECTANCE, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Reflectance");
+			// Normal + Roughness
+			SetupRenderTarget(NORMALROUGHNESS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R10G10B10A2_UNORM, gbufferBindFlags, "Deferred::NormalRoughness");
+			// Masks
+			SetupRenderTarget(MASKS, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R11G11B10_FLOAT, gbufferBindFlags, "Deferred::Masks");
+			// Masks2 (vertexAO in r, material category in g; UNORM to allow blending)
+			SetupRenderTarget(MASKS2, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16_UNORM, gbufferBindFlags, "Deferred::Masks2");
 
-		// TAA water history buffers need RGBA16: alpha stores premultiplied coverage for ISWaterBlend
-		SetupRenderTarget(RE::RENDER_TARGETS::kWATER_1, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Water1");
-		SetupRenderTarget(RE::RENDER_TARGETS::kWATER_2, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Water2");
+			gbufferReady = true;
+		}
+
+		if (a_water) {
+			// TAA water history buffers need RGBA16: alpha stores premultiplied coverage for ISWaterBlend
+			SetupRenderTarget(RE::RENDER_TARGETS::kWATER_1, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Water1");
+			SetupRenderTarget(RE::RENDER_TARGETS::kWATER_2, texDesc, srvDesc, rtvDesc, uavDesc, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, "Deferred::Water2");
+		}
 	}
+}
+
+void Deferred::SetupResources()
+{
+	gbufferReady = false;
+	// Keep engine-owned slots intact until a compatibility world actually needs
+	// the CS G-buffer. Water targets remain available for engine rendering.
+	const bool native = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	SetupTargets(!native, true);
 
 	{
 		auto device = globals::d3d::device;
@@ -282,7 +297,8 @@ void Deferred::ReflectionsPrepasses()
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);  // Run OMSetRenderTargets again
 
 	Feature::ForEachLoadedFeature("ReflectionsPrepass", [](Feature* feature) { feature->ReflectionsPrepass(); }, true);
-	globals::features::viewAtmosphere.RenderReflection();
+	if (!globals::features::upscaling.UseNativeWorldPresentation())
+		globals::features::viewAtmosphere.RenderReflection();
 }
 
 void Deferred::EarlyPrepasses()
@@ -343,6 +359,17 @@ void Deferred::StartDeferred()
 	sceneDepthFinal = false;
 	if (!globals::state->inWorld)
 		return;
+	if (globals::features::upscaling.UseNativeWorldPresentation()) {
+		// Preserve the engine's forward targets and the feature input boundary.
+		// No deferred shader permutation, MRT clears or blend overrides are needed.
+		nativeOpaquePass = true;
+		forwardMaterialCategoryRequested = false;
+		globals::state->UpdateSharedData(true, false);
+		PrepassPasses();
+		return;
+	}
+	if (!gbufferReady)
+		SetupTargets(true, false);
 	forwardMaterialCategoryRequested = std::ranges::any_of(Feature::GetFeatureList(), [](const Feature* a_feature) { return a_feature->loaded && a_feature->WantsForwardMaterialCategory(); });
 	globals::state->UpdateSharedData(true, false);
 
@@ -590,6 +617,11 @@ void Deferred::DeferredPasses()
 
 void Deferred::EndDeferred()
 {
+	if (nativeOpaquePass) {
+		nativeOpaquePass = false;
+		Feature::ApplyOpaqueRasterReadyHooks();
+		return;
+	}
 	if (!deferredPass)
 		return;
 

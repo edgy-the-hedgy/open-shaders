@@ -88,12 +88,18 @@ namespace
 		bool previous;
 	};
 
+	bool SuppressNativeLightingSubmission()
+	{
+		return suppressNativeWorldDraw && globals::state && globals::state->currentShader &&
+			globals::state->currentShader->shaderType.get() == RE::BSShader::Type::Lighting;
+	}
+
 	template <class Tag, class... Args>
 	struct NativeWorldDrawHook
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* context, Args... args)
 		{
-			if (!suppressNativeWorldDraw || context != globals::d3d::context)
+			if (!SuppressNativeLightingSubmission() || context != globals::d3d::context)
 				func(context, args...);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -103,10 +109,14 @@ namespace
 	struct NativeDrawTag;
 	struct NativeDrawIndexedInstancedTag;
 	struct NativeDrawInstancedTag;
+	struct NativeDrawIndexedInstancedIndirectTag;
+	struct NativeDrawInstancedIndirectTag;
 	using NativeDrawIndexed = NativeWorldDrawHook<NativeDrawIndexedTag, UINT, UINT, INT>;
 	using NativeDraw = NativeWorldDrawHook<NativeDrawTag, UINT, UINT>;
 	using NativeDrawIndexedInstanced = NativeWorldDrawHook<NativeDrawIndexedInstancedTag, UINT, UINT, UINT, INT, UINT>;
 	using NativeDrawInstanced = NativeWorldDrawHook<NativeDrawInstancedTag, UINT, UINT, UINT, UINT>;
+	using NativeDrawIndexedInstancedIndirect = NativeWorldDrawHook<NativeDrawIndexedInstancedIndirectTag, ID3D11Buffer*, UINT>;
+	using NativeDrawInstancedIndirect = NativeWorldDrawHook<NativeDrawInstancedIndirectTag, ID3D11Buffer*, UINT>;
 
 	using ShaderBytecode = std::vector<std::uint8_t>;
 
@@ -790,8 +800,9 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
 	func(isCompute);
-	globals::state->Draw(isCompute);
-	if (!isCompute) {
+	const bool skipRasterPreparation = !isCompute && SuppressNativeLightingSubmission();
+	globals::state->Draw(isCompute, skipRasterPreparation);
+	if (!isCompute && !skipRasterPreparation) {
 		globals::state->BindVertexPermutationData();
 		VanillaBinding::BindDrawResources();
 	}
@@ -1025,11 +1036,13 @@ namespace Hooks
 
 			globals::InstallD3DHooks(globals::d3d::context);
 			if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
-				// ID3D11DeviceContext's four ordinary direct graphics draw entry points.
+				// Direct and indirect graphics submissions; DrawAuto and compute remain untouched.
 				stl::detour_vfunc<12, NativeDrawIndexed>(globals::d3d::context);
 				stl::detour_vfunc<13, NativeDraw>(globals::d3d::context);
 				stl::detour_vfunc<20, NativeDrawIndexedInstanced>(globals::d3d::context);
 				stl::detour_vfunc<21, NativeDrawInstanced>(globals::d3d::context);
+				stl::detour_vfunc<39, NativeDrawIndexedInstancedIndirect>(globals::d3d::context);
+				stl::detour_vfunc<40, NativeDrawInstancedIndirect>(globals::d3d::context);
 				nativeWorldDrawHooksInstalled = true;
 			}
 

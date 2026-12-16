@@ -177,6 +177,9 @@ public:
 	ID3D11SamplerState* pointSampler = nullptr;
 
 private:
+	void SetupTargets(bool a_gbuffer, bool a_water);
+	bool gbufferReady = false;
+	bool nativeOpaquePass = false;
 	winrt::com_ptr<ID3D11ShaderResourceView> directionalShadowMap;
 	uint32_t directionalShadowMapFrame = UINT32_MAX;
 	uint32_t directionalShadowDataFrame = UINT32_MAX;
