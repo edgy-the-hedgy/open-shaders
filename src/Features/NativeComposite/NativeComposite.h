@@ -70,12 +70,14 @@ namespace NativeComposite
 	{
 	public:
 		/** @brief Consumes compatible diagnostic color before upscaling and frame-generation input capture. */
-		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false);
+		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false, bool captureFrameGeneration = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
 		uint64_t PrepareFrame(FrameContext context, bool refresh = false);
 		bool NeedsFrame(FrameIdentity identity) const;
 		// Transfer the exact accepted frame to the existing runtime FSR dispatch.
 		std::optional<Output> TakeUpscaleFrame(uint32_t frame);
+		// Independently leased exact-frame guides for frame generation, even without FSR.
+		std::optional<Output> TakeFrameGenerationFrame(uint32_t frame);
 		void ResolveUpscaleFallback(Output output);
 		// Main/loading menus have no world camera. Keep their compatibility route
 		// separate from the mandatory DXR image path.
@@ -116,7 +118,7 @@ namespace NativeComposite
 		static std::optional<EngineInputs> ReadEngineInputs();
 		void InvalidateLocked();
 		bool RefreshInputsLocked();
-		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale);
+		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration);
 		bool ConsumeDiagnostic(Output& output, bool count = true);
 		void ClearUnavailableLocked();
 
@@ -127,6 +129,7 @@ namespace NativeComposite
 		std::optional<uint32_t> preparedFrame;
 		std::array<std::optional<Output>, static_cast<size_t>(Semantic::Count)> outputs;
 		std::optional<Output> upscaleFrame;
+		std::optional<Output> frameGenerationFrame;
 		bool compatibility = false;
 		Statistics stats{ .identity = { 0, 1 } };
 	};

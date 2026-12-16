@@ -58,6 +58,7 @@ public:
 	static inline std::atomic<bool> needsReset = false;
 
 	// Track previous HDR parameters to detect changes that require FG reset
+	uint32_t nativeFGRenderWidth = 0, nativeFGRenderHeight = 0;
 	bool prevHDRActive = false;
 	float prevPeakNits = 1000.0f;
 
@@ -88,7 +89,10 @@ public:
 	/** @brief DX12-native FSR input route, with a non-RT compatibility route for menus. */
 	bool UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3D11Resource* a_color, ID3D11Resource* a_output,
 		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
-		float a_sharpness, bool a_compatibility, bool a_prepareFG, bool& a_fgPrepared);
+		float a_sharpness, bool a_compatibility);
+
+	/** @brief Prepare FG from an exact NC publication independently of upscaling. */
+	bool PrepareNativeFrameGeneration(const NativeComposite::Output& a_native);
 
 	/** @brief True if the active adapter is an AMD GPU. */
 	bool IsAmdAdapterDetected() const;
@@ -264,8 +268,7 @@ private:
 		ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_output,
 		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
 		float a_motionVectorScaleX, float a_motionVectorScaleY, float a_sharpness,
-		const NativeComposite::Output* a_native = nullptr, bool a_compatibility = false,
-		bool a_prepareFG = false, bool* a_fgPrepared = nullptr);
+		const NativeComposite::Output* a_native = nullptr, bool a_compatibility = false);
 	void DestroyRuntimeUpscalerContexts(bool a_waitForIdle = true);
 	void DestroyRuntimeUpscalerResources(bool a_waitForIdle = true);
 };

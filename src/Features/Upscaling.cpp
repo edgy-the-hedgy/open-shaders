@@ -3118,7 +3118,6 @@ void Upscaling::Upscale()
 	const bool fullNativeFsr = upscaleMethod == UpscaleMethod::kFSR && !globals::game::isVR &&
 		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
 	if (fullNativeFsr) {
-		const bool prepareFG = ShouldPrepareFrameGeneration();
 		const bool compatibility = globals::state->IsMainOrLoadingMenuOpen();
 		auto* composite = globals::features::dx12Control.GetComposite();
 		auto native = composite && !compatibility ?
@@ -3126,21 +3125,19 @@ void Upscaling::Upscale()
 		const auto display = globals::state->screenSize;
 		const auto render = Util::ConvertToDynamic(display, true);
 		auto* color = Util::AsReal(main.texture);
-		bool nativeFGPrepared = false;
 		if (ShouldUseNativeFsrInputRoute() && (compatibility || native) &&
 			fidelityFX.UpscaleNativeFrame(native ? &*native : nullptr, color, color,
 				uint32_t(render.x), uint32_t(render.y), uint32_t(display.x), uint32_t(display.y),
-				settings.sharpnessFSR, compatibility, prepareFG, nativeFGPrepared)) {
-			// The existing presentation/FG stage still receives its original resource
-			// contract. Unsupported native FG formats and menus use the old bridge.
-			frameGenerationPrepared = prepareFG && (nativeFGPrepared || CopySharedD3D12Resources());
+				settings.sharpnessFSR, compatibility)) {
+			// NC has already prepared FG independently of this upscaling dispatch.
 			menuCameraMVsValid = false;
 			FoveatedRenderImpl::Bridge::routeHandledThisFrame = false;
 			return;
 		}
 		if (native)
 			composite->ResolveUpscaleFallback(std::move(*native));
-		frameGenerationPrepared = prepareFG && CopySharedD3D12Resources();
+		// A failed native upscaler cannot authorize interpolation of a fallback image.
+		frameGenerationPrepared = false;
 	}
 
 	// Camera-only synthesized MVs are only valid for a static flat menu background.
@@ -3706,11 +3703,10 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	upscaling.neuralRendering.CaptureBeforeUpscaling();
 
 	const bool prepareFrameGeneration = upscaling.ShouldPrepareFrameGeneration();
-	// The Full Native FSR path prepares its own guides before upscaling, then
-	// populates the same FG resources on DX12. Other modes keep the old order.
-	const bool deferNativeFsrFG = control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
-		upscaleMethod == UpscaleMethod::kFSR && !globals::game::isVR;
-	upscaling.frameGenerationPrepared = prepareFrameGeneration && !deferNativeFsrFG && upscaling.CopySharedD3D12Resources();
+	// Full Native FG preparation belongs exclusively to NC. Preserve the legacy
+	// copy/encode path in Off and RT Shadows only.
+	if (control.GetActiveMode() != DX12Native::RendererMode::FullNative)
+		upscaling.frameGenerationPrepared = prepareFrameGeneration && upscaling.CopySharedD3D12Resources();
 
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
 		upscaling.PerformUpscaling();

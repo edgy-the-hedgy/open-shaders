@@ -87,6 +87,7 @@ namespace NativeComposite
 			output.reset();
 		}
 		upscaleFrame.reset();
+		frameGenerationFrame.reset();
 		tracker.Invalidate();
 		engineInputs.reset();
 		frameContext.reset();
@@ -128,6 +129,15 @@ namespace NativeComposite
 	{
 		std::scoped_lock lock(mutex);
 		auto result = std::exchange(upscaleFrame, std::nullopt);
+		if (result && result->identity == FrameIdentity{ frame, tracker.Generation() })
+			return result;
+		return {};
+	}
+
+	std::optional<Output> Composite::TakeFrameGenerationFrame(uint32_t frame)
+	{
+		std::scoped_lock lock(mutex);
+		auto result = std::exchange(frameGenerationFrame, std::nullopt);
 		if (result && result->identity == FrameIdentity{ frame, tracker.Generation() })
 			return result;
 		return {};
@@ -223,7 +233,7 @@ namespace NativeComposite
 		return true;
 	}
 
-	void Composite::AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale)
+	void Composite::AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration)
 	{
 		ZoneScopedN("NativeComposite::AcquireOutputs");
 		stats.readyOutputs = stats.pendingOutputs = 0;
@@ -250,13 +260,18 @@ namespace NativeComposite
 			}
 			if ((state == OutputState::Ready || state == OutputState::Pending) && allowDiagnostic &&
 				slot->diagnosticOnly && cameraRevision && slot->cameraRevision == cameraRevision) {
-				if (preferNativeUpscale && slot->upscale && slot->semantic == Semantic::SceneColor &&
-					slot->extent == engineInputs->extent && slot->format == engineInputs->textures[0].format) {
+				const bool nativeGuides = slot->upscale && slot->semantic == Semantic::SceneColor &&
+					slot->extent == engineInputs->extent && slot->format == engineInputs->textures[0].format;
+				if (captureFrameGeneration && nativeGuides)
+					frameGenerationFrame = *slot;
+				if (preferNativeUpscale && nativeGuides) {
 					// FSR is the first consumer of the native image. Do not copy it into
 					// DX11 unless the direct runtime route fails.
 					upscaleFrame = std::move(*slot);
 					++stats.consumedOutputs;
 				} else if (!ConsumeDiagnostic(*slot)) {
+					if (nativeGuides)
+						frameGenerationFrame.reset();
 					++stats.invalidated;
 				}
 			}
@@ -315,7 +330,7 @@ namespace NativeComposite
 		}
 	}
 
-	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale)
+	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration)
 	{
 		ZoneScopedN("NativeComposite::Execute");
 		std::scoped_lock lock(mutex);
@@ -335,9 +350,10 @@ namespace NativeComposite
 		}
 		stats.identity = { frame, tracker.Generation() };
 		upscaleFrame.reset();
+		frameGenerationFrame.reset();
 		++stats.executions;
 		const auto previous = stats.consumedOutputs;
-		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic, preferNativeUpscale);
+		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic, preferNativeUpscale, captureFrameGeneration);
 		if (stats.consumedOutputs == previous) {
 			++stats.skipped;
 			if (allowDiagnostic)

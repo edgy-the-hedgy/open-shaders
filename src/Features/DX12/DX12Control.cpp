@@ -388,6 +388,8 @@ void DX12Control::PublishNativeCamera(bool required)
 
 void DX12Control::OnPreUpscale()
 {
+	auto& upscaling = globals::features::upscaling;
+	upscaling.frameGenerationPrepared = false;
 	if (auto* composite = GetComposite()) {
 		const bool compatibility = globals::state && globals::state->IsMainOrLoadingMenuOpen();
 		if (composite->SetCompatibility(compatibility)) {
@@ -407,10 +409,16 @@ void DX12Control::OnPreUpscale()
 		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&
 			composite->NeedsFrame(view->identity))
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
-		// Native runtime FSR takes ownership without a DX11 color round trip.
-		// Unsupported routes retain the original compositor copy.
+		// NC owns both temporal consumers. FG is independent of the FSR setting;
+		// unsupported providers and menu frames never consume baseline world guides.
+		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
+			!upscaling.dx12SwapChain.useDLSSG;
 		composite->Execute(view ? view->revision : 0, diagnostic,
-			globals::features::upscaling.ShouldUseNativeFsrInputRoute());
+			upscaling.ShouldUseNativeFsrInputRoute(), prepareFG);
+		if (prepareFG && view) {
+			if (auto frame = composite->TakeFrameGenerationFrame(view->identity.frame))
+				upscaling.frameGenerationPrepared = upscaling.fidelityFX.PrepareNativeFrameGeneration(*frame);
+		}
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();
 			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)

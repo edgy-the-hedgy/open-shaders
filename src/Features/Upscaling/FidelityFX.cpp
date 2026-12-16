@@ -1,4 +1,5 @@
 #include "FidelityFX.h"
+#include "../DX12/DX12Control.h"
 #include "Features/ReverseZ.h"
 #include "Utils/Game.h"
 
@@ -213,7 +214,9 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// Use seq_cst for both to ensure the callback sees both values consistently
 	hdrPeakNits.store(peakNits, std::memory_order_seq_cst);
 	isHDRActive.store(a_isHDR, std::memory_order_seq_cst);
-	needsReset.store(hdrParamsChanged, std::memory_order_seq_cst);
+	const bool nativeFrame = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	const bool nativeResume = a_useFrameGeneration && !isFrameGenActive && nativeFrame;
+	needsReset.store(hdrParamsChanged || nativeResume, std::memory_order_seq_cst);
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 
@@ -259,7 +262,7 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// If HDR parameters changed, skip a frame ID to force FidelityFX to reset its history
 	// This prevents interpolation artifacts when frames were encoded with different parameters
 	// Per FidelityFX docs: "Any non-exactly-one difference will reset the frame generation logic"
-	if (hdrParamsChanged && a_useFrameGeneration) {
+	if ((hdrParamsChanged || nativeResume) && a_useFrameGeneration) {
 		frameID += 2;  // Skip one ID to trigger reset
 	}
 
@@ -272,6 +275,10 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	auto state = globals::state;
 
 	auto renderSize = state->screenSize * upscaling.resolutionScale;
+	if (nativeFrame && a_useFrameGeneration) {
+		renderSize.x = static_cast<float>(nativeFGRenderWidth);
+		renderSize.y = static_cast<float>(nativeFGRenderHeight);
+	}
 
 	configParameters.generationRect.left = (swapChain.swapChainDesc.Width - swapChain.swapChainDesc.Width) / 2;
 	configParameters.generationRect.top = (swapChain.swapChainDesc.Height - swapChain.swapChainDesc.Height) / 2;
