@@ -1280,10 +1280,14 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			logger::error("[FidelityFX] Runtime upscaler shared-resource copy failed for eye {}", a_contextIndex);
 			dispatchOk = false;
 		} else {
-			// Also orders prior DX11 reads of the shared output before reusing it.
-			const uint64_t d3d11SubmitFence = runtimeFence.Next();
-			DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), d3d11SubmitFence));
-			DX::ThrowIfFailed(swapChain.commandQueue->Wait(runtimeFence.fence12.get(), d3d11SubmitFence));
+			// Shared inputs and output require DX11 ordering. The direct native route
+			// has neither: NC owns the inputs and the presentation queue owns output.
+			// Resource-route changes drain the old allocations before replacing them.
+			if (!directOutput) {
+				const uint64_t d3d11SubmitFence = runtimeFence.Next();
+				DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), d3d11SubmitFence));
+				DX::ThrowIfFailed(swapChain.commandQueue->Wait(runtimeFence.fence12.get(), d3d11SubmitFence));
+			}
 			if (native)
 				DX::ThrowIfFailed(swapChain.commandQueue->Wait(native->ready.get(), a_native->fenceValue));
 
@@ -1399,6 +1403,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), d3d12SubmitFence));
 			commandContext->fenceValue = d3d12SubmitFence;
 			commandFenceTracked = true;
+			// Keep the reverse wait even for direct output: the next DX11 signal
+			// (including compatibility or teardown) must not overtake this shared fence.
 			DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), d3d12SubmitFence));
 
 			if (dispatchOk && directOutput) {
