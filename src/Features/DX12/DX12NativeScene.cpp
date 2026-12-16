@@ -1004,8 +1004,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		}
 		return;
 	}
-	// Ownerless engine terrain/LOD retains the existing fallback until it has a
-	// dedicated provenance source. Never grant it the early raster bypass.
+	// Ownerless engine terrain/LOD retains the existing acquisition fallback
+	// until it has a dedicated provenance source.
 	if (fullNative && reference && mobility != DX12Native::PlacementMobility::Static)
 		return;
 	if (fullNative && grid && runtime->geometryCapture.Holds(heldKey, *grid))
@@ -1163,7 +1163,6 @@ json DX12NativeScene::GetStatus() const
 		{ "clusters", runtime->shadows ? NativeLLF::GetRenderer().GetClusterStatus() : json::object() },
 		{ "legacyShadowRuntime", runtime->shadows.has_value() },
 		{ "nativeFrameReady", IsNativeFrameReady() },
-		{ "worldRasterBypasses", worldRasterBypasses.load(std::memory_order_relaxed) },
 		{ "incompleteCharacterCandidates", incompleteCharacterCandidates.load(std::memory_order_relaxed) },
 		{ "reconciledCharacterCandidates", reconciledCharacterCandidates.load(std::memory_order_relaxed) },
 		{ "perLightVisibility", globals::features::dx12Control.ExecutesLegacyShadows() } };

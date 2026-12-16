@@ -60,6 +60,11 @@ namespace DX12Native
 			for (uint32_t value : { source.vertexCount, source.triangleCount, source.stride })
 				for (unsigned n = 0; n < 4; ++n)
 					add(static_cast<unsigned char>(value >> (n * 8)));
+			// A material can become available after the first observation without
+			// changing the geometry/property pointers. Replace that runtime record.
+			if (source.material.identity)
+				for (unsigned n = 0; n < 8; ++n)
+					add(static_cast<unsigned char>(source.material.identity >> (n * 8)));
 			return hash ? hash : 1;
 		}
 
@@ -229,11 +234,16 @@ namespace DX12Native
 				return;
 			if (const auto held = captured.find(objectKey); held != captured.end() && held->second.identity == id &&
 				(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
-				if (candidate.heldKey)
+				// A missing material is provisional, not a permanent cache hit.
+				// Keep the unique geometry visible and allow the next observation
+				// to publish its material as soon as the engine supplies it.
+				if (candidate.heldKey && (!budgetNewCapture || !candidate.material.diffusePath.empty()))
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
-			if (!candidate.verifiedStaticPlacement) {
+			// Capture ready static inputs immediately. Incomplete materials keep
+			// the original observation probation, without rejecting unique geometry.
+			if (!candidate.verifiedStaticPlacement || candidate.material.diffusePath.empty()) {
 				if (frame - lastObservationPrune > 120u) {
 					lastObservationPrune = frame;
 					std::erase_if(stableObservations, [frame](const auto& entry) {
