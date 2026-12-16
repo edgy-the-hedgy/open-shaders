@@ -256,6 +256,8 @@ void GrassOptimizations::UpdateGrass(const RE::NiCamera* cam, const CullView& vi
 	timeAccum += globals::game::smState->timerValues[1];
 	prevTimeBase = timeBase;
 	timeBase = globals::game::smState->timerValues[4] * 0.0016666667f * 6.2831802f;
+	// The storm time steps with vanilla's float grass timer, so it is only as precise as that timer; the double wrap only keeps the shader argument small.
+	globals::features::wind.AdvanceGrassStormTime(timeBase - prevTimeBase);
 
 	const auto iniFloat = [](const char* name, float fallback) {
 		auto* setting = RE::GetINISetting(name);
@@ -367,7 +369,7 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 	const uint64_t descVal = b.drawResources.key.vertexDesc;
 	auto* meshVB = b.drawResources.vertexBuffer.get();
 	auto* indexB = b.drawResources.indexBuffer.get();
-	const UINT vertexStride = VertexStrideFromDesc(descVal);
+	const UINT vertexStride = Util::VertexStrideFromDesc(descVal);
 	if (!meshVB || !indexB || !vertexStride)
 		return;
 

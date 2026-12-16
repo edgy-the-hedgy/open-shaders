@@ -66,11 +66,14 @@ namespace DX12Native
 			std::vector<uint16_t> indices;
 			NativeGeometry::AttributeLayout attributes;
 			NativeGeometry::MaterialSource material;
+			std::weak_ptr<const DX12::Shape> covering;
+			bool recheck = false;
 		};
 		struct CaptureResult
 		{
 			bool keep = false;
 			uint64_t preparedRevision = 0;
+			std::weak_ptr<const DX12::Shape> covering{};
 		};
 		CaptureResult Process(const Packet& packet);
 		void Complete(uint64_t epoch, uint64_t objectKey, uint64_t identity, CaptureResult result) noexcept;
@@ -86,6 +89,7 @@ namespace DX12Native
 		struct CaptureRecord
 		{
 			uint64_t identity = 0, preparedRevision = 0;
+			std::weak_ptr<const DX12::Shape> covering{};  // The prepared shape that covers it.
 		};
 		std::unordered_map<uint64_t, CaptureRecord> captured;
 		std::unordered_set<uint64_t> pending, canceled;
@@ -109,6 +113,7 @@ namespace DX12Native
 		uint32_t lastObservationPrune = 0;
 		DX12::SubcellKey activeCenter{};
 		uint32_t activeSize = 0;
+		bool activeWholeCell = false;
 		uint64_t generation = 0;
 	};
 }

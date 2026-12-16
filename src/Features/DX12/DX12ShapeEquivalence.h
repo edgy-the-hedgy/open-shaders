@@ -3,10 +3,7 @@
 #include "DX12Resources.h"
 #include "GeometryEquivalencePolicy.h"
 
-#include <mutex>
-#include <optional>
-#include <unordered_map>
-#include <unordered_set>
+#include <memory>
 
 namespace DX12
 {
@@ -30,58 +27,35 @@ namespace DX12
 		return true;
 	}
 
-	// Immutable residency lookup; topology is exact, but transform and vertex equivalence retain their tolerance.
-	class PreparedGeometryIndex
+	struct ShapeTopologyKey
 	{
-		using Tiles = decltype(Grid::resident);
-		using Entries = std::unordered_multimap<Util::ContentHash::Hash128, const Shape*, MeshKeyHash>;
-		Tiles tiles;
-		mutable std::once_flag initialized;
-		mutable Entries entries;
-
-		static Util::ContentHash::Hash128 TopologyKey(const Shape& shape)
+		using Hash = MeshKeyHash;
+		Util::ContentHash::Hash128 operator()(const Shape& shape) const
 		{
 			return Util::ContentHash::HashBytes(shape.indices.data(), shape.indices.size() * sizeof(uint32_t));
 		}
-
-	public:
-		explicit PreparedGeometryIndex(const Tiles& resident) : tiles(resident) {}
-
-		// nullopt permits the original scan on allocation failure, without changing coverage.
-		std::optional<bool> Contains(const Shape& shape) const noexcept
-		{
-			try {
-				std::call_once(initialized, [this] {
-					Entries built;
-					std::unordered_set<uint64_t> seen;
-					for (const auto& tile : tiles) {
-						if (!tile)
-							continue;
-						for (const auto& prepared : tile->shapes) {
-							if (!prepared)
-								continue;
-							if (!prepared->identity || seen.insert(prepared->identity).second)
-								built.emplace(TopologyKey(*prepared), prepared.get());
-						}
-					}
-					entries = std::move(built);
-				});
-				const auto [first, last] = entries.equal_range(TopologyKey(shape));
-				for (auto it = first; it != last; ++it)
-					if (EquivalentGeometry(*it->second, shape))
-						return true;
-				return false;
-			} catch (...) {
-				return std::nullopt;
-			}
-		}
 	};
 
-	[[nodiscard]] inline bool ContainsPreparedGeometry(const Grid& grid, const Shape& shape)
+	struct EquivalentShapes
+	{
+		bool operator()(const Shape& a, const Shape& b) const { return EquivalentGeometry(a, b); }
+	};
+
+	class PreparedGeometryIndex : public PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>
+	{
+	public:
+		using PreparedShapeIndex::PreparedShapeIndex;
+	};
+
+	// covering, when asked for, receives the prepared shape found by the index.
+	[[nodiscard]] inline bool ContainsPreparedGeometry(const Grid& grid, const Shape& shape, std::weak_ptr<const Shape>* covering = nullptr)
 	{
 		if (grid.preparedGeometry) {
-			if (const auto indexed = grid.preparedGeometry->Contains(shape))
-				return *indexed;
+			if (const auto indexed = grid.preparedGeometry->Find(shape)) {
+				if (covering)
+					*covering = *indexed;
+				return *indexed != nullptr;
+			}
 		}
 		return CanonicalPreparedMatch(grid.resident, shape, EquivalentGeometry);
 	}

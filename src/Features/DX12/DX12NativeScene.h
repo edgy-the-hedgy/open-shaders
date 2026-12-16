@@ -1,10 +1,10 @@
 #pragma once
 
-#include "Feature.h"
 #include "DX12NativeAcceleration.h"
 #include "DX12NativeCharacterCasters.h"
 #include "DX12NativeRuntimeCapture.h"
 #include "DX12NativeShadowTrace.h"
+#include "Feature.h"
 #include "NativeLightPublication.h"
 #include "NativeCamera.h"
 #include "NativePrimaryVisibility.h"
@@ -63,8 +63,6 @@ struct DX12NativeScene final
 	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
 	bool WantsPrimaryDiagnostic() const;
 	void ResetPrimaryDiagnostic() { primaryVisibility.Reset(); }
-	// Observe CPU-backed opaque rigid geometry from SCM or normal render passes.
-	void ObserveRigidCaster(RE::BSGeometry& geometry);
 	// Frame-wide policy established before SCM scheduling.
 	bool IsNativeFrameReady() const;
 	void OnLoadingMenuEvent(bool opening);

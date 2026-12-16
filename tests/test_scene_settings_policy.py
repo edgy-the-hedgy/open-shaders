@@ -195,6 +195,20 @@ class SceneSettingsPolicyTests(unittest.TestCase):
                 self.assertTrue(any(is_prefix(prefix, address)
                                     for prefix in blacklist))
 
+    def test_extended_horizon_worldspace_controls(self):
+        entries = {entry["key"]: entry for entry in self.entries if entry["feature"] == "ExtendedHorizon"}
+        blacklist = [normalize_path(path) for path in self.blacklist]
+        location = [normalize_path(path) for path in self.location_paths]
+        for key in ("Enabled", "OverrideWaterHeight", "WaterHeight", "WaterSkirtRadius", "WaterSkirtRimQuality"):
+            with self.subTest(setting=key):
+                entry = entries[key]
+                address = normalize_path(catalog_address(entry))
+                self.assertIn("SceneControllable", entry["flags"])
+                self.assertTrue(any(is_prefix(prefix, address) for prefix in location))
+                self.assertFalse(any(is_prefix(prefix, address) for prefix in blacklist))
+                # Height can move the existing root; blending layout edits would rebuild it every frame.
+                self.assertEqual("Transitionable" in entry["flags"], key == "WaterHeight")
+
     def test_physical_sky_appearance_supports_scene_blending(self):
         entries = {
             (entry["path"], entry["key"]): entry
@@ -316,6 +330,16 @@ class SceneSettingsPolicyTests(unittest.TestCase):
         for entry in switches:
             with self.subTest(setting=catalog_address(entry)):
                 self.assertNotIn("Transitionable", entry["flags"])
+
+    def test_snow_properties_are_available_to_weather_and_time_of_day(self):
+        self.assertIn(("PhysicalSnow",), self.time_paths)
+        snow = [entry for entry in self.entries if entry["feature"] == "PhysicalSnow"]
+        self.assertEqual(len(snow), 22)
+        blacklist = [normalize_path(path) for path in self.blacklist]
+        for entry in snow:
+            address = normalize_path(catalog_address(entry))
+            self.assertFalse(any(is_prefix(prefix, address) for prefix in blacklist))
+        self.assertNotIn("MaximumParticles", {entry["key"] for entry in snow})
 
     def test_named_feature_policy_does_not_leak_into_scene_manager_code(self):
         named_features = {

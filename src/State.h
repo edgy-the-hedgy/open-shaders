@@ -5,6 +5,7 @@
 #include <Tracy/TracyD3D11.hpp>
 
 #include <Buffer.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <d3d11_1.h>
@@ -122,6 +123,10 @@ public:
 	void UpdateGrassGpuPass();
 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
 	void Debug();
+	/** @brief Queue loading menu edges without touching render resources. */
+	static void RegisterSceneTransitions();
+	/** @brief Drain transitions before the frame's first rendering pass. */
+	void DispatchSceneTransitions();
 	/** @brief Per-frame reset: advances timer, caches menu state, resets descriptors and frame counters. */
 	void Reset();
 
@@ -278,9 +283,10 @@ public:
 	/**
 	 * @brief Saves the named core settings that differ from the last save in one write, without a full Save.
 	 * @param paths JSON pointers into the user config naming core settings, e.g. "/Menu/RecentFeatures".
+	 * @param force Write every named setting, even one equal to the last save (it may be absent from disk).
 	 * @return True when nothing differed or the write succeeded.
 	 */
-	bool SaveCoreSettings(std::span<const std::string_view> paths);
+	bool SaveCoreSettings(std::span<const std::string_view> paths, bool force = false);
 
 	/** @brief Revision of cached personal edits for menu result counts. */
 	std::uint64_t GetUserEditsRevision() const { return userEditsRevision; }
@@ -604,6 +610,9 @@ public:
 	 */
 	bool HasDirectionalShadows() const;
 
+	/** @brief Per-draw float4 slots features write into PermutationCB: Detail Maps uses 0-1, SSPP actor coatings 2-5. */
+	static constexpr std::size_t kPerDrawFeatureDataCount = 6;
+
 	struct PermutationCB
 	{
 		uint VertexShaderDescriptor;
@@ -646,7 +655,7 @@ public:
 		float GrassCanopyHeight;
 		float3 canopyPadding;
 
-		float4 PerDrawFeatureData[2];
+		float4 PerDrawFeatureData[kPerDrawFeatureDataCount];
 
 		bool operator==(const PermutationCB& other) const
 		{
@@ -683,14 +692,7 @@ public:
 			       TreeWindProbeTop.y == other.TreeWindProbeTop.y &&
 			       TreeWindProbeTop.z == other.TreeWindProbeTop.z &&
 			       GrassCanopyHeight == other.GrassCanopyHeight &&
-			       PerDrawFeatureData[0].x == other.PerDrawFeatureData[0].x &&
-			       PerDrawFeatureData[0].y == other.PerDrawFeatureData[0].y &&
-			       PerDrawFeatureData[0].z == other.PerDrawFeatureData[0].z &&
-			       PerDrawFeatureData[0].w == other.PerDrawFeatureData[0].w &&
-			       PerDrawFeatureData[1].x == other.PerDrawFeatureData[1].x &&
-			       PerDrawFeatureData[1].y == other.PerDrawFeatureData[1].y &&
-			       PerDrawFeatureData[1].z == other.PerDrawFeatureData[1].z &&
-			       PerDrawFeatureData[1].w == other.PerDrawFeatureData[1].w;
+			       std::ranges::equal(PerDrawFeatureData, other.PerDrawFeatureData);
 		}
 	};
 	static_assert(offsetof(PermutationCB, EnableAmbientGrassWind) == 60);
@@ -702,7 +704,7 @@ public:
 	static_assert(offsetof(PermutationCB, TreeWindProbeTop) == 128);
 	static_assert(offsetof(PermutationCB, GrassCanopyHeight) == 144);
 	static_assert(offsetof(PermutationCB, PerDrawFeatureData) == 160);
-	static_assert(sizeof(PermutationCB) == 192);
+	static_assert(sizeof(PermutationCB) == 256);
 	static_assert(sizeof(PermutationCB) % 16 == 0);
 	STATIC_ASSERT_ALIGNAS_16(PermutationCB);
 
@@ -878,6 +880,8 @@ public:
 	}
 
 private:
+	Util::FrameChecker sceneTransitionFrame;
+
 	bool DropPresetEdits(const std::string& packId, Feature* onlyFeature, std::span<const std::string_view> keys = {});
 	std::unordered_map<std::string, bool> baselineOverlapCache;
 	std::uint64_t baselineOverlapCatalogRevision = UINT64_MAX;

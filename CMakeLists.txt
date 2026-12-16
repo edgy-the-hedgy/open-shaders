@@ -198,6 +198,7 @@ find_package(cppwinrt CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
 find_package(efsw CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
+find_package(unofficial-xatlas CONFIG REQUIRED)
 find_path(EXPRTK_INCLUDE_DIRS "exprtk.hpp" REQUIRED)
 find_package(Tracy CONFIG REQUIRED)
 find_package(directx-headers CONFIG REQUIRED)
@@ -328,6 +329,7 @@ target_link_libraries(
         windowsapp
         windowscodecs
         comdlg32
+        unofficial::xatlas::xatlas
 )
 
 # devbench bridge: opt-out via -DDEVBENCH_BRIDGE=OFF. When off, the port isn't required
@@ -651,9 +653,8 @@ if(CLANG_FORMAT_PATH)
     add_custom_target(
         FORMAT_CODE
         COMMAND
-            ${CLANG_FORMAT_PATH} -i -style=file ${CPP_SOURCES} ${HLSL_FILES}
-            ${NATIVE_HLSL_FILES}
-        VERBATIM
+            ${CLANG_FORMAT_PATH} -i -style=file
+            ${CPP_SOURCES};${HLSL_FILES};${NATIVE_HLSL_FILES}
         COMMENT "Running clang format for cpp and hlsl files"
     )
 endif()

@@ -1,4 +1,5 @@
 #include "ExponentialHeightFog.h"
+#include "Utils/ActiveClusteredLighting.h"
 
 #include "Deferred.h"
 #include "Features/CSUtility.h"
@@ -17,7 +18,6 @@
 #include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "State.h"
-#include "Utils/ActiveClusteredLighting.h"
 #include "Utils/D3D.h"
 #include "Utils/Game.h"
 #include "Utils/MathUtils.h"
@@ -775,9 +775,10 @@ void ExponentialHeightFog::ReleaseVolumetricResources()
 
 void ExponentialHeightFog::BindIntegratedLightScattering()
 {
-	ID3D11ShaderResourceView* srv = integratedLightScattering ? integratedLightScattering->srv.get() : nullptr;
+	const bool ready = scatteringReadyFrame == globals::state->frameCount;
+	ID3D11ShaderResourceView* srv = ready && integratedLightScattering ? integratedLightScattering->srv.get() : nullptr;
 	globals::d3d::context->PSSetShaderResources(19, 1, &srv);
-	ID3D11ShaderResourceView* farSrv = integratedLightScatteringFar ? integratedLightScatteringFar->srv.get() : nullptr;
+	ID3D11ShaderResourceView* farSrv = ready && integratedLightScatteringFar ? integratedLightScatteringFar->srv.get() : nullptr;
 	globals::d3d::context->PSSetShaderResources(22, 1, &farSrv);
 }
 
@@ -1279,6 +1280,7 @@ void ExponentialHeightFog::Prepass()
 
 	lastPrepassFrame = globals::state->frameCount;
 	if (allStagesOk) {
+		scatteringReadyFrame = lastPrepassFrame;
 		BindIntegratedLightScattering();
 	} else {
 		ID3D11ShaderResourceView* nullSrv = nullptr;

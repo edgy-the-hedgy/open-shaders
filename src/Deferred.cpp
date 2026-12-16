@@ -12,8 +12,6 @@
 #include "WaterReflectionSchedule.h"
 
 #include "Features/CSEditor.h"
-#include "Features/DX12/DX12Control.h"
-#include "Features/DX12/DX12NativeScene.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
@@ -26,6 +24,7 @@
 #include "Features/TerrainBlending.h"
 #include "Features/Upscaling.h"
 #include "Features/VR.h"
+#include "Features/VolumetricLighting.h"
 #include "Features/Wind/Wind.h"
 #include "Utils/ActiveClusteredLighting.h"
 
@@ -342,10 +341,6 @@ void Deferred::PrepassPasses()
 	auto context = globals::d3d::context;
 	context->OMSetRenderTargets(0, nullptr, nullptr);  // Unbind all bound render targets
 
-	// Run any pending LoadingMenu scene-transition resets on this (render) thread before features
-	// iterate their caches, so the clear can't race the menu/Prepass iteration.
-	Feature::DrainSceneTransitions();
-
 	const bool nativeWorld = globals::features::upscaling.UseNativeWorldPresentation();
 	if (!nativeWorld)
 		globals::features::viewAtmosphere.Prepare();
@@ -451,6 +446,7 @@ void Deferred::DeferredPasses()
 		return;
 	}
 	CS_GPU_PASS("Deferred::DeferredPasses");
+	Feature::ForEachLoadedFeature("BeforeDeferredComposite", [](Feature* feature) { feature->BeforeDeferredComposite(); }, true);
 
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
@@ -490,6 +486,8 @@ void Deferred::DeferredPasses()
 	// dynamic-resolution-sized copy here left it stale and caused hard water intersections.
 	context->CopyResource(Util::AsReal(finalDepthCopy.texture), Util::AsReal(depth.texture));
 	sceneDepthFinal = true;
+	if (auto& volumetricLighting = globals::features::volumetricLighting; volumetricLighting.loaded)
+		volumetricLighting.RenderAfterOpaqueVR();
 	auto reflectance = renderer->GetRuntimeData().renderTargets[REFLECTANCE];
 
 	auto motionVectors = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
@@ -616,6 +614,8 @@ void Deferred::DeferredPasses()
 	if (globals::features::effects11.loaded)
 		globals::features::effects11.DrawVolumetricRays();
 #endif
+
+	Feature::ForEachLoadedFeature("PostComposite", [](Feature* feature) { feature->PostComposite(); }, true);
 }
 
 void Deferred::EndDeferred()
@@ -847,7 +847,7 @@ void Deferred::CopyShadowLightData()
 	directionalShadowDataFrame = globals::state->frameCount;
 
 	ID3D11ShaderResourceView* srv = directionalShadowLights->srv.get();
-	context->PSSetShaderResources(98, 1, &srv);
+	context->PSSetShaderResources(kDirectionalShadowLightsSlot, 1, &srv);
 
 	// t99: cascade depth array used by LightLimitFix::GetDirectionalShadow for PCF sampling.
 	ID3D11ShaderResourceView* cascadeSRV = GetSunCascadeDepth();
@@ -1015,12 +1015,12 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 {
-	static const bool hasPreShadowHooks = !Feature::GetPreShadowMapsHookFeatures().empty();
-	if (hasPreShadowHooks) {
+	globals::state->DispatchSceneTransitions();
+	// Pair setup and cleanup even if the toggle changes during rendering.
+	const bool enabled = globals::shaderCache->IsEnabled();
+	if (enabled) {
 		Feature::ApplyPreShadowMapsHooks();
-		// All native producer hooks have run. Primary DXR no longer needs the depth prepass.
-		if (globals::features::dx12Control.ExecutesLegacyShadows())
-			globals::features::dx12NativeScene().DispatchNativeVisibility();
+		Feature::ApplyPreShadowMapsCompleteHooks();
 	}
 	{
 		// Keep engine shadow scheduling and native producer hooks intact. Only
@@ -1028,7 +1028,8 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 		::Hooks::NativeAuxiliaryRasterScope scope(::Hooks::NativeAuxiliaryRasterPass::ShadowMap);
 		func();
 	}
-	Feature::ApplyPostShadowMapsHooks();
+	if (enabled)
+		Feature::ApplyPostShadowMapsHooks();
 	globals::deferred->EarlyPrepasses();
 };
 
@@ -1056,6 +1057,7 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 {
 	CS_GPU_PASS("Deferred::World");
 	auto* const state = globals::state;
+	state->DispatchSceneTransitions();
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 	state->inWorld = true;
 	state->worldRenderedThisFrame = true;
@@ -1067,6 +1069,8 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 		globals::deferred->EndDeferred();
 	if (globals::game::isVR)
 		Feature::ForEachLoadedFeature("OnWorldRenderEnd", [](Feature* feature) { feature->OnWorldRenderEnd(RE::RENDER_TARGET::kMAIN); });
+	if (globals::shaderCache->IsEnabled())
+		Feature::ForEachLoadedFeature("PostWorld", [](Feature* feature) { feature->PostWorld(); }, true);
 
 	state->inWorld = false;
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
@@ -1157,3 +1161,4 @@ void Deferred::Hooks::Renderer_ResetState::thunk(void* This)
 	func(This);
 	VanillaBinding::BindSharedConstantBuffers();
 }
+

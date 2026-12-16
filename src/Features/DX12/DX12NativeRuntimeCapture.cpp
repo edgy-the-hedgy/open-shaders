@@ -5,6 +5,7 @@
 #include "SystemMemoryBudget.h"
 
 #include "Globals.h"
+#include "Utils/Hash.h"
 #include "Utils/TracyZones.h"
 
 #include <algorithm>
@@ -17,19 +18,17 @@ namespace DX12Native
 {
 	namespace
 	{
-		constexpr uint64_t kFnvPrime = 1099511628211ull;
-		constexpr uint64_t kFnvOffset = 14695981039346656037ull;
+		constexpr uint32_t kObservationPruneIntervalFrames = 120;
+		constexpr uint32_t kStableObservationMaxGapFrames = 4;
+		constexpr uint32_t kStableObservationCount = 3;
 
 		uint64_t ObjectHash(const RuntimeGeometryCandidate& source)
 		{
-			uint64_t hash = kFnvOffset;
-			const auto add = [&](unsigned char value) { hash = (hash ^ value) * kFnvPrime; };
-			for (unsigned char c : source.referenceKey) add(c);
-			add(0);
-			for (unsigned char c : source.shapeName) add(c);
-			add(0);
-			for (unsigned n = 0; n < 8; ++n)
-				add(static_cast<unsigned char>(source.objectIdentity >> (n * 8)));
+			uint64_t hash = Util::Fnv1a64(source.referenceKey);
+			Util::AppendFnv1a64Byte(hash, 0);
+			hash = Util::Fnv1a64(source.shapeName, hash);
+			Util::AppendFnv1a64Byte(hash, 0);
+			Util::AppendFnv1a64LittleEndian(hash, source.objectIdentity);
 			return hash;
 		}
 
@@ -44,20 +43,14 @@ namespace DX12Native
 		uint64_t Identity(const RuntimeGeometryCandidate& source)
 		{
 			uint64_t hash = ObjectHash(source);
-			const auto add = [&](unsigned char value) { hash = (hash ^ value) * kFnvPrime; };
-			for (float value : source.transform) {
-				const uint32_t bits = std::bit_cast<uint32_t>(value);
-				for (unsigned n = 0; n < 4; ++n)
-					add(static_cast<unsigned char>(bits >> (n * 8)));
-			}
-			add(source.primaryReceiver ? 1 : 0);
-			add(source.shadowCaster ? 1 : 0);
+			for (float value : source.transform)
+				Util::AppendFnv1a64LittleEndian(hash, std::bit_cast<uint32_t>(value));
+			Util::AppendFnv1a64Byte(hash, source.primaryReceiver ? 1 : 0);
+			Util::AppendFnv1a64Byte(hash, source.shadowCaster ? 1 : 0);
 			for (uintptr_t value : { reinterpret_cast<uintptr_t>(source.vertices), reinterpret_cast<uintptr_t>(source.indices), source.parentIdentity, source.propertyIdentity })
-				for (unsigned n = 0; n < sizeof(uintptr_t); ++n)
-					add(static_cast<unsigned char>(value >> (n * 8)));
+				Util::AppendFnv1a64LittleEndian(hash, value);
 			for (uint32_t value : { source.vertexCount, source.triangleCount, source.stride })
-				for (unsigned n = 0; n < 4; ++n)
-					add(static_cast<unsigned char>(value >> (n * 8)));
+				Util::AppendFnv1a64LittleEndian(hash, value);
 			return hash ? hash : 1;
 		}
 
@@ -76,7 +69,7 @@ namespace DX12Native
 		HeldGeometryScope HoldScope(uint64_t epoch, const DX12::Grid& grid) noexcept
 		{
 			const auto& center = grid.requested.front();
-			return { epoch, center.scope, center.x, center.y, grid.size };
+			return { epoch, center.scope, center.x, center.y, grid.size, grid.wholeCell };
 		}
 
 		struct FrameObservation
@@ -116,6 +109,7 @@ namespace DX12Native
 		ResetCaptureLocked();
 		activeCenter = {};
 		activeSize = 0;
+		activeWholeCell = false;
 	}
 
 	void RuntimeGeometryCapture::ResetCaptureLocked()
@@ -208,14 +202,16 @@ namespace DX12Native
 		const uint64_t stableKey = StableObjectKey(candidate);
 		const uint64_t objectKey = stableKey ? stableKey : id;
 		uint64_t admittedGeneration = 0;
+		std::weak_ptr<const DX12::Shape> covering;
 		{
 			std::scoped_lock lock(mutex);
 			if (closing)
 				return;
-			if (activeCenter != center || activeSize != grid->size) {
+			if (activeCenter != center || activeSize != grid->size || activeWholeCell != grid->wholeCell) {
 				ResetCaptureLocked();
 				activeCenter = center;
 				activeSize = grid->size;
+				activeWholeCell = grid->wholeCell;
 				for (const auto& item : grid->runtimeShapes) {
 					if (!item.shape || !item.shape->casterSource.geometry)
 						continue;
@@ -233,15 +229,15 @@ namespace DX12Native
 			if (pending.contains(objectKey))
 				return;
 			if (const auto held = captured.find(objectKey); held != captured.end() && held->second.identity == id &&
-				(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
+															(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
 				if (candidate.heldKey)
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
-			if (frame - lastObservationPrune > 120u) {
+			if (frame - lastObservationPrune > kObservationPruneIntervalFrames) {
 				lastObservationPrune = frame;
 				std::erase_if(stableObservations, [frame](const auto& entry) {
-					return frame - entry.second.frame > 120u;
+					return frame - entry.second.frame > kObservationPruneIntervalFrames;
 				});
 			}
 			if (!stableObservations.contains(objectKey)) {
@@ -258,12 +254,12 @@ namespace DX12Native
 			if (seen.identity != id) {
 				seen = { id, frame, 1u };
 			} else if (seen.frame != frame) {
-				if (frame - seen.frame > 4u)
+				if (frame - seen.frame > kStableObservationMaxGapFrames)
 					seen.count = 0;
 				seen.frame = frame;
-				seen.count = std::min(seen.count + 1u, 3u);
+				seen.count = std::min(seen.count + 1u, kStableObservationCount);
 			}
-			if (seen.count < 3u)
+			if (seen.count < kStableObservationCount)
 				return;
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
@@ -272,7 +268,8 @@ namespace DX12Native
 			if (!metadata)
 				return;
 			try {
-				captured.try_emplace(objectKey);
+				if (const auto& record = captured.try_emplace(objectKey).first->second; record.identity == id && record.preparedRevision)
+					covering = record.covering;
 				trackedObjects[uintptr_t(candidate.objectIdentity)] = { objectKey, participation };
 				MarkTracked(uintptr_t(candidate.objectIdentity));
 				pending.insert(objectKey);
@@ -292,7 +289,8 @@ namespace DX12Native
 			const auto scheduler = DX12::GetTaskScheduler();
 			if (!scheduler)
 				return;
-			DX12::PreparationMemoryReservation allocation(bytes + sizeof(Packet));
+			const bool recheck = !covering.expired();
+			DX12::PreparationMemoryReservation allocation((recheck ? 0 : bytes) + sizeof(Packet));
 			if (!allocation)
 				return;
 			Packet packet;
@@ -308,9 +306,14 @@ namespace DX12Native
 			packet.vertexCount = candidate.vertexCount;
 			packet.attributes = candidate.attributes;
 			packet.material = candidate.material;
-			packet.vertices.resize(static_cast<size_t>(vertexBytes));
-			std::memcpy(packet.vertices.data(), candidate.vertices, packet.vertices.size());
-			packet.indices.assign(candidate.indices, candidate.indices + indexCount);
+			packet.recheck = recheck;
+			if (recheck) {
+				packet.covering = std::move(covering);
+			} else {
+				packet.vertices.resize(static_cast<size_t>(vertexBytes));
+				std::memcpy(packet.vertices.data(), candidate.vertices, packet.vertices.size());
+				packet.indices.assign(candidate.indices, candidate.indices + indexCount);
+			}
 			packet.generation = admittedGeneration;
 			packet.objectKey = objectKey;
 			bool flush = false;
@@ -384,9 +387,11 @@ namespace DX12Native
 				if (result.keep) {
 					if (it->second.identity && (it->second.identity != identity || (!it->second.preparedRevision && result.preparedRevision)))
 						Invalidate();
-					it->second = { identity, result.preparedRevision };
+					it->second = { identity, result.preparedRevision, std::move(result.covering) };
 				} else if (!it->second.identity) {
 					captured.erase(it);
+				} else {
+					it->second.covering.reset();  // The next observation copies the shape.
 				}
 			}
 		}
@@ -400,6 +405,14 @@ namespace DX12Native
 			std::scoped_lock lock(mutex);
 			if (closing || packet.generation != generation)
 				return {};
+		}
+		if (packet.recheck) {
+			const auto covering = packet.covering.lock();
+			const auto grid = globals::features::dx12Resources().GetGrid();
+			if (!covering || !grid || !grid->preparedGeometry || grid->requested.front().scope != packet.sourceCenter.scope ||
+				!grid->preparedGeometry->Holds(covering.get()))
+				return {};
+			return { true, grid->preparedGeometryRevision, covering };
 		}
 		DX12::PreparationMemoryReservation allocation(uint64_t(packet.vertexCount) * (sizeof(float3) + (packet.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 													  uint64_t(packet.indices.size()) * sizeof(uint32_t) + sizeof(DX12::Shape));
@@ -448,20 +461,25 @@ namespace DX12Native
 				}
 			}
 		}
-		const bool prepared = grid->preparedGeometryRevision && DX12::ContainsPreparedGeometry(*grid, *shape);
+		std::weak_ptr<const DX12::Shape> covering;
+		const bool prepared = grid->preparedGeometryRevision && DX12::ContainsPreparedGeometry(*grid, *shape, &covering);
 		// Serialize the final revision check with reset. The resource grid owns the immutable residency/geometry revision and its own publication lock.
 		std::scoped_lock lock(mutex);
 		if (closing || packet.generation != generation || canceled.contains(packet.objectKey))
 			return {};
 		if (prepared && globals::features::dx12Resources().RemoveRuntimeShape(packet.casterSource.geometry,
-				packet.sourceCenter.scope, grid->preparedGeometryRevision))
-			return { true, grid->preparedGeometryRevision };
-		const bool published = globals::features::dx12Resources().PublishRuntimeShape(
+							packet.sourceCenter.scope, grid->preparedGeometryRevision))
+			return { true, grid->preparedGeometryRevision, std::move(covering) };
+		const auto publication = globals::features::dx12Resources().PublishRuntimeShape(
 			std::move(shape), packet.sourceCenter.scope);
+		const bool published = publication == DX12::RuntimeShapePublication::Published;
 		if (published) {
 			if (const auto scheduler = DX12::PeekTaskScheduler())
 				scheduler->RecordPublication(DX12::TaskLane::RuntimeGeometry);
 		}
+		// A shape under no requested tile is kept too, so it is not copied again before the tiles change; the one seen under a tile before goes.
+		if (publication == DX12::RuntimeShapePublication::OutsideTiles)
+			return { globals::features::dx12Resources().RemoveRuntimeShape(packet.casterSource.geometry, packet.sourceCenter.scope), 0 };
 		return { published, 0 };
 	}
 }

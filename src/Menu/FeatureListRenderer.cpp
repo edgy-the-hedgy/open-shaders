@@ -560,12 +560,14 @@ std::string FeatureListRenderer::TranslateCategory(std::string_view category)
 		return T("feature.category.lighting", "Lighting");
 	if (category == FeatureCategories::kMaterials)
 		return T("feature.category.materials", "Materials");
+	if (category == FeatureCategories::kParticles)
+		return T("feature.category.particles", "Particles");
 	if (category == "Post-Processing")
 		return T("feature.category.post_processing", "Post-Processing");
 	if (category == FeatureCategories::kOther)
 		return T("feature.category.other", "Other");
 	if (category == FeatureCategories::kSky)
-		return T("feature.category.sky", "Sky");
+		return T("feature.category.sky", "Sky & Atmospherics");
 	if (category == FeatureCategories::kUtility)
 		return T("feature.category.utility", "Utilities");
 	if (category == FeatureCategories::kWater)

@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "Globals.h"
+#include "Utils/ScreenRect.h"
 
 /**
  @def GET_INSTANCE_MEMBER
@@ -143,6 +145,44 @@ namespace Util
 	/// Eyes packed side by side in per-frame render targets: 2 in VR, 1 flat.
 	inline uint32_t EyeCount() { return globals::game::isVR ? 2u : 1u; }
 
+	/// Byte stride of one vertex, decoded from a packed BSGraphics vertex descriptor.
+	constexpr uint32_t VertexStrideFromDesc(uint64_t vertexDesc) { return static_cast<uint32_t>((4 * vertexDesc) & 0x3C); }
+
+	/// Byte width of the position attribute, which ends where the first other attribute starts; 0 when it is not 8 or 16.
+	inline uint32_t VertexPositionBytes(const RE::BSGraphics::VertexDesc& a_desc, uint32_t a_stride)
+	{
+		static constexpr std::pair<RE::BSGraphics::Vertex::Flags, RE::BSGraphics::Vertex::Attribute> attributes[]{
+			{ RE::BSGraphics::Vertex::VF_UV, RE::BSGraphics::Vertex::VA_TEXCOORD0 },
+			{ RE::BSGraphics::Vertex::VF_UV_2, RE::BSGraphics::Vertex::VA_TEXCOORD1 },
+			{ RE::BSGraphics::Vertex::VF_NORMAL, RE::BSGraphics::Vertex::VA_NORMAL },
+			{ RE::BSGraphics::Vertex::VF_TANGENT, RE::BSGraphics::Vertex::VA_BINORMAL },
+			{ RE::BSGraphics::Vertex::VF_COLORS, RE::BSGraphics::Vertex::VA_COLOR },
+			{ RE::BSGraphics::Vertex::VF_SKINNED, RE::BSGraphics::Vertex::VA_SKINNING },
+			{ RE::BSGraphics::Vertex::VF_LANDDATA, RE::BSGraphics::Vertex::VA_LANDDATA },
+			{ RE::BSGraphics::Vertex::VF_EYEDATA, RE::BSGraphics::Vertex::VA_EYEDATA }
+		};
+		uint32_t bytes = a_stride;
+		for (const auto& [flag, attribute] : attributes) {
+			if (a_desc.HasFlag(flag)) {
+				const auto offset = a_desc.GetAttributeOffset(attribute);
+				if (offset > 0 && offset < bytes)
+					bytes = offset;
+			}
+		}
+		return a_stride != 0 && (bytes == 8 || bytes == 16) ? bytes : 0;
+	}
+
+	/// BSX flags marking geometry that moves or changes, so it cannot be captured as static.
+	inline constexpr int32_t kDynamicGeometryBSXFlags =
+		static_cast<int32_t>(RE::BSXFlags::Flag::kRagdoll) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kDynamic) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kAddon) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kNeedsTransformUpdate) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kMagicShaderParticles) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kLights) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kBreakable) |
+		static_cast<int32_t>(RE::BSXFlags::Flag::kSearchedBreakable);
+
 	/// Width of one eye in a packed target that is `fullWidth` wide.
 	template <class T>
 	inline T EyeWidth(T fullWidth)
@@ -243,6 +283,8 @@ namespace Util
 		constexpr float GAME_UNIT_TO_KM = GAME_UNIT_TO_M / 1000.0f;
 		constexpr float GAME_UNIT_TO_FEET = GAME_UNIT_TO_CM / 30.48f;
 		constexpr float GAME_UNIT_TO_INCHES = GAME_UNIT_TO_CM / 2.54f;
+		/** @brief Game units in one metre, for physical constants converted into the engine's scale. */
+		constexpr float METERS_TO_GAME_UNIT = 1.0f / GAME_UNIT_TO_M;
 
 		// Wind speed conversions
 		constexpr float WIND_RAW_TO_NORMALIZED = 1.0f / 255.0f;  // Raw to 0-1 scale
@@ -321,29 +363,15 @@ namespace Util
 	};
 	DispatchCount GetScreenDispatchCount(bool a_dynamic = true);
 
-	/** @brief Pixel rectangle with an inclusive minimum and an exclusive maximum. */
-	struct ScreenRect
-	{
-		uint left = 0;
-		uint top = 0;
-		uint right = 0;
-		uint bottom = 0;
-
-		[[nodiscard]] bool Empty() const { return right <= left || bottom <= top; }
-		[[nodiscard]] uint Width() const { return right - left; }
-		[[nodiscard]] uint Height() const { return bottom - top; }
-		/** @brief Grows to also cover a rectangle; empty rectangles are ignored. */
-		void Include(const ScreenRect& a_other);
-	};
-
 	/**
 	 * @brief Projects a world-space box to the pixel rectangle it covers, widened by one pixel.
 	 * @param a_center Box center in world space.
 	 * @param a_halfExtent Box half extents in world space.
-	 * @param a_size Target size in pixels; a fractional size is clamped to its ceiling.
+	 * @param a_size Target size in pixels; a fractional size is clamped to its ceiling. On VR, the size of one eye.
+	 * @param a_eyeIndex Eye whose camera projects the box; the rectangle is relative to that eye's own view.
 	 * @return The clamped rectangle, empty when the box is outside the view, or the whole target when it crosses the eye plane.
 	 */
-	ScreenRect ProjectBoxToScreenRect(const float3& a_center, const float3& a_halfExtent, float2 a_size);
+	ScreenRect ProjectBoxToScreenRect(const float3& a_center, const float3& a_halfExtent, float2 a_size, uint32_t a_eyeIndex = 0);
 
 	/**
 	 * @brief Checks if dynamic resolution is currently enabled.
@@ -458,6 +486,9 @@ namespace Util
 	RE::NiBound MergeBounds(const RE::NiBound& a_lhs, const RE::NiBound& a_rhs);
 	/** @brief Returns the calendar's zero-based month including the elapsed fraction of that month. */
 	float GetFractionalGameMonth(const RE::Calendar& calendar);
+	/** @brief One precipitation setting of a weather, or nullopt when the weather has no value at that index. */
+	[[nodiscard]] std::optional<RE::BGSShaderParticleGeometryData::SETTING_VALUE> GetPrecipitationSetting(
+		const RE::TESWeather* weather, RE::BGSShaderParticleGeometryData::DataID id);
 	/** @brief Returns finite particle density times gravity velocity, or zero without precipitation data. */
 	float GetPrecipitationIntensity(const RE::TESWeather* weather);
 	/** @brief Identifies models under the architecture or dungeons asset directories. */

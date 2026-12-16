@@ -1,4 +1,3 @@
-#include "Utils/ParticleLightMath.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
@@ -14,30 +13,47 @@
 #include "Features/DX12/NativeCameraPolicy.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/DX12TaskScheduler.h"
-#include "Features/DX12/HeldGeometryPolicy.h"
+#include "Features/DX12/FullShadowLightConsolidation.h"
 #include "Features/DX12/GeometryEquivalencePolicy.h"
+#include "Features/DX12/HeldGeometryPolicy.h"
 #include "Features/DX12/NativeLightPublication.h"
 #include "Features/DX12/NativeWorldClusterPolicy.h"
 #include "Features/DX12/SpatialGrid.h"
 #include "Features/DX12/TilePreparationPolicy.h"
 #include "Features/NativeLLF/NativeLightDeliveryPolicy.h"
 #include "Features/NativeTextures/TextureSourcePolicy.h"
+#include "Features/NativeLLF/NativeLightMetadataPolicy.h"
 #include "Features/NativeLLF/NativeLightSpatialPolicy.h"
+#include "Utils/ParticleLightMath.h"
 
 #include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <vector>
+
+namespace
+{
+	constexpr int64_t kTestClockFrequency = 1'000'000'000;
+
+	int64_t TestClock()
+	{
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch())
+		    .count();
+	}
+}
 
 TEST_CASE("NativeComposite rejects old frames and invalidates resource generations", "[dx12][composite]")
 {
@@ -232,7 +248,7 @@ TEST_CASE("Both execution modes reserve critical worker headroom and obey pressu
 TEST_CASE("Independent native producers execute concurrently", "[dx12][runtime-task]")
 {
 	using namespace DX12;
-	TaskScheduler scheduler(2);
+	TaskScheduler scheduler(2, TestClock, kTestClockFrequency);
 	std::mutex mutex;
 	std::condition_variable cv;
 	unsigned entered = 0;
@@ -263,7 +279,7 @@ TEST_CASE("Independent native producers execute concurrently", "[dx12][runtime-t
 TEST_CASE("Serial model acquisition cannot occupy other native slots", "[dx12][runtime-task]")
 {
 	using namespace DX12;
-	TaskScheduler scheduler(2);
+	TaskScheduler scheduler(2, TestClock, kTestClockFrequency);
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool entered = false, release = false, independent = false;
@@ -309,7 +325,7 @@ TEST_CASE("Serial model acquisition cannot occupy other native slots", "[dx12][r
 TEST_CASE("Native scheduler bounds admission and drains accepted tasks", "[dx12][runtime-task]")
 {
 	using namespace DX12;
-	TaskScheduler scheduler(1);
+	TaskScheduler scheduler(1, TestClock, kTestClockFrequency);
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool release = false, entered = false;
@@ -347,7 +363,7 @@ TEST_CASE("Native scheduler bounds admission and drains accepted tasks", "[dx12]
 TEST_CASE("A native continuation does not require an additional waiting worker", "[dx12][runtime-task]")
 {
 	using namespace DX12;
-	TaskScheduler scheduler(1);
+	TaskScheduler scheduler(1, TestClock, kTestClockFrequency);
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool submitted = false, finished = false;
@@ -374,7 +390,7 @@ TEST_CASE("A native continuation does not require an additional waiting worker",
 TEST_CASE("Native task exceptions do not lose worker capacity", "[dx12][runtime-task]")
 {
 	using namespace DX12;
-	TaskScheduler scheduler(1);
+	TaskScheduler scheduler(1, TestClock, kTestClockFrequency);
 	std::atomic<bool> completed{ false };
 	const bool failedTask = scheduler.TrySubmit(TaskLane::Grouping, [] { throw std::runtime_error("test failure"); });
 	const bool nextTask = scheduler.TrySubmit(TaskLane::ScenePrepare, [&] { completed = true; });
@@ -448,9 +464,13 @@ TEST_CASE("Packed native visibility bounds array capacity", "[dx12][shadow]")
 	CHECK(kNativeNearExclusionRadius == 16.0f);
 	CHECK(ShadowVisibilityCapacity(0u) == 0u);
 	CHECK(ShadowVisibilityCapacity(1u) == 2u);
+	CHECK(kSurfaceVisibilityBits == 2u);
+	CHECK(kSurfaceLightsPerWord == 16u);
+	CHECK(ShadowVisibilityCapacity(16u) == 2u);
+	CHECK(ShadowVisibilityCapacity(17u) == 2u);
 	CHECK(ShadowVisibilityCapacity(32u) == 2u);
-	CHECK(ShadowVisibilityCapacity(33u) == 2u);
-	CHECK(ShadowVisibilityCapacity(kMaxLightVisibilitySlots) == kMaxLightVisibilitySlots / 32u);
+	CHECK(ShadowVisibilityCapacity(33u) == 3u);
+	CHECK(ShadowVisibilityCapacity(kMaxLightVisibilitySlots) == kMaxLightVisibilitySlots / kSurfaceLightsPerWord);
 }
 
 namespace
@@ -855,7 +875,7 @@ TEST_CASE("World cluster dispatch batches adapt to inventory throughput", "[dx12
 
 TEST_CASE("Native workload control adapts capture admission without reducing worker capacity", "[dx12][runtime-task]")
 {
-	DX12::TaskScheduler scheduler(5);
+	DX12::TaskScheduler scheduler(5, TestClock, kTestClockFrequency);
 	scheduler.RecordEngineCapture(1000);
 	CHECK(scheduler.CaptureAllowance(true, 4000) == 4);
 	scheduler.SetPressure(0.95, false);
@@ -1083,7 +1103,8 @@ TEST_CASE("A held shape is answered only under the scope it was remembered in", 
 
 	cache.Remember(key, scope);
 	for (auto changed : { HeldGeometryScope{ 5, 8, 3, -4, 4096 }, HeldGeometryScope{ 5, 7, 4, -4, 4096 },
-			 HeldGeometryScope{ 5, 7, 3, -5, 4096 }, HeldGeometryScope{ 5, 7, 3, -4, 8192 } }) {
+			 HeldGeometryScope{ 5, 7, 3, -5, 4096 }, HeldGeometryScope{ 5, 7, 3, -4, 8192 },
+			 HeldGeometryScope{ 5, 7, 3, -4, 4096, true } }) {
 		CHECK_FALSE(cache.Holds(key, changed));
 		cache.Remember(key, scope);
 	}
@@ -1298,19 +1319,15 @@ TEST_CASE("Pre-FG governor degrades light work before non-character rigid update
 	CHECK(controller.stage == kMaximumWorkloadStage);
 	CHECK(controller.applied == double(kMaximumWorkloadStage));
 	CHECK(AppliedLightExclusionCount(1.5, 100) == 13);
-	CHECK(AppliedLightExclusionCount(2.0, 100) == 25);
-	CHECK(AppliedLightExclusionCount(5.0, 100) == 100);
-	CHECK(LightUpdateInterval(1, 4096.0f * 4096.0f) == 2);
-	CHECK(LightUpdateInterval(4, 2048.0f * 2048.0f) == 1);
-	CHECK(LightExclusionCount(0, 100) == 0);
-	CHECK(LightExclusionCount(1, 100) == 0);
-	CHECK(LightExclusionCount(2, 100) == 25);
-	CHECK(LightExclusionCount(3, 100) == 50);
-	CHECK(LightExclusionCount(4, 100) == 75);
-	CHECK(LightExclusionCount(5, 100) == 100);
-	CHECK(LightExclusionCount(8, 100) == 100);
-	CHECK(LightExclusionCount(2, 1) == 1);
-	CHECK(LightExclusionCount(5, 0) == 0);
+	CHECK(AppliedLightExclusionCount(0, 100) == 0);
+	CHECK(AppliedLightExclusionCount(1, 100) == 0);
+	CHECK(AppliedLightExclusionCount(2, 100) == 25);
+	CHECK(AppliedLightExclusionCount(3, 100) == 50);
+	CHECK(AppliedLightExclusionCount(4, 100) == 75);
+	CHECK(AppliedLightExclusionCount(5, 100) == 100);
+	CHECK(AppliedLightExclusionCount(8, 100) == 100);
+	CHECK(AppliedLightExclusionCount(2, 1) == 1);
+	CHECK(AppliedLightExclusionCount(5, 0) == 0);
 	CHECK(kCharacterUpdateInterval == 1u);
 	CHECK(kMaximumCharacterPoseAge == 1);
 	CHECK(MoverUpdateInterval(5, 4096.0f * 4096.0f) == 1);
@@ -1473,6 +1490,59 @@ TEST_CASE("Prepared ownership ignores noncanonical duplicate identities", "[dx12
 	CHECK(DX12::SamePreparedShapes(tiles, metadataOnly));
 	metadataOnly[0]->shapes = { duplicate };
 	CHECK_FALSE(DX12::SamePreparedShapes(tiles, metadataOnly));
+}
+
+TEST_CASE("The prepared index finds the covering shape and tells when it is gone", "[dx12][geometry]")
+{
+	struct Shape
+	{
+		uint64_t identity;
+		int topology;
+		float value;
+	};
+	struct Tile
+	{
+		std::vector<std::shared_ptr<const Shape>> shapes;
+	};
+	struct TopologyKey
+	{
+		using Hash = std::hash<int>;
+		int operator()(const Shape& shape) const { return shape.topology; }
+	};
+	struct Equivalent
+	{
+		bool operator()(const Shape& a, const Shape& b) const { return DX12::EquivalentGeometryComponent(a.value, b.value); }
+	};
+	using Tiles = std::array<std::shared_ptr<const Tile>, 3>;
+	using Index = DX12::PreparedShapeIndex<Tiles, TopologyKey, Equivalent>;
+	const auto kept = std::make_shared<const Shape>(Shape{ 1, 7, 10.0f });
+	const auto duplicate = std::make_shared<const Shape>(Shape{ 1, 7, 20.0f });
+	const auto anonymous = std::make_shared<const Shape>(Shape{ 0, 7, 30.0f });
+	const auto otherTopology = std::make_shared<const Shape>(Shape{ 2, 8, 40.0f });
+	const Tiles tiles{ std::make_shared<const Tile>(Tile{ { kept, nullptr } }), nullptr,
+		std::make_shared<const Tile>(Tile{ { duplicate, anonymous, otherTopology } }) };
+	const Index index(tiles);
+
+	// Same topology and values within the tolerance: the prepared shape itself comes back.
+	CHECK(index.Find({ 9, 7, 10.005f }) == std::optional(kept));
+	CHECK(index.Find({ 9, 7, 30.0f }) == std::optional(anonymous));
+	// Another value, another topology, or a later copy of an identity already indexed covers nothing.
+	CHECK(index.Find({ 9, 7, 11.0f }) == std::optional(std::shared_ptr<const Shape>{}));
+	CHECK(index.Find({ 9, 8, 10.0f }) == std::optional(std::shared_ptr<const Shape>{}));
+	CHECK(index.Find(*duplicate) == std::optional(std::shared_ptr<const Shape>{}));
+
+	// The next revision: a cover still resident holds, one whose tile went does not, and neither does a null or a fresh equal copy.
+	const Tiles next{ tiles[0], nullptr, nullptr };
+	const Index later(next);
+	CHECK(later.Holds(kept.get()));
+	CHECK_FALSE(later.Holds(anonymous.get()));
+	CHECK_FALSE(later.Holds(nullptr));
+	const Shape copy = *kept;
+	CHECK_FALSE(later.Holds(&copy));
+	// No tiles: nothing is found and nothing holds.
+	const Index empty(Tiles{});
+	CHECK(empty.Find(*kept) == std::optional(std::shared_ptr<const Shape>{}));
+	CHECK_FALSE(empty.Holds(kept.get()));
 }
 
 TEST_CASE("Geometry equivalence rejects nonfinite components", "[dx12][geometry]")
@@ -1711,4 +1781,47 @@ TEST_CASE("Full Native character pose retention remains bounded", "[dx12][geomet
 	CHECK_FALSE(CharacterPoseWithinAge(24, 20, kFullNativeCharacterPoseAge));
 	CHECK_FALSE(CharacterPoseWithinAge(19, 20, kFullNativeCharacterPoseAge));
 	CHECK_FALSE(CharacterPoseWithinAge(22, 20, 1));
+}
+
+TEST_CASE("LitLodDimmer lights a zeroed shadow light and keeps every fade", "[dx12]")
+{
+	const auto shadow = [] { return true; };
+	const auto plain = [] { return false; };
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.0f, shadow) == 1.0f);
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(1.0f, shadow) == 1.0f);
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.25f, shadow) == 0.25f);
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.0f, plain) == 0.0f);
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.25f, plain) == 0.25f);
+
+	int asked = 0;
+	const auto counted = [&asked] { return ++asked > 0; };
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.25f, counted) == 0.25f);
+	REQUIRE(asked == 0);
+	REQUIRE(NativeLLF::Policy::LitLodDimmer(0.0f, counted) == 1.0f);
+	REQUIRE(asked == 1);
+}
+
+TEST_CASE("Static flicker holds emission and reach but leaves the current position and eligibility alone", "[dx12][shadow]")
+{
+	struct Light
+	{
+		struct Vec
+		{
+			float x, y, z;
+		};
+		Vec color, position;
+		float fade, radius, emitterRadius;
+		bool eligible;
+	};
+	const Light held{ { 1, 0.5f, 0.25f }, { 1, 2, 3 }, 0.8f, 100, 4, true };
+	Light live{ { 0.5f, 0.25f, 0.1f }, { 5, 6, 7 }, 0.4f, 50, 2, false };
+	DX12Native::FullShadowDetail::HoldFlickerEmission(live, held);
+	CHECK(live.color.x == held.color.x);
+	CHECK(live.color.y == held.color.y);
+	CHECK(live.color.z == held.color.z);
+	CHECK(live.fade == held.fade);
+	CHECK(live.radius == held.radius);
+	CHECK(live.emitterRadius == held.emitterRadius);
+	CHECK(live.position.x == 5);
+	CHECK_FALSE(live.eligible);
 }

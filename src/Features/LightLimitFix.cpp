@@ -49,7 +49,6 @@ namespace
 		a_settings.LightAttachRefreshFrames = std::clamp(a_settings.LightAttachRefreshFrames, kLightAttachRefreshFramesMin, kLightAttachRefreshFramesMax);
 	}
 
-
 	void SetPointLightTypeFlags(LightLimitFix::LightData& a_light, RE::BSLight* a_bsLight)
 	{
 		PointLightFlags::SetPointLightTypeFlags(a_light.lightFlags, a_bsLight);
@@ -97,6 +96,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	EnableParticleContactShadows,
 	SunLitHair,
 	SoftShadowScale,
+	SunShadows,
 	EnableParticleLights,
 	EnableParticleLightsCulling,
 	EnableParticleLightsDetection,
@@ -213,6 +213,15 @@ void LightLimitFix::DrawSettings()
 	if (Util::BeginPillTabItem(T("feature.light_limit_fix.shadow_limit_fix_header", "Shadow Limit Fix"), nullptr,
 			selectShadows ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
 		ShadowCasterManager::DrawSettings(settings.ShadowSettings, settings.SoftShadowScale);
+		ImGui::SeparatorText(T("feature.light_limit_fix.sun_shadows_header", "Sun Shadows"));
+		ImGui::Checkbox(T("feature.light_limit_fix.texel_sized_sun_shadows", "Texel-Sized Sun Shadows"), &settings.SunShadows.TexelSized);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("feature.light_limit_fix.texel_sized_sun_shadows_tooltip", "Sharpens sun shadows by sizing the softening and bias to each shadow map's pixels and offsetting the lookup along the surface."));
+		}
+		ImGui::Checkbox(T("feature.light_limit_fix.smooth_sun_shadow_edges", "Smooth Sun Shadow Edges"), &settings.SunShadows.SmoothEdges);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("feature.light_limit_fix.smooth_sun_shadow_edges_tooltip", "Blends neighbouring shadow map pixels so sun shadow edges are smooth instead of stepped."));
+		}
 		Util::EndPillTabItem();
 	}
 
@@ -532,6 +541,7 @@ LightLimitFix::PerFrame LightLimitFix::GetCommonBufferData()
 	perFrame.ContactShadowMinIntensity = sanitizeFloat(settings.ContactShadowMinIntensity, 0.0f, 1.0f);
 	perFrame.ShadowMapSlots = ShadowCasterManager::GetInstalledSlotCount();
 	perFrame.SunLitHair = settings.SunLitHair ? 1u : 0u;
+	LightLimitFixSunShadows::Apply(settings.SunShadows, perFrame);
 	perFrame.SoftShadowScale = sanitizeFloat(settings.SoftShadowScale, 0.0f, kSoftShadowScaleMax);
 	perFrame.EnableParticleContactShadows = settings.EnableContactShadows && settings.EnableParticleContactShadows;
 	std::copy(clusterSize, clusterSize + 3, perFrame.ClusterSize);
@@ -558,7 +568,9 @@ void LightLimitFix::SetupResources()
 		lightCullingCB = new ConstantBuffer(ConstantBufferDesc<LightCullingCB>(), "LLF::LightCullingCB");
 		shadowDemandCB = new ConstantBuffer(ConstantBufferDesc<ShadowDemandCB>(), "LLF::ShadowDemandCB");
 		shadowDepthPyramidCB = new ConstantBuffer(ConstantBufferDesc<ShadowDepthPyramidCB>(), "LLF::ShadowDepthPyramidCB");
+	}
 
+	{
 		D3D11_BUFFER_DESC sbDesc{};
 		sbDesc.Usage = D3D11_USAGE_DEFAULT;
 		sbDesc.CPUAccessFlags = 0;
@@ -692,7 +704,7 @@ void LightLimitFix::Reset()
 void LightLimitFix::OnSceneTransitionReset(bool opening)
 {
 	// LoadingMenu open: drop the shadow-caster session caches before the engine tears down the old
-	// cell. Dispatched on the render thread (Feature::DrainSceneTransitions), so it serializes with
+	// cell. Dispatched on the render thread (State::DispatchSceneTransitions), so it serializes with
 	// the settings-menu table iteration that reads the same caches instead of racing it.
 	if (opening) {
 		particleLighting.ClearEmitters();
@@ -839,7 +851,6 @@ void LightLimitFix::BSLightingShader_SetupGeometry_GeometrySetupConstantPointLig
 	ClusteredLighting::ClearStrictLightData(strictLightDataTemp, false);
 
 	uint32_t outIndex = 0;
-
 #if defined(_MSC_VER)
 	__try
 #endif
@@ -978,7 +989,6 @@ void LightLimitFix::Prepass()
 	demandSample.tileCount = clusterSize[0] * clusterSize[1];
 	ShadowCasterManager::SetShadowDemand(demandSample);
 	ShadowCasterManager::Update(settings.ShadowSettings, globals::game::smState->shadowSceneNode[0], nullptr);
-
 	const uint32_t previousLightCount = lightCount;
 	UpdateLights();
 	if (lightCount != previousLightCount)
@@ -986,14 +996,6 @@ void LightLimitFix::Prepass()
 
 	auto views = GetClusterViews();
 	context->PSSetShaderResources(35, uint32_t(views.size()), views.data());
-}
-
-std::array<ID3D11ShaderResourceView*, 3> LightLimitFix::GetClusterViews() const
-{
-	if (!loaded || !lights || !lightIndexList || !lightGrid)
-		return {};
-
-	return { lights->srv.get(), lightIndexList->srv.get(), lightGrid->srv.get() };
 }
 
 bool LightLimitFix::IsValidLight(RE::BSLight* a_light)
@@ -1020,6 +1022,7 @@ void LightLimitFix::PostPostLoad()
 	LightAttach::Install();
 	ShadowCasterManager::Init(settings.ShadowSettings);
 	ShadowCasterManager::Install(settings.ShadowSettings);
+
 	stl::detour_thunk<CreatePointLight>(REL::RelocationID(17208, 17610));
 	stl::detour_thunk<BSLight_GetLuminance>(REL::RelocationID(101303, 108292));
 }
@@ -1102,20 +1105,6 @@ float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoi
 	return luminance;
 }
 
-float LightLimitFix::Hooks::AIProcess_CalculateLightValue_GetLuminance::thunk(
-	RE::ShadowSceneNode* shadowSceneNode,
-	RE::NiPoint3& targetPosition,
-	int& numHits,
-	float& sunLightLevel,
-	float& lightLevel,
-	RE::NiLight& refLight,
-	int32_t shadowBitMask)
-{
-	auto ret = func(shadowSceneNode, targetPosition, numHits, sunLightLevel, lightLevel, refLight, shadowBitMask);
-	globals::features::lightLimitFix.particleLighting.AddBaselineLuminance(targetPosition, numHits, ret);
-	return ret;
-}
-
 void LightLimitFix::DataLoaded()
 {
 	ShadowMeshExclusions::Reload();
@@ -1124,7 +1113,7 @@ void LightLimitFix::DataLoaded()
 
 bool LightLimitFix::ShouldSkipRenderPass(const RE::BSRenderPass* a_pass)
 {
-	return ShadowCasterManager::RejectCyclicPassChain(a_pass) || ShadowMeshExclusions::ShouldSkip(a_pass);
+	return ShadowCasterManager::RejectCyclicPassChain(a_pass) || (globals::shaderCache->IsEnabled() && ShadowMeshExclusions::ShouldSkip(a_pass));
 }
 
 void LightLimitFix::RegisterUxActions()
@@ -1187,7 +1176,9 @@ void LightLimitFix::UpdateLights()
 		// Drop last frame's particle lights too: AddParticleLightLuminance reads
 		// cachedParticleLights on the gameplay thread, so a bare early-return here
 		// would leave stale lights contributing to NPC light-level detection.
-		particleLighting.ClearBaselineLuminance();
+		{
+			particleLighting.ClearBaselineLuminance();
+		}
 		UpdateStructure();
 	};
 
@@ -1733,4 +1724,26 @@ void LightLimitFix::UpdateShadowDemand()
 			shadowDemandDrainCount = 0;
 		}
 	}
+}
+
+float LightLimitFix::Hooks::AIProcess_CalculateLightValue_GetLuminance::thunk(
+	RE::ShadowSceneNode* shadowSceneNode,
+	RE::NiPoint3& targetPosition,
+	int& numHits,
+	float& sunLightLevel,
+	float& lightLevel,
+	RE::NiLight& refLight,
+	int32_t shadowBitMask)
+{
+	auto ret = func(shadowSceneNode, targetPosition, numHits, sunLightLevel, lightLevel, refLight, shadowBitMask);
+	globals::features::lightLimitFix.particleLighting.AddBaselineLuminance(targetPosition, numHits, ret);
+	return ret;
+}
+
+std::array<ID3D11ShaderResourceView*, 3> LightLimitFix::GetClusterViews() const
+{
+	if (!loaded || !lights || !lightIndexList || !lightGrid)
+		return {};
+
+	return { lights->srv.get(), lightIndexList->srv.get(), lightGrid->srv.get() };
 }

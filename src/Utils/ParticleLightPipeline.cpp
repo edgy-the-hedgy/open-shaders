@@ -1,6 +1,6 @@
 #include "ParticleLightPipeline.h"
-#include "ParticleLightMath.h"
 #include "LightingOwnership.h"
+#include "ParticleLightMath.h"
 #include "Utils/TracyZones.h"
 
 #include "Feature.h"
@@ -11,6 +11,7 @@
 #include "Globals.h"
 #include "ShaderCache.h"
 #include "Util.h"
+#include "Utils/Game.h"
 #include "Utils/MathUtils.h"
 #include "Utils/StringUtils.h"
 
@@ -33,7 +34,7 @@ namespace
 			return 0.0f;
 
 		const auto& desc = a_mesh.vertexDesc;
-		const auto stride = static_cast<uint32_t>(std::bit_cast<uint64_t>(desc) & 0xF) * sizeof(float);
+		const auto stride = Util::VertexStrideFromDesc(std::bit_cast<uint64_t>(desc));
 		const bool full = desc.HasFlag(Vertex::VF_FULLPREC) ||
 		                  (desc.HasFlag(Vertex::VF_UV) && desc.GetAttributeOffset(Vertex::VA_TEXCOORD0) >= 16);
 		if (!a_mesh.rawVertexData || !a_mesh.rawIndexData || !desc.HasFlag(Vertex::VF_VERTEX) ||
@@ -307,7 +308,8 @@ namespace
 		if (system.GetParticleSystemRuntimeData().isWorldspace)
 			return {};
 		return node.GetModelData().modelBound.radius * node.world.scale != node.worldBound.radius ?
-		           node.worldBound.center : node.world.translate;
+		           node.worldBound.center :
+		           node.world.translate;
 	}
 
 	float3 ParticleColor(float3 color, float saturation)
@@ -885,7 +887,7 @@ namespace ParticleLighting
 						const auto p = raw.positions[i] + origin;
 						NativeSample sample{ { p.x, p.y, p.z }, {}, raw.radii[i] * raw.sizes[i] };
 						if (captured.hasColor) {
-							sample.emission = { raw.color[i].red, raw.color[i].green, raw.color[i].blue };
+							sample.emission = float3{ raw.color[i].red, raw.color[i].green, raw.color[i].blue };
 							sample.alpha = raw.color[i].alpha;
 						}
 						captured.samples.push_back(sample);
@@ -966,7 +968,7 @@ namespace ParticleLighting
 			members.clear();
 			cluster = {};
 			peak = {};
-			positionSum = {};
+			positionSum = float3{};
 			count = 0;
 		};
 		for (const auto& emitter : input.emitters) {

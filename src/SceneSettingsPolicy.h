@@ -86,7 +86,7 @@ namespace SceneSettingsPolicy
 
 	inline const std::vector<SettingPolicyPath> kLocationFeatureWhitelist = {
 		{ "ExponentialHeightFog" },
-		{ "HorizonFix" },
+		{ "ExtendedHorizon" },
 		{ "ImageBasedLighting" },
 		{ "InteriorSun", "DetectOpenings" },
 		{ "InteriorSun", "TraceOpeningRims" },
@@ -121,6 +121,7 @@ namespace SceneSettingsPolicy
 		{ "GrassLighting" },
 		{ "ImageBasedLighting" },
 		{ "PhysicalSky" },
+		{ "PhysicalSnow" },
 		{ "PostProcessing" },
 		{ "ProceduralAurora" },
 		{ "ScreenSpaceGI" },

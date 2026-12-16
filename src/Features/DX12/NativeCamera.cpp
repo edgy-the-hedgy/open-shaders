@@ -66,16 +66,8 @@ namespace DX12Native
 				func(a_state, a_entry, a_camera, a_jitter);
 				if (globals::features::reverseZ.IsActive())
 					globals::features::reverseZ.ApplyReverseProjection(a_entry, a_camera);
-				auto& control = globals::features::dx12Control;
-				if (!globals::game::isVR && control.GetExecutionPolicy().nativeCamera &&
-				    a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera() && a_entry) {
-					if (auto entry = ReadCameraStateEntry(*static_cast<RE::BSGraphics::CameraStateData*>(a_entry), a_jitter != 0)) {
-						if (control.GetExecutionPolicy().fullNative)
-							control.ObserveNativeCamera(*entry);
-						else
-							globals::features::dx12NativeScene().OnWorldCameraBuilt(*entry, a_jitter != 0);
-					}
-				}
+				if (a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera() && a_entry)
+					Feature::ApplyWorldCameraBuiltHooks(*static_cast<RE::BSGraphics::CameraStateData*>(a_entry), a_jitter != 0);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -92,14 +84,8 @@ namespace DX12Native
 				func(a_state, a_camera, a_flags);
 				if (reverse)
 					reverseZ.AfterCameraPublication(a_camera, renderingCubemap);
-				auto& control = globals::features::dx12Control;
-				if (!globals::game::isVR && !renderingCubemap && control.GetExecutionPolicy().nativeCamera &&
-				    a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera()) {
-					if (control.GetExecutionPolicy().fullNative)
-						control.PublishNativeCamera();
-					else
-						globals::features::dx12NativeScene().OnWorldCameraPublished();
-				}
+				if (!renderingCubemap && a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera())
+					Feature::ApplyWorldCameraPublishedHooks();
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};

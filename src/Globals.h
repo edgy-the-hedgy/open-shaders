@@ -5,6 +5,7 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <d3d11.h>
 
 struct CloudShadows;
 struct CloudRelight;
@@ -12,13 +13,13 @@ struct ProceduralSun;
 struct DynamicCubemaps;
 struct VolumetricShadows;
 struct LODShadows;
+struct ExtendedHorizon;
 struct ExtendedMaterials;
 struct GrassCollision;
 struct GrassLighting;
 struct FoliageLighting;
 struct GrassOptimizations;
 struct HairSpecular;
-struct HorizonFix;
 struct IBL;
 struct LightLimitFix;
 struct LinearLighting;
@@ -46,6 +47,10 @@ class ViewAtmosphere;
 struct WaterEffects;
 struct SceneSelector;
 struct PerformanceOverlay;
+struct ScreenSpacePhysicalParticlesFeature;
+struct PhysicalBlood;
+struct PhysicalLeaves;
+struct PhysicalSnow;
 struct WetnessEffects;
 struct ExtendedTranslucency;
 struct Upscaling;
@@ -129,13 +134,13 @@ namespace globals
 		extern DynamicCubemaps dynamicCubemaps;
 		extern VolumetricShadows volumetricShadows;
 		extern LODShadows lodShadows;
+		extern ExtendedHorizon extendedHorizon;
 		extern ExtendedMaterials extendedMaterials;
 		extern GrassCollision grassCollision;
 		extern GrassLighting grassLighting;
 		extern FoliageLighting foliageLighting;
 		extern GrassOptimizations grassOptimizations;
 		extern HairSpecular hairSpecular;
-		extern HorizonFix horizonFix;
 		extern IBL ibl;
 		extern LightLimitFix lightLimitFix;
 		extern LinearLighting linearLighting;
@@ -163,6 +168,10 @@ namespace globals
 		extern WaterEffects waterEffects;
 		extern SceneSelector sceneSelector;
 		extern PerformanceOverlay performanceOverlay;
+		extern ScreenSpacePhysicalParticlesFeature screenSpacePhysicalParticles;
+		extern PhysicalBlood physicalBlood;
+		extern PhysicalLeaves physicalLeaves;
+		extern PhysicalSnow physicalSnow;
 		extern WetnessEffects wetnessEffects;
 		extern ExtendedTranslucency extendedTranslucency;
 		extern Upscaling upscaling;

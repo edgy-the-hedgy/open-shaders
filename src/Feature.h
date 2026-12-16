@@ -15,8 +15,10 @@
 #	include <Tracy/TracyD3D11.hpp>
 #endif
 
+struct ID3D11DeviceContext;
 struct ID3D11ShaderResourceView;
 struct ID3D11Texture2D;
+struct ID3D11UnorderedAccessView;
 struct ImVec4;
 class PresetProvider;
 
@@ -224,8 +226,28 @@ public:
 	virtual bool IsInMenu() const { return true; }
 	/** @brief Returns a localized runtime availability reason, or null when available. */
 	virtual const char* GetUnavailableMessage() const { return nullptr; }
+	struct FeatureReplacement
+	{
+		std::string_view shortName;
+		const char* (*settingsLockReason)();
+	};
+	enum class ReplacementState
+	{
+		Effective,
+		Requested
+	};
+	/** @brief Boot-time ownership declarations. Register providers before their targets in load order. */
+	virtual std::span<const FeatureReplacement> GetFeatureReplacements() const { return {}; }
+	/** @brief Ownership for this session, including a latched runtime failure. */
+	virtual bool HasActiveFeatureReplacements() const { return false; }
+	/** @brief Expected ownership after restart, independent of current initialization. */
+	virtual bool HasRequestedFeatureReplacements() const { return false; }
+	const FeatureReplacement* FindDeclaredReplacement(std::string_view featureShortName) const;
+	/** @brief Evaluates mode-dependent ownership for the requested or effective session. */
+	virtual bool ReplacesFeature(std::string_view featureShortName, ReplacementState state) const;
+	static bool IsFeatureReplaced(std::string_view featureShortName, ReplacementState state);
 	/** @brief Returns a localized reason while this feature owns another feature's settings. */
-	virtual const char* GetSettingsLockReason(std::string_view) const { return nullptr; }
+	virtual const char* GetSettingsLockReason(std::string_view featureShortName) const;
 	/** @brief A loaded feature's hold on another feature's settings; empty when nothing owns them. */
 	struct SettingsLock
 	{
@@ -282,13 +304,13 @@ public:
 	/**
 	 * @brief Render-thread scene-transition reset (driven by LoadingMenu open/close).
 	 *
-	 * Dispatched by DrainSceneTransitions() on the render thread, so a feature can clear caches
+	 * Dispatched by State::DispatchSceneTransitions() on the render thread, so a feature can clear caches
 	 * its menu or Prepass iterates without racing the main-thread LoadingMenu event. Prefer this
 	 * over a direct MenuOpenCloseEvent sink whenever the reset touches render-thread-iterated state.
 	 * @param opening true when the LoadingMenu is opening (old cell teardown), false when closing.
 	 */
 	virtual void OnSceneTransitionReset(bool /*opening*/) {}
-	/** @brief Main-thread loading notification; publish immutable data only, never mutate render-owned state. */
+	// Main-thread loading notification; publish immutable data only.
 	virtual void OnLoadingMenuEvent(bool /*opening*/) {}
 	virtual bool WantsLoadingMenuEvent() const { return false; }
 	virtual void DrawSettings() {}
@@ -385,7 +407,7 @@ public:
 	/** @brief Per-frame work after every feature's Prepass, so it sees the depth they wrote. */
 	virtual void PostPrepass() {}
 
-	/** @brief Per-frame work executed before Prepass, earliest per-frame hook. */
+	/** @brief Per-frame work after shadow rendering and before Prepass. */
 	virtual void EarlyPrepass() {}
 
 	/** @brief Runs immediately before the engine polls physical input devices. */
@@ -397,19 +419,30 @@ public:
 	/** @brief Called after the world scene is complete, including first-person rendering on SE/AE. */
 	virtual void OnWorldRenderEnd(RE::RENDER_TARGET /*a_renderTarget*/) {}
 
-	/** @brief Notifies features that opaque raster rendering is complete. */
-	virtual void OnOpaqueRasterReady() {}
-	/** @brief Boot-time opt-in to the opaque raster hook. */
-	virtual bool WantsOpaqueRasterReadyHook() const { return false; }
-	/** @brief Main depth prepass completed, before forward light evaluation. */
-	virtual void OnDepthPrepassReady() {}
-	virtual bool WantsDepthPrepassReadyHook() const { return false; }
-
 	/** @brief Called before a post-processing implementation consumes the scene target. */
 	virtual void OnBeforePostProcessing(RE::RENDER_TARGET /*a_renderTarget*/) {}
 
 	/** @brief Called in the main world pass just before the engine renders blended decals, after terrain blending's deferred passes. */
 	virtual void OnBeforeBlendedDecals() {}
+
+	/** @brief Context passed to features that apply dynamic surface height offsets over captured orthographic height fields. */
+	struct HeightFieldOverlayContext
+	{
+		ID3D11DeviceContext* context = nullptr;
+		ID3D11ShaderResourceView* baseHeightSRV = nullptr;
+		ID3D11ShaderResourceView* terrainHeightSRV = nullptr;
+		ID3D11UnorderedAccessView* heightUAV = nullptr;
+		uint32_t dimension = 0;
+		float centerX = 0.0f;
+		float centerY = 0.0f;
+		float halfExtent = 0.0f;
+		float texelSize = 0.0f;
+		float missingHeight = -100000.0f;
+	};
+	/** @brief True when this feature applies a dynamic height offset over captured orthographic height fields. */
+	virtual bool HasHeightFieldOverlay() const noexcept { return false; }
+	/** @brief Applies dynamic height displacement (such as snow drifts) over a captured orthographic height field. */
+	virtual void ApplyHeightFieldOverlay(const HeightFieldOverlayContext&) {}
 
 	/** @brief Replacement scene in engine color encoding, with borrowed resources valid during the post-processing pass. */
 	struct PostProcessingInput
@@ -502,11 +535,36 @@ public:
 	 */
 	virtual bool WantsPreShadowMapsHook() const { return false; }
 
-	/** @brief Called on the render thread once per frame before the shadow maps render, for every loaded feature that opted in via WantsPreShadowMapsHook(). */
+	/** @brief Prepare shadow rendering while custom shaders are enabled. */
 	virtual void PreShadowMaps() {}
 
-	/** @brief Finalize native shadow maps before lighting samples or copies them. */
+	/** @brief Boot-time opt-in to OnDepthPrepassReady(); subscriber lists stay fixed for this boot. */
+	virtual bool WantsDepthPrepassReadyHook() const { return false; }
+	/** @brief Called once per frame after the main depth prepass, before forward light evaluation. */
+	virtual void OnDepthPrepassReady() {}
+	/** @brief Boot-time opt-in to OnOpaqueRasterReady(). */
+	virtual bool WantsOpaqueRasterReadyHook() const { return false; }
+	/** @brief Called once opaque raster rendering is complete. */
+	virtual void OnOpaqueRasterReady() {}
+	/** @brief Boot-time opt-in to OnPreShadowMapsComplete(). */
+	virtual bool WantsPreShadowMapsCompleteHook() const { return false; }
+	/** @brief Called once per frame after every PreShadowMaps() hook has run. */
+	virtual void OnPreShadowMapsComplete() {}
+	/** @brief Boot-time opt-in to the world camera build and publication events. */
+	virtual bool WantsWorldCameraHooks() const { return false; }
+	/** @brief Called when the world camera's state entry is built. */
+	virtual void OnWorldCameraBuilt([[maybe_unused]] RE::BSGraphics::CameraStateData& a_entry, [[maybe_unused]] bool a_jitter) {}
+	/** @brief Called when the world camera's projection is published. */
+	virtual void OnWorldCameraPublished() {}
+	/** @brief Boot-time opt-in to OnFrameJitterReady(). */
+	virtual bool WantsFrameJitterReadyHook() const { return false; }
+	/** @brief Called once the frame's upscaler jitter is configured. */
+	virtual void OnFrameJitterReady() {}
+
+	/** @brief Opts into finalizing native shadow maps before any lighting pass samples or copies them. */
 	virtual bool WantsPostShadowMapsHook() const { return false; }
+
+	/** @brief Finish shadow rendering while custom shaders are enabled, before lighting samples the maps. */
 	virtual void PostShadowMaps() {}
 
 	/**
@@ -529,8 +587,9 @@ public:
 
 	/**
 	 * @brief Opt-in flag checked once, when the skip hook's feature list is built: return true to
-	 * have ShouldSkipRenderPass() consulted before every render pass draws. Default false keeps the
-	 * per-pass hot path free of the call for features that never drop passes.
+	 * have ShouldSkipRenderPass() consulted before every batched render pass draws. Default false
+	 * keeps the per-pass hot path free of the call for features that never drop passes.
+	 * @note AE alpha groups require the optional persistent pass list hook.
 	 */
 	virtual bool WantsRenderPassSkipHook() const { return false; }
 
@@ -541,6 +600,15 @@ public:
 	 * @return True to drop this pass instead of drawing it.
 	 */
 	virtual bool ShouldSkipRenderPass(const RE::BSRenderPass* /*a_pass*/) { return false; }
+
+	/** @brief Called at the start of the deferred passes, after the G-buffer is filled and before it is composited. */
+	virtual void BeforeDeferredComposite() {}
+
+	/** @brief Called after the deferred composite produces forward scene color. */
+	virtual void PostComposite() {}
+
+	/** @brief Called after world geometry and water, before first-person rendering. */
+	virtual void PostWorld() {}
 
 	/**
 	 * @brief Called during disk-cache shader loading to generate additional shader permutations.
@@ -751,14 +819,17 @@ public:
 
 	/** @brief Visits PreShadowMaps() on every loaded feature that opted in via WantsPreShadowMapsHook(); the list is cached once. */
 	static void ApplyPreShadowMapsHooks();
-	static void ApplyPostShadowMapsHooks();
-	/** @brief Dispatches the opaque raster completion event to registered features. */
-	static void ApplyOpaqueRasterReadyHooks();
-	static void ApplyDepthPrepassReadyHooks();
-	/** @brief Boot-time hook subscribers, cached once; empty lists need no frame dispatch. */
+	static const std::vector<Feature*>& GetPreShadowMapsHookFeatures();
 	static const std::vector<Feature*>& GetDepthPrepassReadyHookFeatures();
 	static const std::vector<Feature*>& GetOpaqueRasterReadyHookFeatures();
-	static const std::vector<Feature*>& GetPreShadowMapsHookFeatures();
+	static void ApplyDepthPrepassReadyHooks();
+	static void ApplyOpaqueRasterReadyHooks();
+	static void ApplyPreShadowMapsCompleteHooks();
+	static void ApplyWorldCameraBuiltHooks(RE::BSGraphics::CameraStateData& a_entry, bool a_jitter);
+	static void ApplyWorldCameraPublishedHooks();
+	static void ApplyFrameJitterReadyHooks();
+	/** @brief Runs registered post-shadow-map work before the early prepasses. */
+	static void ApplyPostShadowMapsHooks();
 
 	/** @brief The features that opted into ShouldSkipRenderPass() via WantsRenderPassSkipHook(), cached once; ForEachLoadedFeature skips unloaded ones. */
 	static const std::vector<Feature*>& GetRenderPassSkipFeatures();
@@ -797,16 +868,8 @@ public:
 	 */
 	static const std::vector<Feature*>& GetFrameBufferFixupFeatures();
 
-	/**
-	 * @brief Drains pending LoadingMenu transitions and dispatches OnSceneTransitionReset.
-	 *
-	 * Lazily registers a single LoadingMenu MenuOpenCloseEvent sink. The sink (main thread) only
-	 * latches a flag; this drain runs the resets on the calling thread. Call once per frame from
-	 * the render path so feature resets serialize with render-thread menu/Prepass iteration.
-	 */
-	static void DrainSceneTransitions();
-	/** @brief Registers the shared loading event sink before the first gameplay frame. */
-	static void RegisterSceneTransitionEvents();
+	/** @brief Calls OnLoadingMenuEvent() on every loaded feature that opted in via WantsLoadingMenuEvent(); runs on the thread that raised the event. */
+	static void NotifyLoadingMenuEvent(bool opening);
 
 	/**
 	 * @brief Finds a loaded feature by its short name.

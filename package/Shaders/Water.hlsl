@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
 
-#if defined(HORIZON_FIX)
-#	include "Common/HorizonFix.hlsli"
-#endif
-
 #if defined(UNDERWATERMASK)
 
 #	if defined(VSHADER)
@@ -80,6 +76,9 @@ PS_OUTPUT main(PS_INPUT input)
 #	endif
 
 #	include "Common/SharedData.hlsli"
+#	if defined(EXTENDED_HORIZON)
+#		include "Common/ExtendedHorizon.hlsli"
+#	endif
 
 bool UseUnifiedWater()
 {
@@ -223,8 +222,9 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.HPosition.z = reverseProjection ? worldViewPos.z - heightMult * 0.5 : heightMult * 0.5 + worldViewPos.z;
 	vsout.HPosition.w = worldViewPos.w;
 
-#		if defined(HORIZON_FIX)
-	vsout.HPosition.z = reverseProjection ? max(vsout.HPosition.z, vsout.HPosition.w * HorizonFix::FoldedDepthReversed) : min(vsout.HPosition.z, vsout.HPosition.w * HorizonFix::FoldedDepthStandard);
+#		if defined(EXTENDED_HORIZON)
+	if (ExtendedHorizon::Enabled())
+		vsout.HPosition.z = reverseProjection ? max(vsout.HPosition.z, vsout.HPosition.w * ExtendedHorizon::FoldedDepthReversed) : min(vsout.HPosition.z, vsout.HPosition.w * ExtendedHorizon::FoldedDepthStandard);
 #		endif
 
 #		if defined(STENCIL)
@@ -541,15 +541,15 @@ float GetWaterDeltaLightDistributionFromCos(float3 normal, float3 viewDirection,
 #			include "PhysicalSky/Common.hlsli"
 #		endif
 
-#		if defined(HORIZON_FIX) && (defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG))
+#		if defined(EXTENDED_HORIZON) && (defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG))
 #			include "Common/ViewMedium.hlsli"
 
 /**
  * @brief Adds the view medium between where the scene depth puts this water and where it really is.
  *
  * The medium composite after water (ViewAtmosphere/Composite.cs.hlsl) fogs each pixel at the distance its
- * scene depth gives. With HorizonFix that falls short of the water's true distance in two places: water past
- * the far plane is folded onto it (HorizonFix::FoldedDepthStandard/Reversed), and on a triangle that crosses the far plane the
+ * scene depth gives. With Extended Horizon that falls short of the water's true distance in two places: water past
+ * the far plane is folded onto it (ExtendedHorizon::FoldedDepthStandard/Reversed), and on a triangle that crosses the far plane the
  * folded vertices also pull in the interpolated depth of the fragments in front of it. The skirt's tiles are
  * large, so that reaches well inside the far plane. This applies the medium from the stored point out to the
  * water itself; the composite's camera-to-stored part then completes it to the medium at the true distance:
@@ -587,6 +587,9 @@ float3 ApplyFarWaterMedium(float3 color, float3 worldPosition, float storedDepth
 #		endif
 
 #		include "Common/ShadowSampling.hlsli"
+#		if defined(PHYSICAL_BLOOD)
+#			include "PhysicalBlood/WaterBlood.hlsli"
+#		endif
 
 #		if defined(SIMPLE) || defined(UNDERWATER) || defined(LOD) || defined(SPECULAR)
 float GetWaterFogFade(uint eyeIndex)
@@ -1187,8 +1190,8 @@ bool TryGetWaterRefractionSample(float2 uv, float3 viewDirection, uint eyeIndex,
 	sampledDepth = candidateDepth;
 	sampledDistanceMul = saturate(candidateDistanceMul);
 	sampledWorldPosition = candidatePosition;
-#				if defined(HORIZON_FIX)
-	if (HorizonFix::IsEmptyDepth(rawDepth))
+#				if defined(EXTENDED_HORIZON)
+	if (ExtendedHorizon::Enabled() && ExtendedHorizon::IsEmptyDepth(rawDepth))
 		sampledDistanceMul = 1.0.xxxx;
 #				endif
 	return true;
@@ -1395,8 +1398,8 @@ PS_OUTPUT main(PS_INPUT input)
 		planeMul * float4(length(depthAdjustedViewDirection).xx, abs(viewSurfaceAngle).xx) /
 		FogParam.z);
 
-#					if defined(HORIZON_FIX)
-	if (HorizonFix::IsEmptyDepth(DepthTex.Load(float3(screenPosition, 0)).x))
+#					if defined(EXTENDED_HORIZON)
+	if (ExtendedHorizon::Enabled() && ExtendedHorizon::IsEmptyDepth(DepthTex.Load(float3(screenPosition, 0)).x))
 		distanceMul = 1.0.xxxx;
 #					endif
 #				endif
@@ -1614,6 +1617,9 @@ PS_OUTPUT main(PS_INPUT input)
 
 #				if defined(UNDERWATER)
 	float3 finalSpecularColor = lerp(Color::Water(ShallowColor.xyz), specularColor, 0.5);
+#					if defined(PHYSICAL_BLOOD)
+	diffuseColor = ApplyPhysicalBloodWaterTint(diffuseColor, input.WPosition.xyz, normal, surfaceShadow, eyeIndex);
+#					endif
 	float3 finalColor = saturate(1 - length(input.WPosition.xyz) * 0.002) * ((1 - fresnel) * (diffuseColor - finalSpecularColor)) + finalSpecularColor;
 	// Add ripple and splash color effects for underwater
 #					if defined(WETNESS_EFFECTS) && defined(DEBUG_WETNESS_EFFECTS)
@@ -1669,6 +1675,9 @@ PS_OUTPUT main(PS_INPUT input)
 #						if defined(UNIFIED_WATER_SHALLOW_FALLBACK)
 	float3 shallowSurfaceColor = lerp(diffuseOutput.refractionDiffuseColor, specularColor, lerp(1.0, fresnel, distanceBlendFactor)) + sunColor * sunMul;
 	finalColorPreFog = lerp(finalColorPreFog, shallowSurfaceColor, shallowSurfaceLayerWeight);
+#						endif
+#						if defined(PHYSICAL_BLOOD)
+	finalColorPreFog = ApplyPhysicalBloodWaterTint(finalColorPreFog, input.WPosition.xyz, normal, surfaceShadow, eyeIndex);
 #						endif
 
 #						if defined(PHYSICAL_SKY)
@@ -1748,6 +1757,10 @@ PS_OUTPUT main(PS_INPUT input)
 		shallowSurfaceColor = WaterShallowSurface::GetSurfaceColor(diffuseOutput.refractionDiffuseColor,
 			specularColor, specularFraction, sunColor, sunMul);
 #						endif
+#						if defined(PHYSICAL_BLOOD)
+	float3 unfoggedSurfaceColor = finalColorPreFog;
+	float surfaceTransmission = 1.0f;
+#						endif
 
 #						if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled) {
@@ -1755,6 +1768,9 @@ PS_OUTPUT main(PS_INPUT input)
 		const float waterDist = length(input.WPosition.xyz);
 		const float4 apSample = PhysSky::SampleAp(waterViewDir, input.HPosition.xy, waterDist, ApSampler);
 		finalColorPreFog = finalColorPreFog * apSample.w + apSample.xyz;
+#							if defined(PHYSICAL_BLOOD)
+		surfaceTransmission *= apSample.w;
+#							endif
 #							if defined(UNIFIED_WATER_SHALLOW_FALLBACK)
 		[branch] if (restoreShallowSurface)
 			shallowSurfaceColor = shallowSurfaceColor * apSample.w + apSample.xyz;
@@ -1778,6 +1794,10 @@ PS_OUTPUT main(PS_INPUT input)
 			preFogColor = Color::Fog(lerp(FogNearColor.xyz, FogFarColor.xyz, fogDistanceFactor));
 		}
 #						endif
+#						if defined(PHYSICAL_BLOOD)
+		const float transmissionBeforeFog = surfaceTransmission;
+		surfaceTransmission *= 1.0f - fogDistanceFactor;
+#						endif
 
 #						if defined(IBL)
 		if (SharedData::iblSettings.EnableIBL) {
@@ -1787,6 +1807,9 @@ PS_OUTPUT main(PS_INPUT input)
 #						if defined(EXP_HEIGHT_FOG)
 		if (SharedData::exponentialHeightFogSettings.enabled && !SharedData::PostWaterComposite) {
 			float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFog(input.WPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, preFogColor, float4(input.HPosition.xy * FrameBuffer::DynamicResolutionParams2.xy, input.HPosition.z, 1));
+#							if defined(PHYSICAL_BLOOD)
+			surfaceTransmission = (ExponentialHeightFog::ShouldDisableVanillaFog() ? transmissionBeforeFog : surfaceTransmission) * (1.0f - exponentialHeightFog.w);
+#							endif
 			float linearFogFade = ExponentialHeightFog::GetLinearVanillaFogFade(PosAdjust[eyeIndex].w);
 			if (ExponentialHeightFog::ShouldDisableVanillaFog()) {
 				preFogColor = exponentialHeightFog.xyz;
@@ -1849,6 +1872,13 @@ PS_OUTPUT main(PS_INPUT input)
 #						else
 	float3 finalColor = lerp(refractionColor, finalColorPreFog, waterOpacity);
 #						endif
+#						if defined(PHYSICAL_BLOOD)
+	float4 bloodTint = GetPhysicalBloodWaterTint(input.WPosition.xyz, normal, surfaceShadow, eyeIndex);
+	// Fog is affine, so tint the whole result; shallow refraction would otherwise erase small deposits:
+	// F(blood) = F(surface) + transmission * (blood - surface).
+	float3 foggedBloodColor = finalColorPreFog + surfaceTransmission * (bloodTint.rgb - unfoggedSurfaceColor);
+	finalColor = lerp(finalColor, foggedBloodColor, bloodTint.a);
+#						endif
 #						if defined(WETNESS_EFFECTS) && defined(DEBUG_WETNESS_EFFECTS)
 	// DEBUG MODE: Override water color with debug visualization
 	float3 debugColor = WetnessEffects::GetDebugWetnessColorStandard(waterData.rippleInfo, 2.0, 3.0);
@@ -1858,8 +1888,8 @@ PS_OUTPUT main(PS_INPUT input)
 #						endif
 #					endif
 
-#					if defined(HORIZON_FIX) && (defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG))
-	if (SharedData::PostWaterComposite && inWorld && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
+#					if defined(EXTENDED_HORIZON) && (defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG))
+	if (ExtendedHorizon::Enabled() && SharedData::PostWaterComposite && inWorld && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
 		finalColor = ApplyFarWaterMedium(finalColor, input.WPosition.xyz, input.HPosition.z, screenUV, eyeIndex);
 #					endif
 

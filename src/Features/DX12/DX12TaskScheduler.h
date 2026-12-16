@@ -7,7 +7,6 @@
 #include <BS_thread_pool.hpp>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -63,8 +62,7 @@ namespace DX12
 
 #define DX12_TASK_POLICY(name, deadline, priority, background, serial) \
 	{ #name, "DX12." #name ".QueueUs", "DX12." #name ".ExecutionUs", deadline, WorkerPriority::priority, background, serial }
-	inline constexpr std::array<TaskLanePolicy, kTaskLaneCount> kTaskLanePolicies{{
-		DX12_TASK_POLICY(Acceleration, 4000, Background, false, false),
+	inline constexpr std::array<TaskLanePolicy, kTaskLaneCount> kTaskLanePolicies{ { DX12_TASK_POLICY(Acceleration, 4000, Background, false, false),
 		DX12_TASK_POLICY(Clusters, 8000, Background, false, false),
 		DX12_TASK_POLICY(Grouping, 2500, Deadline, false, false),
 		DX12_TASK_POLICY(RuntimeGeometry, 6000, Background, true, false),
@@ -197,8 +195,8 @@ namespace DX12
 		using ErrorHook = void (*)(TaskLane);
 		using SampleHook = void (*)(TaskLane, double, double, unsigned);
 
-		explicit TaskScheduler(unsigned workers, Clock clock = DefaultClock,
-			int64_t frequency = 1'000'000'000, WorkerHook workerHook = nullptr,
+		explicit TaskScheduler(unsigned workers, Clock clock,
+			int64_t frequency, WorkerHook workerHook = nullptr,
 			ErrorHook errorHook = nullptr, SampleHook sampleHook = nullptr) :
 			capacity(std::max(1u, workers)), tick(clock), ticksPerSecond(frequency),
 			onWorker(workerHook), onError(errorHook), onSample(sampleHook),
@@ -347,13 +345,6 @@ namespace DX12
 			Task task;
 			int64_t queued = 0;
 		};
-
-		static int64_t DefaultClock()
-		{
-			return std::chrono::duration_cast<std::chrono::nanoseconds>(
-				std::chrono::steady_clock::now().time_since_epoch())
-			    .count();
-		}
 
 		double Elapsed(int64_t start, int64_t end) const
 		{

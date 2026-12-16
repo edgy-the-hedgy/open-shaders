@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "LightLimitFix/ShadowCasterManager.h"
+#include "LightLimitFix/SunShadowSettings.h"
 #include "OverlayFeature.h"
 #include "Utils/ClusteredLightData.h"
 #include "Utils/LazyShader.h"
@@ -116,10 +117,11 @@ public:
 	static constexpr uint32_t MAX_SHADOW_DEMAND_SLOTS = 128;
 
 	using PerFrame = ClusteredLighting::PerFrame;
-	using StrictLightDataCB = ClusteredLighting::StrictLightDataCB;
 
-	/** @brief Populate the shared lighting constants for baseline rendering. */
+	/** @brief Populates and returns the per-frame constant buffer data for light visualization settings. */
 	PerFrame GetCommonBufferData();
+
+	using StrictLightDataCB = ClusteredLighting::StrictLightDataCB;
 
 	StrictLightDataCB strictLightDataTemp;
 
@@ -127,6 +129,7 @@ public:
 	std::atomic<uint32_t> clusteredLightCount{ 0 };
 	std::atomic<uint32_t> bufferedParticleLightCount{ 0 };
 
+	// JSON-placed light cache (rebuilt per frame); paired with the light runtime metadata.
 	Util::PlacedLightIntensity placedIntensity;
 
 	ConstantBuffer* strictLightDataCB = nullptr;
@@ -313,7 +316,6 @@ public:
 
 	/** @brief Gathers all active scene lights and uploads them to the GPU light buffer. */
 	void UpdateLights();
-	/** @brief Expose lighting records and the boot-selected cluster layout to consumers. */
 	std::array<ID3D11ShaderResourceView*, 3> GetClusterViews() const;
 	/** @brief Rebuilds the light cluster structure and performs GPU light culling. */
 	void UpdateStructure();
@@ -326,6 +328,8 @@ public:
 	bool BindShadowResourcesCS() const;
 	/** @brief Unbinds the compute-stage slots bound by BindShadowResourcesCS. */
 	void UnbindShadowResourcesCS() const;
+
+	// Shadow rendering helpers (implemented in LightLimitFix/ShadowRenderer.cpp)
 
 	/**
 	 * @brief Checks whether a BSLight is valid (non-null and not hidden).
@@ -374,6 +378,8 @@ public:
 		/// Widens a point light's shadow edge with the distance between caster and receiver, sized by the light's own size; 0 keeps every edge hard.
 		float SoftShadowScale = 0.0f;
 
+		LightLimitFixSunShadows::Settings SunShadows;
+
 		// Light attach gate: skips the engine's per-frame attach walk for unchanged dynamic lights.
 		bool SkipRedundantLightAttach = true;
 		int LightAttachRefreshFrames = 60;
@@ -394,6 +400,7 @@ public:
 
 	eastl::hash_map<RE::NiNode*, uint8_t> roomNodes;
 
+	/** @brief Contains vtable hooks for BSLightingShader, BSEffectShader, and BSWaterShader geometry setup. */
 	struct Hooks
 	{
 		struct AIProcess_CalculateLightValue_GetLuminance

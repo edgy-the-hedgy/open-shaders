@@ -1129,6 +1129,8 @@ namespace Hooks
 	{
 		static void thunk(int64_t a1)
 		{
+			// Loading screens can render the UI without a world or shadow pass.
+			globals::state->DispatchSceneTransitions();
 			const bool temporal = Util::GetTemporal();
 			globals::state->UpdateSharedData(false, false);
 			Util::SetTemporal(temporal && globals::state->isLoadingMenuOpen);
@@ -1499,7 +1501,9 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
-	// A transient invalid render-pass pointer must leave the draw eligible.
+	// Returns true when LightLimitFix wants to cull this render pass because the geometry was
+	// recognized as a particle light marked with `Cull = true` in its INI config. The SEH guard
+	// fails open so a transient bad render-pass pointer cannot crash a render-thread hook.
 	bool ShouldSkipRenderPassForParticleLights(RE::BSRenderPass* a_pass)
 	{
 #if defined(_MSC_VER)

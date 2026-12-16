@@ -1,8 +1,8 @@
 #pragma once
 
-#include "AdaptiveWorkloadBudget.h"
 #include "DX12ControlMode.h"
 #include "../OverlayFeature.h"
+#include "AdaptiveWorkloadBudget.h"
 
 #include <atomic>
 #include <memory>
@@ -57,7 +57,11 @@ struct DX12Control final : OverlayFeature
 	bool ExecutesLegacyShadows() const { return IsActive() && GetExecutionPolicy().legacyShadows; }
 	/** @brief Baseline features excluded from this session before their initialization. */
 	bool SuppressesFeature(std::string_view feature) const;
+	std::span<const FeatureReplacement> GetFeatureReplacements() const override;
+	bool ReplacesFeature(std::string_view feature, ReplacementState state) const override;
 	const char* GetSettingsLockReason(std::string_view feature) const override;
+	bool HasActiveFeatureReplacements() const override { return UsesNativeLLF(); }
+	bool HasRequestedFeatureReplacements() const override;
 	bool SupportsVR() override { return false; }
 	std::string_view GetShaderDefineName() override { return "LIGHT_LIMIT_FIX"; }
 	std::vector<std::pair<std::string_view, std::string_view>> GetShaderDefineOptions() override;
@@ -96,6 +100,13 @@ struct DX12Control final : OverlayFeature
 	std::function<void()> OnRenderPassBegin(const RE::BSRenderPass* pass) override;
 	bool WantsOpaqueRasterReadyHook() const override { return IsActive(); }
 	void OnOpaqueRasterReady() override;
+	bool WantsPreShadowMapsCompleteHook() const override { return UsesNativeLLF(); }
+	void OnPreShadowMapsComplete() override;
+	bool WantsWorldCameraHooks() const override { return UsesNativeLLF(); }
+	void OnWorldCameraBuilt(RE::BSGraphics::CameraStateData& a_entry, bool a_jitter) override;
+	void OnWorldCameraPublished() override;
+	bool WantsFrameJitterReadyHook() const override { return UsesNativeLLF(); }
+	void OnFrameJitterReady() override;
 	bool WantsLoadingMenuEvent() const override { return IsActive(); }
 	void OnLoadingMenuEvent(bool opening) override;
 	void OnSceneTransitionReset(bool opening) override;
@@ -110,6 +121,7 @@ private:
 		Stopped
 	};
 	std::atomic<SessionState> session{ SessionState::Inactive };
+	LUID probedAdapter{};
 	NativeLLF::LightingFeature& Lighting();
 	void DrawModeSelector();
 	void DrawSimpleSettings();
