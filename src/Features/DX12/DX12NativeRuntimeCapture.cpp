@@ -6,6 +6,7 @@
 
 #include "Globals.h"
 #include "Utils/TracyZones.h"
+#include "Utils/PerfUtils.h"
 
 #include <algorithm>
 #include <bit>
@@ -103,6 +104,11 @@ namespace DX12Native
 		ResetCaptureLocked();
 		activeCenter = {};
 		activeSize = 0;
+		acquisitionRate = {};
+		acquisitionFrame = UINT32_MAX;
+		acquisitionTick = 0;
+		acquisitionBudgetUs = acquisitionSpentUs = 0;
+		acquisitionBytes = acquisitionDeferred = 0;
 	}
 
 	void RuntimeGeometryCapture::ResetCaptureLocked()
@@ -172,7 +178,7 @@ namespace DX12Native
 	}
 
 	void RuntimeGeometryCapture::Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
-		const std::shared_ptr<const DX12::Grid>& grid)
+		const std::shared_ptr<const DX12::Grid>& grid, bool budgetNewCapture)
 	{
 		if (!grid || !grid->requested.front().scope || !candidate.vertices || !candidate.indices ||
 			candidate.referenceKey.empty() || candidate.shapeName.empty() ||
@@ -189,6 +195,7 @@ namespace DX12Native
 		const uint64_t stableKey = StableObjectKey(candidate);
 		const uint64_t objectKey = stableKey ? stableKey : id;
 		uint64_t admittedGeneration = 0;
+		int64_t captureStarted = 0;
 		{
 			std::scoped_lock lock(mutex);
 			if (closing)
@@ -249,6 +256,35 @@ namespace DX12Native
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
 				return;
+			if (budgetNewCapture) {
+				const auto tick = Util::GetQpcTicks();
+				if (acquisitionFrame != frame) {
+					if (acquisitionFrame != UINT32_MAX) {
+						TracyPlot("DX12.RuntimeGeometry.CaptureUs", acquisitionSpentUs);
+						TracyPlot("DX12.RuntimeGeometry.BudgetUs", acquisitionBudgetUs);
+						TracyPlot("DX12.RuntimeGeometry.Bytes", int64_t(acquisitionBytes));
+						TracyPlot("DX12.RuntimeGeometry.Deferred", int64_t(acquisitionDeferred));
+					}
+					const auto frequency = Util::GetQpcFrequency();
+					if (acquisitionFrame != UINT32_MAX && frame - acquisitionFrame == 1u && tick > acquisitionTick && frequency > 0)
+						acquisitionRate.Sample(double(tick - acquisitionTick) * 1000.0 / double(frequency),
+							DX12::WorkloadBudget().Snapshot().settings.targetFps);
+					else
+						acquisitionRate.ResetTiming();
+					acquisitionFrame = frame;
+					acquisitionTick = tick;
+					constexpr double kRuntimeCaptureSliceUs = 1000.0;
+					acquisitionBudgetUs = std::min(scheduler->CaptureBudgetUs(kRuntimeCaptureSliceUs),
+						DX12::EngineCaptureBudget(kRuntimeCaptureSliceUs, 0.0, false, acquisitionRate.requestedStage));
+					acquisitionSpentUs = 0;
+					acquisitionBytes = acquisitionDeferred = 0;
+				}
+				if (acquisitionSpentUs >= acquisitionBudgetUs) {
+					++acquisitionDeferred;
+					return;
+				}
+				captureStarted = tick;
+			}
 			DX12::PreparationMemoryReservation metadata(sizeof(uint64_t) * 16u);
 			if (!metadata)
 				return;
@@ -265,6 +301,17 @@ namespace DX12Native
 		}
 
 		bool transferred = false;
+		const SKSE::stl::scope_exit charge([&]() noexcept {
+			if (!captureStarted)
+				return;
+			const auto elapsed = Util::QpcElapsedUs(captureStarted, Util::GetQpcTicks(), Util::GetQpcFrequency());
+			std::scoped_lock lock(mutex);
+			if (acquisitionFrame == frame) {
+				acquisitionSpentUs += elapsed;
+				if (transferred)
+					acquisitionBytes += bytes;
+			}
+		});
 		const SKSE::stl::scope_exit reservation([&]() noexcept {
 			if (!transferred)
 				Complete(admittedGeneration, objectKey, id, {});

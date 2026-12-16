@@ -6,6 +6,7 @@
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiNode.h"
 #include "RE/N/NiRTTI.h"
+#include "RE/T/TESObjectREFR.h"
 
 #include <array>
 #include <cstdint>
@@ -31,6 +32,32 @@ namespace DX12Native
 		GeometryRejection rejection = GeometryRejection::None;
 		explicit operator bool() const { return receiver || caster; }
 	};
+
+	// Full Native placement ownership is independent of mesh/BLAS reuse.
+	enum class PlacementMobility : uint8_t { Unknown, Static, RigidMover, Actor };
+	inline PlacementMobility ClassifyFullNativePlacement(RE::TESObjectREFR* reference)
+	{
+		if (!reference || reference->IsDeleted() || reference->IsDisabled())
+			return PlacementMobility::Unknown;
+		if (reference->IsActor())
+			return PlacementMobility::Actor;
+		const auto* base = reference->GetBaseObject();
+		if (!base)
+			return PlacementMobility::Unknown;
+		if (!reference->IsDynamicForm() && !reference->HasVMAD() &&
+			base->Is(RE::FormType::Static, RE::FormType::StaticCollection))
+			return PlacementMobility::Static;
+		// Authored FormIDs, sleeping physics and furniture do not prove immobility.
+		return PlacementMobility::RigidMover;
+	}
+
+	inline bool HasControlledPlacementAncestor(RE::BSGeometry& geometry)
+	{
+		for (RE::NiAVObject* node = &geometry; node; node = node->parent)
+			if (node->GetControllers() != nullptr)
+				return true;
+		return false;
+	}
 
 	// Mesh names are never admission criteria; camera-facing node types and authored material flags are.
 	inline bool HasBillboardAncestor(const RE::NiAVObject* parent, uint32_t frame)

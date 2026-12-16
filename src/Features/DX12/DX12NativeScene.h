@@ -29,6 +29,8 @@ struct DX12NativeScene final
 	uint32_t NativeLLFObservationInterval() const;
 	json GetStatus() const;
 	bool CasterInTlas(RE::BSGeometry& geometry) const;
+	// Only the fully published opaque static receiver can bypass raster setup.
+	bool CanBypassResidentOpaquePass(RE::BSGeometry& geometry) const;
 	void AuditCasterCoverage(RE::BSGeometry& geometry) const;
 	std::shared_ptr<const DX12Native::TopLevel> GetPublishedScene() const { return runtime ? runtime->acceleration.GetScene() : nullptr; }
 	std::shared_ptr<const DX12Native::CharacterCasterFrame> GetPublishedCharacters() const { return publishedCharacters.load(std::memory_order_acquire); }
@@ -137,4 +139,6 @@ private:
 	std::atomic<uint32_t> preparedExclusionRadius{ SettingsDefaults::preparedRadius };
 	std::atomic<bool> coverageAudit{ false };
 	mutable std::atomic<uint64_t> coveredCasterChecks{ 0 }, missingCasterChecks{ 0 };
+	mutable std::atomic<uint64_t> residentRasterBypasses{ 0 };
+	std::atomic<uint64_t> incompleteCharacterCandidates{ 0 }, reconciledCharacterCandidates{ 0 };
 };
