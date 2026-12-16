@@ -1029,6 +1029,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	candidate.primaryReceiver = participation.receiver;
 	candidate.shadowCaster = participation.caster;
 	candidate.heldKey = heldKey;
+	candidate.verifiedStaticPlacement = fullNative && mobility == DX12Native::PlacementMobility::Static;
 	candidate.stride = stride;
 	candidate.vertexCount = counts.vertexCount;
 	candidate.triangleCount = counts.triangleCount;
@@ -1145,55 +1146,6 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry) const
 	return false;
 }
 
-bool DX12NativeScene::CanBypassResidentOpaquePass(RE::BSGeometry& geometry) const
-{
-	if (!runtime || !globals::features::dx12Control.GetExecutionPolicy().fullNative || !IsNativeFrameReady())
-		return false;
-	const auto scene = runtime->acceleration.GetScene();
-	const auto grid = globals::features::dx12Resources().GetGrid();
-	if (!scene || !scene->inputs || !grid || scene->scope != nativeSceneScope.load(std::memory_order_acquire) ||
-		scene->geometryRevision != grid->geometryRevision)
-		return false;
-	const auto* tri = geometry.AsTriShape();
-	const auto& rt = geometry.GetGeometryRuntimeData();
-	if (!tri || !rt.rendererData || !rt.shaderProperty || !rt.shaderProperty->material ||
-		rt.skinInstance || rt.alphaProperty || geometry.AsDynamicTriShape())
-		return false;
-	const auto frame = globals::game::graphicsState->GetFrameCount();
-	if (!DX12Native::ClassifyGeometryWithRuntime(geometry, rt, false, false, frame, true).receiver)
-		return false;
-	bool read = false;
-	auto* reference = Util::FindSceneOwner(&geometry, false, &read);
-	if (!read || DX12Native::ClassifyFullNativePlacement(reference) != DX12Native::PlacementMobility::Static ||
-		DX12Native::HasControlledPlacementAncestor(geometry))
-		return false;
-	const auto counts = tri->GetTrishapeRuntimeData();
-	const DX12::CasterSource live{ reinterpret_cast<uintptr_t>(&geometry),
-		reinterpret_cast<uintptr_t>(rt.rendererData->rawVertexData), reinterpret_cast<uintptr_t>(rt.rendererData->rawIndexData),
-		counts.vertexCount, uint32_t(counts.triangleCount) * 3u, rt.vertexDesc.GetSize(), 0 };
-	std::array<float, 12> transform{};
-	for (uint32_t row = 0; row < 3; ++row)
-		for (uint32_t col = 0; col < 3; ++col)
-			transform[4 * row + col] = geometry.world.rotate.entry[row][col] * geometry.world.scale;
-	transform[3] = geometry.world.translate.x;
-	transform[7] = geometry.world.translate.y;
-	transform[11] = geometry.world.translate.z;
-	const auto [first, last] = scene->inputs->casterSources.equal_range(live.geometry);
-	for (auto it = first; it != last; ++it) {
-		const auto& shape = scene->inputs->geometry[it->second];
-		if (!shape->primaryReceiver || shape->material.diffusePath.empty() ||
-			!DX12::SameCasterSource(shape->casterSource, live, shape->transform, transform))
-			continue;
-		const auto material = NativeGeometry::CaptureMaterial(rt.shaderProperty->material);
-		if (shape->material.identity != material.identity || shape->material.diffusePath != material.diffusePath ||
-			shape->material.uvTransform != material.uvTransform || shape->material.clampMode != material.clampMode)
-			return false;
-		residentRasterBypasses.fetch_add(1, std::memory_order_relaxed);
-		return true;
-	}
-	return false;
-}
-
 void DX12NativeScene::AuditCasterCoverage(RE::BSGeometry& geometry) const
 {
 	if (!runtime)
@@ -1211,7 +1163,7 @@ json DX12NativeScene::GetStatus() const
 		{ "clusters", runtime->shadows ? NativeLLF::GetRenderer().GetClusterStatus() : json::object() },
 		{ "legacyShadowRuntime", runtime->shadows.has_value() },
 		{ "nativeFrameReady", IsNativeFrameReady() },
-		{ "residentRasterBypasses", residentRasterBypasses.load(std::memory_order_relaxed) },
+		{ "worldRasterBypasses", worldRasterBypasses.load(std::memory_order_relaxed) },
 		{ "incompleteCharacterCandidates", incompleteCharacterCandidates.load(std::memory_order_relaxed) },
 		{ "reconciledCharacterCandidates", reconciledCharacterCandidates.load(std::memory_order_relaxed) },
 		{ "perLightVisibility", globals::features::dx12Control.ExecutesLegacyShadows() } };

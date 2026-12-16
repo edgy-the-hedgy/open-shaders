@@ -2,6 +2,7 @@
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
+#include "SceneCapturePolicy.h"
 #include "SystemMemoryBudget.h"
 
 #include "Globals.h"
@@ -105,7 +106,7 @@ namespace DX12Native
 		activeCenter = {};
 		activeSize = 0;
 		acquisitionRate = {};
-		acquisitionFrame = UINT32_MAX;
+		acquisitionFrame = acquisitionBurstFrame = UINT32_MAX;
 		acquisitionTick = 0;
 		acquisitionBudgetUs = acquisitionSpentUs = 0;
 		acquisitionBytes = acquisitionDeferred = 0;
@@ -204,6 +205,12 @@ namespace DX12Native
 				ResetCaptureLocked();
 				activeCenter = center;
 				activeSize = grid->size;
+				acquisitionBurstFrame = frame;
+				acquisitionRate = {};
+				acquisitionFrame = UINT32_MAX;
+				acquisitionTick = 0;
+				acquisitionBudgetUs = acquisitionSpentUs = 0;
+				acquisitionBytes = acquisitionDeferred = 0;
 				for (const auto& item : grid->runtimeShapes) {
 					if (!item.shape || !item.shape->casterSource.geometry)
 						continue;
@@ -226,33 +233,35 @@ namespace DX12Native
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
-			if (frame - lastObservationPrune > 120u) {
-				lastObservationPrune = frame;
-				std::erase_if(stableObservations, [frame](const auto& entry) {
-					return frame - entry.second.frame > 120u;
-				});
-			}
-			if (!stableObservations.contains(objectKey)) {
-				DX12::PreparationMemoryReservation metadata(sizeof(Observation) + sizeof(uint64_t) * 8u);
-				if (!metadata)
-					return;
-				try {
-					stableObservations.try_emplace(objectKey);
-				} catch (...) {
-					return;
+			if (!candidate.verifiedStaticPlacement) {
+				if (frame - lastObservationPrune > 120u) {
+					lastObservationPrune = frame;
+					std::erase_if(stableObservations, [frame](const auto& entry) {
+						return frame - entry.second.frame > 120u;
+					});
 				}
+				if (!stableObservations.contains(objectKey)) {
+					DX12::PreparationMemoryReservation metadata(sizeof(Observation) + sizeof(uint64_t) * 8u);
+					if (!metadata)
+						return;
+					try {
+						stableObservations.try_emplace(objectKey);
+					} catch (...) {
+						return;
+					}
+				}
+				auto& seen = stableObservations.at(objectKey);
+				if (seen.identity != id) {
+					seen = { id, frame, 1u };
+				} else if (seen.frame != frame) {
+					if (frame - seen.frame > 4u)
+						seen.count = 0;
+					seen.frame = frame;
+					seen.count = std::min(seen.count + 1u, 3u);
+				}
+				if (seen.count < 3u)
+					return;
 			}
-			auto& seen = stableObservations.at(objectKey);
-			if (seen.identity != id) {
-				seen = { id, frame, 1u };
-			} else if (seen.frame != frame) {
-				if (frame - seen.frame > 4u)
-					seen.count = 0;
-				seen.frame = frame;
-				seen.count = std::min(seen.count + 1u, 3u);
-			}
-			if (seen.count < 3u)
-				return;
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
 				return;
@@ -273,9 +282,14 @@ namespace DX12Native
 						acquisitionRate.ResetTiming();
 					acquisitionFrame = frame;
 					acquisitionTick = tick;
-					constexpr double kRuntimeCaptureSliceUs = 1000.0;
-					acquisitionBudgetUs = std::min(scheduler->CaptureBudgetUs(kRuntimeCaptureSliceUs),
-						DX12::EngineCaptureBudget(kRuntimeCaptureSliceUs, 0.0, false, acquisitionRate.requestedStage));
+					const bool warming = frame - acquisitionBurstFrame < DX12::kNativeAcquisitionBurstFrames;
+					const double requestedUs = DX12::NativeRuntimeCaptureSliceUs(warming);
+					// Cold acquisition deliberately favors coverage over transient FPS.
+					// Existing memory reservations and native queue bounds still apply.
+					acquisitionBudgetUs = warming ? requestedUs :
+						std::min(scheduler->CaptureBudgetUs(requestedUs),
+							DX12::EngineCaptureBudget(requestedUs, 0.0, false, acquisitionRate.requestedStage));
+					TracyPlot("DX12.RuntimeGeometry.Burst", int64_t(warming));
 					acquisitionSpentUs = 0;
 					acquisitionBytes = acquisitionDeferred = 0;
 				}

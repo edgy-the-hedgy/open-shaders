@@ -27,6 +27,8 @@ namespace DX12Native
 		const uint16_t* indices = nullptr;
 		uint32_t stride = 0, vertexCount = 0, triangleCount = 0;
 		bool primaryReceiver = true, shadowCaster = true;
+		// Positively classified static placements need no multi-frame stability probation.
+		bool verifiedStaticPlacement = false;
 		uint64_t objectIdentity = 0;  // Per-session BSGeometry identity independent of NIF shape names.
 		// Key of the drawn shape, unset when not computed.
 		std::optional<HeldGeometryKey> heldKey;
@@ -114,7 +116,7 @@ namespace DX12Native
 		// Full Native acquisition uses the existing scheduler's pressure policy and
 		// the engine-frame rate controller, without throttling required live poses.
 		DX12::FrameRateController acquisitionRate;
-		uint32_t acquisitionFrame = UINT32_MAX;
+		uint32_t acquisitionFrame = UINT32_MAX, acquisitionBurstFrame = UINT32_MAX;
 		int64_t acquisitionTick = 0;
 		double acquisitionBudgetUs = 0, acquisitionSpentUs = 0;
 		uint64_t acquisitionBytes = 0, acquisitionDeferred = 0;

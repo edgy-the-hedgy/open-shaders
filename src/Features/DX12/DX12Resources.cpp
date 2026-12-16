@@ -1610,9 +1610,15 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	constexpr double kLoadingCaptureSliceUs = 4000.0;
 	constexpr double kGameplayCaptureSliceUs = 2000.0;
 	const auto captureStarted = Util::GetQpcTicks();
-	const double requestedSliceUs = loading ? kLoadingCaptureSliceUs : kGameplayCaptureSliceUs;
-	const double effectiveSliceUs = scheduler ? scheduler->CaptureBudgetUs(requestedSliceUs) : requestedSliceUs;
-	const auto captureLimit = loading && scheduler ? std::min(worker->Capacity(), scheduler->CaptureAllowance(true, kLoadingCaptureSliceUs)) : 1u;
+	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+	const bool nativeCold = fullNative && (loading || needActive ||
+		(sceneCapture && std::ranges::contains(neighborhood->requested, sceneCapture->request.key)));
+	const double requestedSliceUs = fullNative ? DX12::NativeSceneCaptureSliceUs(loading, nativeCold) :
+		loading ? kLoadingCaptureSliceUs : kGameplayCaptureSliceUs;
+	const double effectiveSliceUs = scheduler && !nativeCold ? scheduler->CaptureBudgetUs(requestedSliceUs) : requestedSliceUs;
+	const auto captureLimit = nativeCold ? worker->Capacity() :
+		loading && scheduler ? std::min(worker->Capacity(), scheduler->CaptureAllowance(true, kLoadingCaptureSliceUs)) : 1u;
+	TracyPlot("DX12.SceneCapture.NativeCold", int64_t(nativeCold));
 	for (unsigned captured = 0; captured < captureLimit && worker->CanAccept(); ++captured) {
 		if (captured && Util::QpcElapsedUs(captureStarted, Util::GetQpcTicks(), Util::GetQpcFrequency()) >= effectiveSliceUs)
 			break;

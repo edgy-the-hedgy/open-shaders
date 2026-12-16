@@ -53,9 +53,9 @@
 
 namespace
 {
-	// Suppress the final GPU submission, not the engine's render-pass execution.
-	// Keep the scope on the render thread and inside verified world geometry passes.
-	// Upload, animation, asset discovery and state restoration still run.
+	// Native gameplay lighting passes are input observations, not raster work.
+	// Keep the existing world/compatibility scope; utility and unknown passes
+	// retain their previous execution policy.
 	bool nativeWorldDrawHooksInstalled = false;
 	thread_local bool suppressNativeWorldDraw = false;
 	thread_local Hooks::NativeAuxiliaryRasterPass nativeAuxiliaryRasterPass = Hooks::NativeAuxiliaryRasterPass::None;
@@ -97,12 +97,15 @@ namespace
 		bool previous;
 	};
 
-	// Keep feature observation/cleanup scopes intact; never bypass auxiliary/UI.
-	bool CanBypassNativeResidentPass(const RE::BSRenderPass* pass, bool alphaTest)
+	// The native world owns the image even while acquisition is incomplete.
+	// Observation scopes run first. No per-object material, TLAS, alpha or
+	// residency eligibility check is needed to omit the discarded raster pass.
+	bool SkipNativeWorldRasterPass()
 	{
-		return suppressNativeWorldDraw && !alphaTest &&
-			nativeAuxiliaryRasterPass == Hooks::NativeAuxiliaryRasterPass::None &&
-			pass && pass->geometry && globals::features::dx12NativeScene().CanBypassResidentOpaquePass(*pass->geometry);
+		if (!suppressNativeWorldDraw || nativeAuxiliaryRasterPass != Hooks::NativeAuxiliaryRasterPass::None)
+			return false;
+		globals::features::dx12NativeScene().RecordWorldRasterBypass();
+		return true;
 	}
 
 	bool SuppressNativeRasterSubmission()
@@ -1583,7 +1586,7 @@ namespace Hooks
 		std::optional<NativeWorldDrawScope> nativeDrawScope;
 		if (nativeWorldDrawHooksInstalled)
 			nativeDrawScope.emplace(a_pass);
-		if (nativeDrawScope && CanBypassNativeResidentPass(a_pass, a_alphaTest))
+		if (nativeDrawScope && SkipNativeWorldRasterPass())
 			return;
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1606,7 +1609,7 @@ namespace Hooks
 		std::optional<NativeWorldDrawScope> nativeDrawScope;
 		if (nativeWorldDrawHooksInstalled)
 			nativeDrawScope.emplace(a_pass);
-		if (nativeDrawScope && CanBypassNativeResidentPass(a_pass, a_alphaTest))
+		if (nativeDrawScope && SkipNativeWorldRasterPass())
 			return;
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1629,7 +1632,7 @@ namespace Hooks
 		std::optional<NativeWorldDrawScope> nativeDrawScope;
 		if (nativeWorldDrawHooksInstalled)
 			nativeDrawScope.emplace(a_pass);
-		if (nativeDrawScope && CanBypassNativeResidentPass(a_pass, a_alphaTest))
+		if (nativeDrawScope && SkipNativeWorldRasterPass())
 			return;
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1651,7 +1654,7 @@ namespace Hooks
 		std::optional<NativeWorldDrawScope> nativeDrawScope;
 		if (nativeWorldDrawHooksInstalled)
 			nativeDrawScope.emplace(a_pass);
-		if (nativeDrawScope && CanBypassNativeResidentPass(a_pass, a_alphaTest))
+		if (nativeDrawScope && SkipNativeWorldRasterPass())
 			return;
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
