@@ -73,7 +73,8 @@ namespace Hooks
 		NativeAuxiliaryRasterScope& operator=(const NativeAuxiliaryRasterScope&) = delete;
 
 	private:
-		NativeAuxiliaryRasterPass previous;
+		NativeAuxiliaryRasterPass previous = NativeAuxiliaryRasterPass::None;
+		bool engaged = false;
 	};
 
 	/** @brief Marks a paraboloid shadow map pass: inside it Utility paraboloid shadow draws get the seam clip geometry shader, which is unbound when the scope ends. */

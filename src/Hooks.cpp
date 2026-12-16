@@ -180,14 +180,19 @@ namespace
 	}
 }
 
-Hooks::NativeAuxiliaryRasterScope::NativeAuxiliaryRasterScope(NativeAuxiliaryRasterPass pass) :
-	previous(std::exchange(nativeAuxiliaryRasterPass,
-		pass != NativeAuxiliaryRasterPass::None && CanSuppressNativeRaster() ? pass : NativeAuxiliaryRasterPass::None))
-{}
+Hooks::NativeAuxiliaryRasterScope::NativeAuxiliaryRasterScope(NativeAuxiliaryRasterPass pass)
+{
+	if (!nativeWorldDrawHooksInstalled)
+		return;
+	previous = std::exchange(nativeAuxiliaryRasterPass,
+		pass != NativeAuxiliaryRasterPass::None && CanSuppressNativeRaster() ? pass : NativeAuxiliaryRasterPass::None);
+	engaged = true;
+}
 
 Hooks::NativeAuxiliaryRasterScope::~NativeAuxiliaryRasterScope()
 {
-	nativeAuxiliaryRasterPass = previous;
+	if (engaged)
+		nativeAuxiliaryRasterPass = previous;
 }
 
 Hooks::ParaboloidClipScope::ParaboloidClipScope()
@@ -840,7 +845,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
 	func(isCompute);
-	const bool skipRasterPreparation = !isCompute && SuppressNativeRasterSubmission();
+	const bool skipRasterPreparation = nativeWorldDrawHooksInstalled && !isCompute && SuppressNativeRasterSubmission();
 	globals::state->Draw(isCompute, skipRasterPreparation);
 	if (!isCompute && !skipRasterPreparation) {
 		globals::state->BindVertexPermutationData();

@@ -655,6 +655,8 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 	if (!runtimeFence.fence12 || !EnsureRuntimeCommandContexts())
 		return nullptr;
 
+	const auto sharedCompleted = runtimeFence.fence12->GetCompletedValue();
+	const auto nativeCompleted = runtimeNativeFence.fence12 ? runtimeNativeFence.fence12->GetCompletedValue() : UINT64_MAX;
 	const uint32_t commandContextCount = static_cast<uint32_t>(runtimeCommandContexts.size());
 	for (uint32_t i = 0; i < commandContextCount; ++i) {
 		const uint32_t index = (runtimeCommandContextCursor + i) % commandContextCount;
@@ -662,11 +664,8 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 		if (!commandContext.commandAllocator || !commandContext.commandList)
 			continue;
 		if (commandContext.fenceValue != 0) {
-			const auto& timeline = commandContext.nativeTimeline ? runtimeNativeFence : runtimeFence;
-			if (!timeline.fence12 || commandContext.fenceValue == UINT64_MAX)
-				continue;
-			const auto completedValue = timeline.fence12->GetCompletedValue();
-			if (completedValue == UINT64_MAX || completedValue < commandContext.fenceValue)
+			const auto completedValue = commandContext.nativeTimeline ? nativeCompleted : sharedCompleted;
+			if (commandContext.fenceValue == UINT64_MAX || completedValue == UINT64_MAX || completedValue < commandContext.fenceValue)
 				continue;
 		}
 
@@ -843,19 +842,23 @@ bool FidelityFX::PollRuntimeUpscalerTeardownIdle()
 			pendingRuntimeTeardownD3D12FenceValue = 0;
 		}
 
-		if (swapChain.d3d11Context && runtimeFence.fence11 && runtimeFence.fence12) {
-			if (pendingRuntimeTeardownD3D11FenceValue == 0) {
-				pendingRuntimeTeardownD3D11FenceValue = runtimeFence.Next();
-				DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), pendingRuntimeTeardownD3D11FenceValue));
-				swapChain.d3d11Context->Flush();
+		// Once the DX12 drain is submitted, poll that exact value. A new DX11
+		// signal on the shared fence could otherwise overtake the pending queue drain.
+		if (pendingRuntimeTeardownD3D12FenceValue == 0) {
+			if (swapChain.d3d11Context && runtimeFence.fence11 && runtimeFence.fence12) {
+				if (pendingRuntimeTeardownD3D11FenceValue == 0) {
+					pendingRuntimeTeardownD3D11FenceValue = runtimeFence.Next();
+					DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), pendingRuntimeTeardownD3D11FenceValue));
+					swapChain.d3d11Context->Flush();
+				}
+
+				if (runtimeFence.fence12->GetCompletedValue() < pendingRuntimeTeardownD3D11FenceValue)
+					return false;
+
+				pendingRuntimeTeardownD3D11FenceValue = 0;
+			} else if (globals::d3d::context) {
+				globals::d3d::context->Flush();
 			}
-
-			if (runtimeFence.fence12->GetCompletedValue() < pendingRuntimeTeardownD3D11FenceValue)
-				return false;
-
-			pendingRuntimeTeardownD3D11FenceValue = 0;
-		} else if (globals::d3d::context) {
-			globals::d3d::context->Flush();
 		}
 
 		if (swapChain.commandQueue && runtimeFence.fence12) {
