@@ -2545,11 +2545,12 @@ void Upscaling::SetupResources()
 	// Create jitter offset constant buffer for depth upscaling
 	jitterCB = new ConstantBuffer(ConstantBufferDesc<JitterCB>(), "Upscaling::JitterCB");
 
-	// Create upscaling data constant buffer for encode textures compute shader
-	upscalingDataCB = new ConstantBuffer(ConstantBufferDesc<UpscalingDataCB>(), "Upscaling::UpscalingDataCB");
-
-	// Create camera reprojection matrices constant buffer for menu motion vectors
-	cameraMotionVectorsCB = new ConstantBuffer(ConstantBufferDesc<CameraMotionVectorsCB>(), "Upscaling::CameraMotionVectorsCB");
+	const bool fullNative = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	if (!fullNative) {
+		// The baseline encoder and menu motion shader are never called by NC.
+		upscalingDataCB = new ConstantBuffer(ConstantBufferDesc<UpscalingDataCB>(), "Upscaling::UpscalingDataCB");
+		cameraMotionVectorsCB = new ConstantBuffer(ConstantBufferDesc<CameraMotionVectorsCB>(), "Upscaling::CameraMotionVectorsCB");
+	}
 
 	// Create blend state for depth upscaling
 	D3D11_BLEND_DESC blendDesc = {};
@@ -2577,7 +2578,8 @@ void Upscaling::SetupResources()
 
 	CheckResources(GetUpscaleMethod());
 
-	rcas.Initialize();
+	if (!fullNative)
+		rcas.Initialize();
 
 	if (IsFrameGenerationDx12PathActive())
 		dx12SwapChain.CreateSharedResources();

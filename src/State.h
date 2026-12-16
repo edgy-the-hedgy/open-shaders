@@ -115,6 +115,7 @@ public:
 	/**
 	 * @brief Per-draw-call hook: updates feature state, constant buffers, and overlay.
 	 * @param a_isCompute True when the engine is setting up a compute dispatch rather than a draw.
+	 * @param a_skipRasterPreparation True only for a verified native-suppressed graphics submission.
 	 */
 	void Draw(bool a_isCompute, bool a_skipRasterPreparation = false);
 	/** @brief Keeps one GPU timer open across each contiguous batch of Grass draw calls. */

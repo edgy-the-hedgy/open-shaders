@@ -58,6 +58,13 @@ namespace
 	// Upload, animation, asset discovery and state restoration still run.
 	bool nativeWorldDrawHooksInstalled = false;
 	thread_local bool suppressNativeWorldDraw = false;
+	thread_local Hooks::NativeAuxiliaryRasterPass nativeAuxiliaryRasterPass = Hooks::NativeAuxiliaryRasterPass::None;
+
+	bool CanSuppressNativeRaster()
+	{
+		return nativeWorldDrawHooksInstalled && globals::features::upscaling.UseNativeWorldPresentation() &&
+			globals::features::dx12NativeScene().IsNativeFrameReady();
+	}
 
 	class NativeWorldDrawScope
 	{
@@ -72,15 +79,17 @@ namespace
 	private:
 		static bool ShouldSuppress(const RE::BSRenderPass* pass)
 		{
-			if (!nativeWorldDrawHooksInstalled)
-				return false;
 			const auto* state = globals::state;
-			if (!state || !(state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld)) ||
-				(state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) ||
-				!globals::features::upscaling.UseNativeWorldPresentation() ||
-				!globals::features::dx12NativeScene().IsNativeFrameReady())
+			if (!state || !CanSuppressNativeRaster())
 				return false;
-			// Utility, UI, image-space, unknown and auxiliary passes fail open.
+			const auto flags = state->permutationData.ExtraShaderDescriptor;
+			const bool reflection = (flags & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
+			const bool world = (flags & static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld)) != 0;
+			using Pass = Hooks::NativeAuxiliaryRasterPass;
+			if (!((world && !reflection && nativeAuxiliaryRasterPass == Pass::None) ||
+				(reflection && nativeAuxiliaryRasterPass == Pass::WaterReflection)))
+				return false;
+			// Utility, UI, image-space, unknown and unclassified reflection passes fail open.
 			return pass && pass->geometry && pass->shaderProperty &&
 				pass->shaderProperty == pass->geometry->GetGeometryRuntimeData().shaderProperty.get() &&
 				pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get();
@@ -88,10 +97,31 @@ namespace
 		bool previous;
 	};
 
-	bool SuppressNativeLightingSubmission()
+	bool SuppressNativeRasterSubmission()
 	{
-		return suppressNativeWorldDraw && globals::state && globals::state->currentShader &&
-			globals::state->currentShader->shaderType.get() == RE::BSShader::Type::Lighting;
+		using Pass = Hooks::NativeAuxiliaryRasterPass;
+		if (!suppressNativeWorldDraw && nativeAuxiliaryRasterPass == Pass::None)
+			return false;
+		const auto* state = globals::state;
+		if (!state || !state->currentShader)
+			return false;
+		const auto type = state->currentShader->shaderType.get();
+		if (type == RE::BSShader::Type::Lighting)
+			return suppressNativeWorldDraw;
+		if (type != RE::BSShader::Type::Utility)
+			return false;
+		using Flags = SIE::ShaderCache::UtilityShaderFlags;
+		constexpr auto shadowMasks = static_cast<uint32_t>(Flags::RenderShadowmask) |
+			static_cast<uint32_t>(Flags::RenderShadowmaskSpot) | static_cast<uint32_t>(Flags::RenderShadowmaskPb) |
+			static_cast<uint32_t>(Flags::RenderShadowmaskDpb);
+		const auto descriptor = state->modifiedVertexDescriptor | state->modifiedPixelDescriptor;
+		if (nativeAuxiliaryRasterPass == Pass::ShadowMap)
+			return (descriptor & static_cast<uint32_t>(Flags::RenderShadowmap)) &&
+				!(descriptor & static_cast<uint32_t>(Flags::OpaqueEffect));
+		if (nativeAuxiliaryRasterPass == Pass::ShadowMask)
+			return (descriptor & shadowMasks) != 0;
+		// Plain depth, stencil, occlusion, map and unknown utility passes still run.
+		return false;
 	}
 
 	template <class Tag, class... Args>
@@ -99,7 +129,7 @@ namespace
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* context, Args... args)
 		{
-			if (!SuppressNativeLightingSubmission() || context != globals::d3d::context)
+			if (!SuppressNativeRasterSubmission() || context != globals::d3d::context)
 				func(context, args...);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -148,6 +178,16 @@ namespace
 			ParaboloidClipBound = geometryShader != nullptr;
 		}
 	}
+}
+
+Hooks::NativeAuxiliaryRasterScope::NativeAuxiliaryRasterScope(NativeAuxiliaryRasterPass pass) :
+	previous(std::exchange(nativeAuxiliaryRasterPass,
+		pass != NativeAuxiliaryRasterPass::None && CanSuppressNativeRaster() ? pass : NativeAuxiliaryRasterPass::None))
+{}
+
+Hooks::NativeAuxiliaryRasterScope::~NativeAuxiliaryRasterScope()
+{
+	nativeAuxiliaryRasterPass = previous;
 }
 
 Hooks::ParaboloidClipScope::ParaboloidClipScope()
@@ -800,7 +840,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
 	func(isCompute);
-	const bool skipRasterPreparation = !isCompute && SuppressNativeLightingSubmission();
+	const bool skipRasterPreparation = !isCompute && SuppressNativeRasterSubmission();
 	globals::state->Draw(isCompute, skipRasterPreparation);
 	if (!isCompute && !skipRasterPreparation) {
 		globals::state->BindVertexPermutationData();

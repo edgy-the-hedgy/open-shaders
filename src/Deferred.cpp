@@ -229,6 +229,7 @@ void Deferred::SetupTargets(bool a_gbuffer, bool a_water)
 void Deferred::SetupResources()
 {
 	gbufferReady = false;
+	nativeOpaquePass = false;
 	// Keep engine-owned slots intact until a compatibility world actually needs
 	// the CS G-buffer. Water targets remain available for engine rendering.
 	const bool native = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
@@ -358,6 +359,8 @@ void Deferred::StartDeferred()
 {
 	sceneDepthFinal = false;
 	if (!globals::state->inWorld)
+		return;
+	if (nativeOpaquePass)
 		return;
 	if (globals::features::upscaling.UseNativeWorldPresentation()) {
 		// Preserve the engine's forward targets and the feature input boundary.
@@ -1019,14 +1022,20 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 		if (globals::features::dx12Control.ExecutesLegacyShadows())
 			globals::features::dx12NativeScene().DispatchNativeVisibility();
 	}
-	func();
+	{
+		// Keep engine shadow scheduling and native producer hooks intact. Only
+		// explicit shadow-map utility submissions may be omitted.
+		::Hooks::NativeAuxiliaryRasterScope scope(::Hooks::NativeAuxiliaryRasterPass::ShadowMap);
+		func();
+	}
 	Feature::ApplyPostShadowMapsHooks();
 	globals::deferred->EarlyPrepasses();
 };
 
 void Deferred::Hooks::InstallDepthPrepassHook()
 {
-	if (!globals::game::isVR && !Feature::GetDepthPrepassReadyHookFeatures().empty())
+	if (!globals::game::isVR && (!Feature::GetDepthPrepassReadyHookFeatures().empty() ||
+		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative))
 		stl::detour_thunk<Main_RenderShadowmasks>(REL::RelocationID(100422, 107140));
 }
 
@@ -1039,6 +1048,7 @@ void Deferred::Hooks::Main_RenderShadowmasks::thunk(bool a1)
 			Feature::ApplyDepthPrepassReadyHooks();
 		}
 	}
+	::Hooks::NativeAuxiliaryRasterScope scope(::Hooks::NativeAuxiliaryRasterPass::ShadowMask);
 	func(a1);
 }
 
@@ -1051,6 +1061,10 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 	state->worldRenderedThisFrame = true;
 	Feature::ForEachLoadedFeature("OnWorldRenderBegin", [](Feature* feature) { feature->OnWorldRenderBegin(); });
 	func(a1);
+	// The blended-decals call normally closes the opaque input boundary. A
+	// native frame with no such batch still has to publish its captured inputs.
+	if (globals::deferred->nativeOpaquePass)
+		globals::deferred->EndDeferred();
 	if (globals::game::isVR)
 		Feature::ForEachLoadedFeature("OnWorldRenderEnd", [](Feature* feature) { feature->OnWorldRenderEnd(RE::RENDER_TARGET::kMAIN); });
 
@@ -1096,6 +1110,7 @@ void Deferred::Hooks::BSCubeMapCamera_RenderCubemap::thunk(RE::NiAVObject* camer
 {
 	auto deferred = globals::deferred;
 	auto state = globals::state;
+	auto* schedule = GetWaterReflectionSchedule(camera);
 
 	const auto render = [&](WaterReflectionSchedule::Draw draw) {
 		CS_GPU_PASS("Engine::ReflectionCubemap");
@@ -1103,13 +1118,18 @@ void Deferred::Hooks::BSCubeMapCamera_RenderCubemap::thunk(RE::NiAVObject* camer
 		Feature::RenderScope reflectionsScope(Feature::GetFeatureList(), "OnReflectionsRenderBegin",
 			[](Feature* feature) { return feature->OnReflectionsRenderBegin(); });
 		state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections);
-		func(camera, draw.faceMask, draw.arg3, draw.clearScenes, draw.arg5);
+		{
+			// Only identified water-reflection cameras are eligible. Unknown
+			// cubemap consumers retain their original rendering behavior.
+			::Hooks::NativeAuxiliaryRasterScope scope(schedule ? ::Hooks::NativeAuxiliaryRasterPass::WaterReflection : ::Hooks::NativeAuxiliaryRasterPass::None);
+			func(camera, draw.faceMask, draw.arg3, draw.clearScenes, draw.arg5);
+		}
 		WaterReflectionCubemapFix::OnCubemapRendered();
 		globals::features::viewAtmosphere.Unbind();
 		state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections);
 	};
 	const WaterReflectionSchedule::Draw draw{ faceMask, a3, clearScenes, a5 };
-	if (auto* schedule = GetWaterReflectionSchedule(camera)) {
+	if (schedule) {
 		if (draw.clearScenes && WaterReflectionCubemapFix::UpdateCaptureOrigin(camera))
 			schedule->RestartAtGround();
 		schedule->Submit(draw, render);
