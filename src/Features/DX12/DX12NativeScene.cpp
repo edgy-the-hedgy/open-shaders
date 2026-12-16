@@ -198,7 +198,7 @@ void DX12NativeScene::DrawDevSettings()
 			primaryVisibility.Reset();
 		}
 		const char* descriptions[]{
-			"No diagnostic replacement.",
+			"Native unlit textured world; no diagnostic override.",
 			"Uniform test color: validates native image publication and composition.",
 			"White = ray hit; black = miss; magenta = unavailable.",
 			"Hashed colors = surface identities; black = miss; magenta = unavailable.",
@@ -217,8 +217,7 @@ void DX12NativeScene::DrawDevSettings()
 		ImGui::TextWrapped("%s", descriptions[primaryDiagnosticMode < IM_ARRAYSIZE(descriptions) ? primaryDiagnosticMode : 0u]);
 		if (primaryDiagnosticMode >= DX12Native::kPrimaryDiagnosticNormals)
 			ImGui::TextDisabled("Black = miss; magenta = unavailable or unsupported surface data.");
-		ImGui::TextDisabled("Works with upscaling and frame generation. Engine depth/motion remain raster-based.");
-		ImGui::TextDisabled("Temporal artifacts are possible; native depth/motion are not yet published.");
+		ImGui::TextDisabled("FSR and FSR FG use native depth and motion; legacy post-processing retains its engine targets.");
 		ImGui::TextDisabled("Dynamic cutouts use resident source alpha; unavailable alpha remains opaque.");
 	}
 	bool audit = coverageAudit.load(std::memory_order_relaxed);
@@ -530,11 +529,16 @@ void DX12NativeScene::OnWorldCameraPublished()
 	DispatchNativeVisibility();
 }
 
+uint32_t DX12NativeScene::EffectivePrimaryMode() const
+{
+	if (globals::state && globals::state->IsDeveloperMode() && primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticOff)
+		return primaryDiagnosticMode;
+	return DX12Native::kPrimaryDiagnosticTextured;
+}
+
 bool DX12NativeScene::WantsPrimaryDiagnostic() const
 {
-	return primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticOff &&
-	       globals::features::dx12Control.GetExecutionPolicy().fullNative &&
-	       globals::state && globals::state->IsDeveloperMode();
+	return globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state;
 }
 
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)
@@ -556,16 +560,17 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
 	NativeTextures::DiffuseResolver diffuse;
-	if (primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticClear)
+	const auto mode = EffectivePrimaryMode();
+	if (mode != DX12Native::kPrimaryDiagnosticClear)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
-	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, primaryDiagnosticMode, std::move(diffuse), required);
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, mode, std::move(diffuse), required);
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
 {
 	if (WantsPrimaryDiagnostic())
-		if (auto output = primaryVisibility.Take(camera, primaryDiagnosticMode))
+		if (auto output = primaryVisibility.Take(camera, EffectivePrimaryMode()))
 			composite.Publish(std::move(*output));
 }
 

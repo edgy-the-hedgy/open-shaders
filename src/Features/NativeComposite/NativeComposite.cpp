@@ -1,5 +1,6 @@
 #include "NativeComposite.h"
 #include "Features/DX12/DX12GpuRetirement.h"
+#include "Features/Upscaling.h"
 
 #include "Globals.h"
 #include "State.h"
@@ -143,13 +144,35 @@ namespace NativeComposite
 		return {};
 	}
 
-	void Composite::ResolveUpscaleFallback(Output output)
+	bool Composite::RunRuntimeUpscaling(bool menu)
 	{
-		std::scoped_lock lock(mutex);
-		if (!stats.stopped && !stats.loading && !compatibility && engineInputs && output.identity == stats.identity) {
-			if (!ConsumeDiagnostic(output, false))
+		ZoneScopedN("NativeComposite::RunRuntimeUpscaling");
+		auto& upscaling = globals::features::upscaling;
+		if (!upscaling.ShouldUseNativeFsrInputRoute() || !globals::game::graphicsState || !globals::game::renderer || !globals::state)
+			return false;
+		auto native = menu ? std::optional<Output>{} : TakeUpscaleFrame(globals::game::graphicsState->GetFrameCount());
+		// A clear/unavailable diagnostic image has already been published to the
+		// engine target by NC. Use neutral DX12 guides, never raster guides.
+		const bool neutral = menu || !native;
+		const auto display = globals::state->screenSize;
+		const auto render = Util::ConvertToDynamic(display, true);
+		auto& main = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		auto* color = Util::AsReal(main.texture);
+		globals::d3d::context->OMSetRenderTargets(0, nullptr, nullptr);
+		if (upscaling.fidelityFX.UpscaleNativeFrame(native ? &*native : nullptr, color, color,
+			uint32_t(render.x), uint32_t(render.y), uint32_t(display.x), uint32_t(display.y),
+			upscaling.settings.sharpnessFSR, neutral))
+			return menu || native.has_value();
+		// Never submit baseline depth or motion to a host upscaler.
+		// Preserve the native image on this frame and select full resolution next frame.
+		if (native) {
+			std::scoped_lock lock(mutex);
+			if (!stats.stopped && !stats.loading && !compatibility && engineInputs && native->identity == stats.identity) {
 				ClearUnavailableLocked();
+				(void)ConsumeDiagnostic(*native, false);
+			}
 		}
+		return false;
 	}
 
 	void Composite::Shutdown()
@@ -330,23 +353,23 @@ namespace NativeComposite
 		}
 	}
 
-	void Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration)
+	bool Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration)
 	{
 		ZoneScopedN("NativeComposite::Execute");
 		std::scoped_lock lock(mutex);
 		if (stats.stopped || stats.loading || compatibility) {
 			++stats.skipped;
-			return;
+			return false;
 		}
 		if (!RefreshInputsLocked()) {
 			++stats.skipped;
-			return;
+			return false;
 		}
 
 		const auto frame = globals::game::graphicsState->GetFrameCount();
 		if (!tracker.Enter(frame)) {
 			++stats.duplicateBoundaries;
-			return;
+			return false;
 		}
 		stats.identity = { frame, tracker.Generation() };
 		upscaleFrame.reset();
@@ -359,5 +382,6 @@ namespace NativeComposite
 			if (allowDiagnostic)
 				ClearUnavailableLocked();
 		}
+		return true;
 	}
 }

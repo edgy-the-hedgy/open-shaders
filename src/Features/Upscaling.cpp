@@ -137,6 +137,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		}
 	}
 
+	const bool fullNative = !globals::game::isVR && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
 	bool shouldProxy = !globals::game::isVR;
 	// Exclusive fullscreen owns the swap chain's mode, so the proxy is replaced for windowed only;
 	// frame generation simply does not run there. Neural Rendering does not depend on this: it is
@@ -167,20 +168,26 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		shouldProxy = false;
 	}
 
+	const bool nativeFidelitySwapChain = fullNative && pSwapChainDesc->Windowed &&
+		upscaling.fidelityFX.featureFSR3FG && (refreshRate >= 120 || upscaling.settings.frameGenerationForceEnable) &&
+		!Streamline::IsSmoothMotionEnabledForProfile();
+	if (fullNative)
+		shouldProxy = true; // Presentation is independent of frame generation.
+
 	upscaling.lowRefreshRate = refreshRate < 120;
 	upscaling.isWindowed = pSwapChainDesc->Windowed;
 
 	const D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_1;
 
 	if (shouldProxy) {
-		logger::info("[Frame Generation] Frame Generation enabled, using D3D12 proxy");
+		logger::info("[Upscaling] Using D3D12 presentation proxy (Full Native={})", fullNative);
 
 		// DLSS-G availability is only trustworthy once a real D3D12 device is bound to
 		// the Streamline instance, so create and bind it before probing.
 		bool dlssgAvailable = false;
 		// NVIDIA only: on other vendors the probe would still SL-proxy the device and
 		// queue that the FSR path then runs on.
-		if (upscaling.streamlineDX12.initialized && adapterDesc.VendorId == Streamline::kNvidiaVendorId) {
+		if (!fullNative && upscaling.streamlineDX12.initialized && adapterDesc.VendorId == Streamline::kNvidiaVendorId) {
 			auto& sc = upscaling.dx12SwapChain;
 			sc.CreateD3D12Device(pAdapter);
 
@@ -212,7 +219,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 			}
 		}
 
-		if (dlssgAvailable || upscaling.HasFrameGenModule()) {
+		if (fullNative || dlssgAvailable || upscaling.HasFrameGenModule()) {
 			DX::ThrowIfFailed(D3D11CreateDevice(
 				pAdapter,
 				DriverType,
@@ -228,7 +235,15 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 			upscaling.SetProxyD3D11Device(*ppDevice);
 			upscaling.SetProxyD3D11DeviceContext(*ppImmediateContext);
 
-			if (dlssgAvailable) {
+			if (fullNative) {
+				winrt::com_ptr<IDXGIAdapter> actualAdapter;
+				if (!pAdapter) {
+					winrt::com_ptr<IDXGIDevice> device;
+					DX::ThrowIfFailed((*ppDevice)->QueryInterface(IID_PPV_ARGS(device.put())));
+					DX::ThrowIfFailed(device->GetAdapter(actualAdapter.put()));
+				}
+				upscaling.dx12SwapChain.CreateSwapChain(pAdapter ? pAdapter : actualAdapter.get(), *pSwapChainDesc, nativeFidelitySwapChain);
+			} else if (dlssgAvailable) {
 				logger::info("[Frame Generation] DLSS-G available, creating direct swap chain");
 				upscaling.CreateProxySwapChainDirect(pAdapter, *pSwapChainDesc);
 				if (upscaling.streamlineDX12.slUpgradeInterface)
@@ -243,7 +258,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 
 			upscaling.d3d12SwapChainActive = true;
 
-			if (upscaling.IsBackendInitialized()) {
+			if (!fullNative && upscaling.IsBackendInitialized()) {
 				upscaling.UpgradeBackendInterface((void**)&(*ppDevice));
 				// Never SL-wrap the swap chain here: the proxy's GetDevice() override (which
 				// SkyrimPlatform relies on for IID_ID3D11Device) must stay outermost, or QI
@@ -1677,6 +1692,11 @@ float Upscaling::GetQualityModeRatio(uint qualityMode)
 
 Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 {
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+		const auto selected = static_cast<UpscaleMethod>(streamline.featureDLSS ? settings.upscaleMethod : settings.upscaleMethodNoDLSS);
+		return fidelityFX.NativeRuntimeAvailable() && (selected == UpscaleMethod::kFSR || selected == UpscaleMethod::kDLSS) ?
+			UpscaleMethod::kFSR : UpscaleMethod::kNONE;
+	}
 	// OpenComposite owning upscaling wins over everything (incl. PerfMode); VR-only.
 	if (globals::game::isVR && GetOpenCompositeUpscalingBlocker().active)
 		return UpscaleMethod::kNONE;
@@ -1703,8 +1723,7 @@ bool Upscaling::ShouldUseNativeFsrInputRoute() const
 {
 	return loaded && !globals::game::isVR && globals::state &&
 		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
-		GetUpscaleMethod() == UpscaleMethod::kFSR && !settings.neuralRenderingEnabled &&
-		fidelityFX.IsRuntimeUpscalerPresent();
+		GetUpscaleMethod() == UpscaleMethod::kFSR && fidelityFX.NativeRuntimeAvailable();
 }
 
 bool Upscaling::PerfModePrerequisitesMet() const
@@ -1895,6 +1914,14 @@ void Upscaling::DestroyUpscalingTextureResources(UpscaleMethod a_upscalemethod)
 
 void Upscaling::CheckResources(UpscaleMethod a_upscalemethod)
 {
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+		// NC owns lazy DX12 runtime resources. Never allocate FXC masks or host FSR contexts.
+		if (a_upscalemethod == UpscaleMethod::kFSR && globals::state) {
+			const auto display = globals::state->screenSize;
+			fidelityFX.ProbeRuntimeUpscalerUpgrade(uint32_t(display.x), uint32_t(display.y));
+		}
+		return;
+	}
 	static auto previousUpscaleMode = UpscaleMethod::kTAA;
 	static bool previousFrameGenMode = false;
 
@@ -2539,7 +2566,7 @@ void Upscaling::SetupResources()
 
 	rcas.Initialize();
 
-	if (d3d12SwapChainActive)
+	if (IsFrameGenerationDx12PathActive())
 		dx12SwapChain.CreateSharedResources();
 }
 
@@ -2709,7 +2736,8 @@ void Upscaling::FrameLimiter()
 		// Wait for the next frame presentation slot
 		// (bounded so a lost swapchain cannot block the render thread forever)
 		static constexpr DWORD kFrameLatencyWaitTimeoutMs = 1000;
-		WaitForSingleObject(waitableObject, kFrameLatencyWaitTimeoutMs);
+		if (waitableObject)
+			WaitForSingleObject(waitableObject, kFrameLatencyWaitTimeoutMs);
 
 		if (settings.frameLimitMode) {
 			static constexpr int64_t kNanosecondsPerSecond = 1000000000LL;
@@ -2799,6 +2827,8 @@ double Upscaling::GetRefreshRate(HWND a_window)
 
 bool Upscaling::IsFrameGenerationDx12PathActive() const
 {
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		return d3d12SwapChainActive && fidelityFX.swapChainContext && fidelityFX.frameGenContext;
 	return d3d12SwapChainActive && !globals::game::isVR;
 }
 
@@ -2919,7 +2949,7 @@ bool Upscaling::HasFrameGenModule() const
 
 Upscaling::FrameGenMethod Upscaling::GetFrameGenMethod() const
 {
-	if (!d3d12SwapChainActive)
+	if (!IsFrameGenerationDx12PathActive())
 		return FrameGenMethod::kNone;
 	if (dx12SwapChain.useDLSSG)
 		return FrameGenMethod::kDLSSG;
@@ -3102,6 +3132,8 @@ void Upscaling::FillMenuCameraMotionVectors()
 void Upscaling::Upscale()
 {
 	ZoneScoped;
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		return; // NC has already prepared and dispatched the native image.
 	auto upscaleMethod = GetUpscaleMethod();
 
 	auto context = globals::d3d::context;
@@ -3111,34 +3143,6 @@ void Upscaling::Upscale()
 
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
-
-	// Full Native keeps the existing FSR selection, quality and sharpness UI. The
-	// runtime provider reads the exact DXR frame directly; menus instead receive
-	// non-RT color and neutral DX12 guides with a history reset.
-	const bool fullNativeFsr = upscaleMethod == UpscaleMethod::kFSR && !globals::game::isVR &&
-		globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
-	if (fullNativeFsr) {
-		const bool compatibility = globals::state->IsMainOrLoadingMenuOpen();
-		auto* composite = globals::features::dx12Control.GetComposite();
-		auto native = composite && !compatibility ?
-			composite->TakeUpscaleFrame(globals::game::graphicsState->GetFrameCount()) : std::nullopt;
-		const auto display = globals::state->screenSize;
-		const auto render = Util::ConvertToDynamic(display, true);
-		auto* color = Util::AsReal(main.texture);
-		if (ShouldUseNativeFsrInputRoute() && (compatibility || native) &&
-			fidelityFX.UpscaleNativeFrame(native ? &*native : nullptr, color, color,
-				uint32_t(render.x), uint32_t(render.y), uint32_t(display.x), uint32_t(display.y),
-				settings.sharpnessFSR, compatibility)) {
-			// NC has already prepared FG independently of this upscaling dispatch.
-			menuCameraMVsValid = false;
-			FoveatedRenderImpl::Bridge::routeHandledThisFrame = false;
-			return;
-		}
-		if (native)
-			composite->ResolveUpscaleFallback(std::move(*native));
-		// A failed native upscaler cannot authorize interpolation of a fallback image.
-		frameGenerationPrepared = false;
-	}
 
 	// Camera-only synthesized MVs are only valid for a static flat menu background.
 	// Loading screens and any real scene rendered behind a menu (VR Playroom) have
@@ -3684,7 +3688,9 @@ void Upscaling::MenuManagerDrawInterfaceStartHook::thunk(int64_t a1)
 void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32_t a3, RE::RENDER_TARGET a_target, void* a_4, bool a_5)
 {
 	auto& control = globals::features::dx12Control;
-	if (control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+	const bool fullNative = control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	const auto nativeMethod = fullNative ? globals::features::upscaling.GetUpscaleMethod() : UpscaleMethod::kNONE;
+	if (fullNative) {
 		control.OnPreUpscale();
 		if (!globals::features::upscaling.loaded) {
 			func(a_this, a3, a_target, a_4, a_5);
@@ -3697,15 +3703,17 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	}
 
 	auto& upscaling = globals::features::upscaling;
-	auto upscaleMethod = upscaling.GetUpscaleMethod();
-	const auto nrRenderSize = Util::ConvertToDynamic(globals::state->screenSize);
-	upscaling.neuralRendering.DrawBeforeUpscaling(upscaling.loaded && upscaling.settings.neuralRenderingEnabled, upscaling.settings.neuralRenderingContexts, upscaling.settings.neuralRenderingTuning, uint32_t(a_target), nrRenderSize);
-	upscaling.neuralRendering.CaptureBeforeUpscaling();
+	auto upscaleMethod = fullNative ? nativeMethod : upscaling.GetUpscaleMethod();
+	if (!fullNative) {
+		const auto nrRenderSize = Util::ConvertToDynamic(globals::state->screenSize);
+		upscaling.neuralRendering.DrawBeforeUpscaling(upscaling.loaded && upscaling.settings.neuralRenderingEnabled, upscaling.settings.neuralRenderingContexts, upscaling.settings.neuralRenderingTuning, uint32_t(a_target), nrRenderSize);
+		upscaling.neuralRendering.CaptureBeforeUpscaling();
+	}
 
-	const bool prepareFrameGeneration = upscaling.ShouldPrepareFrameGeneration();
+	const bool prepareFrameGeneration = !fullNative && upscaling.ShouldPrepareFrameGeneration();
 	// Full Native FG preparation belongs exclusively to NC. Preserve the legacy
 	// copy/encode path in Off and RT Shadows only.
-	if (control.GetActiveMode() != DX12Native::RendererMode::FullNative)
+	if (!fullNative)
 		upscaling.frameGenerationPrepared = prepareFrameGeneration && upscaling.CopySharedD3D12Resources();
 
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
@@ -3713,7 +3721,8 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	} else if (globals::game::isVR) {
 		upscaling.UpscaleDepth();
 	}
-	upscaling.neuralRendering.CaptureAfterUpscaling();
+	if (!fullNative)
+		upscaling.neuralRendering.CaptureAfterUpscaling();
 
 	if (upscaleMethod == UpscaleMethod::kDLSS) {
 		// FoveatedRender's DLSS output doesn't land in sharpenerTexture the

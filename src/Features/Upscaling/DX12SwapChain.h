@@ -113,7 +113,7 @@ public:
 	void CreateD3D12Device(IDXGIAdapter* a_adapter);
 	/** @brief Releases the device, queue and command lists; only for a device no swap chain or shared resource uses. */
 	void ReleaseD3D12Device();
-	void CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
+	void CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc, bool useFidelitySwapChain = true);
 	void CreateSwapChainDirect(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
 
 	void CreateInterop();
@@ -138,6 +138,7 @@ public:
 
 	/** @brief Clears the UI buffer to transparent for the next frame's UI. */
 	void ClearUIBuffer();
+	bool HasNativeUIComposition() const { return nativeUiPipeline && nativeUiSrvHeap && nativeUiRtvHeap; }
 
 	/** @brief DLSS-G inputs, in tag order: depth, motion vectors, HUD-less colour, UI colour and alpha. */
 	enum DLSSGInput : uint32_t
@@ -192,6 +193,11 @@ public:
 
 private:
 	bool lastPresentWasLoadingScreen = false;
+	winrt::com_ptr<ID3D12RootSignature> nativeUiRoot;
+	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline;
+	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap;
+	void CreateNativeUIComposition(DXGI_FORMAT format);
+	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target);
 	std::unique_ptr<AMD::AntiLag2DX12::Context> antiLag2Context;
 	bool antiLag2Enabled = false;
 	bool antiLag2UpdateFailureLogged = false;

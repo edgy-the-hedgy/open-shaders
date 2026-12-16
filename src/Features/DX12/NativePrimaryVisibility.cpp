@@ -753,6 +753,7 @@ namespace DX12Native
 						inputs.resources[i + 1] = frame->guides[i];
 					inputs.ready = frame->ready.fence12;
 					inputs.resetHistory = !camera.historyValid;
+					inputs.temporal = camera.temporal;
 				}
 				output.consumerFence11 = frame->consumed.fence11;
 				output.consumerFence12 = frame->consumed.fence12;

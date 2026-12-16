@@ -26,6 +26,7 @@ namespace NativeComposite
 		std::array<winrt::com_ptr<ID3D12Resource>, kUpscaleInputCount> resources;
 		winrt::com_ptr<ID3D12Fence> ready;
 		bool resetHistory = true;
+		TemporalParameters temporal;
 	};
 
 	struct Output
@@ -70,7 +71,7 @@ namespace NativeComposite
 	{
 	public:
 		/** @brief Consumes compatible diagnostic color before upscaling and frame-generation input capture. */
-		void Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false, bool captureFrameGeneration = false);
+		bool Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false, bool captureFrameGeneration = false);
 		// Refresh the resource epoch before camera-dependent producers publish.
 		uint64_t PrepareFrame(FrameContext context, bool refresh = false);
 		bool NeedsFrame(FrameIdentity identity) const;
@@ -78,7 +79,8 @@ namespace NativeComposite
 		std::optional<Output> TakeUpscaleFrame(uint32_t frame);
 		// Independently leased exact-frame guides for frame generation, even without FSR.
 		std::optional<Output> TakeFrameGenerationFrame(uint32_t frame);
-		void ResolveUpscaleFallback(Output output);
+		/** @brief Dispatch native runtime FSR into the retained post-processing target. */
+		bool RunRuntimeUpscaling(bool compatibility);
 		// Main/loading menus have no world camera. Keep their compatibility route
 		// separate from the mandatory DXR image path.
 		bool SetCompatibility(bool active);

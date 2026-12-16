@@ -1320,22 +1320,23 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			dispatchParameters.reactive = ffxApiGetResourceDX12(inputs[3], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.transparencyAndComposition = ffxApiGetResourceDX12(inputs[4], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.output = ffxApiGetResourceDX12(runtimeOutputShared[a_contextIndex]->resource.get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
-			dispatchParameters.jitterOffset = { -upscaling.jitter.x, -upscaling.jitter.y };
+			dispatchParameters.jitterOffset.x = native ? native->temporal.jitterX : -upscaling.jitter.x;
+			dispatchParameters.jitterOffset.y = native ? native->temporal.jitterY : -upscaling.jitter.y;
 			dispatchParameters.motionVectorScale = { a_motionVectorScaleX, a_motionVectorScaleY };
 			dispatchParameters.renderSize = { a_renderWidth, a_renderHeight };
 			dispatchParameters.upscaleSize = { a_displayWidth, a_displayHeight };
 			dispatchParameters.enableSharpening = true;
 			dispatchParameters.sharpness = a_sharpness;
-			dispatchParameters.frameTimeDelta = *globals::game::deltaTime * 1000.f;
-			dispatchParameters.preExposure = globals::state->preExposure;
+			dispatchParameters.frameTimeDelta = native ? native->temporal.frameTimeMs : *globals::game::deltaTime * 1000.f;
+			dispatchParameters.preExposure = native ? native->temporal.preExposure : globals::state->preExposure;
 			// Our repo has no ShouldResetHistoryThisFrame(); mirror Upscale()'s existing
 			// menu-reset predicate (menus produce no fresh motion vectors/depth).
 			dispatchParameters.reset = a_compatibility || (native && native->resetHistory) ||
 				runtimeLastNativeDispatch != (native != nullptr) || runtimeLastCompatibilityDispatch != a_compatibility ||
 				(state->IsMainOrLoadingMenuOpen() && !upscaling.menuCameraMVsValid);
-			dispatchParameters.cameraNear = *globals::game::cameraNear;
-			dispatchParameters.cameraFar = *globals::game::cameraFar;
-			dispatchParameters.cameraFovAngleVertical = Util::GetVerticalFOVRad();
+			dispatchParameters.cameraNear = native ? native->temporal.nearPlane : *globals::game::cameraNear;
+			dispatchParameters.cameraFar = native ? native->temporal.farPlane : *globals::game::cameraFar;
+			dispatchParameters.cameraFovAngleVertical = native ? native->temporal.verticalFov : Util::GetVerticalFOVRad();
 			dispatchParameters.viewSpaceToMetersFactor = 0.01428222656f;
 			dispatchParameters.flags = 0;
 			const bool runtimeFallbackReset = runtimeFallbackResetDispatchesRemaining > 0;
@@ -1533,6 +1534,7 @@ bool FidelityFX::PrepareNativeFrameGeneration(const NativeComposite::Output& a_n
 		return false;
 	nativeFGRenderWidth = width;
 	nativeFGRenderHeight = height;
+	nativeFGTemporal = guides->temporal;
 	return true;
 }
 
@@ -1541,7 +1543,7 @@ bool FidelityFX::UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3
 	float a_sharpness, bool a_compatibility)
 {
 	if (globals::game::isVR || globals::features::dx12Control.GetActiveMode() != DX12Native::RendererMode::FullNative ||
-		(!a_compatibility && (!a_native || !a_native->upscale)) || !CanUseRuntimeUpscalerPath() || !IsRuntimeUpscalerPresent())
+		(!a_compatibility && (!a_native || !a_native->upscale)) || !NativeRuntimeAvailable())
 		return false;
 	const auto version = ShouldRequestRuntimeUpgrade() ? kRuntimePreferredVersion : Fsr3Version;
 	try {
@@ -1555,7 +1557,9 @@ bool FidelityFX::UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3
 	} catch (const std::exception& e) {
 		logger::warn("[FidelityFX] Native input dispatch unavailable: {}", e.what());
 	}
-	return false; // Preserve the established compatibility route if preflight fails.
+	nativeRuntimeFailed = true;
+	logger::warn("[FidelityFX] Full Native runtime FSR unavailable; returning to native display resolution without host FSR");
+	return false;
 }
 
 bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color, ID3D11Resource* a_depth, ID3D11Resource* a_motionVectors,

@@ -1,0 +1,13 @@
+// Full Native real-frame UI compositing. UI is premultiplied by the capture blend state.
+Texture2D<float4> uiTexture : register(t0);
+
+float4 VSMain(uint vertexID : SV_VertexID) : SV_Position
+{
+	float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+	return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 PSMain(float4 position : SV_Position) : SV_Target0
+{
+	return uiTexture.Load(int3(int2(position.xy), 0));
+}

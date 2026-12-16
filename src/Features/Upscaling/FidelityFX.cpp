@@ -191,6 +191,8 @@ void FidelityFX::SetupFrameGeneration()
  */
 void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 {
+	if (!swapChainContext || !frameGenContext)
+		return;
 	auto& upscaling = globals::features::upscaling;
 	auto& swapChain = globals::features::upscaling.dx12SwapChain;
 
@@ -317,15 +319,12 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 		dispatchParameters.renderSize.width = static_cast<uint32_t>(renderSize.x);
 		dispatchParameters.renderSize.height = static_cast<uint32_t>(renderSize.y);
 
-		dispatchParameters.jitterOffset.x = -upscaling.jitter.x;
-		dispatchParameters.jitterOffset.y = -upscaling.jitter.y;
-
-		dispatchParameters.frameTimeDelta = RE::GetSecondsSinceLastFrame() * 1000.f;
-
-		dispatchParameters.cameraFar = *globals::game::cameraFar;
-		dispatchParameters.cameraNear = *globals::game::cameraNear;
-
-		dispatchParameters.cameraFovAngleVertical = Util::GetVerticalFOVRad();
+		dispatchParameters.jitterOffset.x = nativeFrame ? nativeFGTemporal.jitterX : -upscaling.jitter.x;
+		dispatchParameters.jitterOffset.y = nativeFrame ? nativeFGTemporal.jitterY : -upscaling.jitter.y;
+		dispatchParameters.frameTimeDelta = nativeFrame ? nativeFGTemporal.frameTimeMs : RE::GetSecondsSinceLastFrame() * 1000.f;
+		dispatchParameters.cameraFar = nativeFrame ? nativeFGTemporal.farPlane : *globals::game::cameraFar;
+		dispatchParameters.cameraNear = nativeFrame ? nativeFGTemporal.nearPlane : *globals::game::cameraNear;
+		dispatchParameters.cameraFovAngleVertical = nativeFrame ? nativeFGTemporal.verticalFov : Util::GetVerticalFOVRad();
 		dispatchParameters.viewSpaceToMetersFactor = 0.01428222656f;
 
 		dispatchParameters.frameID = frameID;
@@ -335,23 +334,32 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 
 		ffx::DispatchDescFrameGenerationPrepareCameraInfo cameraConfig{};
 
-		auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
+		if (nativeFrame) {
+			for (size_t i = 0; i < nativeFGTemporal.right.size(); ++i) {
+				cameraConfig.cameraRight[i] = nativeFGTemporal.right[i];
+				cameraConfig.cameraUp[i] = nativeFGTemporal.up[i];
+				cameraConfig.cameraForward[i] = nativeFGTemporal.forward[i];
+				cameraConfig.cameraPosition[i] = nativeFGTemporal.position[i];
+			}
+		} else {
+			auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
 
-		cameraConfig.cameraRight[0] = viewMatrix._11;
-		cameraConfig.cameraRight[1] = viewMatrix._12;
-		cameraConfig.cameraRight[2] = viewMatrix._13;
+			cameraConfig.cameraRight[0] = viewMatrix._11;
+			cameraConfig.cameraRight[1] = viewMatrix._12;
+			cameraConfig.cameraRight[2] = viewMatrix._13;
 
-		cameraConfig.cameraUp[0] = viewMatrix._21;
-		cameraConfig.cameraUp[1] = viewMatrix._22;
-		cameraConfig.cameraUp[2] = viewMatrix._23;
+			cameraConfig.cameraUp[0] = viewMatrix._21;
+			cameraConfig.cameraUp[1] = viewMatrix._22;
+			cameraConfig.cameraUp[2] = viewMatrix._23;
 
-		cameraConfig.cameraForward[0] = viewMatrix._31;
-		cameraConfig.cameraForward[1] = viewMatrix._32;
-		cameraConfig.cameraForward[2] = viewMatrix._33;
+			cameraConfig.cameraForward[0] = viewMatrix._31;
+			cameraConfig.cameraForward[1] = viewMatrix._32;
+			cameraConfig.cameraForward[2] = viewMatrix._33;
 
-		cameraConfig.cameraPosition[0] = globals::game::frameBufferCached.GetCameraPosAdjust().x;
-		cameraConfig.cameraPosition[1] = globals::game::frameBufferCached.GetCameraPosAdjust().y;
-		cameraConfig.cameraPosition[2] = globals::game::frameBufferCached.GetCameraPosAdjust().z;
+			cameraConfig.cameraPosition[0] = globals::game::frameBufferCached.GetCameraPosAdjust().x;
+			cameraConfig.cameraPosition[1] = globals::game::frameBufferCached.GetCameraPosAdjust().y;
+			cameraConfig.cameraPosition[2] = globals::game::frameBufferCached.GetCameraPosAdjust().z;
+		}
 
 		if (ffx::Dispatch(frameGenContext, dispatchParameters, cameraConfig) != ffx::ReturnCode::Ok) {
 			logger::critical("[FidelityFX] Failed to dispatch frame generation!");

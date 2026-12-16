@@ -185,6 +185,19 @@ namespace DX12Native
 		next->inverseProjection = next->projection.Invert();
 		next->unjitteredProjection = next->inverseView * entry->viewData.viewProjMatrixUnjittered;
 		next->inverseUnjitteredProjection = next->unjitteredProjection.Invert();
+		auto& temporal = next->temporal;
+		temporal.jitterX = jitterX * float(renderExtent.width) * 0.5f;
+		temporal.jitterY = -jitterY * float(renderExtent.height) * 0.5f;
+		temporal.nearPlane = *globals::game::cameraNear;
+		temporal.farPlane = *globals::game::cameraFar;
+		temporal.verticalFov = Util::GetVerticalFOVRad();
+		temporal.frameTimeMs = *globals::game::deltaTime * 1000.f;
+		temporal.preExposure = globals::state->preExposure;
+		const auto view = next->inverseView.Transpose();
+		temporal.right = { view._11, view._12, view._13 };
+		temporal.up = { view._21, view._22, view._23 };
+		temporal.forward = { view._31, view._32, view._33 };
+		temporal.position = { entry->posAdjust.x, entry->posAdjust.y, entry->posAdjust.z };
 		published.store(std::move(next), std::memory_order_release);
 	}
 

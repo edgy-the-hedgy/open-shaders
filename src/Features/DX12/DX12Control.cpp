@@ -389,7 +389,6 @@ void DX12Control::PublishNativeCamera(bool required)
 void DX12Control::OnPreUpscale()
 {
 	auto& upscaling = globals::features::upscaling;
-	upscaling.frameGenerationPrepared = false;
 	if (auto* composite = GetComposite()) {
 		const bool compatibility = globals::state && globals::state->IsMainOrLoadingMenuOpen();
 		if (composite->SetCompatibility(compatibility)) {
@@ -397,8 +396,12 @@ void DX12Control::OnPreUpscale()
 			if (auto* camera = GetNativeCamera())
 				camera->Invalidate();
 		}
-		if (compatibility)
+		if (compatibility) {
+			upscaling.frameGenerationPrepared = false;
+			if (upscaling.ShouldUseNativeFsrInputRoute())
+				(void)composite->RunRuntimeUpscaling(true);
 			return; // Menu color belongs to the non-RT compatibility producer.
+		}
 		const bool diagnostic = Scene().WantsPrimaryDiagnostic();
 		if (diagnostic)
 			PublishNativeCamera(true);
@@ -413,12 +416,16 @@ void DX12Control::OnPreUpscale()
 		// unsupported providers and menu frames never consume baseline world guides.
 		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
 			!upscaling.dx12SwapChain.useDLSSG;
-		composite->Execute(view ? view->revision : 0, diagnostic,
-			upscaling.ShouldUseNativeFsrInputRoute(), prepareFG);
+		if (!composite->Execute(view ? view->revision : 0, diagnostic,
+			upscaling.ShouldUseNativeFsrInputRoute(), prepareFG))
+			return;
+		upscaling.frameGenerationPrepared = false;
 		if (prepareFG && view) {
 			if (auto frame = composite->TakeFrameGenerationFrame(view->identity.frame))
 				upscaling.frameGenerationPrepared = upscaling.fidelityFX.PrepareNativeFrameGeneration(*frame);
 		}
+		if (upscaling.ShouldUseNativeFsrInputRoute() && !composite->RunRuntimeUpscaling(false))
+			upscaling.frameGenerationPrepared = false;
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();
 			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)

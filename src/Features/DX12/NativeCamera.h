@@ -47,6 +47,7 @@ namespace DX12Native
 		NativeComposite::Extent renderExtent, outputExtent;
 		float jitterX = 0, jitterY = 0, previousJitterX = 0, previousJitterY = 0;
 		bool reversedDepth = false, historyValid = false;
+		NativeComposite::TemporalParameters temporal;
 	};
 
 	/** @brief Installs the shared world camera interception for native rendering and ReverseZ. */

@@ -85,6 +85,7 @@ private:
 	std::optional<GraphicsBackend> backend, shadowBackend;
 	DX12Native::PrimaryVisibility primaryVisibility;
 	uint32_t primaryDiagnosticMode = 0;
+	uint32_t EffectivePrimaryMode() const;
 	bool EnsureGeometryBackend();
 	bool EnsureShadowBackend();
 	bool CanPrepareNativeFrame() const;

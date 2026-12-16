@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -42,6 +43,14 @@ namespace NativeComposite
 	{
 		return offered == expected && offeredCamera == expectedCamera && offeredExtent == expectedExtent;
 	}
+
+	struct TemporalParameters
+	{
+		float jitterX = 0, jitterY = 0; // FFX pixel offsets, not projection offsets.
+		float nearPlane = 0, farPlane = 0, verticalFov = 0;
+		float frameTimeMs = 0, preExposure = 1;
+		std::array<float, 3> right{}, up{}, forward{}, position{};
+	};
 
 	struct FrameContext
 	{

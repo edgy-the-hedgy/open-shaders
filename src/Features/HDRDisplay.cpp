@@ -948,7 +948,8 @@ HDRDisplay::D3D12UIBufferMode HDRDisplay::GetD3D12UIBufferMode()
 	const bool hdrReady = loaded && settings.enableHDR && hdrDataCB && outputTexture;
 	const bool hdrShaderAvailable = hdrReady && GetHDROutputCS() != nullptr;
 
-	mode.useUIBuffer = hdrShaderAvailable || IsFGCompositingThisFrame();
+	mode.useUIBuffer = hdrShaderAvailable || IsFGCompositingThisFrame() ||
+		(!hdrReady && globals::features::upscaling.dx12SwapChain.HasNativeUIComposition());
 	mode.useFallbackCopy = hdrReady && !hdrShaderAvailable;
 	return mode;
 }

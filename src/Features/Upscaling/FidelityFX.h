@@ -23,6 +23,7 @@
 #include "../../Buffer.h"
 #include "../../State.h"
 #include "DX12SwapChain.h"
+#include "../NativeComposite/NativeCompositeTypes.h"
 #include "Utils/Logging.h"
 
 namespace NativeComposite { struct Output; }
@@ -59,6 +60,9 @@ public:
 
 	// Track previous HDR parameters to detect changes that require FG reset
 	uint32_t nativeFGRenderWidth = 0, nativeFGRenderHeight = 0;
+	NativeComposite::TemporalParameters nativeFGTemporal;
+	bool nativeRuntimeFailed = false;
+	bool NativeRuntimeAvailable() const { return IsRuntimeUpscalerPresent() && !nativeRuntimeFailed && !runtimeUpscalerQuarantined && !runtimeUpscalerFailureLatched; }
 	bool prevHDRActive = false;
 	float prevPeakNits = 1000.0f;
 
