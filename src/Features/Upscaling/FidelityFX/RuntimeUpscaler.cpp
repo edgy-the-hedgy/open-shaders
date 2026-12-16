@@ -510,6 +510,7 @@ void FidelityFX::ProbeRuntimeUpscalerUpgrade(uint32_t a_displayWidth, uint32_t a
 	if (RuntimeUpscalerPolicy::ReleaseProbeDevice(createdByProbe, runtimeUpscalerQuarantined, ShouldUseRuntimeUpscalerForFSR())) {
 		ReleaseRuntimeUpscalerResourcesForRelatch();
 		runtimeFence.Reset();
+		runtimeNativeFence.Reset();
 		swapChain.ReleaseD3D12Device();
 	}
 }
@@ -654,15 +655,20 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 	if (!runtimeFence.fence12 || !EnsureRuntimeCommandContexts())
 		return nullptr;
 
-	const uint64_t completedValue = runtimeFence.fence12->GetCompletedValue();
 	const uint32_t commandContextCount = static_cast<uint32_t>(runtimeCommandContexts.size());
 	for (uint32_t i = 0; i < commandContextCount; ++i) {
 		const uint32_t index = (runtimeCommandContextCursor + i) % commandContextCount;
 		auto& commandContext = runtimeCommandContexts[index];
 		if (!commandContext.commandAllocator || !commandContext.commandList)
 			continue;
-		if (commandContext.fenceValue != 0 && completedValue < commandContext.fenceValue)
-			continue;
+		if (commandContext.fenceValue != 0) {
+			const auto& timeline = commandContext.nativeTimeline ? runtimeNativeFence : runtimeFence;
+			if (!timeline.fence12 || commandContext.fenceValue == UINT64_MAX)
+				continue;
+			const auto completedValue = timeline.fence12->GetCompletedValue();
+			if (completedValue == UINT64_MAX || completedValue < commandContext.fenceValue)
+				continue;
+		}
 
 		commandContext.fenceValue = 0;
 		runtimeCommandContextCursor = (index + 1) % commandContextCount;
@@ -675,7 +681,10 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 		auto& commandContext = runtimeCommandContexts[i];
 		if (!commandContext.commandAllocator || !commandContext.commandList || commandContext.fenceValue == 0)
 			continue;
-		if (commandContext.fenceValue < waitValue) {
+		// Values from two independent timelines cannot be compared directly.
+		if (commandContext.fenceValue != UINT64_MAX &&
+			(waitIndex == commandContextCount ||
+				(commandContext.nativeTimeline == runtimeCommandContexts[waitIndex].nativeTimeline && commandContext.fenceValue < waitValue))) {
 			waitValue = commandContext.fenceValue;
 			waitIndex = i;
 		}
@@ -684,11 +693,10 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 	if (waitIndex == commandContextCount)
 		return nullptr;
 
-	if (!WaitForRuntimeD3D12Fence(waitValue)) {
-		return nullptr;
-	}
-
 	auto& commandContext = runtimeCommandContexts[waitIndex];
+	const auto& timeline = commandContext.nativeTimeline ? runtimeNativeFence : runtimeFence;
+	if (!timeline.CpuWait(waitValue, SharedFence::kFenceTimeoutMs))
+		return nullptr;
 	commandContext.fenceValue = 0;
 	runtimeCommandContextCursor = (waitIndex + 1) % commandContextCount;
 	return &commandContext;
@@ -734,9 +742,12 @@ void FidelityFX::WaitForRuntimeUpscalerIdle()
 		}
 
 		if (runtimeFence.fence12) {
-			const uint64_t completedValue = runtimeFence.fence12->GetCompletedValue();
 			for (auto& commandContext : runtimeCommandContexts) {
-				if (commandContext.fenceValue != 0 && completedValue >= commandContext.fenceValue)
+				const auto& timeline = commandContext.nativeTimeline ? runtimeNativeFence : runtimeFence;
+				if (!timeline.fence12 || commandContext.fenceValue == 0 || commandContext.fenceValue == UINT64_MAX)
+					continue;
+				const auto completedValue = timeline.fence12->GetCompletedValue();
+				if (completedValue != UINT64_MAX && completedValue >= commandContext.fenceValue)
 					commandContext.fenceValue = 0;
 			}
 		}
@@ -1234,9 +1245,19 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 		}
 	}
 
+	if (directOutput && !runtimeNativeFence.fence12) {
+		const auto hr = swapChain.d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(runtimeNativeFence.fence12.put()));
+		if (FAILED(hr)) {
+			logger::error("[FidelityFX] Native dispatch fence creation failed: 0x{:08X}", static_cast<uint32_t>(hr));
+			return false;
+		}
+		runtimeNativeFence.fence12->SetName(L"FidelityFX::NativeDispatchFence");
+	}
+	auto& submitFence = directOutput ? runtimeNativeFence : runtimeFence;
 	auto* commandContext = AcquireRuntimeCommandContext();
 	if (!commandContext)
 		return false;
+	commandContext->nativeTimeline = directOutput;
 
 	auto* commandAllocator = commandContext->commandAllocator.get();
 	auto* commandList = commandContext->commandList.get();
@@ -1397,21 +1418,22 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			DX::ThrowIfFailed(commandList->Close());
 
 			ID3D12CommandList* commandListsToExecute[] = { commandList };
-			const uint64_t d3d12SubmitFence = runtimeFence.Next();
+			const uint64_t d3d12SubmitFence = submitFence.Next();
 			swapChain.commandQueue->ExecuteCommandLists(1, commandListsToExecute);
 			commandListSubmitted = true;
-			DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), d3d12SubmitFence));
+			DX::ThrowIfFailed(swapChain.commandQueue->Signal(submitFence.fence12.get(), d3d12SubmitFence));
 			commandContext->fenceValue = d3d12SubmitFence;
 			commandFenceTracked = true;
-			// Keep the reverse wait even for direct output: the next DX11 signal
-			// (including compatibility or teardown) must not overtake this shared fence.
-			DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), d3d12SubmitFence));
+			// Only shared output needs the reverse wait. The native fence cannot
+			// be advanced by DX11, so native allocator and guide retirement is independent.
+			if (!directOutput)
+				DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), d3d12SubmitFence));
 
 			if (dispatchOk && directOutput) {
 				// The present queue consumes the DX12 result directly; the engine's
 				// output texture was used only to describe the desired allocation.
 				dispatchOk = swapChain.PublishNativeScene(a_native->identity.frame,
-					outputResource, runtimeFence.fence12.get(), d3d12SubmitFence);
+					outputResource, submitFence.fence12.get(), d3d12SubmitFence);
 			} else if (dispatchOk) {
 				const uint32_t copyWidth = std::min({ a_displayWidth, outputDesc.Width, runtimeOutputSharedDesc.Width });
 				const uint32_t copyHeight = std::min({ a_displayHeight, outputDesc.Height, runtimeOutputSharedDesc.Height });
@@ -1434,11 +1456,14 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			commandContext->fenceValue = 0;
 		} else if (!commandFenceTracked) {
 			try {
-				const uint64_t rescueFence = runtimeFence.Next();
-				DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), rescueFence));
+				const uint64_t rescueFence = submitFence.Next();
+				DX::ThrowIfFailed(swapChain.commandQueue->Signal(submitFence.fence12.get(), rescueFence));
 				commandContext->fenceValue = rescueFence;
+				if (!directOutput)
+					DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), rescueFence));
 			} catch (...) {
-				commandContext->fenceValue = 0;
+				// A submitted allocator must never be treated as idle without a fence.
+				commandContext->fenceValue = UINT64_MAX;
 			}
 		}
 		dispatchOk = false;
@@ -1448,11 +1473,14 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			commandContext->fenceValue = 0;
 		} else if (!commandFenceTracked) {
 			try {
-				const uint64_t rescueFence = runtimeFence.Next();
-				DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), rescueFence));
+				const uint64_t rescueFence = submitFence.Next();
+				DX::ThrowIfFailed(swapChain.commandQueue->Signal(submitFence.fence12.get(), rescueFence));
 				commandContext->fenceValue = rescueFence;
+				if (!directOutput)
+					DX::ThrowIfFailed(swapChain.d3d11Context->Wait(runtimeFence.fence11.get(), rescueFence));
 			} catch (...) {
-				commandContext->fenceValue = 0;
+				// A submitted allocator must never be treated as idle without a fence.
+				commandContext->fenceValue = UINT64_MAX;
 			}
 		}
 		dispatchOk = false;
@@ -1460,7 +1488,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	}
 
 	if (native && commandListSubmitted) {
-		const auto dependency = DX12Native::FencePoint(runtimeFence.fence12.get(),
+		const auto dependency = DX12Native::FencePoint(submitFence.fence12.get(),
 			commandContext->fenceValue ? commandContext->fenceValue : UINT64_MAX);
 		DX12Native::RetireAfterFences(*a_native, swapChain.d3d12Device, { dependency });
 	}

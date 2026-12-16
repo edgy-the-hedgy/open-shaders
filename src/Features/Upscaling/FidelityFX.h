@@ -190,6 +190,8 @@ private:
 	ffx::Context runtimeUpscalerContexts[2]{};
 
 	SharedFence runtimeFence;
+	// DX12-only submission timeline; never opened or signaled by D3D11.
+	SharedFence runtimeNativeFence;
 	ID3D11Query* pendingFSRResourceFreeIdleFence = nullptr;
 	uint64_t pendingRuntimeTeardownD3D11FenceValue = 0;
 	uint64_t pendingRuntimeTeardownD3D12FenceValue = 0;
@@ -200,6 +202,7 @@ private:
 		winrt::com_ptr<ID3D12CommandAllocator> commandAllocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commandList;
 		uint64_t fenceValue = 0;
+		bool nativeTimeline = false;
 		winrt::com_ptr<ID3D12DescriptorHeap> compatibilityCpuUavs, compatibilityGpuUavs;
 	};
 	std::array<RuntimeCommandContext, kRuntimeCommandContextCount> runtimeCommandContexts;
