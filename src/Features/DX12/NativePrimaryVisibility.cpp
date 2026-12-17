@@ -306,13 +306,15 @@ namespace DX12Native
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				frame.traversal ? uint32_t(kImageUavCount + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 			// A new actor pose must not rewrite the unchanged static world descriptors.
-			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors == heap.NumDescriptors;
+			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors >= heap.NumDescriptors;
 			const bool sameStatic = frame.descriptorGeometry == geometry;
 			const bool sameDynamic = sameStatic && !characters && !frame.dynamicDescriptors;
 			const bool sameTextureSlots = reuseHeap && std::max<size_t>(1, frame.geometryBufferCount) == geometryCount;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors = reuseHeap ? frame.descriptors : nullptr;
-			if (!descriptors)
+			if (!descriptors) {
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(descriptors.put())));
+				descriptors->SetName(L"NativeGeometry::VisibilityDescriptors");
+			}
 			auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
 			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 			view.Format = frame.format;
@@ -335,43 +337,46 @@ namespace DX12Native
 				raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 				for (size_t i = 0; i < std::max<size_t>(1, bufferCount); ++i) {
 					handle.ptr += step;
+					if (reuseHeap && (i < staticCount ? sameStatic : sameDynamic))
+						continue;
 					auto* resource = i < staticCount ? geometry->buffers[i].get() :
 						(i < bufferCount ? dynamic.buffers[i - staticCount] : nullptr);
 					raw.Buffer.NumElements = resource ? uint32_t(resource->GetDesc().Width / sizeof(uint32_t)) : 1u;
-					if (!reuseHeap || !(i < staticCount ? sameStatic : sameDynamic))
-						device->CreateShaderResourceView(resource, &raw, handle);
+					device->CreateShaderResourceView(resource, &raw, handle);
 				}
 				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
 				colorView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				std::vector<uint32_t> ready(diffuseCount, 0u);
-				for (size_t i = 0; i < diffuseCount; ++i) {
-					handle.ptr += step;
-					auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
-					const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
-					if (sameTextureSlots && texture == previous &&
-						i < std::max<size_t>(1, frame.diffuseTextures.size())) {
+				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse) {
+					std::vector<uint32_t> ready(diffuseCount, 0u);
+					for (size_t i = 0; i < diffuseCount; ++i) {
+						handle.ptr += step;
+						auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
+						const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
+						if (sameTextureSlots && texture == previous &&
+							i < std::max<size_t>(1, frame.diffuseTextures.size())) {
+							ready[i] = texture ? 1u : 0u;
+							continue;
+						}
+						if (texture && !SameDevice(texture->resource.get(), device)) {
+							diffuse[i].reset();
+							texture.reset();
+						}
 						ready[i] = texture ? 1u : 0u;
-						continue;
+						colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+						colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
+						device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
 					}
-					if (texture && !SameDevice(texture->resource.get(), device)) {
-						diffuse[i].reset();
-						texture.reset();
+					const auto bytes = uint64_t(ready.size()) * sizeof(uint32_t);
+					if (!frame.diffuseReady || frame.diffuseReady->GetDesc().Width < bytes) {
+						const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+						const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+						if (!allocation || allocation == UINT64_MAX || allocation > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
+							throw std::runtime_error("Native diffuse readiness table exceeds memory budget");
+						frame.diffuseReady = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
 					}
-					ready[i] = texture ? 1u : 0u;
-					colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-					colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
-					device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
+					Util::WriteNativeUpload(frame.diffuseReady.get(), ready.data(), size_t(bytes));
 				}
-				const auto bytes = uint64_t(ready.size()) * sizeof(uint32_t);
-				if (!frame.diffuseReady || frame.diffuseReady->GetDesc().Width < bytes) {
-					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
-					const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-					if (!allocation || allocation == UINT64_MAX || allocation > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
-						throw std::runtime_error("Native diffuse readiness table exceeds memory budget");
-					frame.diffuseReady = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc, D3D12_RESOURCE_STATE_GENERIC_READ);
-				}
-				Util::WriteNativeUpload(frame.diffuseReady.get(), ready.data(), size_t(bytes));
 			}
 			if (!sameDynamic || frame.dynamicPartCount != dynamic.parts.size()) {
 				frame.dynamicPartCount = 0;
@@ -470,14 +475,18 @@ namespace DX12Native
 			if (traversal) {
 				D3D12_QUERY_HEAP_DESC timing{};
 				timing.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-				timing.Count = 2;
+				timing.Count = 4;
 				if (SUCCEEDED(backend.commandQueue->GetTimestampFrequency(&frame->timestampFrequency)) && frame->timestampFrequency &&
 					SUCCEEDED(device->CreateQueryHeap(&timing, IID_PPV_ARGS(frame->timestamps.put())))) {
-					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(2 * sizeof(uint64_t));
+					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(timing.Count * sizeof(uint64_t));
 					const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
 					if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 						D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(frame->timestampReadback.put()))))
 						frame->timestamps = nullptr;
+					else {
+						frame->timestamps->SetName(L"NativeVisibility::Timestamps");
+						frame->timestampReadback->SetName(L"NativeVisibility::TimingReadback");
+					}
 				}
 			}
 #endif
@@ -496,6 +505,9 @@ namespace DX12Native
 		std::mutex mutex;
 		std::optional<NativeComposite::Output> mailbox;
 		uint32_t mailboxMode = 0;
+		std::weak_ptr<const TopLevel> offeredScene;
+		std::weak_ptr<const CharacterCasterFrame> offeredCharacters;
+		uint64_t offeredSceneValue = 0, offeredCharacterValue = 0;
 		std::atomic<bool> busy{ false };
 		bool warned = false, pipelineUnavailable = false, retrySlot = false;
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
@@ -528,6 +540,10 @@ namespace DX12Native
 			std::shared_ptr<Frame>* attempted = nullptr;
 			try {
 				const bool requestedTraversal = mode != kPrimaryDiagnosticClear;
+				const std::weak_ptr<const TopLevel> sceneInput = scene;
+				const std::weak_ptr<const CharacterCasterFrame> characterInput = characters;
+				const auto sceneValue = scene ? scene->producerValue : 0;
+				const auto characterValue = characters ? characters->readyValue : 0;
 				// Keep the previous submitted image until consumption or replacement.
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
@@ -564,12 +580,14 @@ namespace DX12Native
 #ifdef TRACY_ENABLE
 					if (slot && slot->timingPending && slot->readyValue &&
 						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
-						const D3D12_RANGE read{ 0, 2 * sizeof(uint64_t) };
+						const D3D12_RANGE read{ 0, 4 * sizeof(uint64_t) };
 						const D3D12_RANGE written{};
 						void* mapped = nullptr;
 						if (SUCCEEDED(slot->timestampReadback->Map(0, &read, &mapped))) {
 							const auto* ticks = static_cast<const uint64_t*>(mapped);
-							if (ticks[1] >= ticks[0]) {
+							timingValid.store(false, std::memory_order_relaxed);
+							if (ticks[1] >= ticks[0] && ticks[2] <= ticks[0] && ticks[3] >= ticks[1]) {
+								TracyPlot("NativeVisibility.commandListGpuMs", double(ticks[3] - ticks[2]) * 1000.0 / double(slot->timestampFrequency));
 								const double ms = double(ticks[1] - ticks[0]) * 1000.0 / double(slot->timestampFrequency);
 								lastGpuMs.store(ms, std::memory_order_relaxed);
 								timingValid.store(true, std::memory_order_release);
@@ -638,6 +656,10 @@ namespace DX12Native
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
 				auto* commands = frame->commands.get();
+#ifdef TRACY_ENABLE
+				if (traversal && frame->timestamps)
+					commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+#endif
 				auto* color = frame->color->resource.get();
 				ID3D12DescriptorHeap* heaps[]{ frame->descriptors.get() };
 				commands->SetDescriptorHeaps(1, heaps);
@@ -687,7 +709,6 @@ namespace DX12Native
 #ifdef TRACY_ENABLE
 					if (frame->timestamps) {
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-						commands->ResolveQueryData(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, frame->timestampReadback.get(), 0);
 					}
 #endif
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
@@ -703,6 +724,12 @@ namespace DX12Native
 				}
 				const auto end = CD3DX12_RESOURCE_BARRIER::Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 				commands->ResourceBarrier(1, &end);
+#ifdef TRACY_ENABLE
+				if (traversal && frame->timestamps) {
+					commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+					commands->ResolveQueryData(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, frame->timestampReadback.get(), 0);
+				}
+#endif
 				DX::ThrowIfFailed(commands->Close());
 				const auto ready = frame->ready.Next();
 				const auto consumerFenceValue = frame->consumed.Next();
@@ -765,6 +792,10 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				mailbox = std::move(output);
 				mailboxMode = mode;
+				offeredScene = sceneInput;
+				offeredCharacters = characterInput;
+				offeredSceneValue = sceneValue;
+				offeredCharacterValue = characterValue;
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -801,7 +832,10 @@ namespace DX12Native
 			return current->mailbox && current->mailboxMode == mode &&
 				NativeComposite::MatchesDiagnostic(current->mailbox->identity, current->mailbox->cameraRevision,
 					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
-				current->mailbox->format == format;
+				current->mailbox->format == format &&
+				(mode == kPrimaryDiagnosticClear ||
+					((!scene || (current->offeredScene.lock() == scene && current->offeredSceneValue == scene->producerValue)) &&
+						(!characters || (current->offeredCharacters.lock() == characters && current->offeredCharacterValue == characters->readyValue))));
 		};
 		for (;;) {
 			if (required)

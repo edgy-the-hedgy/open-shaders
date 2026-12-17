@@ -8,6 +8,7 @@
 #include "DX12TaskScheduler.h"
 #include "Features/ReverseZ.h"
 #include "NativeGeometryPolicy.h"
+#include "../NativeGeometry/NativePlacement.h"
 #include "RE/T/TESWorldSpace.h"
 
 #include "../NativeLLF/NativeLLF.h"
@@ -890,7 +891,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		return;
 	}
-	const auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, false, false, frame,
+	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+	const auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, fullNative && bool(geometryRuntime.alphaProperty), false, frame,
 		verifiedProperty && geometryRuntime.shaderProperty.get() == verifiedProperty);
 	if (!participation) {
 		if (globals::state && globals::state->IsDeveloperMode())
@@ -898,7 +900,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		return;
 	}
-	// A shape already held at this exact pose is drawn in every pass of every frame; its key answers it before the owner walk, the strings and the candidate.
+	// Full Native validates ownership before accepting a pose cache hit.
 	const auto counts = tri->GetTrishapeRuntimeData();
 	const auto& world = geometry.world;
 	std::array<float, 13> pose{ world.scale, world.translate.x, world.translate.y, world.translate.z };
@@ -907,45 +909,73 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			pose[4 + 3 * row + col] = world.rotate.entry[row][col];
 	auto desc = geometryRuntime.vertexDesc;
 	const uint32_t stride = desc.GetSize();
-	const auto heldKey = DX12Native::MakeHeldGeometryKey(reinterpret_cast<std::uintptr_t>(&geometry),
+	auto heldKey = DX12Native::MakeHeldGeometryKey(reinterpret_cast<std::uintptr_t>(&geometry),
 		reinterpret_cast<std::uintptr_t>(geometry.name.c_str()), pose, counts.vertexCount, counts.triangleCount,
 		uint8_t(participation.receiver) | (uint8_t(participation.caster) << 1),
 		{ reinterpret_cast<uintptr_t>(geometryRuntime.rendererData->rawVertexData), reinterpret_cast<uintptr_t>(geometryRuntime.rendererData->rawIndexData),
 			reinterpret_cast<uintptr_t>(geometry.parent), reinterpret_cast<uintptr_t>(geometryRuntime.shaderProperty.get()) },
 		stride);
 	const auto grid = globals::features::dx12Resources().GetGrid();
-	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
-	if (grid && runtime->geometryCapture.Holds(heldKey, *grid, fullNative ? frame : UINT32_MAX))
+	if (!fullNative && grid && runtime->geometryCapture.Holds(heldKey, *grid))
 		return;
-	if (characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
+	if (!fullNative && characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
 								nativeSceneScope.load(std::memory_order_acquire), participation))
 		return;
-	// A drawn BSTriShape often has no user data of its own; Skyrim keeps the placed reference on an ancestor NiNode. Walk only the existing parent chain.
 	bool ancestryRead = false;
 	auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead);
 	if (!ancestryRead)
 		return;
-	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state->IsDeveloperMode()) {
-		// Unknown, actor, potential static, potentially movable. No class changes
-		// any producer, geometry admission or placement refresh decision.
-		size_t observed = 0;
-		if (reference) {
-			const auto* base = reference->GetBaseObject();
-			observed = reference->IsActor() ? 1u :
-				base && !reference->IsDynamicForm() && !reference->HasVMAD() &&
-				base->Is(RE::FormType::Static, RE::FormType::StaticCollection) ? 2u : 3u;
+	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
+	if (placement == NativeGeometry::Placement::Fixed) {
+		constexpr uint32_t kMaxOwnerDepth = 32;
+		const auto* root = reference->Get3D(false);
+		uint32_t depth = 0;
+		for (RE::NiAVObject* node = &geometry; node; node = node->parent) {
+			if (++depth > kMaxOwnerDepth || node->GetControllers()) {
+				placement = NativeGeometry::Placement::Live;
+				break;
+			}
+			if (node == root)
+				break;
 		}
-		placementObservations[observed].fetch_add(1, std::memory_order_relaxed);
 	}
+	if (fullNative && globals::state->IsDeveloperMode())
+		placementObservations[size_t(placement)].fetch_add(1, std::memory_order_relaxed);
 	if (grid && grid->wholeCell && reference) {
 		const auto* cell = reference->GetParentCell();
 		if (cell && cell->GetFormID() != grid->requested.front().scope)
 			return;
 	}
 	const bool actorOwned = reference && reference->IsActor();
-	if (reference && (actorOwned || reference->IsDynamicForm())) {
+	if (fullNative && reference && (reference->IsDeleted() || reference->IsDisabled())) {
+		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
+		return;
+	}
+	if (fullNative && placement == NativeGeometry::Placement::Fixed) {
+		if (geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting())
+			return;
+		heldKey.owner = reinterpret_cast<uintptr_t>(reference);
+		heldKey.material = reinterpret_cast<uintptr_t>(geometryRuntime.shaderProperty ? geometryRuntime.shaderProperty->material : nullptr);
+		if (grid && runtime->geometryCapture.Holds(heldKey, *grid)) {
+			if (participation.receiver)
+				residentGeometry = &geometry;
+			return;
+		}
+		if (grid && runtime->geometryCapture.ObservedThisFrame(heldKey, *grid, frame))
+			return;
+	}
+	if (fullNative ? placement != NativeGeometry::Placement::Fixed : reference && (actorOwned || reference->IsDynamicForm())) {
+		if (fullNative)
+			runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		// Actor-owned rigid attachments are already captured with the skinned pose.
 		if (!actorOwned && globals::features::dx12Control.UsesNativeLLF() && globals::game::graphicsState) {
+			if (fullNative && characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
+					nativeSceneScope.load(std::memory_order_acquire), participation))
+				return;
+			if (fullNative && geometryRuntime.shaderProperty && geometryRuntime.shaderProperty->material) {
+				if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
+					catalog->Observe(*geometryRuntime.shaderProperty->material, nativeSceneScope.load(std::memory_order_acquire));
+			}
 			const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 			if (scope) {
 				if (!characterCasters)

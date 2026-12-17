@@ -36,6 +36,7 @@ struct DX12NativeScene final
 	bool AllowsNativeSceneWork() const;
 	void DrawOverlay();
 	bool IsOverlayVisible() const;
+	inline static thread_local const RE::BSGeometry* residentGeometry = nullptr;
 	std::function<void()> OnRenderPassBegin(const RE::BSRenderPass* pass);
 	void PreShadowMaps();
 	void PumpNativeTextures();

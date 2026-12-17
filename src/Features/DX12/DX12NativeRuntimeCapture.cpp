@@ -3,6 +3,7 @@
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
 #include "SystemMemoryBudget.h"
+#include "AdaptiveWorkloadBudget.h"
 
 #include "Globals.h"
 #include "Utils/Hash.h"
@@ -43,6 +44,11 @@ namespace DX12Native
 		uint64_t Identity(const RuntimeGeometryCandidate& source)
 		{
 			uint64_t hash = ObjectHash(source);
+			if (source.coalesceFrameObservations && source.heldKey) {
+				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->owner);
+				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->material);
+				hash = Util::Fnv1a64(source.material.diffusePath, hash);
+			}
 			for (float value : source.transform)
 				Util::AppendFnv1a64LittleEndian(hash, std::bit_cast<uint32_t>(value));
 			Util::AppendFnv1a64Byte(hash, source.primaryReceiver ? 1 : 0);
@@ -125,6 +131,7 @@ namespace DX12Native
 		for (auto& bits : trackedFilter) bits.store(0, std::memory_order_relaxed);
 		stableObservations.clear();
 		lastObservationPrune = 0;
+		acquisition = {};
 	}
 
 	void RuntimeGeometryCapture::MarkTracked(uintptr_t object) noexcept
@@ -173,14 +180,15 @@ namespace DX12Native
 		holdEpoch.store(NextHoldEpoch(), std::memory_order_release);
 	}
 
-	bool RuntimeGeometryCapture::Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t observedFrame) const
+	bool RuntimeGeometryCapture::ObservedThisFrame(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t frame) const
+	{
+		const auto& entry = ObservationSlot(heldKey);
+		return entry.frame == frame && entry.key == heldKey && entry.scope == HoldScope(holdEpoch.load(std::memory_order_acquire), grid);
+	}
+
+	bool RuntimeGeometryCapture::Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const
 	{
 		const auto scope = HoldScope(holdEpoch.load(std::memory_order_acquire), grid);
-		if (observedFrame != UINT32_MAX) {
-			const auto& entry = ObservationSlot(heldKey);
-			if (entry.frame == observedFrame && entry.scope == scope && entry.key == heldKey)
-				return true;
-		}
 		return ThreadHeldCache().Holds(heldKey, scope, grid.preparedGeometryRevision);
 	}
 
@@ -230,7 +238,7 @@ namespace DX12Native
 				return;
 			if (const auto held = captured.find(objectKey); held != captured.end() && held->second.identity == id &&
 															(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
-				if (candidate.heldKey)
+				if (candidate.heldKey && (!candidate.coalesceFrameObservations || !candidate.material.diffusePath.empty()))
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
@@ -264,6 +272,14 @@ namespace DX12Native
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
 				return;
+			if (candidate.coalesceFrameObservations && !captured.contains(objectKey)) {
+				if (acquisition.frame != frame) {
+					TracyPlot("DX12.Geometry.AcquisitionBytes", int64_t(acquisition.bytes));
+					TracyPlot("DX12.Geometry.Deferred", int64_t(acquisition.deferred));
+				}
+				if (!acquisition.Admit(frame, bytes, uint32_t(scheduler->Capacity()) * kPacketsPerBatch, DX12::WorkloadBudget().Stage()))
+					return;
+			}
 			DX12::PreparationMemoryReservation metadata(sizeof(uint64_t) * 16u);
 			if (!metadata)
 				return;

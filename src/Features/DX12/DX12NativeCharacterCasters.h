@@ -13,6 +13,8 @@
 #include "GraphicsInterop.h"
 #include "NativeCasterBounds.h"
 #include "NativeGeometryPolicy.h"
+#include "../NativeGeometry/NativePlacement.h"
+#include "../NativeGeometry/CharacterReconciliation.h"
 #include "RE/B/BSAtomic.h"
 #include "RE/B/BSDynamicTriShape.h"
 #include "RE/B/BSLightingShaderProperty.h"
@@ -936,7 +938,7 @@ namespace DX12Native
 			const GeometryParticipation* observedParticipation = nullptr)
 		{
 			BeginMoverFrame(frame, scope);
-			const auto participation = observedParticipation ? *observedParticipation : ClassifyGeometry(geometry, false);
+			const auto participation = observedParticipation ? *observedParticipation : ClassifyGeometry(geometry, renderingMetadata && bool(geometry.GetGeometryRuntimeData().alphaProperty));
 			if (!participation) {
 				if (std::erase_if(movers, [&](const auto& mover) { return mover.mesh->geometry.get() == &geometry; }))
 					++moverRevision;
@@ -944,24 +946,26 @@ namespace DX12Native
 				return;
 			}
 			const uint32_t mask = (participation.receiver ? kDynamicReceiver : 0u) | (participation.caster ? kDynamicCaster : 0u);
-			if (movers.size() >= kMaxMovers && std::ranges::find(seenMovers, &geometry) == seenMovers.end())
+			if (movers.size() >= MoverCapacity() && std::ranges::find(seenMovers, &geometry) == seenMovers.end())
 				return;
 			auto* tri = geometry.AsTriShape();
 			const auto& runtime = geometry.GetGeometryRuntimeData();
-			if (!tri || geometry.AsDynamicTriShape() || runtime.skinInstance || runtime.alphaProperty ||
+			if (!tri || geometry.AsDynamicTriShape() || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) ||
 				!runtime.rendererData || !runtime.rendererData->rawVertexData || !runtime.rendererData->rawIndexData)
 				return;
 			const auto counts = tri->GetTrishapeRuntimeData();
 			auto desc = runtime.vertexDesc;
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData),
-				uintptr_t(counts.vertexCount), uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()) };
+				uintptr_t(counts.vertexCount), uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
+				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
+				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0 };
 			auto transform = Rows(geometry.world);
 			if (!Finite(transform))
 				return;
 			auto found = moverMeshes.find(key);
 			if (found == moverMeshes.end()) {
-				if (!observed || moverMeshes.size() >= kMaxCachedMeshes || newMoverMeshes >= kMaxNewMovers)
+				if (!observed || moverMeshes.size() >= MoverCapacity() || newMoverMeshes >= NewMoverLimit())
 					return;
 				Snapshot snapshot;
 				const auto* property = runtime.shaderProperty.get();
@@ -1005,7 +1009,7 @@ namespace DX12Native
 					significant = true;
 			}
 			significant |= displacement >= DX12::kSignificantMoverUnits * DX12::kSignificantMoverUnits;
-			if (!significant && !DX12::UpdateDue(frame, key[0], interval, mesh.lastTransformFrame)) {
+			if (!renderingMetadata && !significant && !DX12::UpdateDue(frame, key[0], interval, mesh.lastTransformFrame)) {
 				transform = mesh.lastTransform;
 				if (mesh.lastSkipFrame != frame) {
 					mesh.lastSkipFrame = frame;
@@ -1034,17 +1038,19 @@ namespace DX12Native
 		bool SkipRepeatedMoverObservation(RE::BSGeometry& geometry, uint32_t frame, uint32_t scope,
 			const GeometryParticipation& participation)
 		{
-			if (DX12::WorkloadBudget().Stage() < 6 || !moverPlayerValid || moverScope != scope || moverFrame != frame)
+			if ((!renderingMetadata && (DX12::WorkloadBudget().Stage() < 6 || !moverPlayerValid)) || moverScope != scope || moverFrame != frame)
 				return false;
 			auto* tri = geometry.AsTriShape();
 			const auto& runtime = geometry.GetGeometryRuntimeData();
-			if (!tri || !runtime.rendererData || runtime.skinInstance || runtime.alphaProperty || geometry.AsDynamicTriShape())
+			if (!tri || !runtime.rendererData || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) || geometry.AsDynamicTriShape())
 				return false;
 			const auto counts = tri->GetTrishapeRuntimeData();
 			auto desc = runtime.vertexDesc;
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData), uintptr_t(counts.vertexCount),
-				uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()) };
+				uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
+				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
+				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0 };
 			const auto found = moverMeshes.find(key);
 			if (found == moverMeshes.end())
 				return false;
@@ -1054,6 +1060,8 @@ namespace DX12Native
 				mesh.ownerEpoch != DX12::WorkloadBudget().ObservationEpoch() ||
 				mesh.parentIdentity != reinterpret_cast<uintptr_t>(geometry.parent) || mesh.lastObservedTransform != Rows(geometry.world))
 				return false;
+			if (renderingMetadata)
+				return true;
 			const auto& position = geometry.world.translate;
 			const auto distance = DX12::LightInfluenceDistance(double(position.x) - moverPlayerPosition[0],
 				double(position.y) - moverPlayerPosition[1], double(position.z) - moverPlayerPosition[2], 0);
@@ -1242,7 +1250,7 @@ namespace DX12Native
 					!observed.insert(mesh->geometry.get()).second || mesh->geometry->GetAppCulled())
 					continue;
 				auto& geometry = *mesh->geometry.get();
-				if (DX12::WorkloadBudget().Stage() >= 6 && moverPlayerValid && mesh->hasTransform &&
+				if (!renderingMetadata && DX12::WorkloadBudget().Stage() >= 6 && moverPlayerValid && mesh->hasTransform &&
 					mesh->ownerEpoch == DX12::WorkloadBudget().ObservationEpoch() && mesh->parentIdentity &&
 					mesh->parentIdentity == reinterpret_cast<uintptr_t>(geometry.parent)) {
 					const auto pose = Rows(geometry.world);
@@ -1270,7 +1278,9 @@ namespace DX12Native
 				if (!read || !reference)
 					continue;
 				const auto [ownerEntry, inserted] = ownerRoots.try_emplace(reference, nullptr);
-				if (inserted && reference->IsDynamicForm() && !reference->IsActor() && reference->Is3DLoaded()) {
+				if (inserted && (renderingMetadata ?
+						!reference->IsDeleted() && !reference->IsDisabled() && NativeGeometry::ClassifyPlacement(reference) == NativeGeometry::Placement::Live :
+						reference->IsDynamicForm() && !reference->IsActor()) && reference->Is3DLoaded()) {
 					const auto* cell = reference->GetParentCell();
 					const bool exterior = cell && cell->IsExteriorCell();
 					const auto* world = exterior ? reference->GetWorldspace() : nullptr;
@@ -1346,6 +1356,13 @@ namespace DX12Native
 						auto& cache = owner->actorInfluences[group];
 						DecodeActorParts(input, cache);
 						cache.Trim(input.snapshot.parts);
+						if (group == 1u && owner->renderingMetadata) {
+							auto& snapshot = input.snapshot;
+							const auto status = NativeGeometry::ReconcilePlayer(snapshot.partRecords, snapshot.indices);
+							snapshot.parts -= status.removed;
+							TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.removed));
+							TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
+						}
 						input.rejected = input.snapshot.rejected;
 						if (!input.snapshot.vertices.empty() && !input.snapshot.indices.empty())
 							owner->RecordActor(work->backend, work->frame, work->scope, group, input);
@@ -1526,8 +1543,9 @@ namespace DX12Native
 
 				// Refits preserve identical triangle connectivity. Periodic full builds bound BVH quality loss from accumulated animated deformation.
 				constexpr uint32_t kMaxActorRefits = 16;
-				const bool refit = reuse && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
-				                   (*selected)->vertices == snapshot.vertices.size() && (*selected)->topologyIndices == snapshot.indices &&
+				const bool sameTopology = reuse && (*selected)->topologyIndices == snapshot.indices;
+				const bool refit = sameTopology && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
+				                   (*selected)->vertices == snapshot.vertices.size() &&
 				                   (*selected)->nonOpaqueActor == nonOpaque && (*selected)->actorRefits < kMaxActorRefits;
 				reusedUnsubmitted = reuse;
 				auto next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
@@ -1571,7 +1589,7 @@ namespace DX12Native
 				} else {
 					UpdateTable(next->bind.get(), snapshot.vertices);
 					UpdateTable(next->palette.get(), snapshot.bones);
-					if (next->topologyIndices != snapshot.indices)
+					if (!sameTopology)
 						UpdateTable(next->indices.get(), snapshot.indices);
 				}
 				if (renderingMetadata) {
@@ -1664,7 +1682,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(cmd->Close());
 				next->readyValue = UINT64_MAX;
 				*selected = next;
-				if (!refit)
+				if (!sameTopology)
 					next->topologyIndices = std::move(snapshot.indices);
 				next->actorRefits = refit ? next->actorRefits + 1u : 0u;
 				reusedUnsubmitted = false;
@@ -1689,7 +1707,7 @@ namespace DX12Native
 			const auto npc = actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? actorFrames[0] : nullptr;
 			const auto player = actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? actorFrames[1] : nullptr;
 			if (!hasMovers && !(npc && player)) {
-				if (renderingMetadata && combined && ((!npc && combined->actorSource) || (!player && combined->playerSource)))
+				if (renderingMetadata && combined && (combined->rigidInstances || (!npc && combined->actorSource) || (!player && combined->playerSource)))
 					combined.reset();
 				return;
 			}
@@ -1780,7 +1798,7 @@ namespace DX12Native
 						if (pending != built.end())
 							blas = pending->second;
 						else {
-							if (built.size() >= kMaxNewMovers || mesh.positions.empty() || mesh.indices.empty())
+							if (built.size() >= NewMoverLimit() || mesh.positions.empty() || mesh.indices.empty())
 								continue;
 							auto positions = Table(device.get(), mesh.positions);
 							auto indices = Table(device.get(), mesh.indices);
@@ -1792,7 +1810,8 @@ namespace DX12Native
 							}
 							D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 							geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-							geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+							geometry.Flags = renderingMetadata && mesh.partRecords && !mesh.partRecords->empty() && mesh.partRecords->front().alphaTest ?
+								D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 							geometry.Triangles.VertexBuffer = { positions->GetGPUVirtualAddress(), sizeof(mesh.positions.front()) };
 							geometry.Triangles.VertexCount = UINT(mesh.positions.size());
 							geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
@@ -1860,7 +1879,7 @@ namespace DX12Native
 				top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
 				top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
 				top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-				top.NumDescs = kMaxMovers + 2;
+				top.NumDescs = MoverCapacity() + 2;
 				if (!next->acceleration || !next->scratch || !next->instance) {
 					D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
 					device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
@@ -1868,7 +1887,7 @@ namespace DX12Native
 						throw std::runtime_error("Rigid TLAS unsupported");
 					next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
 					next->scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON);
-					next->instance = makeBuffer(uint64_t(kMaxMovers + 2) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+					next->instance = makeBuffer(uint64_t(MoverCapacity() + 2) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
 				}
 				UpdateTable(next->instance.get(), instances);
 				top.NumDescs = UINT(instances.size());
@@ -1902,8 +1921,13 @@ namespace DX12Native
 			}
 		}
 
-		static constexpr uint32_t kMaxMovers = 512, kMaxNewMovers = 8, kMaxCachedMeshes = 512, kMoverRetentionFrames = 300;
-		using MeshKey = std::array<uintptr_t, 6>;
+		static constexpr uint32_t kMaxMovers = 512, kMaxNewMovers = 8, kMoverRetentionFrames = 300;
+		uint32_t NewMoverLimit() const
+		{
+			return renderingMetadata ? kMaxNewMovers * (DX12::WorkloadBudget().Stage() ? 2u : 4u) : kMaxNewMovers;
+		}
+		uint32_t MoverCapacity() const { return renderingMetadata ? kMaxMovers * 4u : kMaxMovers; }
+		using MeshKey = std::array<uintptr_t, 8>;
 		struct RigidMesh
 		{
 			RE::NiPointer<RE::BSGeometry> geometry;

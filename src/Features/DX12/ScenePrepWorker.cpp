@@ -4,6 +4,7 @@
 #include "DX12TaskScheduler.h"
 #include "DX12Control.h"
 #include "NativeGeometryPolicy.h"
+#include "../NativeGeometry/NativePlacement.h"
 #include "SystemMemoryBudget.h"
 
 #include "Globals.h"
@@ -582,6 +583,8 @@ namespace DX12
 				if (!knownBounds)
 					request.unlocalizedRejections += request.failedShapes - beforeRejections;
 			});
+			if (nativeOnly && NativeGeometry::ClassifyPlacement(a_ref) != NativeGeometry::Placement::Fixed)
+				return RE::BSContainer::ForEachResult::kContinue;
 			const bool supportedStatic = base->Is(
 				RE::FormType::Static, RE::FormType::StaticCollection,
 				RE::FormType::Furniture, RE::FormType::MovableStatic);

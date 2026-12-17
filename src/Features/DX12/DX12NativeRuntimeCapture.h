@@ -1,4 +1,5 @@
 #pragma once
+#include "../NativeGeometry/NativePlacementPolicy.h"
 
 #include "DX12Resources.h"
 #include "HeldGeometryPolicy.h"
@@ -48,7 +49,8 @@ namespace DX12Native
 		void Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
 			const std::shared_ptr<const DX12::Grid>& grid);
 		// True when the shape with this HeldGeometryKey is already held under this grid, so the caller can skip building its candidate. Takes no lock.
-		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t observedFrame = UINT32_MAX) const;
+		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const;
+		[[nodiscard]] bool ObservedThisFrame(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t frame) const;
 		void Flush();
 		void Reject(uintptr_t object);
 		void Reset();
@@ -110,6 +112,7 @@ namespace DX12Native
 			uint32_t frame = 0, count = 0;
 		};
 		std::unordered_map<uint64_t, Observation> stableObservations;
+		NativeGeometry::AcquisitionWindow acquisition;
 		uint32_t lastObservationPrune = 0;
 		DX12::SubcellKey activeCenter{};
 		uint32_t activeSize = 0;

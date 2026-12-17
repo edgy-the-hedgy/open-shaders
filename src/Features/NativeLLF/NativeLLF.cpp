@@ -830,6 +830,10 @@ namespace NativeLLF
 			// Stable observation order, independent of engine enumeration and task completion.
 			// Engine observation publishes live records in stable order before handing them to the worker.
 			std::unordered_set<uint32_t> livePlaced;
+			if (!input.rasterDelivery) {
+				livePlaced.reserve(input.live.size());
+				frame->sourceIndices.reserve(input.live.size() + input.prepared.size());
+			}
 			inputs.reserve(input.live.size() + input.prepared.size());
 			for (auto& observed : input.live) {
 				frame->sourceIndices.try_emplace(observed.identity, UINT32_MAX);
@@ -958,6 +962,8 @@ namespace NativeLLF
 			evaluated.clear();
 
 			std::unordered_map<uint32_t, size_t> liveAnchors;
+			if (!frame->rasterDelivery)
+				liveAnchors.reserve(std::min(frame->sources.size(), observation->prepared.size()));
 			for (size_t i = 0; i < frame->sources.size(); ++i) {
 				auto& source = frame->sources[i];
 				if (!source.prepared || !source.light.runtimeIdentity)

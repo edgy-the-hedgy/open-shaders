@@ -8,6 +8,8 @@
 #include "Features/DX12/AdaptiveWorkloadBudget.h"
 #include "Features/DX12/AlphaBakePolicy.h"
 #include "Features/DX12/CharacterTopologyPolicy.h"
+#include "Features/NativeGeometry/CharacterReconciliation.h"
+#include "Features/NativeGeometry/NativePlacementPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
 #include "Features/NativeComposite/NativeCompositeTypes.h"
 #include "Features/DX12/NativeCameraPolicy.h"
@@ -1824,4 +1826,66 @@ TEST_CASE("Static flicker holds emission and reach but leaves the current positi
 	CHECK(live.emitterRadius == held.emitterRadius);
 	CHECK(live.position.x == 5);
 	CHECK_FALSE(live.eligible);
+}
+
+TEST_CASE("Native capture pressure limits new work and admits oversized meshes", "[dx12][geometry]")
+{
+	NativeGeometry::AcquisitionWindow window;
+	CHECK(window.Admit(1, 64, 8, 8));
+	CHECK_FALSE(window.Admit(1, 64, 8, 8));
+	CHECK(window.deferred == 1);
+	CHECK(window.Admit(2, 64, 8, 0));
+	CHECK(window.Admit(2, 64, 8, 0));
+	CHECK(window.bytes == 128);
+	CHECK(window.Admit(3, 16u << 20, 8, 8));
+	CHECK_FALSE(window.Admit(3, 1, 8, 8));
+	CHECK(window.Admit(4, 1, 8, 8));
+}
+
+TEST_CASE("Held geometry expires on owner or material replacement", "[dx12][geometry]")
+{
+	DX12Native::HeldGeometryCache cache;
+	DX12Native::HeldGeometryScope scope{};
+	DX12Native::HeldGeometryKey key{};
+	key.object = 1;
+	key.owner = 2;
+	key.material = 3;
+	cache.Remember(key, scope);
+	CHECK(cache.Holds(key, scope));
+	key.owner = 4;
+	CHECK_FALSE(cache.Holds(key, scope));
+	key.owner = 2;
+	key.material = 5;
+	CHECK_FALSE(cache.Holds(key, scope));
+}
+
+TEST_CASE("Player reconciliation preserves ambiguous surfaces and remaps surviving triangles", "[dx12][geometry]")
+{
+	struct Part
+	{
+		uintptr_t objectIdentity;
+		uint32_t firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool bindPose, attributes;
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 0, 1, 0, 3, true, true, { "" } },
+		{ 2, 1, 1, 3, 3, true, true, { "" } },
+		{ 1, 2, 1, 6, 3, true, true, { "body.dds" } },
+		{ 1, 3, 1, 9, 3, true, true, { "layer.dds" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+	auto different = indices;
+	std::swap(different[0], different[1]);
+	CHECK(NativeGeometry::ReconcilePlayer(parts, different).removed == 0);
+	const auto result = NativeGeometry::ReconcilePlayer(parts, indices);
+	CHECK(result.removed == 1);
+	CHECK(result.missing == 2);
+	REQUIRE(parts.size() == 3);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts.back().firstPrimitive == 2);
+	REQUIRE(indices.size() == 9);
+	CHECK(indices.front() == 3);
+	CHECK(indices.back() == 11);
+	CHECK(NativeGeometry::ReconcilePlayer(parts, indices).removed == 0);
 }
