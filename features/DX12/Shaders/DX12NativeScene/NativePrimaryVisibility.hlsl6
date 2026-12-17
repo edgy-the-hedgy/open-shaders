@@ -42,7 +42,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 PreviousPositionAdjust;
     uint GuideFlags;
     uint3 GuidePadding;
-    float4 SunDirection, SunColor, Ambient;
+    float4 SunDirection, SunColor, Ambient, AmbientX, AmbientY, AmbientZ, SkySunColor;
 };
 
 struct PrimaryPayload

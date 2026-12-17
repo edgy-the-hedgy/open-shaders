@@ -70,7 +70,7 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
     if (m.kind == MaterialHair && dot(m.tangent, m.tangent) > 0.5f)
         specular *= 0.5f + pow(saturate(1.0f - abs(dot(m.tangent, halfVector))), 8.0f);
-    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * m.baseColor / NativePi;
+    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
     const float3 back = m.scatterColor * m.transmission * saturate(-dot(m.normal, light)) / NativePi;
     const float coatA = m.coatRoughness * m.coatRoughness;
     const float coatA2 = coatA * coatA;
@@ -81,12 +81,27 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     return ((diffuse + specular) * (1.0f - coatF) + coatLobe + fuzzLobe) * nl + back;
 }
 
+float3 EnvironmentIrradiance(float3 direction)
+{
+    const float3 value = Ambient.rgb + AmbientX.rgb * direction.x +
+        AmbientY.rgb * direction.y + AmbientZ.rgb * direction.z;
+    return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
+}
+
 float3 SkyRadiance(float3 direction)
 {
-    const float horizon = saturate(direction.z * 0.5f + 0.5f);
-    const float daylight = saturate(max(SunColor.r, max(SunColor.g, SunColor.b)));
-    const float3 sky = lerp(float3(0.03f, 0.035f, 0.05f), float3(0.35f, 0.50f, 0.75f) * daylight, horizon);
-    return Ambient.rgb + sky * daylight;
+    // Interior misses must not expose an exterior sky. DALC still supplies local ambient.
+    if (Ambient.w < 0.5f)
+        return EnvironmentIrradiance(direction);
+    const float altitude = saturate(direction.z);
+    const float3 horizon = EnvironmentIrradiance(SafeNormal(float3(direction.xy, 0), float3(1, 0, 0)));
+    const float3 zenith = EnvironmentIrradiance(float3(0, 0, 1));
+    float3 sky = lerp(horizon, zenith, sqrt(altitude));
+    if (direction.z < 0.0f)
+        return EnvironmentIrradiance(direction);
+    const float sunCosine = saturate(dot(direction, SafeNormal(SunDirection.xyz, float3(0, 0, 1))));
+    sky += SkySunColor.rgb * (0.12f * pow(sunCosine, 32.0f) + pow(sunCosine, 16384.0f));
+    return max(sky, 0.0f);
 }
 
 float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
@@ -150,7 +165,7 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction)
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
     const MaterialSample m = EvaluateMaterial(hit, -direction);
-    return m.emission + m.baseColor * Ambient.rgb * m.ao + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
+    return m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
 }
 
 float2 PixelRandom(uint2 pixel)
@@ -168,28 +183,61 @@ float3 Hemisphere(float3 n, float2 u)
     return SafeNormal(tangent * (radius * cos(angle)) + cross(n, tangent) * (radius * sin(angle)) + n * sqrt(1.0f - u.x), n);
 }
 
-float3 RenderNativeSurface(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+struct NativeRadiance
 {
+    float3 direct, indirect, reflected, transmitted, emission;
+};
+
+float3 FiniteRadiance(float3 value)
+{
+    return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
+}
+
+NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+{
+    NativeRadiance result = (NativeRadiance)0;
     if (hit.surface == kPrimaryMissSurface)
-        return SkyRadiance(ray.Direction);
+    {
+        result.emission = SkyRadiance(ray.Direction);
+        return result;
+    }
     if (hit.surface == kPrimaryUnavailableSurface)
-        return float3(1, 0, 1);
+    {
+        result.emission = float3(1, 0, 1);
+        return result;
+    }
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const float3 view = -ray.Direction;
     const MaterialSample m = EvaluateMaterial(hit, view);
-    float3 radiance = m.emission + DirectLighting(m, p, view, true);
+    result.emission = m.emission;
+    result.direct = DirectLighting(m, p, view, true);
     const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
-    const float3 bounce = Hemisphere(m.normal, PixelRandom(pixel));
+    const float2 random = PixelRandom(pixel);
+    const float3 bounce = Hemisphere(m.normal, random);
     if (dot(bounce, m.geometricNormal) > 0.0f)
-        radiance += SecondaryRadiance(p, m.geometricNormal, bounce) * m.baseColor * (1.0f - f) * (1.0f - m.metallic) * m.ao;
-    if (m.roughness < 0.65f)
+        result.indirect = SecondaryRadiance(p, m.geometricNormal, bounce) * m.baseColor * (1.0f - f) *
+            (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
+    // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
+    const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
+        Hemisphere(m.normal, frac(random + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);
+    if (dot(reflected, m.geometricNormal) > 0.0f)
+        result.reflected = SecondaryRadiance(p, m.geometricNormal, reflected) * f;
+    // Thin subsurface materials use the direct backlight lobe; only optical
+    // interfaces trace refracted scene visibility, avoiding transparent skin.
+    if (m.transmission > 0.0f && m.ior > 1.0f)
     {
-        const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal), bounce, m.roughness * m.roughness), m.normal);
-        if (dot(reflected, m.geometricNormal) > 0.0f)
-            radiance += SecondaryRadiance(p, m.geometricNormal, reflected) * f;
+        const float3 transmitted = refract(ray.Direction, m.normal, rcp(m.ior));
+        if (dot(transmitted, transmitted) > 1e-6f && dot(transmitted, m.geometricNormal) < 0.0f)
+            result.transmitted = SecondaryRadiance(p, m.geometricNormal, normalize(transmitted)) *
+                m.scatterColor * m.transmission * (1.0f - f);
     }
-    if (m.transmission > 0.0f)
-        radiance += SecondaryRadiance(p, m.geometricNormal, ray.Direction) * m.scatterColor * m.transmission;
-    return all(isfinite(radiance)) ? max(radiance, 0.0f) : 0.0f;
+    return result;
+}
+
+float3 RenderNativeSurface(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+{
+    const NativeRadiance r = EvaluateNativeRadiance(hit, ray, pixel);
+    return FiniteRadiance(r.direct) + FiniteRadiance(r.indirect) + FiniteRadiance(r.reflected) +
+        FiniteRadiance(r.transmitted) + FiniteRadiance(r.emission);
 }
 #endif

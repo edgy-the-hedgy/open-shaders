@@ -1898,6 +1898,10 @@ TEST_CASE("Native material bindings separate color and linear views", "[dx12][ge
 	CHECK(Classify("textures\\wall.dds", "textures\\wall_rmaos.dds", "") == Kind::PBR);
 	CHECK(Classify("textures\\wall.dds", "", "textures\\wall_p.dds") == Kind::Parallax);
 	CHECK(Classify("textures\\actors\\character\\eyes\\eye.dds", "", "") == Kind::Eye);
+	CHECK(Classify("textures\\water\\river.dds", "", "") == Kind::Water);
+	CHECK(Classify("textures\\landscape\\dirt.dds", "", "") == Kind::Landscape);
+	CHECK(Classify("textures\\terrain\\tamriel\\lod.dds", "", "") == Kind::Distant);
+	CHECK(Classify("textures\\landscape\\dirt.dds", "textures\\dirt_rmaos.dds", "") == Kind::PBR);
 	TextureBindings table;
 	NativeGeometry::MaterialSource material;
 	material.diffusePath = material.normalPath = "textures\\shared.dds";

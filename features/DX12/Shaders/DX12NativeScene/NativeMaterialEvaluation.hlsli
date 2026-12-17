@@ -9,12 +9,15 @@ static const uint MaterialSkin = 4u;
 static const uint MaterialHair = 5u;
 static const uint MaterialEye = 6u;
 static const uint MaterialFoliage = 7u;
+static const uint MaterialWater = 8u;
+static const uint MaterialLandscape = 9u;
+static const uint MaterialDistant = 10u;
 
 struct MaterialSample
 {
     float3 baseColor, normal, geometricNormal, tangent, emission;
     float roughness, metallic, ao, specular, transmission;
-    float coat, coatRoughness, fuzz;
+    float coat, coatRoughness, fuzz, ior;
     float3 coatColor, scatterColor;
     uint kind;
 };
@@ -64,6 +67,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     m.roughness = 0.72f;
     m.ao = 1.0f;
     m.specular = 0.04f;
+    m.ior = 1.0f;
     m.coatRoughness = 0.25f;
     m.coatColor = 1.0f;
     m.scatterColor = 0.5f;
@@ -168,6 +172,18 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     }
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
+    else if (m.kind == MaterialWater)
+    {
+        m.ior = 1.333f;
+        m.specular = 0.0204f;
+        m.roughness = clamp(m.roughness * 0.25f, 0.045f, 0.22f);
+        m.transmission = 0.9f;
+        m.scatterColor = lerp(float3(0.7f, 0.85f, 0.9f), saturate(m.baseColor), 0.25f);
+    }
+    else if (m.kind == MaterialLandscape || m.kind == MaterialDistant)
+        m.roughness = max(m.roughness, 0.5f);
+    if (m.kind == MaterialPBR && (s.materialFeatures & 8u) != 0u)
+        m.ior = 1.5f;
     return m;
 }
 #endif

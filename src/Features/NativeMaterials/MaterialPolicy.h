@@ -5,7 +5,7 @@
 
 namespace NativeMaterials
 {
-	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage };
+	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u;
 
 	constexpr bool PackedPbr(std::string_view path)
@@ -25,6 +25,12 @@ namespace NativeMaterials
 
 	constexpr Kind Classify(std::string_view diffuse, std::string_view properties, std::string_view height)
 	{
+		if (diffuse.starts_with("textures\\water\\"))
+			return Kind::Water;
+		if (diffuse.starts_with("textures\\landscape\\lod\\") || diffuse.starts_with("textures\\terrain\\"))
+			return Kind::Distant;
+		if (diffuse.starts_with("textures\\landscape\\") && properties.empty() && height.empty())
+			return Kind::Landscape;
 		if (PackedPbr(properties))
 			return Kind::PBR;
 		if (properties.ends_with("_m.dds") || properties.ends_with("_cm.dds"))

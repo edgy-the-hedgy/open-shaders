@@ -13,5 +13,8 @@ namespace NativeRays
 		std::array<float, 4> sunDirection{ 0, 0, 1, 0 };
 		std::array<float, 4> sunColor{};
 		std::array<float, 4> ambient{ 0.035f, 0.035f, 0.035f, 0 };
+		// Rows of the engine directional ambient transform, captured on the render thread.
+		std::array<float, 4> ambientX{}, ambientY{}, ambientZ{};
+		std::array<float, 4> skySunColor{};
 	};
 }

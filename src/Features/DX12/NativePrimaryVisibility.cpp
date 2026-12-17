@@ -48,11 +48,11 @@ namespace DX12Native
 			Matrix unjitteredViewProjection, previousViewProjection;
 			float4 previousPositionAdjust;
 			uint32_t guideFlags, guidePadding[3]{};
-			std::array<float, 4> sunDirection{}, sunColor{}, ambient{};
+			std::array<float, 4> sunDirection{}, sunColor{}, ambient{}, ambientX{}, ambientY{}, ambientZ{}, skySunColor{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 464);
+		static_assert(sizeof(Constants) == 528);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -555,6 +555,7 @@ namespace DX12Native
 		std::shared_ptr<const CharacterCasterFrame> temporalCurrent, temporalPrevious;
 		std::optional<NativeComposite::FrameIdentity> temporalIdentity;
 		uint64_t offeredSceneValue = 0, offeredCharacterValue = 0, offeredLightRevision = 0;
+		NativeRays::LightingInputs offeredLighting;
 		std::weak_ptr<const NativeLLF::Frame> lightInventory;
 		NativeRays::LightGrid lightGrid;
 		uint64_t lightGridSerial = 0;
@@ -751,6 +752,10 @@ namespace DX12Native
 					constants.sunDirection = lighting.sunDirection;
 					constants.sunColor = lighting.sunColor;
 					constants.ambient = lighting.ambient;
+					constants.ambientX = lighting.ambientX;
+					constants.ambientY = lighting.ambientY;
+					constants.ambientZ = lighting.ambientZ;
+					constants.skySunColor = lighting.skySunColor;
 					if (!lightGridSerial || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
 						lightGrid = NativeRays::BuildLightPublication(lighting);
 						lightInventory = lighting.inventory;
@@ -822,8 +827,13 @@ namespace DX12Native
 				const auto consumerFenceValue = frame->consumed.Next();
 				if (frame->previousCharacters) {
 					const auto& previous = *frame->previousCharacters;
-					if (previous.readyFence && previous.readyFence->GetCompletedValue() < previous.readyValue)
-						DX::ThrowIfFailed(backend.commandQueue->Wait(previous.readyFence.get(), previous.readyValue));
+					if (previous.readyFence) {
+						const auto completed = previous.readyFence->GetCompletedValue();
+						if (completed == UINT64_MAX)
+							throw std::runtime_error("Native previous dynamic scene fence removed");
+						if (completed < previous.readyValue)
+							DX::ThrowIfFailed(backend.commandQueue->Wait(previous.readyFence.get(), previous.readyValue));
+					}
 				}
 				if (frame->characters) {
 					const auto& dynamic = *frame->characters;
@@ -890,6 +900,8 @@ namespace DX12Native
 				offeredSceneValue = sceneValue;
 				offeredCharacterValue = characterValue;
 				offeredLightRevision = lighting.inventory ? lighting.inventory->revision : 0;
+				offeredLighting = lighting;
+				offeredLighting.inventory.reset();
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -928,6 +940,13 @@ namespace DX12Native
 					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
 				current->mailbox->format == format &&
 				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
+				current->offeredLighting.ambient == lighting.ambient &&
+				current->offeredLighting.ambientX == lighting.ambientX &&
+				current->offeredLighting.ambientY == lighting.ambientY &&
+				current->offeredLighting.ambientZ == lighting.ambientZ &&
+				current->offeredLighting.sunDirection == lighting.sunDirection &&
+				current->offeredLighting.sunColor == lighting.sunColor &&
+				current->offeredLighting.skySunColor == lighting.skySunColor &&
 				(mode == kPrimaryDiagnosticClear ||
 					((!scene || (current->offeredScene.lock() == scene && current->offeredSceneValue == scene->producerValue)) &&
 						(!characters || (current->offeredCharacters.lock() == characters && current->offeredCharacterValue == characters->readyValue))));

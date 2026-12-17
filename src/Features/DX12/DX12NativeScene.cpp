@@ -22,6 +22,8 @@
 #include "GpuPass.h"
 #include "RE/M/MainMenu.h"
 #include "RE/N/NiDirectionalLight.h"
+#include "RE/B/BSSkyShaderProperty.h"
+#include "RE/S/Sky.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/U/UI.h"
 #include "State.h"
@@ -576,14 +578,33 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
 			lighting.inventory.reset();
-		if (!Util::IsInterior()) {
-			const auto* manager = globals::game::smState;
+		const auto* manager = globals::game::smState;
+		const bool exterior = !Util::IsInterior();
+		if (manager) {
+			const auto& transform = manager->directionalAmbientTransform;
+			const auto& m = transform.rotate;
+			const auto& t = transform.translate;
+			lighting.ambient = { t.x, t.y, t.z, exterior ? 1.0f : 0.0f };
+			lighting.ambientX = { m.entry[0][0], m.entry[1][0], m.entry[2][0], 0 };
+			lighting.ambientY = { m.entry[0][1], m.entry[1][1], m.entry[2][1], 0 };
+			lighting.ambientZ = { m.entry[0][2], m.entry[1][2], m.entry[2][2], 0 };
+		}
+		if (exterior) {
 			const auto* sun = manager && manager->shadowSceneNode[0] ? manager->shadowSceneNode[0]->GetRuntimeData().sunLight : nullptr;
 			if (auto* directional = sun ? skyrim_cast<RE::NiDirectionalLight*>(sun->light.get()) : nullptr) {
 				const auto& data = directional->GetLightRuntimeData();
 				const auto& direction = directional->GetWorldDirection();
 				lighting.sunDirection = { -direction.x, -direction.y, -direction.z, 0 };
 				lighting.sunColor = { data.diffuse.red * data.fade, data.diffuse.green * data.fade, data.diffuse.blue * data.fade, 0 };
+			}
+			if (auto sky = globals::game::sky; sky && !sky->flags.any(RE::Sky::Flags::kHideSky)) {
+				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
+					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
+						const auto& c = property->kBlendColor;
+						lighting.skySunColor = { c.red * c.alpha, c.green * c.alpha, c.blue * c.alpha, c.alpha };
+					}
+			} else {
+				lighting.ambient[3] = 0.0f;
 			}
 		}
 	}
