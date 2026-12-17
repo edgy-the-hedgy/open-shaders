@@ -13,11 +13,13 @@
 #include "GraphicsInterop.h"
 #include "NativeCasterBounds.h"
 #include "NativeGeometryPolicy.h"
+#include "ScenePrepMath.h"
 #include "../NativeGeometry/NativePlacement.h"
 #include "../NativeGeometry/CharacterReconciliation.h"
 #include "RE/B/BSAtomic.h"
 #include "RE/B/BSDynamicTriShape.h"
 #include "RE/B/BSLightingShaderProperty.h"
+#include "RE/B/BSMeshLODTriShape.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/T/TESObjectREFR.h"
 #include "RE/T/TESWorldSpace.h"
@@ -484,6 +486,20 @@ namespace DX12Native
 			part.materialAlpha = coverage->materialAlpha;
 		}
 
+		// Native receiver topology must match the engine-selected LOD, not the
+		// entire index allocation. Legacy RT Shadows keeps its previous selection.
+		static std::optional<std::pair<uint32_t, uint32_t>> RigidIndexSlice(
+			RE::BSGeometry& geometry, uint32_t triangles, bool rendering)
+		{
+			if (rendering && geometry.GetType() == RE::BSGeometry::Type::kMeshLODTriShape) {
+				const auto& counts = static_cast<const RE::BSMeshLODTriShape&>(geometry).GetMeshLODTriShapeRuntimeData().lodTriangleCounts;
+				return DX12::ResolveMeshLODSlice(geometry.GetLODMode(), counts, triangles);
+			}
+			if (!triangles || triangles > UINT32_MAX / 3u)
+				return std::nullopt;
+			return std::pair{ 0u, triangles * 3u };
+		}
+
 		static bool CaptureRigid(RE::BSGeometry& geometry, Snapshot& out, bool captureBounds, bool rendering = false)
 		{
 			auto* tri = geometry.AsTriShape();
@@ -494,7 +510,10 @@ namespace DX12Native
 			auto desc = runtime.vertexDesc;
 			const auto stride = desc.GetSize();
 			const auto counts = tri->GetTrishapeRuntimeData();
-			const size_t count = counts.vertexCount, indexCount = size_t(counts.triangleCount) * 3;
+			const auto slice = RigidIndexSlice(geometry, counts.triangleCount, rendering);
+			if (!slice)
+				return false;
+			const size_t count = counts.vertexCount, indexCount = slice->second;
 			if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || stride < 16 || stride > 256 ||
 				!count || !indexCount || count > 65535 || out.vertices.size() + count > kMaxVertices ||
 				out.indices.size() + indexCount > kMaxIndices)
@@ -524,7 +543,7 @@ namespace DX12Native
 			std::vector<uint32_t> indices;
 			indices.reserve(indexCount);
 			for (size_t i = 0; i < indexCount; ++i) {
-				const auto index = runtime.rendererData->rawIndexData[i];
+				const auto index = runtime.rendererData->rawIndexData[slice->first + i];
 				if (index >= count)
 					return false;
 				indices.push_back(base + index);
@@ -959,12 +978,15 @@ namespace DX12Native
 				!runtime.rendererData || !runtime.rendererData->rawVertexData || !runtime.rendererData->rawIndexData)
 				return;
 			const auto counts = tri->GetTrishapeRuntimeData();
+			const auto slice = RigidIndexSlice(geometry, counts.triangleCount, renderingMetadata);
+			if (!slice)
+				return;
 			auto desc = runtime.vertexDesc;
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData),
 				uintptr_t(counts.vertexCount), uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
 				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
-				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0 };
+				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0, uintptr_t(slice->first), uintptr_t(slice->second) };
 			auto transform = Rows(geometry.world);
 			if (!Finite(transform))
 				return;
@@ -1050,12 +1072,15 @@ namespace DX12Native
 			if (!tri || !runtime.rendererData || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) || geometry.AsDynamicTriShape())
 				return false;
 			const auto counts = tri->GetTrishapeRuntimeData();
+			const auto slice = RigidIndexSlice(geometry, counts.triangleCount, renderingMetadata);
+			if (!slice)
+				return false;
 			auto desc = runtime.vertexDesc;
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData), uintptr_t(counts.vertexCount),
 				uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
 				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
-				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0 };
+				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0, uintptr_t(slice->first), uintptr_t(slice->second) };
 			const auto found = moverMeshes.find(key);
 			if (found == moverMeshes.end())
 				return false;
@@ -1932,7 +1957,7 @@ namespace DX12Native
 			return renderingMetadata ? kMaxNewMovers * (DX12::WorkloadBudget().Stage() ? 2u : 4u) : kMaxNewMovers;
 		}
 		uint32_t MoverCapacity() const { return renderingMetadata ? kMaxMovers * 4u : kMaxMovers; }
-		using MeshKey = std::array<uintptr_t, 8>;
+		using MeshKey = std::array<uintptr_t, 10>;
 		struct RigidMesh
 		{
 			RE::NiPointer<RE::BSGeometry> geometry;
