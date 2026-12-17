@@ -105,7 +105,9 @@ namespace DX12Native
 				if (result->offsets[i] == UINT32_MAX)
 					continue;
 				const auto& attributes = *(*parts)[i].attributes;
-				mapping.Write(result->offsets[i], attributes.vertices.data(), size_t(attributes.Bytes()));
+				mapping.Write(result->offsets[i], attributes.vertices.data(), size_t(attributes.VertexBytes()));
+				if (!attributes.landWeights.empty())
+					mapping.Write(result->offsets[i] + attributes.VertexBytes(), attributes.landWeights.data(), size_t(attributes.Bytes() - attributes.VertexBytes()));
 			}
 			return result;
 		} catch (const std::exception& error) {

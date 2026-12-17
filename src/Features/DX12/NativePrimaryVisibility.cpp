@@ -355,8 +355,12 @@ namespace DX12Native
 						const bool posed = source.renderAttributes->posed;
 						record.flags |= part.attributes->flags &
 							(source.kind == CharacterSurface::Kind::RigidMover || posed ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
-						if (posed)
+						if (posed) {
 							record.flags |= kGeometryPosedAttributes;
+							record.flags &= ~kGeometryHasLandWeights;
+						} else if (!part.attributes->landWeights.empty()) {
+							record.landWeightOffset = record.attributeOffset + uint32_t(part.attributes->VertexBytes());
+						}
 						result.textures.Bind(record, part.material);
 						if (record.materialIndex != UINT32_MAX && part.alphaTest && (record.flags & kGeometryHasUV)) {
 							entry.alphaTest = 1;

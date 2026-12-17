@@ -44,6 +44,11 @@ namespace NativeMaterials
 			record.materialFeatures = material.features;
 			record.uvTransform = material.uvTransform;
 			record.clampMode = material.clampMode;
+			if (material.landscape)
+				for (size_t layer = 0; layer < material.landscape->diffuse.size(); ++layer) {
+					record.landDiffuse[layer] = Add(material.landscape->diffuse[layer], false);
+					record.landNormal[layer] = Add(material.landscape->normal[layer], true);
+				}
 		}
 
 	private:

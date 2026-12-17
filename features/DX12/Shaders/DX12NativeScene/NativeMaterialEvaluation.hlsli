@@ -60,6 +60,69 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, float2 uv, float3 tange
     return lerp(uv, previous, saturate(after / max(after - before, 1e-5f)));
 }
 
+bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
+    float3 tangent, float3 bitangent, inout MaterialSample m)
+{
+    if ((s.flags & (kGeometryHasLandWeights | kGeometryAlphaBaked)) != kGeometryHasLandWeights ||
+        s.landWeightOffset == 0xffffffffu)
+        return false;
+    NativeGeometrySurface surface;
+    uint3 indices;
+    uint firstVertex;
+    if (!ReadTriangle(hit, kGeometryHasLandWeights, surface, indices, firstVertex) ||
+        any(indices < firstVertex) || s.attributeBuffer >= GeometryBufferCount)
+        return false;
+    indices -= firstVertex;
+    if (any(indices >= s.attributeVertexCount))
+        return false;
+    const uint buffer = NonUniformResourceIndex(s.attributeBuffer);
+    const uint2 a = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.x * 8u);
+    const uint2 b = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.y * 8u);
+    const uint2 c = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.z * 8u);
+    const float3 bary = DecodeBarycentrics(hit.barycentrics);
+    const float4 first = UnpackRGBA(a.x) * bary.x + UnpackRGBA(b.x) * bary.y + UnpackRGBA(c.x) * bary.z;
+    const float2 last = UnpackRGBA(a.y).xy * bary.x + UnpackRGBA(b.y).xy * bary.y + UnpackRGBA(c.y).xy * bary.z;
+    const float weights[6] = { first.x, first.y, first.z, first.w, last.x, last.y };
+    float3 diffuse = 0.0f, normal = 0.0f;
+    float roughness = 0.0f, total = 0.0f, normalTotal = 0.0f;
+    [unroll] for (uint layer = 0u; layer < 6u; ++layer)
+    {
+        const float weight = weights[layer];
+        if (weight <= 0.001f)
+            continue;
+        const uint diffuseIndex = layer == 0u ? s.materialIndex : s.landDiffuse[max(layer, 1u) - 1u];
+        const uint normalIndex = layer == 0u ? s.normalIndex : s.landNormal[max(layer, 1u) - 1u];
+        float4 color;
+        if (!MaterialMap(s, diffuseIndex, uv, color))
+            continue;
+        diffuse += max(color.rgb, 0.0f) * weight;
+        total += weight;
+        float4 normalTexel;
+        if (MaterialMap(s, normalIndex, uv, normalTexel))
+        {
+            const float2 xy = normalTexel.xy * 2.0f - 1.0f;
+            normal += float3(xy, sqrt(saturate(1.0f - dot(xy, xy)))) * weight;
+            roughness += clamp(1.0f - normalTexel.a, 0.15f, 0.95f) * weight;
+            normalTotal += weight;
+        }
+    }
+    if (total <= 0.001f)
+        return false;
+    m.baseColor = diffuse / total;
+    if (normalTotal > 0.001f)
+    {
+        m.roughness = roughness / normalTotal;
+        if (dot(tangent, tangent) > 0.5f)
+        {
+            normal = SafeNormal(normal, float3(0, 0, 1));
+            const float3 mapped = SafeNormal(tangent * normal.x + bitangent * normal.y + m.normal * normal.z, m.normal);
+            if (dot(mapped, m.geometricNormal) > 0.0f)
+                m.normal = mapped;
+        }
+    }
+    return true;
+}
+
 void ApplyWaterMaterial(inout MaterialSample m)
 {
     m.ior = 1.333f;
@@ -119,11 +182,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
             uv = MaterialParallaxUV(s, uv, float3(dot(view, tangent), dot(view, bitangent), dot(view, m.normal)));
     }
     float4 texel;
-    if (SampleSourceDiffuse(s, uv, texel))
+    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, m);
+    if (!landscape && SampleSourceDiffuse(s, uv, texel))
         m.baseColor = max(texel.rgb, 0.0f);
     if ((s.flags & kGeometryHasColor) != 0u)
         m.baseColor *= UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z;
-    if (dot(tangent, tangent) > 0.5f && MaterialMap(s, s.normalIndex, uv, texel))
+    if (!landscape && dot(tangent, tangent) > 0.5f && MaterialMap(s, s.normalIndex, uv, texel))
     {
         const float2 xy = texel.xy * 2.0f - 1.0f;
         const float3 tn = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));

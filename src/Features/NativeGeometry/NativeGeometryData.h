@@ -14,8 +14,8 @@ namespace NativeGeometry
 	struct AttributeLayout
 	{
 		static constexpr uint32_t Missing = UINT32_MAX;
-		uint32_t uv = Missing, normal = Missing, tangent = Missing, color = Missing, bitangentX = Missing;
-		bool Present() const { return uv != Missing || normal != Missing || tangent != Missing || color != Missing; }
+		uint32_t uv = Missing, normal = Missing, tangent = Missing, color = Missing, bitangentX = Missing, landWeights = Missing;
+		bool Present() const { return uv != Missing || normal != Missing || tangent != Missing || color != Missing || landWeights != Missing; }
 	};
 
 	// Half UVs and packed UNORM normal/tangent/color; tangent high byte encodes handedness (0/255, 128 unavailable).
@@ -24,11 +24,22 @@ namespace NativeGeometry
 		uint32_t uv = 0, normal = 0, tangent = 0, color = 0;
 	};
 	static_assert(sizeof(VertexAttributes) == 16);
+	// Six normalized layer weights occupy the first six bytes. The last two
+	// bytes are engine auxiliary terrain data and are not material weights.
+	constexpr bool ValidPackedLandscapeWeights(const std::array<uint32_t, 2>& w)
+	{
+		const auto sum = (w[0] & 255u) + ((w[0] >> 8u) & 255u) + ((w[0] >> 16u) & 255u) +
+			(w[0] >> 24u) + (w[1] & 255u) + ((w[1] >> 8u) & 255u);
+		return sum >= 240u && sum <= 270u;
+	}
+
 	struct AttributeMesh
 	{
 		uint32_t flags = 0;
 		std::vector<VertexAttributes> vertices;
-		uint64_t Bytes() const { return uint64_t(vertices.size()) * sizeof(VertexAttributes); }
+		std::vector<std::array<uint32_t, 2>> landWeights;
+		uint64_t VertexBytes() const { return uint64_t(vertices.size()) * sizeof(VertexAttributes); }
+		uint64_t Bytes() const { return VertexBytes() + uint64_t(landWeights.size()) * sizeof(landWeights.front()); }
 	};
 
 	// One entry per baked triangle, independent of position welding. Source indices
@@ -64,7 +75,20 @@ namespace NativeGeometry
 		std::string diffusePath, normalPath, propertiesPath, heightPath, emissionPath, featurePath, feature2Path;
 		NativeMaterials::Kind kind = NativeMaterials::Kind::Legacy;
 		uint32_t features = 0;
-		uint64_t Bytes() const { return diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size(); }
+		struct LandscapeLayers
+		{
+			std::array<std::string, 5> diffuse, normal;
+		};
+		std::shared_ptr<const LandscapeLayers> landscape;
+		uint64_t Bytes() const {
+			uint64_t bytes = diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size();
+			if (landscape) {
+				bytes += sizeof(LandscapeLayers);
+				for (size_t i = 0; i < landscape->diffuse.size(); ++i)
+					bytes += landscape->diffuse[i].size() + landscape->normal[i].size();
+			}
+			return bytes;
+		}
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		uint32_t clampMode = 3;
 	};

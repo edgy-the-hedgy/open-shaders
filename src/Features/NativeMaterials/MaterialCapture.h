@@ -3,6 +3,7 @@
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
+#include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
@@ -84,10 +85,26 @@ namespace NativeMaterials
 				result.propertiesPath = path;
 		}
 		result.kind = Classify(result.diffusePath, result.propertiesPath, result.heightPath);
+		// Full Native leaves TruePBR's material replacement inactive, so this is
+		// the original six-layer landscape layout (base plus five additional tiles).
+		if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend) {
+			const auto& landscape = *static_cast<const RE::BSLightingShaderMaterialLandscape*>(material);
+			result.kind = Kind::Landscape;
+			auto layers = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
+			for (size_t layer = 0; layer < layers->diffuse.size(); ++layer) {
+				const auto path = [&](const auto& texture) {
+					const auto name = texture ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
+					return validSource(name) ? name : std::string{};
+				};
+				layers->diffuse[layer] = path(landscape.landscapeDiffuseTexture[layer]);
+				layers->normal[layer] = path(landscape.landscapeNormalTexture[layer]);
+			}
+			result.landscape = std::move(layers);
+		}
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
 		// Only interpret its slots on world geometry with a valid packed-map source.
-		if (property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[5]))
+		if (result.kind != Kind::Landscape && property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[5]))
 			result.kind = Kind::PBR;
 		if (result.kind == Kind::PBR) {
 			if (validSource(authoredPaths[5])) result.propertiesPath = authoredPaths[5];
@@ -112,6 +129,13 @@ namespace NativeMaterials
 				add(byte);
 			add(0);
 		}
+		if (result.landscape)
+			for (size_t layer = 0; layer < result.landscape->diffuse.size(); ++layer)
+				for (const auto* path : { &result.landscape->diffuse[layer], &result.landscape->normal[layer] }) {
+					for (const unsigned char byte : *path)
+						add(byte);
+					add(0);
+				}
 		add(uint8_t(result.kind));
 		add(uint8_t(result.features));
 		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {

@@ -1752,8 +1752,8 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	using namespace DX12Native;
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
-	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 224);
-	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 256);
+	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 272);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 304);
 	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
 	const NativeGeometry::DynamicPartRecord opaquePart;
 	CHECK(opaquePart.alphaTest == 0);
@@ -1949,4 +1949,24 @@ TEST_CASE("Native radiance history admits bounded consecutive frames", "[dx12][g
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 3, 2, true));
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 2, false));
 	CHECK(DX12Native::kNativeRadianceRecordBytes == 48u);
+}
+
+TEST_CASE("Native landscape bindings keep valid weights and separate layers", "[dx12][geometry]")
+{
+	using namespace NativeGeometry;
+	CHECK(ValidPackedLandscapeWeights({ 255u, 0u }));
+	CHECK(ValidPackedLandscapeWeights({ 0x7f80u, 0x12340000u }));
+	CHECK_FALSE(ValidPackedLandscapeWeights({ 0u, 0u }));
+	CHECK_FALSE(ValidPackedLandscapeWeights({ UINT32_MAX, UINT32_MAX }));
+	MaterialSource material;
+	material.kind = NativeMaterials::Kind::Landscape;
+	auto layers = std::make_shared<MaterialSource::LandscapeLayers>();
+	layers->diffuse[0] = layers->normal[0] = "textures\\landscape\\shared.dds";
+	material.landscape = layers;
+	NativeMaterials::TextureBindings table;
+	SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.landDiffuse[0] != record.landNormal[0]);
+	CHECK(record.landDiffuse[1] == UINT32_MAX);
+	CHECK(record.landWeightOffset == UINT32_MAX);
 }

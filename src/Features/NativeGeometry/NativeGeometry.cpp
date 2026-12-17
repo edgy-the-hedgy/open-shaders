@@ -105,8 +105,11 @@ namespace NativeGeometry
 					auto attributes = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, attrDesc,
 						D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeGeometry::Attributes");
 					Util::NativeUploadMapping mapping(attributes.get());
-					for (const auto& [mesh, offset] : offsets)
-						mapping.Write(offset, mesh->vertices.data(), size_t(mesh->Bytes()));
+					for (const auto& [mesh, offset] : offsets) {
+						mapping.Write(offset, mesh->vertices.data(), size_t(mesh->VertexBytes()));
+						if (!mesh->landWeights.empty())
+							mapping.Write(offset + mesh->VertexBytes(), mesh->landWeights.data(), size_t(mesh->Bytes() - mesh->VertexBytes()));
+					}
 					for (const auto& [provenance, offset] : provenanceOffsets)
 						mapping.Write(offset, provenance->triangles.data(), size_t(provenance->Bytes()));
 					const auto bufferIndex = uint32_t(buffers.size());
@@ -119,6 +122,8 @@ namespace NativeGeometry
 						if (alphaProvenance[i])
 							record.alphaProvenanceOffset = provenanceOffsets.at(alphaProvenance[i].get());
 						record.flags |= attributeMeshes[i]->flags;
+						if (!attributeMeshes[i]->landWeights.empty())
+							record.landWeightOffset = record.attributeOffset + uint32_t(attributeMeshes[i]->VertexBytes());
 					}
 					result->attributeSurfaces = uint32_t(attributeRecords.size());
 					result->attributeBytes = attrAllocation;

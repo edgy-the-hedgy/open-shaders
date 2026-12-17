@@ -9,7 +9,7 @@ namespace NativeGeometry
 {
 	inline constexpr uint32_t kGeometryHasTriangles = 1u;
 	inline constexpr uint32_t kGeometryAlphaBaked = 2u;
-	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u;
+	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u, kGeometryHasLandWeights = 2048u;
 	struct SurfaceRecord
 	{
 		uint32_t bufferIndex = 0, vertexOffset = 0, indexOffset = 0, triangleCount = 0;
@@ -21,9 +21,12 @@ namespace NativeGeometry
 		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, alphaProvenanceOffset = 0, attributeVertexCount = 0;
 		uint32_t normalIndex = UINT32_MAX, propertiesIndex = UINT32_MAX, heightIndex = UINT32_MAX, emissionIndex = UINT32_MAX;
 		uint32_t materialKind = 0, featureIndex = UINT32_MAX, feature2Index = UINT32_MAX, materialFeatures = 0;
-		uint32_t previousPositionBuffer = UINT32_MAX, previousPositionPadding[3]{};
+		uint32_t previousPositionBuffer = UINT32_MAX, landWeightOffset = UINT32_MAX, previousPositionPadding[2]{};
+		std::array<uint32_t, 5> landDiffuse{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+		std::array<uint32_t, 5> landNormal{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+		uint32_t landPadding[2]{};
 	};
-	static_assert(sizeof(SurfaceRecord) == 224 && offsetof(SurfaceRecord, transform) == 32);
+	static_assert(sizeof(SurfaceRecord) == 272 && offsetof(SurfaceRecord, transform) == 32);
 	// Sorted by TLAS instance then BLAS primitive range. A part's attributes
 	// are local to firstVertex; intersection indices still address the whole BLAS.
 	struct DynamicPartRecord
@@ -33,7 +36,7 @@ namespace NativeGeometry
 		uint32_t alphaTest = 0, vertexAlpha = 0;
 		float alphaThreshold = 0, materialAlpha = 1;
 	};
-	static_assert(sizeof(DynamicPartRecord) == 256 && offsetof(DynamicPartRecord, instance) == 224 && offsetof(DynamicPartRecord, alphaTest) == 240);
+	static_assert(sizeof(DynamicPartRecord) == 304 && offsetof(DynamicPartRecord, instance) == 272 && offsetof(DynamicPartRecord, alphaTest) == 288);
 	constexpr bool ValidDynamicRange(uint32_t first, uint32_t count, uint32_t total)
 	{
 		return count != 0 && first <= total && count <= total - first;
@@ -42,7 +45,7 @@ namespace NativeGeometry
 #else
 static const uint kGeometryHasTriangles = 1u;
 static const uint kGeometryAlphaBaked = 2u;
-static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u;
+static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u, kGeometryHasLandWeights = 2048u;
 struct NativeGeometrySurface
 {
 	uint bufferIndex, vertexOffset, indexOffset, triangleCount;
@@ -55,7 +58,10 @@ struct NativeGeometrySurface
 	uint alphaProvenanceOffset, attributeVertexCount;
 	uint normalIndex, propertiesIndex, heightIndex, emissionIndex;
 	uint materialKind, featureIndex, feature2Index, materialFeatures;
-	uint previousPositionBuffer; uint3 previousPositionPadding;
+	uint previousPositionBuffer, landWeightOffset; uint2 previousPositionPadding;
+	uint landDiffuse[5];
+	uint landNormal[5];
+	uint2 landPadding;
 };
 struct NativeDynamicPart
 {

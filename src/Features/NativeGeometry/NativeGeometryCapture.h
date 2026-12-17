@@ -27,9 +27,13 @@ namespace NativeGeometry
 			const uint32_t value = desc.GetAttributeOffset(attribute);
 			return value >= minimum && value <= desc.GetSize() - sizeof(uint32_t) ? value : AttributeLayout::Missing;
 		};
+		const auto land = offset(V::VF_LANDDATA, V::VA_LANDDATA);
+		// Admit only the packed two-UNORM4 layout at the end of the stream.
+		// Unknown layouts deliberately retain the base layer instead of reading past a vertex.
+		const auto packedLand = land != AttributeLayout::Missing && desc.GetSize() - land == 8u ? land : AttributeLayout::Missing;
 		return { offset(V::VF_UV, V::VA_TEXCOORD0), offset(V::VF_NORMAL, V::VA_NORMAL),
 			offset(V::VF_TANGENT, V::VA_BINORMAL), offset(V::VF_COLORS, V::VA_COLOR),
-			minimum == 16u && desc.GetSize() >= 16u ? 12u : AttributeLayout::Missing };
+			minimum == 16u && desc.GetSize() >= 16u ? 12u : AttributeLayout::Missing, packedLand };
 	}
 
 	inline std::shared_ptr<const AttributeMesh> DecodeAttributes(const uint8_t* vertices, uint32_t count,
@@ -50,6 +54,19 @@ namespace NativeGeometry
 		copy(layout.normal, kGeometryHasNormal, &VertexAttributes::normal);
 		copy(layout.tangent, kGeometryHasTangent, &VertexAttributes::tangent);
 		copy(layout.color, kGeometryHasColor, &VertexAttributes::color);
+		if (layout.landWeights != AttributeLayout::Missing && stride >= 8u && layout.landWeights <= stride - 8u) {
+			result->landWeights.resize(count);
+			bool valid = true;
+			for (uint32_t i = 0; i < count; ++i) {
+				auto& w = result->landWeights[i];
+				std::memcpy(w.data(), vertices + size_t(i) * stride + layout.landWeights, sizeof(w));
+				valid &= ValidPackedLandscapeWeights(w);
+			}
+			if (valid)
+				result->flags |= kGeometryHasLandWeights;
+			else
+				result->landWeights.clear();
+		}
 		if ((result->flags & (kGeometryHasNormal | kGeometryHasTangent)) == (kGeometryHasNormal | kGeometryHasTangent)) {
 			bool complete = true;
 			const auto sn = [](uint32_t value, uint32_t shift) { return float((value >> shift) & 255u) * (2.0f / 255.0f) - 1.0f; };
