@@ -76,7 +76,7 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     const float coatA2 = coatA * coatA;
     const float coatD = nh * nh * (coatA2 - 1.0f) + 1.0f;
     const float3 coatF = Fresnel(float3(0.04f, 0.04f, 0.04f), vh) * m.coatColor * m.coat;
-    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-5f) * geometry / max(4.0f * nv * nl, 1e-4f);
+    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-5f) * geometryTerm / max(4.0f * nv * nl, 1e-4f);
     const float3 fuzzLobe = m.baseColor * m.fuzz * pow(1.0f - nv, 3.0f) / NativePi;
     return ((diffuse + specular) * (1.0f - coatF) + coatLobe + fuzzLobe) * nl + back;
 }
