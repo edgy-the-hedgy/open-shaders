@@ -35,28 +35,38 @@ float3 SafeNormal(float3 v, float3 fallback)
 }
 
 static const uint MaterialHeightAlpha = 256u;
-static const float NativeParallaxScale = 0.045f;
+static const float NativeParallaxScale = 1.0f;
 static const float NativeHeightMaskEpsilon = 4.0f / 255.0f;
 
-float HeightValue(float4 texel, bool alpha)
+float NativeMeshHeight(NativeGeometrySurface surface, float2 uv, float mip, bool alpha)
 {
+    surface.materialIndex = surface.heightIndex;
+    float4 texel;
+    if (!SampleSourceDiffuseLevel(surface, uv, mip, texel))
+        return asfloat(0x7fc00000u);
     return saturate(alpha ? texel.a : texel.r);
 }
 
+#define NATIVE_MESH_MARCH_NAME NativeMeshMarch
+#define NATIVE_MESH_MARCH_ARGUMENTS NativeGeometrySurface surface, bool alpha
+#define NATIVE_MESH_MARCH_SAMPLE(UV,MIP) NativeMeshHeight(surface, UV, MIP, alpha)
+#include "Common/NativeMeshParallaxMarch.hlsli"
+
 float2 MaterialParallaxUV(NativeGeometrySurface surface, float2 uv, float3 tangentView)
 {
-    if (surface.heightIndex == 0xffffffffu || tangentView.z <= 0.1f || !all(isfinite(tangentView)))
+    if (surface.heightIndex == 0xffffffffu || tangentView.z <= 0.0f || !all(isfinite(tangentView)))
         return uv;
     const bool alpha = (surface.materialFeatures & MaterialHeightAlpha) != 0u;
-    float4 height;
-    if (!MaterialMap(surface, surface.heightIndex, uv, height))
+    NativeGeometrySurface heightSurface = surface;
+    heightSurface.materialIndex = surface.heightIndex;
+    float4 initial;
+    const float mip = alpha ? 1.0f : 0.0f;
+    if (!SampleSourceDiffuseLevel(heightSurface, uv, mip, initial))
         return uv;
     if (alpha)
     {
-        NativeGeometrySurface mask = surface;
-        mask.materialIndex = surface.heightIndex;
         float4 coarse;
-        if (!SampleSourceDiffuseLevel(mask, uv, 15.0f, coarse))
+        if (!SampleSourceDiffuseLevel(heightSurface, uv, 15.0f, coarse))
             return uv;
         const bool gray = abs(coarse.r - coarse.g) < NativeHeightMaskEpsilon &&
             abs(coarse.r - coarse.b) < NativeHeightMaskEpsilon;
@@ -64,35 +74,10 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, float2 uv, float3 tange
             coarse.a > NativeHeightMaskEpsilon && coarse.a < 1.0f - NativeHeightMaskEpsilon;
         if (coarse.a >= 1.0f - NativeHeightMaskEpsilon || (gray && !heightOnly))
             return uv;
-        if (height.a <= NativeHeightMaskEpsilon || height.a >= 1.0f - NativeHeightMaskEpsilon)
+        if (initial.a <= NativeHeightMaskEpsilon || initial.a >= 1.0f - NativeHeightMaskEpsilon)
             return uv;
     }
-    const uint steps = uint(lerp(24.0f, 10.0f, saturate(tangentView.z)));
-    const float2 offset = clamp(tangentView.xy / max(tangentView.z, 0.2f), -3.0f, 3.0f) * NativeParallaxScale;
-    const float stepDepth = rcp(float(steps));
-    float lower = 0.0f, upper = 0.0f;
-    if (HeightValue(height, alpha) >= 1.0f)
-        return uv;
-    [loop] for (uint step = 0u; step < steps; ++step)
-    {
-        lower = upper;
-        upper = min(upper + stepDepth, 1.0f);
-        if (!MaterialMap(surface, surface.heightIndex, uv - offset * upper, height))
-            return uv;
-        if (upper >= 1.0f - HeightValue(height, alpha))
-            break;
-    }
-    [unroll] for (uint refine = 0u; refine < 3u; ++refine)
-    {
-        const float middle = (lower + upper) * 0.5f;
-        if (!MaterialMap(surface, surface.heightIndex, uv - offset * middle, height))
-            return uv;
-        if (middle >= 1.0f - HeightValue(height, alpha))
-            upper = middle;
-        else
-            lower = middle;
-    }
-    return uv - offset * ((lower + upper) * 0.5f);
+    return NativeMeshMarch(uv, tangentView, NativeParallaxScale, mip, 0.0f, 1.0f, surface, alpha);
 }
 
 bool DeriveUvFrame(PrimaryPayload hit, NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c,

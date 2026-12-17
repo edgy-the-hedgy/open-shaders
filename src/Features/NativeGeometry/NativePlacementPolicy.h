@@ -6,6 +6,7 @@
 namespace NativeGeometry
 {
 	enum class Placement : uint8_t { Unknown, Actor, Fixed, Live };
+	inline constexpr uint32_t kSceneOwnerDepth = 64;
 
 	struct AcquisitionWindow
 	{

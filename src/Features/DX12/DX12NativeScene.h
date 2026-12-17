@@ -28,7 +28,7 @@ struct DX12NativeScene final
 	DX12Native::NativeLightSettings NativeLLFSpatialSettings() const { return { runtimeUnificationRadius.load(), preparedExclusionRadius.load() }; }
 	uint32_t NativeLLFObservationInterval() const;
 	json GetStatus() const;
-	bool CasterInTlas(RE::BSGeometry& geometry) const;
+	bool CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiver = false) const;
 	void AuditCasterCoverage(RE::BSGeometry& geometry) const;
 	std::shared_ptr<const DX12Native::TopLevel> GetPublishedScene() const { return runtime ? runtime->acceleration.GetScene() : nullptr; }
 	std::shared_ptr<const DX12Native::CharacterCasterFrame> GetPublishedCharacters() const { return publishedCharacters.load(std::memory_order_acquire); }

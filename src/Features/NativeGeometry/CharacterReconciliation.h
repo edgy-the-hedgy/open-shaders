@@ -29,7 +29,9 @@ namespace NativeGeometry
 			body.remove_suffix(1);
 		return body == "femalebody" || body == "malebody" || body == "nakedbody" ||
 			body == "femalenakedbody" || body == "malenakedbody" || body == "nakedtorso" ||
-			body == "cbbe" || body == "3ba" || body == "unp" || body == "uunp";
+			body == "cbbe" || body == "cbbebody" || body == "3ba" || body == "3babody" ||
+			body == "3bbb" || body == "3bbbbody" || body == "cbbe3bbbbody" || body == "cbbe3babody" ||
+			body == "unp" || body == "uunp";
 	}
 
 	struct Reconciliation
@@ -37,8 +39,8 @@ namespace NativeGeometry
 		uint32_t missing = 0, removed = 0;
 	};
 
-	template <class Part>
-	Reconciliation ReconcilePlayer(std::vector<Part>& parts, std::vector<uint32_t>& indices)
+	template <class Part, class SameSource>
+	Reconciliation ReconcilePlayer(std::vector<Part>& parts, std::vector<uint32_t>& indices, SameSource sameSource)
 	{
 		Reconciliation result;
 		size_t expected = 0;
@@ -56,7 +58,7 @@ namespace NativeGeometry
 			if (!part.objectIdentity || !part.material.diffusePath.empty() || !part.primitiveCount)
 				continue;
 			discard[i] = std::ranges::any_of(parts, [&](const auto& other) {
-				if (part.objectIdentity != other.objectIdentity || part.bindPose != other.bindPose ||
+				if (!sameSource(part, other) || part.bindPose != other.bindPose ||
 					part.vertexCount != other.vertexCount || part.primitiveCount != other.primitiveCount ||
 					other.material.diffusePath.empty() || !other.attributes)
 					return false;
@@ -86,4 +88,18 @@ namespace NativeGeometry
 		parts.resize(kept);
 		return result;
 	}
+	template <class Part>
+	Reconciliation ReconcilePlayer(std::vector<Part>& parts, std::vector<uint32_t>& indices)
+	{
+		return ReconcilePlayer(parts, indices, [](const auto& a, const auto& b) { return a.objectIdentity == b.objectIdentity; });
+	}
+
+	/** Distinct clones may share a source mesh; only the active equipment owns it. */
+	constexpr bool SameActorSource(uintptr_t aObject, uintptr_t bObject, uintptr_t aName, uintptr_t bName,
+		uintptr_t aVertices, uintptr_t bVertices, bool aActive, bool bActive)
+	{
+		return aObject == bObject || (!aActive && bActive && aName && aName == bName &&
+			aVertices && aVertices == bVertices);
+	}
+
 }

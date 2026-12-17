@@ -461,7 +461,8 @@ namespace Util
 	float GetBillboardHalfTan(const RE::NiAVObject* a_billboard, const RE::NiPoint3& a_viewer, float a_fallback);
 
 	/** @brief Borrow the first scene owner (or first actor owner) in a bounded, AV-guarded parent walk; readSucceeded distinguishes faults. */
-	[[nodiscard]] RE::TESObjectREFR* FindSceneOwner(const RE::NiAVObject* object, bool actorOnly = false, bool* readSucceeded = nullptr) noexcept;
+	[[nodiscard]] RE::TESObjectREFR* FindSceneOwner(const RE::NiAVObject* object, bool actorOnly = false, bool* readSucceeded = nullptr,
+		uint32_t parentLimit = 16, bool preferActor = false) noexcept;
 
 	/** @brief Borrow the player's actual parent cell on the game thread, or nullptr. */
 	[[nodiscard]] const RE::TESObjectCELL* GetPlayerCell();

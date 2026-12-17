@@ -43,8 +43,40 @@ namespace DX12
 
 	class PreparedGeometryIndex : public PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>
 	{
+		using Base = PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>;
+		decltype(Grid::resident) sourceTiles;
+		mutable std::once_flag sourceInitialized;
+		mutable std::unordered_multimap<uintptr_t, const Shape*> sources;
+
 	public:
-		using PreparedShapeIndex::PreparedShapeIndex;
+		explicit PreparedGeometryIndex(const decltype(Grid::resident)& resident) : Base(resident), sourceTiles(resident) {}
+
+		/** A captured rigid source at the same live pose already belongs to preparation. */
+		bool HoldsNativeSource(const CasterSource& source, const std::array<float, 12>& transform) const noexcept
+		{
+			if (!source.ValidNativeSource())
+				return false;
+			try {
+				std::call_once(sourceInitialized, [this] {
+					std::unordered_multimap<uintptr_t, const Shape*> built;
+					std::unordered_set<uint64_t> seen;
+					for (const auto& tile : sourceTiles) {
+						if (!tile)
+							continue;
+						for (const auto& shape : tile->shapes)
+							if (shape && (!shape->identity || seen.insert(shape->identity).second) &&
+								shape->primaryReceiver && shape->casterSource.ValidNativeSource())
+								built.emplace(shape->casterSource.geometry, shape.get());
+					}
+					sources = std::move(built);
+				});
+				const auto [begin, end] = sources.equal_range(source.geometry);
+				for (auto it = begin; it != end; ++it)
+					if (SameCasterSource(it->second->casterSource, source, it->second->transform, transform, true))
+						return true;
+			} catch (...) {}
+			return false;
+		}
 	};
 
 	// covering, when asked for, receives the prepared shape found by the index.

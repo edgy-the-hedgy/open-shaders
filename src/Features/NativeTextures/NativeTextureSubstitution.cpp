@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 
 namespace NativeTextures
 {
@@ -37,6 +38,41 @@ namespace NativeTextures
 		thread_local bool loadingDummy = false;
 		thread_local bool landscapeLoad = false;
 		std::atomic<unsigned> dummyCount{ 0 }, dummyBytes{ 0 };
+
+		struct HeightAlias
+		{
+			const RE::BSTextureSet* set = nullptr;
+			const RE::NiSourceTexture* dummy = nullptr;
+			std::string path;
+		};
+		struct HeightAliases
+		{
+			std::mutex mutex;
+			std::unordered_map<const Material*, HeightAlias> entries;
+		};
+		HeightAliases& HeightRegistry()
+		{
+			static HeightAliases registry;
+			return registry;
+		}
+		void ForgetHeightAlias(const Material* material)
+		{
+			auto& registry = HeightRegistry();
+			std::scoped_lock lock(registry.mutex);
+			registry.entries.erase(material);
+		}
+		bool RememberHeightAlias(const std::string& path, const Pointer& dummy)
+		{
+			if (!loadContext.material || !loadContext.set || !dummy)
+				return false;
+			constexpr size_t kMaxHeightAliases = 8192;
+			auto& registry = HeightRegistry();
+			std::scoped_lock lock(registry.mutex);
+			if (registry.entries.size() >= kMaxHeightAliases && !registry.entries.contains(loadContext.material))
+				return false;
+			registry.entries.insert_or_assign(loadContext.material, HeightAlias{ loadContext.set, dummy.get(), path });
+			return true;
+		}
 
 		bool ValidSet(RE::BSTextureSet* set)
 		{
@@ -172,8 +208,15 @@ namespace NativeTextures
 					if (!menuDirect && (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
 						(isHeightMap && material && WorldDDS(normalized)))) {
 						if (auto dummy = TrySource(normalized, slot, !authored)) {
-							out = dummy;
-							return;
+							// A direct height request can differ from TXST; do not lose its original identity.
+							const bool legacyHeight = isHeightMap && material &&
+								(material->GetFeature() == RE::BSShaderMaterial::Feature::kParallax ||
+									material->GetFeature() == RE::BSShaderMaterial::Feature::kParallaxOcc);
+							const bool needsAlias = legacyHeight && !(roles & (1u << RE::BSTextureSet::Textures::kHeight));
+							if (!needsAlias || RememberHeightAlias(normalized, dummy)) {
+								out = dummy;
+								return;
+							}
 						}
 					}
 				}
@@ -194,8 +237,11 @@ namespace NativeTextures
 				try {
 					if (!protectedLoad && !loadingDummy && material && globals::features::dx12Control.GetNativeTextures()) {
 						auto* source = ValidSet(set) ? set : material->textureSet.get();
-						if (ValidSet(source))
+						if (ValidSet(source)) {
+							if (previous.material != material)
+								ForgetHeightAlias(material);
 							loadContext = { material, source };
+						}
 					}
 				} catch (...) {
 					loadContext = {};
@@ -244,6 +290,8 @@ namespace NativeTextures
 						property->material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
 						auto* material = static_cast<Material*>(property->material);
 						auto* set = material->textureSet.get();
+						if (loadContext.material != material)
+							ForgetHeightAlias(material);
 						loadContext = { material, ValidSet(set) ? set : nullptr };
 					}
 				} catch (...) {
@@ -280,6 +328,18 @@ namespace NativeTextures
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+	}
+
+	std::string OriginalHeightSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture)
+	{
+		if (!texture)
+			return {};
+		auto& registry = HeightRegistry();
+		std::scoped_lock lock(registry.mutex);
+		const auto found = registry.entries.find(&material);
+		if (found == registry.entries.end() || found->second.set != material.textureSet.get() || found->second.dummy != texture)
+			return {};
+		return found->second.path;
 	}
 
 	unsigned DummyCount()

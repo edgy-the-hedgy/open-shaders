@@ -684,22 +684,27 @@ namespace Util
 		return bound.radius * 0.70710678f / distance;
 	}
 
-	RE::TESObjectREFR* FindSceneOwner(const RE::NiAVObject* object, bool actorOnly, bool* readSucceeded) noexcept
+	RE::TESObjectREFR* FindSceneOwner(const RE::NiAVObject* object, bool actorOnly, bool* readSucceeded, uint32_t parentLimit, bool preferActor) noexcept
 	{
-		constexpr uint32_t kParentLimit = 16;
+		RE::TESObjectREFR* nearest = nullptr;
 		if (readSucceeded)
 			*readSucceeded = true;
 		__try {
-			for (uint32_t depth = 0; object && depth < kParentLimit; ++depth, object = object->parent) {
+			for (uint32_t depth = 0; object && depth < parentLimit; ++depth, object = object->parent) {
 				// Use the pinned CommonLib SE/AE and VR userData offsets without recursive lookup.
-				if (auto* owner = REL::RelocateMember<RE::TESObjectREFR*>(object, 0x0F8, 0x110); owner && (!actorOnly || owner->IsActor()))
-					return owner;
+				if (auto* owner = REL::RelocateMember<RE::TESObjectREFR*>(object, 0x0F8, 0x110); owner) {
+					if ((!actorOnly && !preferActor) || owner->IsActor())
+						return owner;
+					if (!actorOnly && !nearest)
+						nearest = owner;
+				}
 			}
 		} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
 			if (readSucceeded)
 				*readSucceeded = false;
+			return nullptr;
 		}
-		return nullptr;
+		return nearest;
 	}
 
 	const RE::TESObjectCELL* GetPlayerCell()

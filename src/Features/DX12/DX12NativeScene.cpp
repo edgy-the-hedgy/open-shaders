@@ -6,6 +6,7 @@
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
+#include "DX12ShapeEquivalence.h"
 #include "Features/ReverseZ.h"
 #include "NativeGeometryPolicy.h"
 #include "ScenePrepMath.h"
@@ -1003,17 +1004,29 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (!fullNative && characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
 								nativeSceneScope.load(std::memory_order_acquire), participation))
 		return;
+	// A prepared source at the exact live transform already has static ownership,
+	// including ownerless terrain. Never submit that same source to the mover TLAS.
+	if (fullNative && CasterInTlas(geometry, true)) {
+		if (globals::state && globals::state->IsDeveloperMode())
+			placementObservations[size_t(NativeGeometry::Placement::Fixed)].fetch_add(1, std::memory_order_relaxed);
+		if (characterCasters)
+			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
+		if (participation.receiver)
+			residentGeometry = &geometry;
+		return;
+	}
 	bool ancestryRead = false;
-	auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead);
+	auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead,
+		fullNative ? NativeGeometry::kSceneOwnerDepth : 16u, fullNative);
 	if (!ancestryRead)
 		return;
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
 	if (placement == NativeGeometry::Placement::Fixed) {
-		constexpr uint32_t kMaxOwnerDepth = 32;
+		constexpr uint32_t kMaxOwnerDepth = NativeGeometry::kSceneOwnerDepth;
 		const auto* root = reference->Get3D(false);
 		uint32_t depth = 0;
 		for (RE::NiAVObject* node = &geometry; node; node = node->parent) {
-			if (++depth > kMaxOwnerDepth || node->GetControllers()) {
+			if (++depth > kMaxOwnerDepth || NativeGeometry::HasPlacementController(*node)) {
 				placement = NativeGeometry::Placement::Live;
 				break;
 			}
@@ -1021,19 +1034,53 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 				break;
 		}
 	}
-	if (fullNative && globals::state->IsDeveloperMode())
-		placementObservations[size_t(placement)].fetch_add(1, std::memory_order_relaxed);
+
 	if (grid && grid->wholeCell && reference) {
 		const auto* cell = reference->GetParentCell();
 		if (cell && cell->GetFormID() != grid->requested.front().scope)
 			return;
 	}
-	const bool actorOwned = reference && reference->IsActor();
+	bool actorOwned = reference && reference->IsActor();
+	if (fullNative && !actorOwned && placement != NativeGeometry::Placement::Fixed) {
+		if (const auto* player = globals::game::player)
+			actorOwned = NativeGeometry::IsUnderRoot(&geometry, player->Get3D(false)) ||
+				NativeGeometry::IsUnderRoot(&geometry, player->Get3D(true));
+	}
+	if (fullNative && !actorOwned && placement == NativeGeometry::Placement::Unknown && grid && grid->preparedGeometry) {
+		const DX12::CasterSource source{ reinterpret_cast<uintptr_t>(&geometry),
+			reinterpret_cast<uintptr_t>(geometryRuntime.rendererData->rawVertexData),
+			reinterpret_cast<uintptr_t>(geometryRuntime.rendererData->rawIndexData),
+			counts.vertexCount, triangleCount * 3u, stride, firstIndex };
+		std::array<float, 12> transform{};
+		for (uint32_t row = 0; row < 3; ++row)
+			for (uint32_t col = 0; col < 3; ++col)
+				transform[4 * row + col] = pose[4 + 3 * row + col] * pose[0];
+		transform[3] = pose[1];
+		transform[7] = pose[2];
+		transform[11] = pose[3];
+		if (grid->preparedGeometry->HoldsNativeSource(source, transform)) {
+			if (globals::state && globals::state->IsDeveloperMode())
+				placementObservations[size_t(NativeGeometry::Placement::Fixed)].fetch_add(1, std::memory_order_relaxed);
+			if (characterCasters)
+				characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
+			return;
+		}
+	}
+	if (fullNative && globals::state && globals::state->IsDeveloperMode())
+		placementObservations[size_t(actorOwned ? NativeGeometry::Placement::Actor : placement)].fetch_add(1, std::memory_order_relaxed);
+	if (fullNative && actorOwned) {
+		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
+		if (characterCasters)
+			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
+		return;
+	}
 	if (fullNative && reference && (reference->IsDeleted() || reference->IsDisabled())) {
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		return;
 	}
 	if (fullNative && placement == NativeGeometry::Placement::Fixed) {
+		if (characterCasters)
+			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
 		if (geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting())
 			return;
 		heldKey.owner = reinterpret_cast<uintptr_t>(reference);
@@ -1062,7 +1109,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			if (scope) {
 				if (!characterCasters)
 					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(globals::features::dx12Control.GetExecutionPolicy().fullNative);
-				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &participation);
+				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &participation, reference && placement == NativeGeometry::Placement::Live);
 			}
 		}
 		return;
@@ -1176,7 +1223,7 @@ void DX12NativeScene::OnRuntimeDisabled()
 	runtime->geometryCapture.Reset();
 }
 
-bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry) const
+bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiver) const
 {
 	if (!runtime)
 		return false;
@@ -1202,7 +1249,8 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry) const
 	const auto [first, last] = scene->inputs->casterSources.equal_range(live.geometry);
 	for (auto it = first; it != last; ++it) {
 		const auto& shape = scene->inputs->geometry[it->second];
-		if (shape->shadowCaster && DX12::SameCasterSource(shape->casterSource, live, shape->transform, transform))
+		if ((preparedReceiver ? !shape->runtimeObjectKey && shape->primaryReceiver : shape->shadowCaster) &&
+			DX12::SameCasterSource(shape->casterSource, live, shape->transform, transform))
 			return true;
 	}
 	return false;

@@ -14,7 +14,7 @@
 #include <winrt/base.h>
 #include <nlohmann/json.hpp>
 
-namespace RE { class BSShaderMaterial; }
+namespace RE { class BSShaderMaterial; class BSLightingShaderMaterialBase; class NiSourceTexture; }
 
 namespace NativeTextures
 {
@@ -31,6 +31,8 @@ namespace NativeTextures
 	};
 
 	void InstallMaterialSubstitution();
+	/** @brief Recovers a substituted direct height request by the material and current dummy binding. */
+	std::string OriginalHeightSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture);
 	unsigned DummyCount();
 	unsigned DummyLogicalBytes();
 	using DiffuseSnapshot = std::vector<std::shared_ptr<const ResidentTexture>>;

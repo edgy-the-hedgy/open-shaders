@@ -242,7 +242,8 @@ namespace DX12
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
 			}
-			if (a_obj->GetControllers() != nullptr) {
+			if (globals::features::dx12Control.GetExecutionPolicy().fullNative ?
+				NativeGeometry::HasPlacementController(*a_obj) : a_obj->GetControllers() != nullptr) {
 				RecordRejection(a_request.rejectionReasons, a_request.failedShapes, "controlled scene subtree");
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
@@ -376,7 +377,8 @@ namespace DX12
 				++a_out.missing;
 				return;
 			}
-			if (a_obj->GetControllers() != nullptr) {
+			if (globals::features::dx12Control.GetExecutionPolicy().fullNative ?
+				NativeGeometry::HasPlacementController(*a_obj) : a_obj->GetControllers() != nullptr) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, "controlled scene subtree");
 				++a_out.missing;

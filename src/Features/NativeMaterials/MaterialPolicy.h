@@ -8,6 +8,10 @@ namespace NativeMaterials
 	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u, kFaceTint = 32u, kHairTint = 64u, kModelSpaceNormal = 128u;
 	inline constexpr uint32_t kHeightAlpha = 256u;
+	// NIF/TXST slots differ from shader register numbers and from TruePBR's repurposed layout.
+	inline constexpr uint32_t kLegacyEnvironmentMaskSlot = 2, kLegacyGlowSlot = 3, kLegacyHeightSlot = 4;
+	inline constexpr uint32_t kPbrEmissionSlot = 2, kPbrHeightSlot = 3, kPbrPropertiesSlot = 5;
+	inline constexpr uint32_t kPbrFeature0Slot = 7, kPbrFeature1Slot = 6;
 
 	constexpr bool PackedPbr(std::string_view path)
 	{

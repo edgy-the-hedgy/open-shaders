@@ -2,7 +2,12 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
+#include "../NativeTextures/NativeTextures.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
+#include "RE/B/BSLightingShaderMaterialParallax.h"
+#include "RE/B/BSLightingShaderMaterialParallaxOcc.h"
+#include "RE/B/BSLightingShaderMaterialEnvmap.h"
+#include "RE/B/BSLightingShaderMaterialMultiLayerParallax.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSLightingShaderMaterialFacegenTint.h"
 #include "RE/B/BSLightingShaderMaterialHairTint.h"
@@ -27,7 +32,7 @@ namespace NativeMaterials
 
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
-		const RE::BSShaderProperty* property = nullptr)
+		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false)
 	{
 		NativeGeometry::MaterialSource result;
 		if (IsWaterProperty(property)) {
@@ -62,18 +67,36 @@ namespace NativeMaterials
 		const auto validSource = [](std::string_view path) {
 			return Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix);
 		};
-		// Alpha-baked geometry must sample the same original diffuse as its coverage.
+		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		const auto feature = material->GetFeature();
+		const bool skinMaterial = feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
+			(property && property->flags.any(Flag::kModelSpaceNormals));
+		const auto boundPath = [&](const auto& texture) {
+			return texture && texture->name.c_str() ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
+		};
+		const auto selectSource = [&](std::string& path, const auto& texture, uint32_t slot) {
+			const auto live = boundPath(texture);
+			if (actorMaterial && validSource(live)) {
+				path = live;
+				return;
+			}
+			if (skinTextures && skinMaterial) {
+				if (const auto* authored = skinTextures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot))) {
+					auto skin = Util::NormalizeTexturePath(authored);
+					if (validSource(skin)) {
+						path = std::move(skin);
+						return;
+					}
+				}
+			}
+			if (!validSource(path))
+				path = validSource(live) ? live : std::string{};
+		};
+		selectSource(result.diffusePath, lighting.diffuseTexture, NativeTextures::kDiffuseSlot);
+		selectSource(result.normalPath, lighting.normalTexture, NativeTextures::kNormalSlot);
 		const auto alphaSource = Util::NormalizeTexturePath(alphaDiffusePath);
 		if (validSource(alphaSource))
 			result.diffusePath = alphaSource;
-		else if (!validSource(result.diffusePath) && lighting.diffuseTexture)
-			result.diffusePath = Util::NormalizeTexturePath(lighting.diffuseTexture->name.c_str());
-		if (!validSource(result.diffusePath))
-			result.diffusePath.clear();
-		if (!validSource(result.normalPath) && lighting.normalTexture)
-			result.normalPath = Util::NormalizeTexturePath(lighting.normalTexture->name.c_str());
-		if (!validSource(result.normalPath))
-			result.normalPath.clear();
 		for (const auto& path : authoredPaths) {
 			if (!validSource(path))
 				continue;
@@ -103,17 +126,16 @@ namespace NativeMaterials
 			}
 			result.landscape = std::move(layers);
 		}
-		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
 		// Only interpret its slots on world geometry with a valid packed-map source.
-		if (result.kind != Kind::Landscape && property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[5]))
+		if (result.kind != Kind::Landscape && property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[kPbrPropertiesSlot]))
 			result.kind = Kind::PBR;
 		if (result.kind == Kind::PBR) {
-			if (validSource(authoredPaths[5])) result.propertiesPath = authoredPaths[5];
-			if (validSource(authoredPaths[3])) result.heightPath = authoredPaths[3];
-			if (validSource(authoredPaths[2])) result.emissionPath = authoredPaths[2];
-			if (validSource(authoredPaths[7])) result.featurePath = authoredPaths[7];
-			if (validSource(authoredPaths[6])) result.feature2Path = authoredPaths[6];
+			if (validSource(authoredPaths[kPbrPropertiesSlot])) result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
+			if (validSource(authoredPaths[kPbrHeightSlot])) result.heightPath = authoredPaths[kPbrHeightSlot];
+			if (validSource(authoredPaths[kPbrEmissionSlot])) result.emissionPath = authoredPaths[kPbrEmissionSlot];
+			if (validSource(authoredPaths[kPbrFeature0Slot])) result.featurePath = authoredPaths[kPbrFeature0Slot];
+			if (validSource(authoredPaths[kPbrFeature1Slot])) result.feature2Path = authoredPaths[kPbrFeature1Slot];
 			if (property) {
 				if (property->flags.any(Flag::kMultiLayerParallax)) result.features |= kCoat;
 				else if (property->flags.any(Flag::kBackLighting)) result.features |= kHair;
@@ -125,16 +147,39 @@ namespace NativeMaterials
 			}
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
-		const auto feature = material->GetFeature();
-		if (result.kind != Kind::PBR && result.kind != Kind::Landscape &&
-			(feature == Feature::kParallax || feature == Feature::kParallaxOcc) && validSource(authoredPaths[3])) {
-			result.heightPath = authoredPaths[3];
-			if (result.kind == Kind::Legacy)
+		const auto authoredOrLive = [&](uint32_t slot, const auto& texture) {
+			auto live = boundPath(texture);
+			if (validSource(live))
+				return live;
+			if (slot == kLegacyHeightSlot && texture) {
+				auto original = NativeTextures::OriginalHeightSource(lighting, texture.get());
+				if (validSource(original))
+					return original;
+			}
+			return validSource(authoredPaths[slot]) ? authoredPaths[slot] : std::string{};
+		};
+		if (result.kind != Kind::PBR && result.kind != Kind::Landscape) {
+			// Explicit legacy displacement is TXST height (4), not the PS t3 binding.
+			if (feature == Feature::kParallax)
+				result.heightPath = authoredOrLive(kLegacyHeightSlot, static_cast<const RE::BSLightingShaderMaterialParallax*>(material)->heightTexture);
+			else if (feature == Feature::kParallaxOcc)
+				result.heightPath = authoredOrLive(kLegacyHeightSlot, static_cast<const RE::BSLightingShaderMaterialParallaxOcc*>(material)->heightTexture);
+			if ((feature == Feature::kParallax || feature == Feature::kParallaxOcc) && !result.heightPath.empty())
 				result.kind = Kind::Parallax;
-		}
-		if (result.kind == Kind::Complex && result.heightPath.empty() && validSource(result.propertiesPath)) {
-			result.heightPath = result.propertiesPath;
-			result.features |= kHeightAlpha;
+			// Complex material maps are environment masks, regardless of filename.
+			std::string environmentMask;
+			if (feature == Feature::kEnvironmentMap)
+				environmentMask = authoredOrLive(kLegacyEnvironmentMaskSlot, static_cast<const RE::BSLightingShaderMaterialEnvmap*>(material)->envMaskTexture);
+			else if (feature == Feature::kMultilayerParallax)
+				environmentMask = authoredOrLive(kLegacyEnvironmentMaskSlot, static_cast<const RE::BSLightingShaderMaterialMultiLayerParallax*>(material)->envMaskTexture);
+			if (!environmentMask.empty()) {
+				result.propertiesPath = std::move(environmentMask);
+				result.kind = Kind::Complex;
+			}
+			if (result.kind == Kind::Complex && result.heightPath.empty() && validSource(result.propertiesPath)) {
+				result.heightPath = result.propertiesPath;
+				result.features |= kHeightAlpha;
+			}
 		}
 		if (result.kind != Kind::PBR) {
 			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint)
@@ -155,7 +200,7 @@ namespace NativeMaterials
 		}
 		for (auto& value : result.tint)
 			value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f;
-		if (result.normalPath.ends_with("_msn.dds"))
+		if (result.normalPath.ends_with("_msn.dds") || (property && property->flags.any(Flag::kModelSpaceNormals)))
 			result.features |= kModelSpaceNormal;
 		if (std::isfinite(lighting.specularPower) && lighting.specularPower > 0.0f)
 			result.roughness = std::clamp(std::sqrt(2.0f / (lighting.specularPower + 2.0f)), 0.045f, 1.0f);

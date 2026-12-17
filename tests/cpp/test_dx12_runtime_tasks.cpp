@@ -21,6 +21,7 @@
 #include "Features/DX12/FullShadowLightConsolidation.h"
 #include "Features/DX12/GeometryEquivalencePolicy.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
+#include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/NativeLightPublication.h"
 #include "Features/DX12/NativeWorldClusterPolicy.h"
 #include "Features/DX12/SpatialGrid.h"
@@ -2016,4 +2017,37 @@ TEST_CASE("Native complex parallax shares the linear packed-map binding", "[dx12
 	REQUIRE(bindings.paths.size() == 1);
 	CHECK(bindings.linear.front() == 1);
 	CHECK(surface.materialFeatures == NativeMaterials::kHeightAlpha);
+}
+
+TEST_CASE("Active equipment wins over a duplicate missing-source clone", "[dx12][geometry]")
+{
+	using NativeGeometry::SameActorSource;
+	CHECK(SameActorSource(1, 2, 10, 10, 20, 20, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 11, 20, 20, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 21, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 20, true, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 20, false, false));
+}
+
+TEST_CASE("Parallax sources follow authored NIF and TruePBR slots", "[dx12][materials]")
+{
+	CHECK(NativeMaterials::kLegacyHeightSlot == 4u);
+	CHECK(NativeMaterials::kLegacyEnvironmentMaskSlot == 2u);
+	CHECK(NativeMaterials::kPbrHeightSlot == 3u);
+	CHECK(NativeMaterials::kPbrPropertiesSlot == 5u);
+}
+
+TEST_CASE("Static native ownership requires matching source slice and live transform", "[dx12][geometry]")
+{
+	DX12::CasterSource source{ 1, 2, 3, 10, 12, 32, 6 };
+	std::array<float, 12> pose{ 1, 0, 0, 12, 0, 1, 0, 10, 0, 0, 1, 8 };
+	CHECK_FALSE(source.Valid());
+	CHECK(source.ValidNativeSource());
+	CHECK(DX12::SameCasterSource(source, source, pose, pose, true));
+	auto moved = pose;
+	moved[3] += 1.0f;
+	CHECK_FALSE(DX12::SameCasterSource(source, source, pose, moved, true));
+	auto different = source;
+	different.firstIndex = 0;
+	CHECK_FALSE(DX12::SameCasterSource(source, different, pose, pose, true));
 }
