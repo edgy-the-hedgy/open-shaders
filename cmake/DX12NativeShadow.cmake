@@ -64,6 +64,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"
                 "${_native_common_dir}/NativeGeometryABI.hlsli"
                 "${_native_common_dir}/NativeMeshParallaxMarch.hlsli"
+                "${_native_common_dir}/NativeParallaxStability.hlsli"
             )
         elseif(_name STREQUAL "NativeUIVS")
             set(_source_name "NativeUI")

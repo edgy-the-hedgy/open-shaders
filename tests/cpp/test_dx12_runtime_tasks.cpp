@@ -4,6 +4,7 @@
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
+#include "../../package/Shaders/Common/NativeParallaxStability.hlsli"
 #include "Features/DX12/NativeProjectionPolicy.h"
 #include "Features/NativeGeometry/NativeGeometryData.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
@@ -2124,4 +2125,20 @@ TEST_CASE("Skin source retention survives copied material bindings", "[dx12][tex
 	CHECK(PreserveSkinSource("textures\\actors\\character\\facegendata\\facetint\\face.dds", kDiffuseSlot));
 	CHECK_FALSE(PreserveSkinSource("textures\\armor\\steel\\body.dds", kDiffuseSlot));
 	CHECK_FALSE(PreserveSkinSource("textures\\actors\\character\\female\\femalebody_1.dds", 4));
+}
+
+
+TEST_CASE("Native parallax smoothly rejects grazing and minified relief", "[dx12][materials]")
+{
+	using namespace NativeParallax;
+	CHECK(Strength(0.0f, 0.0f) == 0.0f);
+	CHECK(Strength(0.10f, 0.0f) == 0.0f);
+	CHECK(Strength(0.25f, 0.0f) > 0.0f);
+	CHECK(Strength(0.25f, 0.0f) < Strength(0.45f, 0.0f));
+	CHECK(Strength(1.0f, 0.0f) == 0.35f);
+	CHECK(Strength(1.0f, 3.0f) < Strength(1.0f, 2.0f));
+	CHECK(Strength(1.0f, 5.0f) == 0.0f);
+	CHECK(Flatten(1.0f, 1.0f) == 0.0f);
+	CHECK(Flatten(0.15f, 0.0f) == 0.0f);
+	CHECK(Flatten(0.15f, 0.5f) > Flatten(0.3f, 0.5f));
 }

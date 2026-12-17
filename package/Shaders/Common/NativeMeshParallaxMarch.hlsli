@@ -18,13 +18,28 @@ float2 NATIVE_MESH_MARCH_NAME(float2 coords,float3 viewTS,float scale,float mip,
     if(!isfinite(denominator) || abs(denominator)<1e-5) return coords;
     float2 travel=viewTS.xy/denominator*(0.1*scale);
     if(!all(isfinite(travel))) return coords;
-    uint steps=(uint(clamp(scale*16.0,4.0,16.0))+2u)&~3u;
+#ifdef NATIVE_MESH_MARCH_MIN_STEPS
+    const float minimumSteps=NATIVE_MESH_MARCH_MIN_STEPS;
+#else
+    const float minimumSteps=4.0;
+#endif
+#ifdef NATIVE_MESH_MARCH_REFERENCE
+    const float referenceHeight=saturate(NATIVE_MESH_MARCH_REFERENCE);
+#else
+    const float referenceHeight=0.5;
+#endif
+    uint steps=(uint(clamp(scale*16.0,minimumSteps,16.0))+2u)&~3u;
     float stepSize=rcp(float(steps));
     float prev=1.0,prevHeight=1.0,bound=1.0,height=1.0;
+#ifdef NATIVE_MESH_MARCH_REFERENCE
+    // The true top sample is needed when the reference is the map's mean.
+    prevHeight=NATIVE_MESH_MARCH_SAMPLE(coords+travel*(1.0-referenceHeight),mip)*heightMultiplier;
+    if(!isfinite(prevHeight)) return coords;
+#endif
     bool hit=false;
     [loop] for(uint k=1u;k<=steps;++k) {
         bound=1.0-float(k)*stepSize;
-        float2 sampleUV=coords+travel*(bound-0.5);
+        float2 sampleUV=coords+travel*(bound-referenceHeight);
         height=NATIVE_MESH_MARCH_SAMPLE(sampleUV,mip)*heightMultiplier;
         if(!isfinite(height)) return coords;
         if(height>=bound) { hit=true; break; }
@@ -34,7 +49,7 @@ float2 NATIVE_MESH_MARCH_NAME(float2 coords,float3 viewTS,float scale,float mip,
     float start=prev, fineStep=stepSize/float(steps);
     [loop] for(uint k=1u;k<=steps;++k) {
         bound=start-float(k)*fineStep;
-        float2 sampleUV=coords+travel*(bound-0.5);
+        float2 sampleUV=coords+travel*(bound-referenceHeight);
         height=NATIVE_MESH_MARCH_SAMPLE(sampleUV,mip)*heightMultiplier;
         if(!isfinite(height)) return coords;
         if(height>=bound) break;
@@ -42,7 +57,7 @@ float2 NATIVE_MESH_MARCH_NAME(float2 coords,float3 viewTS,float scale,float mip,
     }
     float d0=prev-prevHeight,d1=bound-height;
     float contact=abs(d0-d1)>1e-6?lerp(prev,bound,saturate(d0/(d0-d1))):bound;
-    float2 displaced=coords+travel*(saturate(contact)-0.5);
+    float2 displaced=coords+travel*(saturate(contact)-referenceHeight);
     #ifdef NATIVE_MESH_MARCH_CONTACT
     if(all(isfinite(displaced)) && isfinite(contact))
         contactEvidence=float2(saturate(contact),smoothstep(0.0,0.01,scale));
@@ -53,3 +68,5 @@ float2 NATIVE_MESH_MARCH_NAME(float2 coords,float3 viewTS,float scale,float mip,
 #undef NATIVE_MESH_MARCH_ARGUMENTS
 #undef NATIVE_MESH_MARCH_SAMPLE
 #undef NATIVE_MESH_MARCH_CONTACT
+#undef NATIVE_MESH_MARCH_MIN_STEPS
+#undef NATIVE_MESH_MARCH_REFERENCE

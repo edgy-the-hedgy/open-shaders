@@ -410,6 +410,13 @@ void PrimaryRayGen()
             UpscaleReactive[pixel] = 1.0f;
             UpscaleComposition[pixel] = saturate(radiance.opticalTransmission);
         }
+        // Geometry motion alone does not describe the displaced material UV under camera motion.
+        if (radiance.parallaxPixels > 0.0f && guides.z < 1.0f)
+        {
+            const float reactive = 0.35f * smoothstep(0.5f, 4.0f, radiance.parallaxPixels) *
+                smoothstep(0.15f, 2.0f, length(guides.xy * float2(Size)));
+            UpscaleReactive[pixel] = max(guides.z, reactive);
+        }
         if ((GuideFlags & kNativeReconstruct) != 0u)
             StoreNativeRawRadiance(pixel, payload, radiance, guides);
         else

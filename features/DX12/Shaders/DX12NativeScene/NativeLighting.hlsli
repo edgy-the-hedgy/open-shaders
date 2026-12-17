@@ -224,7 +224,7 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
     distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
-    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, shadows);
+    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, shadows, false);
     const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
         (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, shadows);
     const float4 atmosphere = NativeAtmosphere(hit.distance);
@@ -255,7 +255,7 @@ struct NativeRadiance
     float3 direct, indirect, reflected, transmitted, emission;
     float3 indirectWeight, reflectedWeight, transmittedWeight;
     float3 atmosphere, normal;
-    float transmittance, roughness, opticalTransmission, reflectionDistance;
+    float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
     uint indirectSampled;
 };
 
@@ -281,10 +281,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const float3 view = -ray.Direction;
-    const MaterialSample m = EvaluateMaterial(hit, view, p, true);
+    const MaterialSample m = EvaluateMaterial(hit, view, p, true, true);
     result.emission = m.emission;
     result.normal = m.normal;
     result.roughness = m.roughness;
+    result.parallaxPixels = m.parallaxPixels;
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
     result.direct = DirectLighting(m, p, view, true);
     const bool optical = m.transmission > 0.0f && m.ior > 1.0f;
