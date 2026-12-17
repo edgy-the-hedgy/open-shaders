@@ -97,11 +97,26 @@ float3 SkyRadiance(float3 direction)
     const float3 horizon = EnvironmentIrradiance(SafeNormal(float3(direction.xy, 0), float3(1, 0, 0)));
     const float3 zenith = EnvironmentIrradiance(float3(0, 0, 1));
     float3 sky = lerp(horizon, zenith, sqrt(altitude));
-    if (direction.z < 0.0f)
+    if (SkyUpper.w > 0.0f && all(isfinite(SkyUpper.rgb)) && all(isfinite(SkyHorizon.rgb)) && all(isfinite(SkyLower.rgb)))
+        sky = direction.z >= 0.0f ? lerp(SkyHorizon.rgb, SkyUpper.rgb, sqrt(altitude)) :
+            lerp(SkyHorizon.rgb, SkyLower.rgb, saturate(-direction.z));
+    else if (direction.z < 0.0f)
         return EnvironmentIrradiance(direction);
     const float sunCosine = saturate(dot(direction, SafeNormal(SunDirection.xyz, float3(0, 0, 1))));
     sky += SkySunColor.rgb * (0.12f * pow(sunCosine, 32.0f) + pow(sunCosine, 16384.0f));
     return max(sky, 0.0f);
+}
+
+// Beer-style segment transmittance fitted to the engine's weather fog range.
+float4 NativeAtmosphere(float distance)
+{
+    if (Ambient.w < 0.5f || FogFarColor.w <= 0.0f || !all(isfinite(FogParameters)) ||
+        FogParameters.y <= FogParameters.x || distance <= 0.0f)
+        return float4(0, 0, 0, 1);
+    const float t = saturate((distance - FogParameters.x) / (FogParameters.y - FogParameters.x));
+    const float opacity = pow(t, clamp(FogParameters.z, 0.1f, 8.0f)) * saturate(FogParameters.w);
+    const float3 fog = max(lerp(FogNearColor.rgb, FogFarColor.rgb, t), 0.0f);
+    return float4(fog * opacity, 1.0f - opacity);
 }
 
 float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
@@ -165,7 +180,10 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction)
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
     const MaterialSample m = EvaluateMaterial(hit, -direction);
-    return m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
+    const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
+        (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
+    const float4 atmosphere = NativeAtmosphere(hit.distance);
+    return local * atmosphere.w + atmosphere.rgb;
 }
 
 float2 PixelRandom(uint2 pixel)
@@ -233,6 +251,12 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             result.transmitted = SecondaryRadiance(p, m.geometricNormal, normalize(transmitted)) *
                 m.scatterColor * m.transmission * (1.0f - f);
     }
+    const float4 atmosphere = NativeAtmosphere(hit.distance);
+    result.direct *= atmosphere.w;
+    result.indirect *= atmosphere.w;
+    result.reflected *= atmosphere.w;
+    result.transmitted *= atmosphere.w;
+    result.emission = result.emission * atmosphere.w + atmosphere.rgb;
     return result;
 }
 

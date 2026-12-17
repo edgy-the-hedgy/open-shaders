@@ -24,6 +24,7 @@
 #include "RE/N/NiDirectionalLight.h"
 #include "RE/B/BSSkyShaderProperty.h"
 #include "RE/S/Sky.h"
+#include "RE/T/TESWeather.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/U/UI.h"
 #include "State.h"
@@ -598,6 +599,19 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				lighting.sunColor = { data.diffuse.red * data.fade, data.diffuse.green * data.fade, data.diffuse.blue * data.fade, 0 };
 			}
 			if (auto sky = globals::game::sky; sky && !sky->flags.any(RE::Sky::Flags::kHideSky)) {
+				// Sky owns already-interpolated weather/time-of-day colors. Capture the
+				// values, not mutable weather pointers, before submitting the native job.
+				const auto color = [&](auto index) {
+					const auto& c = sky->skyColor[index];
+					return std::array<float, 4>{ c.red, c.green, c.blue, 1.0f };
+				};
+				using WeatherColor = RE::TESWeather::ColorTypes;
+				lighting.skyUpper = color(WeatherColor::kSkyUpper);
+				lighting.skyLower = color(WeatherColor::kSkyLower);
+				lighting.skyHorizon = color(WeatherColor::kHorizon);
+				lighting.fogNearColor = color(WeatherColor::kFogNear);
+				lighting.fogFarColor = color(WeatherColor::kFogFar);
+				lighting.fogParameters = { sky->fogNear, sky->fogFar, sky->fogPower, sky->fogClamp };
 				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
 					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
 						const auto& c = property->kBlendColor;

@@ -50,10 +50,11 @@ namespace DX12Native
 			float4 previousPositionAdjust;
 			uint32_t guideFlags, guidePadding[3]{};
 			std::array<float, 4> sunDirection{}, sunColor{}, ambient{}, ambientX{}, ambientY{}, ambientZ{}, skySunColor{};
+			std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{}, fogNearColor{}, fogFarColor{}, fogParameters{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 528);
+		static_assert(sizeof(Constants) == 624);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -844,6 +845,12 @@ namespace DX12Native
 					constants.ambientY = lighting.ambientY;
 					constants.ambientZ = lighting.ambientZ;
 					constants.skySunColor = lighting.skySunColor;
+					constants.skyUpper = lighting.skyUpper;
+					constants.skyLower = lighting.skyLower;
+					constants.skyHorizon = lighting.skyHorizon;
+					constants.fogNearColor = lighting.fogNearColor;
+					constants.fogFarColor = lighting.fogFarColor;
+					constants.fogParameters = lighting.fogParameters;
 					if (!lightGridSerial || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
 						lightGrid = NativeRays::BuildLightPublication(lighting);
 						lightInventory = lighting.inventory;
@@ -1049,6 +1056,12 @@ namespace DX12Native
 				current->offeredLighting.sunDirection == lighting.sunDirection &&
 				current->offeredLighting.sunColor == lighting.sunColor &&
 				current->offeredLighting.skySunColor == lighting.skySunColor &&
+				current->offeredLighting.skyUpper == lighting.skyUpper &&
+				current->offeredLighting.skyLower == lighting.skyLower &&
+				current->offeredLighting.skyHorizon == lighting.skyHorizon &&
+				current->offeredLighting.fogNearColor == lighting.fogNearColor &&
+				current->offeredLighting.fogFarColor == lighting.fogFarColor &&
+				current->offeredLighting.fogParameters == lighting.fogParameters &&
 				(mode == kPrimaryDiagnosticClear ||
 					((!scene || (current->offeredScene.lock() == scene && current->offeredSceneValue == scene->producerValue)) &&
 						(!characters || (current->offeredCharacters.lock() == characters && current->offeredCharacterValue == characters->readyValue))));

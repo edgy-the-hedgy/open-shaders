@@ -46,6 +46,7 @@ cbuffer PrimaryInputs : register(b0)
     uint GuideFlags;
     uint3 GuidePadding;
     float4 SunDirection, SunColor, Ambient, AmbientX, AmbientY, AmbientZ, SkySunColor;
+    float4 SkyUpper, SkyLower, SkyHorizon, FogNearColor, FogFarColor, FogParameters;
 };
 
 struct PrimaryPayload

@@ -16,5 +16,7 @@ namespace NativeRays
 		// Rows of the engine directional ambient transform, captured on the render thread.
 		std::array<float, 4> ambientX{}, ambientY{}, ambientZ{};
 		std::array<float, 4> skySunColor{};
+		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
+		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 	};
 }
