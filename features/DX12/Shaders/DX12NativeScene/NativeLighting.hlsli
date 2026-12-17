@@ -171,6 +171,8 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction)
 float2 PixelRandom(uint2 pixel)
 {
     uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    if ((GuideFlags & kNativeReconstruct) != 0u)
+        h ^= GuidePadding.x * 0xc2b2ae35u;
     h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u;
     return float2(h & 65535u, h >> 16u) / 65536.0f;
 }
@@ -234,9 +236,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     return result;
 }
 
-float3 RenderNativeSurface(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+float3 CompositeNativeRadiance(NativeRadiance r)
 {
-    const NativeRadiance r = EvaluateNativeRadiance(hit, ray, pixel);
     return FiniteRadiance(r.direct) + FiniteRadiance(r.indirect) + FiniteRadiance(r.reflected) +
         FiniteRadiance(r.transmitted) + FiniteRadiance(r.emission);
 }

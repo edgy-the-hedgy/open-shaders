@@ -21,6 +21,9 @@ RWTexture2D<float> UpscaleDepth : register(u2);
 RWTexture2D<float2> UpscaleMotion : register(u3);
 RWTexture2D<float> UpscaleReactive : register(u4);
 RWTexture2D<float> UpscaleComposition : register(u5);
+RWByteAddressBuffer RawRadiance : register(u6);
+RWByteAddressBuffer PreviousRadiance : register(u7);
+RWByteAddressBuffer CurrentRadiance : register(u8);
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -278,10 +281,11 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
 
 #include "NativeMaterialEvaluation.hlsli"
 #include "NativeLighting.hlsli"
+#include "NativeRadianceReconstruction.hlsli"
 
 // FSR wants current device depth and previous-minus-current motion in normalized
 // screen UV. Reconstruct both from the same primary hit that supplied scene color.
-void WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
+float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
 {
     float depth = (GuideFlags & 2u) != 0u ? 0.0f : 1.0f;
     float2 motion = 0.0f;
@@ -346,6 +350,7 @@ void WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
     UpscaleReactive[pixel] = reactive;
     // The current primary producer is opaque/cutout only, not a transparency integrator.
     UpscaleComposition[pixel] = 0.0f;
+    return float3(motion, reactive);
 }
 
 [shader("raygeneration")]
@@ -368,7 +373,15 @@ void PrimaryRayGen()
 
     float3 color = 0.0f;
     if (DiagnosticMode == kPrimaryRendered)
-        color = RenderNativeSurface(payload, ray, pixel);
+    {
+        const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
+        const float3 guides = WriteUpscaleGuides(pixel, payload, ray);
+        if ((GuideFlags & kNativeReconstruct) != 0u)
+            StoreNativeRawRadiance(pixel, payload, radiance, guides);
+        else
+            Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
+        return;
+    }
     else if (payload.surface == kPrimaryUnavailableSurface)
         color = float3(1.0f, 0.0f, 1.0f);
     else if (payload.surface != kPrimaryMissSurface)

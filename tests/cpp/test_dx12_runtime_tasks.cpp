@@ -1,3 +1,4 @@
+#include "Features/NativeRays/RadianceHistoryPolicy.h"
 #include "Features/NativeMaterials/MaterialBindings.h"
 #include "Features/NativeRays/LightGrid.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
@@ -1933,4 +1934,19 @@ TEST_CASE("Native rays cluster publication bounds cell membership", "[dx12][geom
 	auto invalid = light;
 	invalid.positionRadius[3] = 0;
 	CHECK(BuildLightGrid({ invalid }).lights == 0);
+}
+
+TEST_CASE("Native radiance history admits bounded consecutive frames", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	CHECK(AdmitRadianceHistory(1024, 1024, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 1025, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(UINT64_MAX, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(kMaxRadianceHistoryBytes, 0, UINT64_MAX));
+	CHECK(ConsecutiveRadianceFrame(1, 2, 2, 2, true));
+	CHECK(ConsecutiveRadianceFrame(UINT32_MAX, 2, 0, 2, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 3, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 3, 2, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 2, false));
+	CHECK(DX12Native::kNativeRadianceRecordBytes == 48u);
 }
