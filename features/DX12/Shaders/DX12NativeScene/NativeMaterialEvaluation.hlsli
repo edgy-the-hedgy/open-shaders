@@ -210,6 +210,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         return m;
     }
     m.kind = s.materialKind;
+    if (m.kind == MaterialWater)
+    {
+        ApplyWaterMaterial(m, worldPosition, hit.distance);
+        return m;
+    }
     if (m.kind != MaterialPBR)
     {
         m.roughness = clamp(float(s.materialGloss & 65535u) / 65535.0f, 0.045f, 1.0f);
@@ -327,8 +332,6 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
-    else if (m.kind == MaterialWater)
-        ApplyWaterMaterial(m, worldPosition, hit.distance);
     else if (m.kind == MaterialLandscape || m.kind == MaterialDistant)
         m.roughness = max(m.roughness, 0.5f);
     if (m.kind == MaterialPBR && (s.materialFeatures & 8u) != 0u)

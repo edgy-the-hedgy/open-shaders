@@ -224,7 +224,7 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
     distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
-    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, false);
+    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, shadows);
     const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
         (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, shadows);
     const float4 atmosphere = NativeAtmosphere(hit.distance);

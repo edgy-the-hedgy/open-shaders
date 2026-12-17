@@ -393,7 +393,8 @@ namespace NativeTextures
 			const auto now = Clock::now();
 			for (size_t i = 0; i < paths.size(); ++i) {
 				const auto& path = paths[i];
-				if (!Util::IsValidTexturePath(path) || path.starts_with(kDummyPrefix))
+				const bool snowAsset = path.starts_with(kNativeSnowAssetPrefix) && Util::IsValidGameAssetPath(path, "shaders", ".dds");
+				if ((!Util::IsValidTexturePath(path) && !snowAsset) || path.starts_with(kDummyPrefix))
 					continue;
 				const auto [found, inserted] = current->sources.try_emplace(path);
 				auto& source = found->second;

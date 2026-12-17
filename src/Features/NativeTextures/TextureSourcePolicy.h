@@ -18,6 +18,7 @@ namespace NativeTextures
 	inline constexpr const char* kWhiteDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_white.dds";
 	inline constexpr const char* kBlackDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_black.dds";
 	inline constexpr const char* kCubeDummyAsset = "textures\\communityshaders\\nativepbr\\dummy_cube.dds";
+	inline constexpr std::string_view kNativeSnowAssetPrefix = "shaders\\snowcover\\";
 	inline constexpr std::string_view kDummyPrefix = "textures\\communityshaders\\nativepbr\\dummy_";
 
 	enum class DummyKind : uint8_t { White, Normal, Black, Cube, Count };

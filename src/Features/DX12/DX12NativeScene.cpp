@@ -17,6 +17,7 @@
 
 #include "../NativeLLF/NativeLLF.h"
 #include "../NativeTextures/NativeTextures.h"
+#include "../NativeTextures/TextureSourcePolicy.h"
 #include "../NativeLLF/NativeLightRenderer.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12Control.h"
@@ -611,14 +612,17 @@ namespace
 			const auto asset = [&](std::string_view base, std::string_view suffix) {
 				if (base.empty())
 					return std::string{};
-				auto source = Util::NormalizeTexturePath(std::string(base) + std::string(suffix));
+				auto source = Util::ToGameAssetPath(std::string(base) + std::string(suffix));
+				if (source.starts_with(NativeTextures::kNativeSnowAssetPrefix))
+					return Util::IsValidGameAssetPath(source, "shaders", ".dds") ? source : std::string{};
+				source = Util::NormalizeTexturePath(source);
 				return Util::IsValidTexturePath(source) ? source : std::string{};
 			};
 			const auto main = config->value("MainTexture", std::string{});
 			const auto alt = config->value("AltTexture", std::string{});
 			constexpr std::array suffixes{ ".dds", "_n.dds", "_rmaos.dds" };
 			for (size_t i = 0; i < suffixes.size(); ++i) {
-				result.textures[i] = asset(main, suffixes[i]);
+				result.textures[i] = asset(main.empty() ? "shaders\\snowcover\\default\\main" : main, suffixes[i]);
 				result.textures[i + 3] = asset(alt, suffixes[i]);
 			}
 			result.textures[6] = asset(config->value("MapTexture", std::string{}), ".dds");
@@ -666,6 +670,8 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (scope != nativeWinterScope) {
 			nativeWinter = exterior ? LoadNativeWinter() : NativeRays::WinterInputs{};
 			nativeWinterScope = scope;
+			nativeSnowHours = -1.0f;
+			nativeWeatherSnow = 0.0f;
 		}
 		lighting.winter = nativeWinter;
 		if (exterior && globals::game::sky && globals::game::calendar) {

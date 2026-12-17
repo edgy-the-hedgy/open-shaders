@@ -187,7 +187,7 @@ namespace DX12Native
 			uint64_t geometryRevision = 0;
 			bool cachePreviousValid = false, cacheInitialized = false;
 			bool valid = false, previousValid = false;
-			uint64_t bytes = 0;
+			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
 		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked)
@@ -223,7 +223,8 @@ namespace DX12Native
 					for (auto& buffer : result->cache)
 						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, cacheDesc,
 							D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::SpatialRadianceCache");
-					result->bytes += cacheBytes * 2;
+					result->cacheBytes = cacheBytes * 2;
+					result->bytes += result->cacheBytes;
 				} catch (const std::exception&) {
 					result->cache = {};
 				}
@@ -1045,7 +1046,8 @@ namespace DX12Native
 				lastHeight.store(camera.renderExtent.height, std::memory_order_relaxed);
 				lastDomains.store((frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u), std::memory_order_relaxed);
 				lastBytes.store(TrackedBytes(), std::memory_order_relaxed);
-				TracyPlot("NativeRays.RadianceAllocationBytes", int64_t(radiance ? radiance->bytes : 0));
+				TracyPlot("NativeRays.ReconstructionBytes", int64_t(radiance ? radiance->bytes - radiance->cacheBytes : 0));
+				TracyPlot("NativeRays.SpatialCacheBytes", int64_t(radiance ? radiance->cacheBytes : 0));
 				budgetAvailable.store(VideoMemoryBudget{}.Query(device, 0).effectiveBytes, std::memory_order_relaxed);
 				NativeComposite::Output output;
 				output.identity = camera.identity;
