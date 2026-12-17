@@ -106,17 +106,17 @@ bool DeriveUvFrame(PrimaryPayload hit, NativeGeometrySurface surface, uint4 a, u
     const float determinant = uv1.x * uv2.y - uv1.y * uv2.x;
     if (!isfinite(determinant) || abs(determinant) <= 1e-10f)
         return false;
-    NativeGeometrySurface triangle;
+    NativeGeometrySurface triangleSurface;
     uint3 indices;
     uint firstVertex;
-    if (!ReadTriangle(hit, 0u, triangle, indices, firstVertex))
+    if (!ReadTriangle(hit, 0u, triangleSurface, indices, firstVertex))
         return false;
-    const uint buffer = NonUniformResourceIndex(triangle.bufferIndex);
-    const float3 p0 = asfloat(GeometryBuffers[buffer].Load3(triangle.vertexOffset + indices.x * 12u));
-    const float3 p1 = asfloat(GeometryBuffers[buffer].Load3(triangle.vertexOffset + indices.y * 12u));
-    const float3 p2 = asfloat(GeometryBuffers[buffer].Load3(triangle.vertexOffset + indices.z * 12u));
-    const float3 e1 = TransformEdge(triangle, p1 - p0);
-    const float3 e2 = TransformEdge(triangle, p2 - p0);
+    const uint buffer = NonUniformResourceIndex(triangleSurface.bufferIndex);
+    const float3 p0 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.x * 12u));
+    const float3 p1 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.y * 12u));
+    const float3 p2 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.z * 12u));
+    const float3 e1 = TransformEdge(triangleSurface, p1 - p0);
+    const float3 e2 = TransformEdge(triangleSurface, p2 - p0);
     const float3 t = (e1 * uv2.y - e2 * uv1.y) * sign(determinant);
     const float3 bRaw = (e2 * uv1.x - e1 * uv2.x) * sign(determinant);
     tangent = SafeNormal(t - normal * dot(t, normal), 0.0f);
