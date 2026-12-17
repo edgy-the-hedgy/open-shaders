@@ -3,11 +3,35 @@
 #include <algorithm>
 #include <cstdint>
 #include <utility>
+#include <string_view>
+#include <array>
 #include <cstddef>
 #include <vector>
 
 namespace NativeGeometry
 {
+	/** Suppress only missing-source naked torso shapes when worn body armor owns the slot. */
+	constexpr bool HiddenNakedTorso(std::string_view name, bool torsoEquipped, bool missingDiffuse)
+	{
+		if (!torsoEquipped || !missingDiffuse)
+			return false;
+		std::array<char, 32> normalized{};
+		size_t length = 0;
+		for (char ch : name) {
+			if (ch == ' ' || ch == '_' || ch == '-')
+				continue;
+			if (length == normalized.size())
+				return false;
+			normalized[length++] = ch >= 'A' && ch <= 'Z' ? char(ch + ('a' - 'A')) : ch;
+		}
+		std::string_view body(normalized.data(), length);
+		if (!body.empty() && (body.back() == '0' || body.back() == '1'))
+			body.remove_suffix(1);
+		return body == "femalebody" || body == "malebody" || body == "nakedbody" ||
+			body == "femalenakedbody" || body == "malenakedbody" || body == "nakedtorso" ||
+			body == "cbbe" || body == "3ba" || body == "unp" || body == "uunp";
+	}
+
 	struct Reconciliation
 	{
 		uint32_t missing = 0, removed = 0;

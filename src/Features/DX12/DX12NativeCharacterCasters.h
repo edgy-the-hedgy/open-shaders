@@ -17,6 +17,7 @@
 #include "../NativeGeometry/NativePlacement.h"
 #include "../NativeGeometry/CharacterReconciliation.h"
 #include "RE/B/BSAtomic.h"
+#include "RE/B/BGSBipedObjectForm.h"
 #include "RE/B/BSDynamicTriShape.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSMeshLODTriShape.h"
@@ -842,7 +843,7 @@ namespace DX12Native
 			constexpr size_t kStagingBytes = size_t(kMaxVertices) * sizeof(Vertex) +
 			                                 size_t(kMaxIndices) * sizeof(uint32_t) + size_t(kMaxBones) * sizeof(Bone);
 			size_t stagedBytes = 0;
-			uint32_t actors = 0;
+			uint32_t actors = 0, hiddenTorsoParts = 0;
 			auto* player = globals::game::player;
 			const auto needsMore = [&] { return result.parts < kMaxParts && result.vertices.size() < kMaxVertices; };
 			const auto captureActor = [&](RE::Actor* actor) {
@@ -852,6 +853,8 @@ namespace DX12Native
 				if (!root)
 					return;
 				++actors;
+				const auto* torso = rendering && playerOnly ? actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody, true) : nullptr;
+				const bool torsoEquipped = torso && torso != actor->GetSkin();
 				Util::ForEachGeometryWhile(root.get(), [&](RE::BSGeometry* geometry) {
 					if (input.pendingParts.size() >= kMaxParts) {
 						DecodeActorParts(input, cache);
@@ -861,6 +864,13 @@ namespace DX12Native
 						return false;
 					ActorPartInput part;
 					part.valid = CapturePart(geometry, part.rigid, false, &part.skin, rendering);
+					const auto* metadata = part.skin.renderingPart ? &*part.skin.renderingPart :
+						(part.rigid.partRecords.size() == 1 ? &part.rigid.partRecords.front() : nullptr);
+					if (part.valid && metadata && geometry->name.c_str() && NativeGeometry::HiddenNakedTorso(
+							geometry->name.c_str(), torsoEquipped, metadata->material.diffusePath.empty())) {
+						++hiddenTorsoParts;
+						return needsMore();
+					}
 					const auto bytes = part.Bytes();
 					// Flush only at the existing admitted-size scale; preserve ordered admission rather than dropping excess candidates.
 					if (bytes > kStagingBytes - stagedBytes) {
@@ -882,6 +892,7 @@ namespace DX12Native
 				ZoneScopedN("DX12::Characters::PlayerCapture");
 				captureActor(player);
 				TracyPlot("DX12.Characters.PlayerActorsCaptured", int64_t(actors));
+				TracyPlot("DX12.Characters.PlayerHiddenTorsoParts", int64_t(hiddenTorsoParts));
 			} else {
 				ZoneScopedN("DX12::Characters::NPCCapture");
 				Util::ForEachLoadedActorWhile([&](RE::Actor* actor) {

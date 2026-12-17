@@ -214,7 +214,7 @@ float2 UnpackUV(uint value)
 }
 
 // The same authored UV transform and clamp convention applies to color and cutout coverage.
-bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sampleColor)
+bool SampleSourceDiffuseLevel(NativeGeometrySurface surface, float2 uv, float mip, out float4 sampleColor)
 {
     sampleColor = 0.0f;
     if (surface.materialIndex >= DiffuseCount || !all(isfinite(uv)))
@@ -228,8 +228,13 @@ bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sa
         return false;
     if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);
     if ((surface.clampMode & 1u) == 0u) uv.y = clamp(uv.y, 0.5f / height, 1.0f - 0.5f / height);
-    sampleColor = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, 0.0f);
+    sampleColor = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, mip);
     return true;
+}
+
+bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sampleColor)
+{
+    return SampleSourceDiffuseLevel(surface, uv, 0.0f, sampleColor);
 }
 
 [shader("anyhit")]

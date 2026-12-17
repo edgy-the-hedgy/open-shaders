@@ -3,6 +3,7 @@
 
 static const float NativePi = 3.14159265f;
 static const uint NativeLightsPerCell = 16u;
+static const uint NativeLocalShadowBudget = 4u;
 static const float NativeRayBias = 0.2f;
 static const float NativeSecondaryReach = 8192.0f;
 
@@ -140,6 +141,15 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     const uint3 cell = uint3(cellFloat);
     const uint offset = LightGrid.Load(28u) + 4u * (NativeLightsPerCell + 1u) * (cell.x + dims.x * (cell.y + dims.y * cell.z));
     const uint count = min(LightGrid.Load(offset), NativeLightsPerCell);
+    float4 shadowRays[NativeLocalShadowBudget];
+    float3 shadowContributions[NativeLocalShadowBudget];
+    float shadowScores[NativeLocalShadowBudget];
+    [unroll] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
+    {
+        shadowRays[slot] = 0.0f;
+        shadowContributions[slot] = 0.0f;
+        shadowScores[slot] = 0.0f;
+    }
     [loop] for (uint i = 0; i < count; ++i)
     {
         const uint light = LightGrid.Load(offset + 4u * (i + 1u));
@@ -167,10 +177,33 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
             falloff *= cosine > 0.0f ? saturate(1.0f - (1.0f - c2) * cone.w / max(c2, 1e-6f)) : 0.0f;
         }
         const float3 brdf = EvaluateBRDF(m, view, l);
-        if (falloff > 0.0f && any(brdf > 0.0f))
-            result += brdf * color.rgb * color.w * falloff * (shadows ? VisibilityToLight(p, m.geometricNormal, l, distance) : 1.0f);
+        if (falloff <= 0.0f || !any(brdf > 0.0f))
+            continue;
+        const float3 contribution = brdf * color.rgb * color.w * falloff;
+        result += contribution;
+        if (shadows)
+        {
+            const float score = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
+            uint weakest = 0u;
+            [unroll] for (uint slot = 1u; slot < NativeLocalShadowBudget; ++slot)
+                if (shadowScores[slot] < shadowScores[weakest])
+                    weakest = slot;
+            if (score > shadowScores[weakest])
+            {
+                shadowScores[weakest] = score;
+                shadowRays[weakest] = float4(l, distance);
+                shadowContributions[weakest] = contribution;
+            }
+        }
     }
-    return result;
+    // Preserve all light contributions, but spend traversal on the strongest local lobes.
+    if (shadows)
+    {
+        [unroll] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
+            if (shadowScores[slot] > 0.0f)
+                result -= shadowContributions[slot] * (1.0f - VisibilityToLight(p, m.geometricNormal, shadowRays[slot].xyz, shadowRays[slot].w));
+    }
+    return max(result, 0.0f);
 }
 
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction)

@@ -1987,3 +1987,33 @@ TEST_CASE("Native specialized material parameters remain publication local", "[d
 	CHECK((record.materialGloss >> 16u) == 16384u);
 	CHECK(record.materialFeatures == NativeMaterials::kHairTint);
 }
+
+TEST_CASE("Full Native hides only missing naked torsos covered by worn armor", "[dx12][geometry]")
+{
+	CHECK(NativeGeometry::HiddenNakedTorso("FemaleBody_1", true, true));
+	CHECK(NativeGeometry::HiddenNakedTorso("Male Body", true, true));
+	CHECK(NativeGeometry::HiddenNakedTorso("NakedTorso", true, true));
+	CHECK(NativeGeometry::HiddenNakedTorso("3BA", true, true));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBody", false, true));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBody", true, false));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleHands", true, true));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleHead", true, true));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("ArmorBody", true, true));
+	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBodyArmor", true, true));
+}
+
+TEST_CASE("Native complex parallax shares the linear packed-map binding", "[dx12][materials]")
+{
+	NativeMaterials::TextureBindings bindings;
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Complex;
+	material.propertiesPath = "textures\\stone_m.dds";
+	material.heightPath = material.propertiesPath;
+	material.features = NativeMaterials::kHeightAlpha;
+	NativeGeometry::SurfaceRecord surface{};
+	bindings.Bind(surface, material);
+	CHECK(surface.heightIndex == surface.propertiesIndex);
+	REQUIRE(bindings.paths.size() == 1);
+	CHECK(bindings.linear.front() == 1);
+	CHECK(surface.materialFeatures == NativeMaterials::kHeightAlpha);
+}

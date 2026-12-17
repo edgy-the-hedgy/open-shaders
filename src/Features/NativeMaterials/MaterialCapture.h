@@ -126,6 +126,16 @@ namespace NativeMaterials
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
 		const auto feature = material->GetFeature();
+		if (result.kind != Kind::PBR && result.kind != Kind::Landscape &&
+			(feature == Feature::kParallax || feature == Feature::kParallaxOcc) && validSource(authoredPaths[3])) {
+			result.heightPath = authoredPaths[3];
+			if (result.kind == Kind::Legacy)
+				result.kind = Kind::Parallax;
+		}
+		if (result.kind == Kind::Complex && result.heightPath.empty() && validSource(result.propertiesPath)) {
+			result.heightPath = result.propertiesPath;
+			result.features |= kHeightAlpha;
+		}
 		if (result.kind != Kind::PBR) {
 			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint)
 				result.kind = Kind::Skin;
@@ -170,7 +180,8 @@ namespace NativeMaterials
 					add(0);
 				}
 		add(uint8_t(result.kind));
-		add(uint8_t(result.features));
+		for (uint32_t shift = 0; shift < 32; shift += 8)
+			add(uint8_t(result.features >> shift));
 		const auto hashFloat = [&](float value) {
 			const auto bits = std::bit_cast<uint32_t>(value);
 			for (uint32_t shift = 0; shift < 32; shift += 8)
