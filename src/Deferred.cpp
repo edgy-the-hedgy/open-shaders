@@ -12,6 +12,7 @@
 #include "WaterReflectionSchedule.h"
 
 #include "Features/CSEditor.h"
+#include "Features/DX12/DX12Control.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"

@@ -4,6 +4,7 @@
 
 #include "../I18n/I18n.h"
 #include "Deferred.h"
+#include "Features/DX12/DX12Control.h"
 #include "Features/NativeComposite/NativeComposite.h"
 #include "HDRDisplay.h"
 #include "Hooks.h"
