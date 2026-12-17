@@ -75,6 +75,8 @@ namespace NativeGeometry
 		std::string diffusePath, normalPath, propertiesPath, heightPath, emissionPath, featurePath, feature2Path;
 		NativeMaterials::Kind kind = NativeMaterials::Kind::Legacy;
 		uint32_t features = 0;
+		std::array<float, 3> tint{ 1, 1, 1 };
+		float roughness = 0.72f, specular = 0.04f;
 		struct LandscapeLayers
 		{
 			std::array<std::string, 5> diffuse, normal;

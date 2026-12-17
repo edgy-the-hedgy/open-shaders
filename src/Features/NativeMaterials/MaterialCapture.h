@@ -4,6 +4,8 @@
 #include "../NativeTextures/TextureSourcePolicy.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
+#include "RE/B/BSLightingShaderMaterialFacegenTint.h"
+#include "RE/B/BSLightingShaderMaterialHairTint.h"
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
@@ -122,6 +124,37 @@ namespace NativeMaterials
 				}
 			}
 		}
+		using Feature = RE::BSShaderMaterial::Feature;
+		const auto feature = material->GetFeature();
+		if (result.kind != Kind::PBR) {
+			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint)
+				result.kind = Kind::Skin;
+			else if (feature == Feature::kHairTint)
+				result.kind = Kind::Hair;
+			else if (feature == Feature::kEye)
+				result.kind = Kind::Eye;
+		}
+		if (feature == Feature::kFaceGenRGBTint) {
+			const auto& color = static_cast<const RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
+			result.tint = { color.red, color.green, color.blue };
+			result.features |= kFaceTint;
+		} else if (feature == Feature::kHairTint) {
+			const auto& color = static_cast<const RE::BSLightingShaderMaterialHairTint*>(material)->tintColor;
+			result.tint = { color.red, color.green, color.blue };
+			result.features |= kHairTint;
+		}
+		for (auto& value : result.tint)
+			value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f;
+		if (result.normalPath.ends_with("_msn.dds"))
+			result.features |= kModelSpaceNormal;
+		if (std::isfinite(lighting.specularPower) && lighting.specularPower > 0.0f)
+			result.roughness = std::clamp(std::sqrt(2.0f / (lighting.specularPower + 2.0f)), 0.045f, 1.0f);
+		if (std::isfinite(lighting.specularColorScale) && lighting.specularColorScale >= 0.0f) {
+			const auto& color = lighting.specularColor;
+			const float level = std::max({ color.red, color.green, color.blue });
+			if (std::isfinite(level))
+				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
+		}
 		// Include the effective path even when it came from a live texture binding.
 		add(0xff);
 		for (const auto* path : { &result.diffusePath, &result.normalPath, &result.propertiesPath, &result.heightPath, &result.emissionPath, &result.featurePath, &result.feature2Path }) {
@@ -138,10 +171,19 @@ namespace NativeMaterials
 				}
 		add(uint8_t(result.kind));
 		add(uint8_t(result.features));
-		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
-			const auto feature = uint32_t(material->GetFeature());
+		const auto hashFloat = [&](float value) {
+			const auto bits = std::bit_cast<uint32_t>(value);
 			for (uint32_t shift = 0; shift < 32; shift += 8)
-				add(uint8_t(feature >> shift));
+				add(uint8_t(bits >> shift));
+		};
+		for (float value : result.tint)
+			hashFloat(value);
+		hashFloat(result.roughness);
+		hashFloat(result.specular);
+		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
+			const auto featureValue = uint32_t(feature);
+			for (uint32_t shift = 0; shift < 32; shift += 8)
+				add(uint8_t(featureValue >> shift));
 		}
 		result.uvTransform = { lighting.texCoordScale[0].x, lighting.texCoordScale[0].y,
 			lighting.texCoordOffset[0].x, lighting.texCoordOffset[0].y };

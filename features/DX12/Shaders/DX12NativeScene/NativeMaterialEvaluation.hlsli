@@ -163,6 +163,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
         return m;
     }
     m.kind = s.materialKind;
+    if (m.kind != MaterialPBR)
+    {
+        m.roughness = clamp(float(s.materialGloss & 65535u) / 65535.0f, 0.045f, 1.0f);
+        m.specular = float(s.materialGloss >> 16u) / 65535.0f;
+    }
     float3 smoothNormal;
     if ((s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
@@ -185,17 +190,31 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, m);
     if (!landscape && SampleSourceDiffuse(s, uv, texel))
         m.baseColor = max(texel.rgb, 0.0f);
-    if ((s.flags & kGeometryHasColor) != 0u)
-        m.baseColor *= UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z;
-    if (!landscape && dot(tangent, tangent) > 0.5f && MaterialMap(s, s.normalIndex, uv, texel))
+    const float3 vertexColor = (s.flags & kGeometryHasColor) != 0u ?
+        UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z : 1.0f;
+    const float3 tint = UnpackRGBA(s.materialTint).rgb;
+    if ((s.materialFeatures & 32u) != 0u)
+        m.baseColor *= lerp(tint * 2.0f, 1.0f, saturate(m.baseColor));
+    else if ((s.materialFeatures & 64u) != 0u)
+        m.baseColor *= lerp(1.0f, tint, vertexColor.g);
+    else
+        m.baseColor *= vertexColor;
+    const bool modelSpace = (s.materialFeatures & 128u) != 0u;
+    if (!landscape && modelSpace && (s.flags & kGeometryPosedAttributes) == 0u && MaterialMap(s, s.normalIndex, uv, texel))
+    {
+        const float3 mapped = SafeNormal(TransformEdge(s, texel.xyz * 2.0f - 1.0f), m.normal);
+        if (dot(mapped, m.geometricNormal) > 0.0f)
+            m.normal = mapped;
+    }
+    else if (!landscape && !modelSpace && dot(tangent, tangent) > 0.5f && MaterialMap(s, s.normalIndex, uv, texel))
     {
         const float2 xy = texel.xy * 2.0f - 1.0f;
         const float3 tn = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
         const float3 mapped = SafeNormal(tangent * tn.x + bitangent * tn.y + m.normal * tn.z, m.normal);
         if (dot(mapped, m.geometricNormal) > 0.0f)
             m.normal = mapped;
-        if (m.kind != MaterialPBR)
-            m.roughness = clamp(1.0f - texel.a, 0.15f, 0.95f);
+        if (m.kind != MaterialPBR && texel.a < 0.999f)
+            m.roughness = clamp(lerp(m.roughness, 0.95f, 1.0f - texel.a), 0.045f, 0.95f);
     }
     if (MaterialMap(s, s.propertiesIndex, uv, texel))
     {

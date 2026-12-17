@@ -1970,3 +1970,20 @@ TEST_CASE("Native landscape bindings keep valid weights and separate layers", "[
 	CHECK(record.landDiffuse[1] == UINT32_MAX);
 	CHECK(record.landWeightOffset == UINT32_MAX);
 }
+
+TEST_CASE("Native specialized material parameters remain publication local", "[dx12][geometry]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Hair;
+	material.features = NativeMaterials::kHairTint;
+	material.tint = { 1.0f, 0.5f, 0.0f };
+	material.roughness = 0.5f;
+	material.specular = 0.25f;
+	NativeGeometry::SurfaceRecord record;
+	NativeMaterials::TextureBindings table;
+	table.Bind(record, material);
+	CHECK(record.materialTint == 0xff0080ffu);
+	CHECK((record.materialGloss & 65535u) == 32768u);
+	CHECK((record.materialGloss >> 16u) == 16384u);
+	CHECK(record.materialFeatures == NativeMaterials::kHairTint);
+}

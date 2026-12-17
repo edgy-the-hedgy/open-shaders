@@ -24,7 +24,7 @@ namespace NativeGeometry
 		uint32_t previousPositionBuffer = UINT32_MAX, landWeightOffset = UINT32_MAX, previousPositionPadding[2]{};
 		std::array<uint32_t, 5> landDiffuse{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
 		std::array<uint32_t, 5> landNormal{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
-		uint32_t landPadding[2]{};
+		uint32_t materialTint = 0xffffffffu, materialGloss = 0x0a3db851u;
 	};
 	static_assert(sizeof(SurfaceRecord) == 272 && offsetof(SurfaceRecord, transform) == 32);
 	// Sorted by TLAS instance then BLAS primitive range. A part's attributes
@@ -61,7 +61,7 @@ struct NativeGeometrySurface
 	uint previousPositionBuffer, landWeightOffset; uint2 previousPositionPadding;
 	uint landDiffuse[5];
 	uint landNormal[5];
-	uint2 landPadding;
+	uint materialTint, materialGloss;
 };
 struct NativeDynamicPart
 {

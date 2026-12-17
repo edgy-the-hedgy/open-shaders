@@ -3,6 +3,7 @@
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "../../../package/Shaders/Common/NativeGeometryABI.hlsli"
 
+#include <cmath>
 #include <unordered_map>
 
 namespace NativeMaterials
@@ -42,6 +43,12 @@ namespace NativeMaterials
 			record.featureIndex = Add(material.featurePath, true);
 			record.feature2Index = Add(material.feature2Path, true);
 			record.materialFeatures = material.features;
+			const auto unorm = [](float value, uint32_t scale) {
+				return uint32_t(std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f) * float(scale) + 0.5f);
+			};
+			record.materialTint = unorm(material.tint[0], 255u) | (unorm(material.tint[1], 255u) << 8u) |
+				(unorm(material.tint[2], 255u) << 16u) | 0xff000000u;
+			record.materialGloss = unorm(material.roughness, 65535u) | (unorm(material.specular, 65535u) << 16u);
 			record.uvTransform = material.uvTransform;
 			record.clampMode = material.clampMode;
 			if (material.landscape)
