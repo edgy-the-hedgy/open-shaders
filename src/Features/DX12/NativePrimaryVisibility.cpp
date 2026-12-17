@@ -344,6 +344,8 @@ namespace DX12Native
 						record.flags |= kGeometryRigidMover;
 					record.materialIdentityLow = uint32_t(part.material.identity);
 					record.materialIdentityHigh = uint32_t(part.material.identity >> 32);
+					record.materialKind = uint32_t(part.material.kind);
+					record.materialFeatures = part.material.features;
 					if (source.renderAttributes && source.renderAttributes->buffer && part.attributes &&
 						i < source.renderAttributes->offsets.size() && source.renderAttributes->offsets[i] != UINT32_MAX) {
 						record.attributeBuffer = bufferIndex(source.renderAttributes->buffer.get());

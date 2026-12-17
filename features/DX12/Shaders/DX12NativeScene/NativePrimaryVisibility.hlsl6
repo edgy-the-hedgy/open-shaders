@@ -375,7 +375,19 @@ void PrimaryRayGen()
     if (DiagnosticMode == kPrimaryRendered)
     {
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
-        const float3 guides = WriteUpscaleGuides(pixel, payload, ray);
+        float3 guides = WriteUpscaleGuides(pixel, payload, ray);
+        NativeGeometrySurface opticalSurface;
+        uint primitive, firstVertex, indexBuffer;
+        if (ResolveSurface(payload, opticalSurface, primitive, firstVertex, indexBuffer) &&
+            (opticalSurface.materialKind == MaterialWater ||
+             (opticalSurface.materialKind == MaterialPBR && (opticalSurface.materialFeatures & 8u) != 0u)))
+        {
+            // Refraction sees a different surface than the primary depth. Reject
+            // opaque history and publish composition/reactive coverage to FSR.
+            guides.z = 1.0f;
+            UpscaleReactive[pixel] = 1.0f;
+            UpscaleComposition[pixel] = 1.0f;
+        }
         if ((GuideFlags & kNativeReconstruct) != 0u)
             StoreNativeRawRadiance(pixel, payload, radiance, guides);
         else

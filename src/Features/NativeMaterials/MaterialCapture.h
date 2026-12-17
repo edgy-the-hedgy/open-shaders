@@ -6,6 +6,7 @@
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
+#include "RE/N/NiRTTI.h"
 #include "Utils/StringUtils.h"
 
 #include <bit>
@@ -13,11 +14,26 @@
 
 namespace NativeMaterials
 {
+	// Water uses a separate shader property, not BSLightingShaderMaterialBase.
+	// Keep the RTTI check explicit instead of casting an unrelated material layout.
+	inline bool IsWaterProperty(const RE::BSShaderProperty* property)
+	{
+		const auto* rtti = property ? property->GetRTTI() : nullptr;
+		return rtti && rtti->GetName() && std::string_view(rtti->GetName()) == "BSWaterShaderProperty";
+	}
+
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
 		const RE::BSShaderProperty* property = nullptr)
 	{
 		NativeGeometry::MaterialSource result;
+		if (IsWaterProperty(property)) {
+			result.kind = Kind::Water;
+			// Optical defaults are independent of texture residency. The water property
+			// is not layout-compatible with a lighting material or texture set.
+			result.identity = 0x5741544552ull;
+			return result;
+		}
 		if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 			return result;
 		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(material);

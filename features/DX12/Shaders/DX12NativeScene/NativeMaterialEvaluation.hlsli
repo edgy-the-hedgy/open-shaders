@@ -60,6 +60,15 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, float2 uv, float3 tange
     return lerp(uv, previous, saturate(after / max(after - before, 1e-5f)));
 }
 
+void ApplyWaterMaterial(inout MaterialSample m)
+{
+    m.ior = 1.333f;
+    m.specular = 0.0204f;
+    m.roughness = clamp(m.roughness * 0.25f, 0.045f, 0.22f);
+    m.transmission = 0.9f;
+    m.scatterColor = lerp(float3(0.7f, 0.85f, 0.9f), saturate(m.baseColor), 0.25f);
+}
+
 MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
 {
     MaterialSample m = (MaterialSample)0;
@@ -80,7 +89,16 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     uint4 a, b, c;
     float3 w;
     if (!ReadAttributes(hit, kGeometryHasUV, s, a, b, c, w))
+    {
+        uint primitive, firstVertex, indexBuffer;
+        if (ResolveSurface(hit, s, primitive, firstVertex, indexBuffer))
+        {
+            m.kind = s.materialKind;
+            if (m.kind == MaterialWater)
+                ApplyWaterMaterial(m);
+        }
         return m;
+    }
     m.kind = s.materialKind;
     float3 smoothNormal;
     if ((s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
@@ -173,13 +191,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
     else if (m.kind == MaterialWater)
-    {
-        m.ior = 1.333f;
-        m.specular = 0.0204f;
-        m.roughness = clamp(m.roughness * 0.25f, 0.045f, 0.22f);
-        m.transmission = 0.9f;
-        m.scatterColor = lerp(float3(0.7f, 0.85f, 0.9f), saturate(m.baseColor), 0.25f);
-    }
+        ApplyWaterMaterial(m);
     else if (m.kind == MaterialLandscape || m.kind == MaterialDistant)
         m.roughness = max(m.roughness, 0.5f);
     if (m.kind == MaterialPBR && (s.materialFeatures & 8u) != 0u)

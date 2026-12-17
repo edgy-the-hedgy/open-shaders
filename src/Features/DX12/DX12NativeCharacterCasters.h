@@ -465,6 +465,8 @@ namespace DX12Native
 		{
 			const auto* material = property ? property->material : nullptr;
 			part.material = NativeGeometry::CaptureMaterial(material, {}, property);
+			if (part.material.kind == NativeMaterials::Kind::Water)
+				return; // Transmissive receiver, never binary alpha coverage.
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 				return;
 			const auto coverage = DX12::CaptureAlphaBakeMaterial(*alpha,

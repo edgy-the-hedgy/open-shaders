@@ -909,8 +909,15 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 			static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
 		return nullptr;
 	// Auxiliary or replacement shader passes are not evidence of an opaque lighting surface.
-	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get() ||
-		pass->shaderProperty->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get())
+	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get())
+		return nullptr;
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && NativeMaterials::IsWaterProperty(pass->shaderProperty)) {
+		// Ownerless water planes are live render observations. Do not retain them
+		// in the static world cache or treat them as opaque shadow casters.
+		ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
+		return nullptr;
+	}
+	if (pass->shaderProperty->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get())
 		return nullptr;
 	ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
 	AuditCasterCoverage(*pass->geometry);
@@ -931,6 +938,17 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	}
 	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+	if (fullNative && NativeMaterials::IsWaterProperty(geometryRuntime.shaderProperty.get())) {
+		const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
+		if (scope && !geometry.GetAppCulled()) {
+			if (!characterCasters)
+				characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(true);
+			const DX12Native::GeometryParticipation water{ true, false, DX12Native::GeometryRejection::None };
+			if (!characterCasters->SkipRepeatedMoverObservation(geometry, frame, scope, water))
+				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &water);
+		}
+		return;
+	}
 	const auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, fullNative && bool(geometryRuntime.alphaProperty), false, frame,
 		verifiedProperty && geometryRuntime.shaderProperty.get() == verifiedProperty);
 	if (!participation) {
