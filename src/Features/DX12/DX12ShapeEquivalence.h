@@ -46,7 +46,7 @@ namespace DX12
 		using Base = PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>;
 		decltype(Grid::resident) sourceTiles;
 		mutable std::once_flag sourceInitialized;
-		mutable std::unordered_multimap<uintptr_t, const Shape*> sources;
+		mutable std::unordered_multimap<uintptr_t, const DX12::Shape*> sources;
 
 	public:
 		explicit PreparedGeometryIndex(const decltype(Grid::resident)& resident) : Base(resident), sourceTiles(resident) {}
@@ -58,7 +58,7 @@ namespace DX12
 				return false;
 			try {
 				std::call_once(sourceInitialized, [this] {
-					std::unordered_multimap<uintptr_t, const Shape*> built;
+					std::unordered_multimap<uintptr_t, const DX12::Shape*> built;
 					std::unordered_set<uint64_t> seen;
 					for (const auto& tile : sourceTiles) {
 						if (!tile)
