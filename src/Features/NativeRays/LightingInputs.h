@@ -32,6 +32,7 @@ namespace NativeRays
 		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
+		bool radianceCache = true;
 		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.
 	};
 }

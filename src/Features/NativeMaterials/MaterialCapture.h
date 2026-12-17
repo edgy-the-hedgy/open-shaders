@@ -32,7 +32,7 @@ namespace NativeMaterials
 
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
-		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false)
+		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false)
 	{
 		NativeGeometry::MaterialSource result;
 		if (IsWaterProperty(property)) {
@@ -69,13 +69,21 @@ namespace NativeMaterials
 		};
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		const auto feature = material->GetFeature();
-		const bool skinMaterial = feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
+		const bool skinMaterial = skinGeometry || Classify(result.diffusePath, {}, {}) == Kind::Skin || feature == RE::BSShaderMaterial::Feature::kFaceGen ||
+			feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
 			(property && property->flags.any(Flag::kModelSpaceNormals));
 		const auto boundPath = [&](const auto& texture) {
 			return texture && texture->name.c_str() ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
 		};
 		const auto selectSource = [&](std::string& path, const auto& texture, uint32_t slot) {
 			const auto live = boundPath(texture);
+			if (texture && !validSource(live) && (actorMaterial || !validSource(path))) {
+				auto original = NativeTextures::OriginalMaterialSource(lighting, texture.get(), slot);
+				if (validSource(original)) {
+					path = std::move(original);
+					return;
+				}
+			}
 			if (actorMaterial && validSource(live)) {
 				path = live;
 				return;
@@ -95,7 +103,7 @@ namespace NativeMaterials
 		selectSource(result.diffusePath, lighting.diffuseTexture, NativeTextures::kDiffuseSlot);
 		selectSource(result.normalPath, lighting.normalTexture, NativeTextures::kNormalSlot);
 		const auto alphaSource = Util::NormalizeTexturePath(alphaDiffusePath);
-		if (validSource(alphaSource))
+		if (validSource(alphaSource) && (!actorMaterial || result.diffusePath.empty()))
 			result.diffusePath = alphaSource;
 		for (const auto& path : authoredPaths) {
 			if (!validSource(path))
@@ -152,7 +160,7 @@ namespace NativeMaterials
 			if (validSource(live))
 				return live;
 			if (slot == kLegacyHeightSlot && texture) {
-				auto original = NativeTextures::OriginalHeightSource(lighting, texture.get());
+				auto original = NativeTextures::OriginalMaterialSource(lighting, texture.get(), slot);
 				if (validSource(original))
 					return original;
 			}
@@ -182,7 +190,7 @@ namespace NativeMaterials
 			}
 		}
 		if (result.kind != Kind::PBR) {
-			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint)
+			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint || (skinGeometry && result.kind == Kind::Legacy))
 				result.kind = Kind::Skin;
 			else if (feature == Feature::kHairTint)
 				result.kind = Kind::Hair;

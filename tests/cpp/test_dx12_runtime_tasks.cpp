@@ -2084,3 +2084,44 @@ TEST_CASE("Native winter materials preserve authored classification", "[dx12][ge
 	CHECK(WinterMaterialFeatures("textures\\clutter\\spice.dds", 0, false) == 0u);
 	CHECK(WinterMaterialFeatures("textures\\architecture\\roof.dds", 1ull << 23, false) == 0u);
 }
+
+TEST_CASE("Active actor clones win without dropping distinct armor surfaces", "[dx12][geometry]")
+{
+	struct Part
+	{
+		uintptr_t objectIdentity, nameIdentity, sourceVertices;
+		uint32_t actorIdentity, firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool activeEquipment, bindPose, attributes;
+		std::array<float, 12> sourcePose{};
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 10, 100, 1, 0, 1, 0, 3, false, true, true, {}, { "body.dds" } },
+		{ 2, 10, 101, 1, 1, 1, 3, 3, true, true, true, {}, { "body.dds" } },
+		{ 3, 10, 101, 1, 2, 1, 6, 3, true, true, true, {}, { "body.dds" } },
+		{ 4, 10, 101, 2, 3, 1, 9, 3, true, true, true, {}, { "body.dds" } },
+		{ 5, 10, 101, 1, 4, 1, 12, 3, true, true, true, { 1.0f }, { "body.dds" } },
+		{ 6, 11, 102, 1, 5, 1, 15, 3, false, true, true, {}, { "" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+	const auto result = NativeGeometry::ReconcileActorParts(parts, indices);
+	CHECK(result.removed == 2);
+	CHECK(result.missing == 1);
+	CHECK(result.missingRemoved == 0);
+	REQUIRE(parts.size() == 4);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts[1].actorIdentity == 2);
+	CHECK(parts[2].objectIdentity == 5);
+	CHECK(parts.back().firstPrimitive == 3);
+	CHECK(indices == std::vector<uint32_t>{ 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17 });
+}
+
+TEST_CASE("Skin source retention survives copied material bindings", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(PreserveSkinSource("textures\\actors\\character\\female\\femalebody_1.dds", kDiffuseSlot));
+	CHECK(PreserveSkinSource("textures\\actors\\character\\female\\femalehands_1_msn.dds", kNormalSlot));
+	CHECK(PreserveSkinSource("textures\\actors\\character\\facegendata\\facetint\\face.dds", kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource("textures\\armor\\steel\\body.dds", kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource("textures\\actors\\character\\female\\femalebody_1.dds", 4));
+}

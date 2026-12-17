@@ -39,38 +39,38 @@ namespace NativeTextures
 		thread_local bool landscapeLoad = false;
 		std::atomic<unsigned> dummyCount{ 0 }, dummyBytes{ 0 };
 
-		struct HeightAlias
+		struct SourceAlias
 		{
 			const RE::BSTextureSet* set = nullptr;
 			const RE::NiSourceTexture* dummy = nullptr;
 			std::string path;
 		};
-		struct HeightAliases
+		struct SourceAliases
 		{
 			std::mutex mutex;
-			std::unordered_map<const Material*, HeightAlias> entries;
+			std::unordered_map<const Material*, std::array<SourceAlias, kAuthoredSlots>> entries;
 		};
-		HeightAliases& HeightRegistry()
+		SourceAliases& SourceRegistry()
 		{
-			static HeightAliases registry;
+			static SourceAliases registry;
 			return registry;
 		}
-		void ForgetHeightAlias(const Material* material)
+		void ForgetSourceAliases(const Material* material)
 		{
-			auto& registry = HeightRegistry();
+			auto& registry = SourceRegistry();
 			std::scoped_lock lock(registry.mutex);
 			registry.entries.erase(material);
 		}
-		bool RememberHeightAlias(const std::string& path, const Pointer& dummy)
+		bool RememberSourceAlias(const std::string& path, const Pointer& dummy, uint32_t slot)
 		{
-			if (!loadContext.material || !loadContext.set || !dummy)
+			if (!loadContext.material || !loadContext.set || !dummy || slot >= kAuthoredSlots)
 				return false;
-			constexpr size_t kMaxHeightAliases = 8192;
-			auto& registry = HeightRegistry();
+			constexpr size_t kMaxSourceAliases = 8192;
+			auto& registry = SourceRegistry();
 			std::scoped_lock lock(registry.mutex);
-			if (registry.entries.size() >= kMaxHeightAliases && !registry.entries.contains(loadContext.material))
+			if (registry.entries.size() >= kMaxSourceAliases && !registry.entries.contains(loadContext.material))
 				return false;
-			registry.entries.insert_or_assign(loadContext.material, HeightAlias{ loadContext.set, dummy.get(), path });
+			registry.entries[loadContext.material][slot] = SourceAlias{ loadContext.material->textureSet.get(), dummy.get(), path };
 			return true;
 		}
 
@@ -169,7 +169,10 @@ namespace NativeTextures
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
 			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
 				(globals::state && globals::state->isMainMenuOpen && !landscapeLoad) ||
-				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true))
+				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true) ||
+				PreserveSkinSource(path, slot) || (slot <= kNormalSlot && loadContext.material &&
+					(loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
+						loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen)))
 				return {};
 			Pointer dummy;
 			// Inspect the original DDS before choosing the correct resource dimension.
@@ -191,16 +194,14 @@ namespace NativeTextures
 					const auto* material = loadContext.material;
 					uint32_t slot = DirectSlot(normalized, isHeightMap);
 					bool authored = roles != 0;
-					if (authored) {
-						if (material && static_cast<const void*>(&out) == static_cast<const void*>(&material->diffuseTexture) &&
-							(roles & (1u << kDiffuseSlot)))
-							slot = kDiffuseSlot;
-						else if (material && static_cast<const void*>(&out) == static_cast<const void*>(&material->normalTexture) &&
-							(roles & (1u << kNormalSlot)))
-							slot = kNormalSlot;
-						else if (!(roles & (1u << slot))) {
-							for (slot = 0; slot < kAuthoredSlots && !(roles & (1u << slot)); ++slot) {}
-						}
+					const bool boundDiffuse = material && static_cast<const void*>(&out) == static_cast<const void*>(&material->diffuseTexture);
+					const bool boundNormal = material && static_cast<const void*>(&out) == static_cast<const void*>(&material->normalTexture);
+					if (boundDiffuse)
+						slot = kDiffuseSlot;
+					else if (boundNormal)
+						slot = kNormalSlot;
+					else if (authored && !(roles & (1u << slot))) {
+						for (slot = 0; slot < kAuthoredSlots && !(roles & (1u << slot)); ++slot) {}
 					}
 					// Height-map requests and specialized material requests are no longer
 					// limited to the two base material fields.
@@ -212,8 +213,11 @@ namespace NativeTextures
 							const bool legacyHeight = isHeightMap && material &&
 								(material->GetFeature() == RE::BSShaderMaterial::Feature::kParallax ||
 									material->GetFeature() == RE::BSShaderMaterial::Feature::kParallaxOcc);
-							const bool needsAlias = legacyHeight && !(roles & (1u << RE::BSTextureSet::Textures::kHeight));
-							if (!needsAlias || RememberHeightAlias(normalized, dummy)) {
+							const bool needsHeightAlias = legacyHeight && !(roles & (1u << RE::BSTextureSet::Textures::kHeight));
+							const bool needsBaseAlias = (boundDiffuse || boundNormal) &&
+								(!(roles & (1u << slot)) || (material && loadContext.set != material->textureSet.get()));
+							if ((!needsHeightAlias && !needsBaseAlias) ||
+								RememberSourceAlias(normalized, dummy, needsHeightAlias ? uint32_t(RE::BSTextureSet::Textures::kHeight) : slot)) {
 								out = dummy;
 								return;
 							}
@@ -239,7 +243,7 @@ namespace NativeTextures
 						auto* source = ValidSet(set) ? set : material->textureSet.get();
 						if (ValidSet(source)) {
 							if (previous.material != material)
-								ForgetHeightAlias(material);
+								ForgetSourceAliases(material);
 							loadContext = { material, source };
 						}
 					}
@@ -264,9 +268,13 @@ namespace NativeTextures
 						const auto* authored = set->GetTexturePath(slot);
 						if (authored) {
 							if (auto dummy = TrySource(Util::NormalizeTexturePath(authored), uint32_t(slot))) {
-								// TXST and its original path remain untouched.
-								out = std::move(dummy);
-								return;
+								// An override set may not be the material's durable TXST.
+								const bool overrideSet = loadContext.material && set != loadContext.material->textureSet.get() &&
+									uint32_t(slot) <= kNormalSlot;
+								if (!overrideSet || RememberSourceAlias(Util::NormalizeTexturePath(authored), dummy, uint32_t(slot))) {
+									out = std::move(dummy);
+									return;
+								}
 							}
 						}
 					}
@@ -291,7 +299,7 @@ namespace NativeTextures
 						auto* material = static_cast<Material*>(property->material);
 						auto* set = material->textureSet.get();
 						if (loadContext.material != material)
-							ForgetHeightAlias(material);
+							ForgetSourceAliases(material);
 						loadContext = { material, ValidSet(set) ? set : nullptr };
 					}
 				} catch (...) {
@@ -330,16 +338,17 @@ namespace NativeTextures
 		};
 	}
 
-	std::string OriginalHeightSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture)
+	std::string OriginalMaterialSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture, uint32_t slot)
 	{
-		if (!texture)
+		if (!texture || slot >= kAuthoredSlots)
 			return {};
-		auto& registry = HeightRegistry();
+		auto& registry = SourceRegistry();
 		std::scoped_lock lock(registry.mutex);
 		const auto found = registry.entries.find(&material);
-		if (found == registry.entries.end() || found->second.set != material.textureSet.get() || found->second.dummy != texture)
+		if (found == registry.entries.end())
 			return {};
-		return found->second.path;
+		const auto& alias = found->second[slot];
+		return alias.set == material.textureSet.get() && alias.dummy == texture ? alias.path : std::string{};
 	}
 
 	unsigned DummyCount()

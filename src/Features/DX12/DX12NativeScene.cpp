@@ -182,6 +182,11 @@ uint32_t DX12NativeScene::NativeLLFObservationInterval() const
 void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
+	if (control.GetExecutionPolicy().fullNative) {
+		bool cache = radianceCache.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox(T("menu.dx12.scene.radiance_cache", "Radiance Cache"), &cache))
+			radianceCache.store(cache, std::memory_order_relaxed);
+	}
 	if (control.ExecutesLegacyShadows()) {
 		bool overdrive = RTShadowsOverdrive();
 		if (ImGui::Checkbox(T("menu.dx12.overdrive.rt_shadows", "RT Shadows Overdrive"), &overdrive))
@@ -425,6 +430,7 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	const auto& profile = input;
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
+	radianceCache.store(profile.value("RadianceCache", SettingsDefaults::radianceCache), std::memory_order_relaxed);
 	softShadows.store(profile.value("SoftShadows", SettingsDefaults::softShadows), std::memory_order_relaxed);
 	const float softness = profile.value("ShadowSoftness", SettingsDefaults::shadowSoftness);
 	shadowSoftness.store(std::isfinite(softness) ? std::clamp(softness, 0.0f, 1.0f) : SettingsDefaults::shadowSoftness, std::memory_order_relaxed);
@@ -446,6 +452,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "RuntimeUnificationRadius", instance ? instance->runtimeUnificationRadius.load(std::memory_order_relaxed) : SettingsDefaults::runtimeRadius },
 		{ "PreparedExclusionRadius", instance ? instance->preparedExclusionRadius.load(std::memory_order_relaxed) : SettingsDefaults::preparedRadius },
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
+		{ "RadianceCache", instance ? instance->radianceCache.load(std::memory_order_relaxed) : SettingsDefaults::radianceCache },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
 		{ "RTShadowsOverdrive", instance ? instance->RTShadowsOverdrive() : SettingsDefaults::overdrive } };
@@ -658,6 +665,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
+	lighting.radianceCache = radianceCache.load(std::memory_order_relaxed);
 	if (mode == DX12Native::kPrimaryRendered) {
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
@@ -1146,7 +1154,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			return;
 	}
 	bool actorOwned = reference && reference->IsActor();
-	if (fullNative && !actorOwned && placement != NativeGeometry::Placement::Fixed) {
+	if (fullNative && !actorOwned) {
 		if (const auto* player = globals::game::player)
 			actorOwned = NativeGeometry::IsUnderRoot(&geometry, player->Get3D(false)) ||
 				NativeGeometry::IsUnderRoot(&geometry, player->Get3D(true));

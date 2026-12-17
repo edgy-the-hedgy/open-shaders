@@ -60,6 +60,8 @@ namespace DX12Native
 	struct CharacterPart
 	{
 		uintptr_t objectIdentity = 0, nameIdentity = 0, sourceVertices = 0;
+		std::array<float, 12> sourcePose{};
+		uint32_t actorIdentity = 0;
 		bool activeEquipment = false;
 		uint32_t firstPrimitive = 0, primitiveCount = 0, firstVertex = 0, vertexCount = 0;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
@@ -473,10 +475,10 @@ namespace DX12Native
 
 		// Reuse the static alpha capture convention; animated cutouts are evaluated at ray hits.
 		static void CaptureRenderingMaterial(CharacterPart& part, const RE::BSShaderProperty* property,
-			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false)
+			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false)
 		{
 			const auto* material = property ? property->material : nullptr;
-			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial);
+			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial, skinGeometry);
 			if (part.material.kind == NativeMaterials::Kind::Water)
 				return; // Transmissive receiver, never binary alpha coverage.
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
@@ -485,7 +487,7 @@ namespace DX12Native
 				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc);
 			if (!coverage || !part.attributes || !(part.attributes->flags & NativeGeometry::kGeometryHasUV))
 				return;
-			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property, skinTextures, actorMaterial);
+			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property, skinTextures, actorMaterial, skinGeometry);
 			if (part.material.diffusePath.empty())
 				return;
 			part.alphaTest = true;
@@ -565,13 +567,15 @@ namespace DX12Native
 				part.objectIdentity = reinterpret_cast<uintptr_t>(&geometry);
 				part.nameIdentity = reinterpret_cast<uintptr_t>(geometry.name.c_str());
 				part.sourceVertices = reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData);
+				part.sourcePose = Rows(geometry.world);
 				part.firstPrimitive = uint32_t(out.indices.size() / 3);
 				part.primitiveCount = uint32_t(indices.size() / 3);
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
 				CaptureRenderingMaterial(part, runtime.shaderProperty.get(),
-					runtime.alphaProperty.get(), desc, skinTextures, actorMaterial);
+					runtime.alphaProperty.get(), desc, skinTextures, actorMaterial,
+					geometry.name.c_str() && NativeGeometry::HiddenNakedTorso(geometry.name.c_str(), true, true));
 				out.partRecords.push_back(std::move(part));
 			}
 			out.indices.insert(out.indices.end(), indices.begin(), indices.end());
@@ -658,10 +662,12 @@ namespace DX12Native
 				part.objectIdentity = captured.geometry;
 				part.nameIdentity = reinterpret_cast<uintptr_t>(geometry->name.c_str());
 				part.sourceVertices = reinterpret_cast<uintptr_t>(raw);
+				part.sourcePose = Rows(geometry->world);
 				part.bindPose = true;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				CaptureRenderingMaterial(part, property, runtime.alphaProperty.get(), desc, skinTextures, !mover);
+				CaptureRenderingMaterial(part, property, runtime.alphaProperty.get(), desc, skinTextures, !mover,
+					geometry->name.c_str() && NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), true, true));
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
@@ -852,6 +858,7 @@ namespace DX12Native
 			std::unordered_map<const RE::NiAVObject*, RE::BSTextureSet*> equipped;
 			std::unordered_set<const RE::NiAVObject*> buffered;
 			bool torsoEquipped = false, torsoSuppliesBody = false;
+			RE::BSTextureSet* torsoSkin = nullptr;
 
 			explicit ActorCloneOwnership(RE::Actor& actor, const RE::NiAVObject* root, bool rendering)
 			{
@@ -875,6 +882,10 @@ namespace DX12Native
 					if (part.partClone && part.partClone.get() != root && !equipped.contains(part.partClone.get()))
 						buffered.insert(part.partClone.get());
 				const auto& body = biped->objects[RE::BIPED_OBJECTS::kBody];
+				if (body.partClone) {
+					if (const auto found = equipped.find(body.partClone.get()); found != equipped.end())
+						torsoSkin = found->second;
+				}
 				torsoEquipped = body.item && body.item != actor.GetSkin() && body.partClone &&
 					equipped.contains(body.partClone.get()) && NativeGeometry::IsUnderRoot(body.partClone.get(), root);
 				if (torsoEquipped)
@@ -950,6 +961,9 @@ namespace DX12Native
 							++staleCloneParts;
 							return needsMore();
 						}
+						if (!skinTextures && geometry->name.c_str() &&
+							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), true, true))
+							skinTextures = ownership.torsoSkin;
 						if (playerOnly && !activeClone && geometry->name.c_str() &&
 							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), ownership.torsoSuppliesBody, true)) {
 							++hiddenTorsoParts;
@@ -962,6 +976,7 @@ namespace DX12Native
 						(part.rigid.partRecords.size() == 1 ? &part.rigid.partRecords.front() : nullptr);
 					if (metadata) {
 						metadata->activeEquipment = activeClone;
+						metadata->actorIdentity = actor->GetFormID();
 						if (playerOnly && !activeClone && geometry->name.c_str() &&
 							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), ownership.torsoEquipped,
 								metadata->material.diffusePath.empty())) {
@@ -1508,12 +1523,9 @@ namespace DX12Native
 						cache.Trim(input.snapshot.parts);
 						if (group == 1u && owner->renderingMetadata) {
 							auto& snapshot = input.snapshot;
-							const auto status = NativeGeometry::ReconcilePlayer(snapshot.partRecords, snapshot.indices, [](const CharacterPart& a, const CharacterPart& b) {
-								return NativeGeometry::SameActorSource(a.objectIdentity, b.objectIdentity, a.nameIdentity, b.nameIdentity,
-									a.sourceVertices, b.sourceVertices, a.activeEquipment, b.activeEquipment);
-							});
+							const auto status = NativeGeometry::ReconcileActorParts(snapshot.partRecords, snapshot.indices);
 							snapshot.parts -= status.removed;
-							TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.removed));
+							TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.missingRemoved));
 							TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
 						}
 						input.rejected = input.snapshot.rejected;

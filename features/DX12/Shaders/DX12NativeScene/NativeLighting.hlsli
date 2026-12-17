@@ -256,6 +256,7 @@ struct NativeRadiance
     float3 indirectWeight, reflectedWeight, transmittedWeight;
     float3 atmosphere, normal;
     float transmittance, roughness, opticalTransmission, reflectionDistance;
+    uint indirectSampled;
 };
 
 float3 FiniteRadiance(float3 value)
@@ -296,8 +297,13 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     float unusedDistance;
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
-    if (any(result.indirectWeight > 0.0f) && dot(bounce, m.geometricNormal) > 0.0f)
-        result.indirect = NativeCachedDiffuse(hit, m, p, bounce, pixel);
+    if (any(result.indirectWeight > 0.0f))
+    {
+        if (dot(bounce, m.geometricNormal) > 0.0f)
+            result.indirect = NativeCachedDiffuse(hit, m, p, bounce, pixel, result.indirectSampled);
+        else
+            result.indirectSampled = 1u; // Rejected hemisphere samples are real zero contributions.
+    }
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
     const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
         Hemisphere(m.normal, frac(random + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);

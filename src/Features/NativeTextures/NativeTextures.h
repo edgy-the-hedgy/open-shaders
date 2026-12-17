@@ -31,8 +31,8 @@ namespace NativeTextures
 	};
 
 	void InstallMaterialSubstitution();
-	/** @brief Recovers a substituted direct height request by the material and current dummy binding. */
-	std::string OriginalHeightSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture);
+	/** @brief Recovers a substituted material override by the material and current dummy binding. */
+	std::string OriginalMaterialSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture, uint32_t slot);
 	unsigned DummyCount();
 	unsigned DummyLogicalBytes();
 	using DiffuseSnapshot = std::vector<std::shared_ptr<const ResidentTexture>>;

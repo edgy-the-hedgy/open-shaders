@@ -43,18 +43,28 @@ bool NativeCacheKey(PrimaryPayload hit, MaterialSample m, float3 p, out uint2 ke
     return true;
 }
 
-float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float3 bounce, uint2 pixel)
+float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float3 bounce, uint2 pixel, out uint sampled)
 {
     uint2 key;
     uint address;
     float distance;
+    sampled = 1u;
+    // Rotate one of four 2x2 phases. Without reconstruction trace every pixel
+    // that cannot reuse a cache value, preserving raw-mode lighting.
+    const bool trace = (GuideFlags & kNativeReconstruct) == 0u ||
+        ((pixel.x & 1u) | ((pixel.y & 1u) << 1u)) == (GuidePadding.x & 3u);
     if (!NativeCacheKey(hit, m, p, key, address))
-        return SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+    {
+        if (trace)
+            return SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+        sampled = 0u;
+        return EnvironmentIrradiance(m.normal);
+    }
     const uint stamp = GuidePadding.x + 1u;
     float3 value = 0.0f;
     uint age = 0u;
     // Previous buffer is immutable for this entire dispatch. Refresh a
-    // quarter of requests and never propagate a sample for more than 3 frames.
+    // smaller fraction of requests; never propagate a sample more than 7 frames.
     const uint4 previous = (GuideFlags & kNativeCachePreviousValid) != 0u && stamp > 1u ?
         PreviousSpatialCache.Load4(address) : uint4(0u, 0u, 0u, 0u);
     const uint previousAge = previous.w & 255u;
@@ -62,8 +72,8 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float
     const bool match = previous.x == stamp - 1u && stamp > 1u && all(previous.yz == key) && previousSamples > 0u;
     const float3 estimate = match ? asfloat(PreviousSpatialCache.Load3(address + 16u)) : 0.0f;
     const bool usable = match && all(isfinite(estimate));
-    const bool reuse = usable && previousSamples >= 2u && previousAge < 3u &&
-        (NativeCacheHash(pixel.x ^ NativeCacheHash(pixel.y) ^ stamp) & 3u) != 0u;
+    const bool reuse = usable && previousAge < 7u &&
+        (!trace || (NativeCacheHash(pixel.x ^ NativeCacheHash(pixel.y) ^ stamp) & 7u) != 0u);
     uint samples = 1u;
     if (reuse)
     {
@@ -73,8 +83,13 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float
     }
     else
     {
+        if (!trace)
+        {
+            sampled = 0u;
+            return EnvironmentIrradiance(m.normal);
+        }
         value = SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
-        if (usable && previousAge < 3u)
+        if (usable && previousAge < 7u)
         {
             value = lerp(value, estimate, 0.5f);
             samples = min(previousSamples + 1u, 4u);

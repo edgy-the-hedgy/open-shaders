@@ -47,6 +47,17 @@ namespace NativeTextures
 		return worldOwner && roles && roles < (1u << kAuthoredSlots) && WorldDDS(path);
 	}
 
+	// Skin overrides and FaceGen are copied between engine materials. A shared
+	// dummy cannot preserve the original source through those copies.
+	constexpr bool PreserveSkinSource(std::string_view path, uint32_t slot)
+	{
+		if (slot > kNormalSlot || !path.starts_with("textures\\actors\\character\\"))
+			return false;
+		return path.find("facegen") != std::string_view::npos ||
+			path.find("body") != std::string_view::npos || path.find("head") != std::string_view::npos ||
+			path.find("hands") != std::string_view::npos || path.find("feet") != std::string_view::npos;
+	}
+
 	// Requests outside a texture set have no durable material binding. Only admit
 	// independently named world resources whose original path is sufficient for a native producer.
 	constexpr bool DirectWorldCandidate(std::string_view path, bool landscapeOwner)

@@ -63,7 +63,9 @@ namespace NativeMaterials
 				return Kind::Eye;
 			if (diffuse.find("hair") != std::string_view::npos)
 				return Kind::Hair;
-			if (diffuse.find("body") != std::string_view::npos || diffuse.find("head") != std::string_view::npos)
+			if (diffuse.find("body") != std::string_view::npos || diffuse.find("head") != std::string_view::npos ||
+				diffuse.find("hands") != std::string_view::npos || diffuse.find("feet") != std::string_view::npos ||
+				diffuse.find("facegen") != std::string_view::npos)
 				return Kind::Skin;
 		}
 		if (diffuse.starts_with("textures\\plants\\") || diffuse.starts_with("textures\\grass\\"))

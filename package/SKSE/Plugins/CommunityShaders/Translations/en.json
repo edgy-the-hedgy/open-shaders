@@ -7532,6 +7532,7 @@
     "menu.dx12.scene.diag_visibility": "Selected light raw visibility",
     "menu.dx12.scene.observation_interval_stats": "Applied observation interval: %u frames",
     "menu.dx12.scene.prepared_exclusion_radius": "Prepared light exclusion radius (units)",
+    "menu.dx12.scene.radiance_cache": "Radiance Cache",
     "menu.dx12.scene.runtime_unification_radius": "Runtime light unification radius (units)",
     "menu.dx12.scene.shadow_softness": "Softness",
     "menu.dx12.scene.soft_shadows": "Soft Shadows",

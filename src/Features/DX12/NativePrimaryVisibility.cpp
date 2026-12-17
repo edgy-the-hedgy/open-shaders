@@ -885,9 +885,9 @@ namespace DX12Native
 							if (frame->radiance->previousValid && camera.historyValid)
 								constants.guideFlags |= kNativeRadianceHistoryValid;
 						}
-						if (frame->radiance->cache[0] && frame->radiance->cache[1]) {
+						if (lighting.radianceCache && frame->radiance->cache[0] && frame->radiance->cache[1]) {
 							constants.guideFlags |= kNativeCacheEnabled;
-							if (frame->radiance->cachePreviousValid && camera.historyValid)
+							if (frame->radiance->cacheInitialized && frame->radiance->cachePreviousValid && camera.historyValid)
 								constants.guideFlags |= kNativeCachePreviousValid;
 						}
 					}
@@ -967,7 +967,7 @@ namespace DX12Native
 					if (frame->timestamps)
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-					if (history && history->cache[0] && !history->cacheInitialized) {
+					if (lighting.radianceCache && history && history->cache[0] && !history->cacheInitialized) {
 						constexpr uint32_t clearWidth = 256u;
 						static_assert(kNativeCacheEntries % clearWidth == 0u);
 						pipeline->Dispatch(commands, clearWidth, kNativeCacheEntries / clearWidth, PrimaryPass::CacheClear);
@@ -1032,7 +1032,7 @@ namespace DX12Native
 				frame->readyValue = ready;
 				if (frame->radiance) {
 					frame->radiance->valid = true;
-					frame->radiance->cacheInitialized = bool(frame->radiance->cache[0]);
+					frame->radiance->cacheInitialized = lighting.radianceCache && bool(frame->radiance->cache[0]);
 				}
 #ifdef TRACY_ENABLE
 				frame->timingPending = traversal && bool(frame->timestamps);

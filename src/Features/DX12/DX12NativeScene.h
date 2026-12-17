@@ -116,7 +116,7 @@ private:
 	void RetireNativeVisibility();
 	struct SettingsDefaults
 	{
-		static constexpr bool staticLightGuides = true, overdrive = false, softShadows = true, debugRTLights = false;
+		static constexpr bool staticLightGuides = true, overdrive = false, softShadows = true, debugRTLights = false, radianceCache = true;
 		static constexpr float shadowSoftness = 0.65f;
 		static constexpr uint32_t runtimeRadius = DX12Native::kDefaultRuntimeUnificationRadius;
 		static constexpr uint32_t preparedRadius = DX12Native::kDefaultPreparedExclusionRadius;
@@ -124,6 +124,7 @@ private:
 	std::atomic<bool> staticLightGuides{ SettingsDefaults::staticLightGuides };
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
+	std::atomic<bool> radianceCache{ SettingsDefaults::radianceCache };
 	std::atomic<float> shadowSoftness{ SettingsDefaults::shadowSoftness };
 	// One immutable, ordered light selection shared by SCM and the RayQuery dispatch.
 	std::atomic<uint32_t> nativeSceneScope{ 0 };

@@ -54,7 +54,7 @@ void StoreNativeHistory(RWByteAddressBuffer target, uint address, NativeRadiance
 {
     target.Store4(address, uint4(PackRadiance(s.lighting.indirect), PackRadiance(s.lighting.reflected),
         PackRadiance(s.lighting.transmitted), PackNativeGuide(s.lighting.normal, s.lighting.roughness)));
-    target.Store4(address + 16u, uint4(s.identity, asuint(s.distance), (f32tof16(s.lighting.reflectionDistance) << 16u) | s.age));
+    target.Store4(address + 16u, uint4(s.identity, asuint(s.distance), (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.indirectSampled << 8u) | s.age));
 }
 
 NativeRadianceSample LoadNativeHistory(RWByteAddressBuffer source, uint address)
@@ -70,6 +70,7 @@ NativeRadianceSample LoadNativeHistory(RWByteAddressBuffer source, uint address)
     s.identity = b.xy;
     s.distance = asfloat(b.z);
     s.age = b.w & 255u;
+    s.lighting.indirectSampled = (b.w >> 8u) & 1u;
     s.lighting.reflectionDistance = f16tof32(b.w >> 16u);
     return s;
 }
@@ -153,10 +154,12 @@ void ReconstructRayGen()
     {
         float3 sumI = center.lighting.indirect, sumR = center.lighting.reflected;
         float3 minI = sumI, maxI = sumI, minR = sumR, maxR = sumR;
-        float totalI = 1.0f, totalR = 1.0f;
+        float totalI = float(center.lighting.indirectSampled), totalR = 1.0f;
+        sumI *= totalI;
         const float reflectionFilter = smoothstep(0.15f, 0.55f, center.lighting.roughness);
-        const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-        [unroll] for (uint i = 0u; i < 4u; ++i)
+        const int2 offsets[8] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
+        [unroll] for (uint i = 0u; i < 8u; ++i)
         {
             const int2 neighbor = int2(pixel) + offsets[i];
             if (any(neighbor < 0) || any(neighbor >= int2(Size)))
@@ -165,17 +168,25 @@ void ReconstructRayGen()
             if (!CompatibleNativeSamples(center, n, 0.025f))
                 continue;
             const float weight = 0.5f * saturate(dot(center.lighting.normal, n.lighting.normal));
-            sumI += n.lighting.indirect * weight;
-            totalI += weight;
-            minI = min(minI, n.lighting.indirect); maxI = max(maxI, n.lighting.indirect);
-            if (CompatibleReflection(center, n))
+            if (n.lighting.indirectSampled != 0u)
+            {
+                minI = totalI > 0.0f ? min(minI, n.lighting.indirect) : n.lighting.indirect;
+                maxI = totalI > 0.0f ? max(maxI, n.lighting.indirect) : n.lighting.indirect;
+                sumI += n.lighting.indirect * weight;
+                totalI += weight;
+            }
+            if (i < 4u && CompatibleReflection(center, n))
             {
                 sumR += n.lighting.reflected * weight * reflectionFilter;
                 totalR += weight * reflectionFilter;
                 minR = min(minR, n.lighting.reflected); maxR = max(maxR, n.lighting.reflected);
             }
         }
-        center.lighting.indirect = sumI / totalI;
+        if (totalI > 0.0f)
+        {
+            center.lighting.indirect = sumI / totalI;
+            center.lighting.indirectSampled = 1u;
+        }
         center.lighting.reflected = sumR / totalR;
         if ((GuideFlags & kNativeRadianceHistoryValid) != 0u && all(isfinite(center.motion)))
         {
@@ -190,8 +201,12 @@ void ReconstructRayGen()
                     const float weight = float(center.age - 1u) / float(center.age);
                     const float3 padI = max((maxI - minI) * 0.25f, 0.02f);
                     const float3 padR = max((maxR - minR) * 0.25f, 0.02f);
-                    center.lighting.indirect = lerp(center.lighting.indirect,
-                        clamp(history.lighting.indirect, max(minI - padI, 0.0f), maxI + padI), weight);
+                    if (history.lighting.indirectSampled != 0u)
+                    {
+                        center.lighting.indirect = totalI > 0.0f ? lerp(center.lighting.indirect,
+                            clamp(history.lighting.indirect, max(minI - padI, 0.0f), maxI + padI), weight) : history.lighting.indirect;
+                        center.lighting.indirectSampled = 1u;
+                    }
                     if (CompatibleReflection(center, history))
                         center.lighting.reflected = lerp(center.lighting.reflected,
                             clamp(history.lighting.reflected, max(minR - padR, 0.0f), maxR + padR), weight * 0.65f * reflectionFilter);
