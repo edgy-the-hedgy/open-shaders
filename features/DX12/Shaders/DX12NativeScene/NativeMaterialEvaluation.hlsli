@@ -66,13 +66,13 @@ struct NativeUvTriangle
 };
 
 bool ReadUvTriangle(PrimaryPayload hit, NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c,
-    out NativeUvTriangle triangle)
+    out NativeUvTriangle uvTriangle)
 {
-    triangle = (NativeUvTriangle)0;
+    uvTriangle = (NativeUvTriangle)0;
     if ((surface.flags & kGeometryAlphaBaked) != 0u)
         return false;
-    triangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
-    triangle.uv2 = (UnpackUV(c.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
+    uvTriangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
+    uvTriangle.uv2 = (UnpackUV(c.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
     NativeGeometrySurface triangleSurface;
     uint3 indices;
     uint firstVertex;
@@ -82,20 +82,20 @@ bool ReadUvTriangle(PrimaryPayload hit, NativeGeometrySurface surface, uint4 a, 
     const float3 p0 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.x * 12u));
     const float3 p1 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.y * 12u));
     const float3 p2 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.z * 12u));
-    triangle.e1 = TransformEdge(triangleSurface, p1 - p0);
-    triangle.e2 = TransformEdge(triangleSurface, p2 - p0);
-    return all(isfinite(triangle.e1)) && all(isfinite(triangle.e2)) &&
-        all(isfinite(triangle.uv1)) && all(isfinite(triangle.uv2));
+    uvTriangle.e1 = TransformEdge(triangleSurface, p1 - p0);
+    uvTriangle.e2 = TransformEdge(triangleSurface, p2 - p0);
+    return all(isfinite(uvTriangle.e1)) && all(isfinite(uvTriangle.e2)) &&
+        all(isfinite(uvTriangle.uv1)) && all(isfinite(uvTriangle.uv2));
 }
 
-bool DeriveUvFrame(NativeUvTriangle triangle, float3 normal, out float3 tangent, out float3 bitangent)
+bool DeriveUvFrame(NativeUvTriangle uvTriangle, float3 normal, out float3 tangent, out float3 bitangent)
 {
     tangent = bitangent = 0.0f;
-    const float determinant = triangle.uv1.x * triangle.uv2.y - triangle.uv1.y * triangle.uv2.x;
+    const float determinant = uvTriangle.uv1.x * uvTriangle.uv2.y - uvTriangle.uv1.y * uvTriangle.uv2.x;
     if (!isfinite(determinant) || abs(determinant) <= 1e-10f)
         return false;
-    const float3 t = (triangle.e1 * triangle.uv2.y - triangle.e2 * triangle.uv1.y) * sign(determinant);
-    const float3 bRaw = (triangle.e2 * triangle.uv1.x - triangle.e1 * triangle.uv2.x) * sign(determinant);
+    const float3 t = (uvTriangle.e1 * uvTriangle.uv2.y - uvTriangle.e2 * uvTriangle.uv1.y) * sign(determinant);
+    const float3 bRaw = (uvTriangle.e2 * uvTriangle.uv1.x - uvTriangle.e1 * uvTriangle.uv2.x) * sign(determinant);
     tangent = SafeNormal(t - normal * dot(t, normal), 0.0f);
     if (dot(tangent, tangent) < 0.5f || !all(isfinite(bRaw)))
         return false;
@@ -104,23 +104,23 @@ bool DeriveUvFrame(NativeUvTriangle triangle, float3 normal, out float3 tangent,
     return true;
 }
 
-bool NativeParallaxFootprint(NativeUvTriangle triangle, float3 position, out float2 dx, out float2 dy)
+bool NativeParallaxFootprint(NativeUvTriangle uvTriangle, float3 position, out float2 dx, out float2 dy)
 {
     dx = dy = 0.0f;
     const float4 clip = mul(UnjitteredViewProjection, float4(position - PositionAdjust.xyz, 1.0f));
     if (!all(isfinite(clip)) || clip.w <= 1e-6f)
         return false;
     const float2 ndc = clip.xy / clip.w;
-    const float4 edge1 = mul(UnjitteredViewProjection, float4(triangle.e1, 0.0f));
-    const float4 edge2 = mul(UnjitteredViewProjection, float4(triangle.e2, 0.0f));
+    const float4 edge1 = mul(UnjitteredViewProjection, float4(uvTriangle.e1, 0.0f));
+    const float4 edge2 = mul(UnjitteredViewProjection, float4(uvTriangle.e2, 0.0f));
     const float2 screenScale = float2(Size) * 0.5f / clip.w;
     const float2 p1 = (edge1.xy - ndc * edge1.w) * screenScale;
     const float2 p2 = (edge2.xy - ndc * edge2.w) * screenScale;
     const float determinant = p1.x * p2.y - p1.y * p2.x;
     if (!isfinite(determinant) || abs(determinant) <= 1e-8f)
         return false;
-    dx = (triangle.uv1 * p2.y - triangle.uv2 * p1.y) / determinant;
-    dy = (triangle.uv2 * p1.x - triangle.uv1 * p2.x) / determinant;
+    dx = (uvTriangle.uv1 * p2.y - uvTriangle.uv2 * p1.y) / determinant;
+    dy = (uvTriangle.uv2 * p1.x - uvTriangle.uv1 * p2.x) / determinant;
     return all(isfinite(dx)) && all(isfinite(dy));
 }
 
@@ -130,14 +130,14 @@ float NativeParallaxMip(float2 dx, float2 dy, float2 dimensions)
     return max(0.0f, 0.5f * log2(max(1.0f, max(dot(x, x), dot(y, y)))));
 }
 
-float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle triangle, float2 uv,
+float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTriangle, float2 uv,
     float3 view, float3 geometricNormal, float3 smoothNormal, float3 position, out float materialMip, out float parallaxPixels)
 {
     materialMip = parallaxPixels = 0.0f;
     if (surface.heightIndex >= DiffuseCount || DiffuseReady.Load(surface.heightIndex * 4u) == 0u)
         return uv;
     float2 dx, dy;
-    if (!NativeParallaxFootprint(triangle, position, dx, dy))
+    if (!NativeParallaxFootprint(uvTriangle, position, dx, dy))
         return uv;
     uint width, height, levels;
     const uint heightIndex = NonUniformResourceIndex(surface.heightIndex);
@@ -157,7 +157,7 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle triang
 
     // Relief must follow the actual UV triangle, not a smoothed or mirrored vertex tangent.
     float3 tangent, bitangent;
-    if (!DeriveUvFrame(triangle, geometricNormal, tangent, bitangent))
+    if (!DeriveUvFrame(uvTriangle, geometricNormal, tangent, bitangent))
         return uv;
     const float3 tangentView = float3(dot(view, tangent), dot(view, bitangent), facing);
     const float bend = saturate(1.0f - dot(smoothNormal, geometricNormal));
@@ -317,13 +317,13 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     const bool missingFrame = dot(tangent, tangent) < 0.5f &&
         (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape);
     float materialMip = 0.0f;
-    NativeUvTriangle triangle;
-    if ((parallax || missingFrame) && ReadUvTriangle(hit, s, a, b, c, triangle))
+    NativeUvTriangle uvTriangle;
+    if ((parallax || missingFrame) && ReadUvTriangle(hit, s, a, b, c, uvTriangle))
     {
-        if (missingFrame && !DeriveUvFrame(triangle, m.normal, tangent, bitangent))
+        if (missingFrame && !DeriveUvFrame(uvTriangle, m.normal, tangent, bitangent))
             tangent = bitangent = 0.0f;
         if (parallax)
-            uv = MaterialParallaxUV(s, triangle, uv, view, m.geometricNormal, m.normal, worldPosition, materialMip, m.parallaxPixels);
+            uv = MaterialParallaxUV(s, uvTriangle, uv, view, m.geometricNormal, m.normal, worldPosition, materialMip, m.parallaxPixels);
     }
     m.tangent = tangent;
     float4 texel;
