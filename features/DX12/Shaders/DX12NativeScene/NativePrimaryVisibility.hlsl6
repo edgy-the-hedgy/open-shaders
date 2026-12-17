@@ -351,10 +351,27 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
                 reactive = 1.0f;
         }
     }
+    else if (hit.surface == kPrimaryMissSurface && (GuideFlags & 1u) != 0u)
+    {
+        // A direction at infinity reprojects camera rotation without translation.
+        const float4 currentClip = mul(UnjitteredViewProjection, float4(ray.Direction, 0.0f));
+        const float4 previousClip = mul(PreviousViewProjection, float4(ray.Direction, 0.0f));
+        if (all(isfinite(currentClip)) && all(isfinite(previousClip)) &&
+            currentClip.w > 0.0f && previousClip.w > 0.0f)
+        {
+            motion = float2(-0.5f, 0.5f) * (currentClip.xy / currentClip.w - previousClip.xy / previousClip.w);
+            if (!all(isfinite(motion)) || any(abs(motion) > 65504.0f))
+            {
+                motion = 0.0f;
+                reactive = 1.0f;
+            }
+        }
+        else
+            reactive = 1.0f;
+    }
     UpscaleDepth[pixel] = depth;
     UpscaleMotion[pixel] = motion;
     UpscaleReactive[pixel] = reactive;
-    // The current primary producer is opaque/cutout only, not a transparency integrator.
     UpscaleComposition[pixel] = 0.0f;
     return float3(motion, reactive);
 }
@@ -382,17 +399,12 @@ void PrimaryRayGen()
     {
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
         float3 guides = WriteUpscaleGuides(pixel, payload, ray);
-        NativeGeometrySurface opticalSurface;
-        uint primitive, firstVertex, indexBuffer;
-        if (ResolveSurface(payload, opticalSurface, primitive, firstVertex, indexBuffer) &&
-            (opticalSurface.materialKind == MaterialWater ||
-             (opticalSurface.materialKind == MaterialPBR && (opticalSurface.materialFeatures & 8u) != 0u)))
+        if (radiance.opticalTransmission > 0.0f)
         {
-            // Refraction sees a different surface than the primary depth. Reject
-            // opaque history and publish composition/reactive coverage to FSR.
+            // Primary depth cannot describe the refracted background.
             guides.z = 1.0f;
             UpscaleReactive[pixel] = 1.0f;
-            UpscaleComposition[pixel] = 1.0f;
+            UpscaleComposition[pixel] = saturate(radiance.opticalTransmission);
         }
         if ((GuideFlags & kNativeReconstruct) != 0u)
             StoreNativeRawRadiance(pixel, payload, radiance, guides);

@@ -1940,16 +1940,25 @@ TEST_CASE("Native rays cluster publication bounds cell membership", "[dx12][geom
 TEST_CASE("Native radiance history admits bounded consecutive frames", "[dx12][geometry]")
 {
 	using namespace NativeRays;
-	CHECK(AdmitRadianceHistory(1024, 1024, 4096));
-	CHECK_FALSE(AdmitRadianceHistory(1024, 1025, 4096));
-	CHECK_FALSE(AdmitRadianceHistory(UINT64_MAX, 0, UINT64_MAX));
-	CHECK_FALSE(AdmitRadianceHistory(kMaxRadianceHistoryBytes, 0, UINT64_MAX));
+	CHECK(AdmitRadianceHistory(1024, 512, 2048, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 512, 2049, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(UINT64_MAX, 512, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, UINT64_MAX, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(kMaxRadianceHistoryBytes, 1, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(0, 512, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 0, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 512, 4097, 4096));
 	CHECK(ConsecutiveRadianceFrame(1, 2, 2, 2, true));
 	CHECK(ConsecutiveRadianceFrame(UINT32_MAX, 2, 0, 2, true));
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 3, true));
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 3, 2, true));
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 2, false));
-	CHECK(DX12Native::kNativeRadianceRecordBytes == 48u);
+	constexpr auto raw = DX12Native::kNativeRadianceRecordBytes;
+	constexpr auto history = DX12Native::kNativeRadianceHistoryRecordBytes;
+	CHECK(raw == 64u);
+	CHECK(history == 32u);
+	CHECK(AdmitRadianceHistory(2560ull * 1440 * raw, 2560ull * 1440 * history, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(3840ull * 2160 * raw, 3840ull * 2160 * history, 0, UINT64_MAX));
 }
 
 TEST_CASE("Native landscape bindings keep valid weights and separate layers", "[dx12][geometry]")

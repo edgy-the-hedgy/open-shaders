@@ -1,13 +1,12 @@
 #ifndef NATIVE_RADIANCE_RECONSTRUCTION_HLSLI
 #define NATIVE_RADIANCE_RECONSTRUCTION_HLSLI
 
-// 48 bytes per pixel: unfiltered lighting, independent indirect/reflected
-// signals, stable surface identity, normal, ray distance, motion, age.
+// Only the temporal signals and guides survive into history; current-frame
+// material weights, direct light and atmosphere never accumulate temporally.
 struct NativeRadianceSample
 {
-    float3 base, indirect, reflected;
+    NativeRadiance lighting;
     uint2 identity;
-    float3 normal;
     float distance;
     float2 motion;
     uint age;
@@ -23,26 +22,56 @@ float2 UnpackHalf2(uint v)
     return float2(f16tof32(v & 65535u), f16tof32(v >> 16u));
 }
 
-uint2 PackRadiance(float3 v)
+// RGB9E5 shared exponent, positive HDR signals without per-channel saturation.
+uint PackRadiance(float3 v)
 {
-    v = min(FiniteRadiance(v), 65504.0f);
-    return uint2(PackHalf2(v.xy), f32tof16(v.z));
+    v = min(FiniteRadiance(v), 65408.0f);
+    const float peak = max(v.x, max(v.y, v.z));
+    uint exponent = uint(clamp(floor(log2(max(peak, exp2(-16.0f)))) + 16.0f, 0.0f, 31.0f));
+    float scale = exp2(24.0f - float(exponent));
+    if (round(peak * scale) >= 512.0f && exponent < 31u)
+    {
+        ++exponent;
+        scale *= 0.5f;
+    }
+    const uint3 q = uint3(min(round(v * scale), 511.0f));
+    return q.x | (q.y << 9u) | (q.z << 18u) | (exponent << 27u);
 }
 
-float3 UnpackRadiance(uint2 v)
+float3 UnpackRadiance(uint v)
 {
-    return float3(UnpackHalf2(v.x), f16tof32(v.y & 65535u));
+    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) *
+        exp2(float(v >> 27u) - 24.0f);
 }
 
-uint PackNativeNormal(float3 n)
+uint PackNativeGuide(float3 normal, float roughness)
 {
-    const uint3 q = uint3(round(saturate(n * 0.5f + 0.5f) * 1023.0f));
-    return q.x | (q.y << 10u) | (q.z << 20u);
+    const uint3 q = uint3(round(saturate(normal * 0.5f + 0.5f) * 255.0f));
+    return q.x | (q.y << 8u) | (q.z << 16u) | (uint(round(saturate(roughness) * 255.0f)) << 24u);
 }
 
-float3 UnpackNativeNormal(uint n)
+void StoreNativeHistory(RWByteAddressBuffer target, uint address, NativeRadianceSample s)
 {
-    return SafeNormal(float3(n & 1023u, (n >> 10u) & 1023u, (n >> 20u) & 1023u) / 511.5f - 1.0f, 0.0f);
+    target.Store4(address, uint4(PackRadiance(s.lighting.indirect), PackRadiance(s.lighting.reflected),
+        PackRadiance(s.lighting.transmitted), PackNativeGuide(s.lighting.normal, s.lighting.roughness)));
+    target.Store4(address + 16u, uint4(s.identity, asuint(s.distance), (f32tof16(s.lighting.reflectionDistance) << 16u) | s.age));
+}
+
+NativeRadianceSample LoadNativeHistory(RWByteAddressBuffer source, uint address)
+{
+    const uint4 a = source.Load4(address);
+    const uint4 b = source.Load4(address + 16u);
+    NativeRadianceSample s = (NativeRadianceSample)0;
+    s.lighting.indirect = UnpackRadiance(a.x);
+    s.lighting.reflected = UnpackRadiance(a.y);
+    s.lighting.transmitted = UnpackRadiance(a.z);
+    s.lighting.normal = SafeNormal(float3(a.w & 255u, (a.w >> 8u) & 255u, (a.w >> 16u) & 255u) / 127.5f - 1.0f, 0.0f);
+    s.lighting.roughness = float(a.w >> 24u) / 255.0f;
+    s.identity = b.xy;
+    s.distance = asfloat(b.z);
+    s.age = b.w & 255u;
+    s.lighting.reflectionDistance = f16tof32(b.w >> 16u);
+    return s;
 }
 
 uint NativeRadianceAddress(uint2 pixel)
@@ -50,57 +79,67 @@ uint NativeRadianceAddress(uint2 pixel)
     return (pixel.x + pixel.y * Size.x) * kNativeRadianceRecordBytes;
 }
 
-void StoreNativeSample(RWByteAddressBuffer target, uint address, NativeRadianceSample s)
+uint NativeHistoryAddress(uint2 pixel)
 {
-    target.Store4(address, uint4(PackRadiance(s.base), PackRadiance(s.indirect)));
-    target.Store4(address + 16u, uint4(PackRadiance(s.reflected), s.identity));
-    target.Store4(address + 32u, uint4(PackNativeNormal(s.normal), asuint(s.distance), PackHalf2(s.motion), s.age));
+    return (pixel.x + pixel.y * Size.x) * kNativeRadianceHistoryRecordBytes;
 }
 
-NativeRadianceSample LoadNativeSample(RWByteAddressBuffer source, uint address)
+NativeRadianceSample LoadNativeRaw(uint2 pixel)
 {
-    const uint4 a = source.Load4(address);
-    const uint4 b = source.Load4(address + 16u);
-    const uint4 c = source.Load4(address + 32u);
-    NativeRadianceSample s;
-    s.base = UnpackRadiance(a.xy);
-    s.indirect = UnpackRadiance(a.zw);
-    s.reflected = UnpackRadiance(b.xy);
-    s.identity = b.zw;
-    s.normal = UnpackNativeNormal(c.x);
-    s.distance = asfloat(c.y);
-    s.motion = UnpackHalf2(c.z);
-    s.age = c.w;
+    const uint address = NativeRadianceAddress(pixel);
+    NativeRadianceSample s = LoadNativeHistory(RawRadiance, address);
+    const uint4 a = RawRadiance.Load4(address + 32u);
+    const uint4 b = RawRadiance.Load4(address + 48u);
+    s.lighting.direct = UnpackRadiance(a.x);
+    s.lighting.emission = UnpackRadiance(a.y);
+    s.lighting.atmosphere = UnpackRadiance(a.z);
+    s.lighting.indirectWeight = UnpackRadiance(a.w);
+    s.lighting.reflectedWeight = UnpackRadiance(b.x);
+    s.lighting.transmittedWeight = UnpackRadiance(b.y);
+    s.motion = UnpackHalf2(b.z);
+    s.lighting.transmittance = asfloat(b.w);
     return s;
 }
 
 void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radiance, float3 guides)
 {
     NativeRadianceSample s = (NativeRadianceSample)0;
-    s.base = FiniteRadiance(radiance.direct) + FiniteRadiance(radiance.emission) + FiniteRadiance(radiance.transmitted);
-    s.indirect = radiance.indirect;
-    s.reflected = radiance.reflected;
+    s.lighting = radiance;
     s.distance = hit.distance;
     s.motion = guides.xy;
     NativeGeometrySurface surface;
     uint primitive, firstVertex, indexBuffer;
-    float3 normal;
     if (guides.z < 0.5f && hit.distance >= 0.0f &&
-        ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer) && GeometricNormal(hit, normal))
+        ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer) &&
+        any(uint2(surface.stableIdentityLow, surface.stableIdentityHigh) != 0u))
     {
-        s.identity = uint2(surface.stableIdentityLow, surface.stableIdentityHigh);
-        s.normal = normal;
-        s.age = any(s.identity != 0u) ? 1u : 0u;
+        s.identity = uint2(surface.stableIdentityLow, surface.stableIdentityHigh) ^
+            (uint2(surface.materialIdentityLow, surface.materialIdentityHigh) * 0x9e3779b9u);
+        s.age = 1u;
     }
-    StoreNativeSample(RawRadiance, NativeRadianceAddress(pixel), s);
+    const uint address = NativeRadianceAddress(pixel);
+    StoreNativeHistory(RawRadiance, address, s);
+    RawRadiance.Store4(address + 32u, uint4(PackRadiance(radiance.direct), PackRadiance(radiance.emission),
+        PackRadiance(radiance.atmosphere), PackRadiance(radiance.indirectWeight)));
+    RawRadiance.Store4(address + 48u, uint4(PackRadiance(radiance.reflectedWeight), PackRadiance(radiance.transmittedWeight),
+        PackHalf2(s.motion), asuint(radiance.transmittance)));
 }
 
 bool CompatibleNativeSamples(NativeRadianceSample current, NativeRadianceSample candidate, float relativeDepth)
 {
     return current.age != 0u && candidate.age != 0u &&
         all(current.identity == candidate.identity) &&
-        dot(current.normal, candidate.normal) > 0.85f &&
+        dot(current.lighting.normal, candidate.lighting.normal) > 0.85f &&
+        abs(current.lighting.roughness - candidate.lighting.roughness) < 0.15f &&
         abs(current.distance - candidate.distance) < max(2.0f, current.distance * relativeDepth);
+}
+
+bool CompatibleReflection(NativeRadianceSample a, NativeRadianceSample b)
+{
+    const float da = a.lighting.reflectionDistance, db = b.lighting.reflectionDistance;
+    if (da < 0.0f || db < 0.0f)
+        return da == -1.0f && db == -1.0f;
+    return abs(da - db) < max(4.0f, da * 0.15f);
 }
 
 [shader("raygeneration")]
@@ -109,52 +148,58 @@ void ReconstructRayGen()
     const uint2 pixel = DispatchRaysIndex().xy;
     if (any(pixel >= Size))
         return;
-    const uint address = NativeRadianceAddress(pixel);
-    NativeRadianceSample center = LoadNativeSample(RawRadiance, address);
+    NativeRadianceSample center = LoadNativeRaw(pixel);
     if (center.age != 0u)
     {
-        float3 sumI = center.indirect, sumR = center.reflected;
-        float3 minI = center.indirect, maxI = center.indirect;
-        float3 minR = center.reflected, maxR = center.reflected;
-        float totalWeight = 1.0f;
+        float3 sumI = center.lighting.indirect, sumR = center.lighting.reflected;
+        float3 minI = sumI, maxI = sumI, minR = sumR, maxR = sumR;
+        float totalI = 1.0f, totalR = 1.0f;
+        const float reflectionFilter = smoothstep(0.15f, 0.55f, center.lighting.roughness);
         const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-        [unroll] for (uint i = 0; i < 4u; ++i)
+        [unroll] for (uint i = 0u; i < 4u; ++i)
         {
             const int2 neighbor = int2(pixel) + offsets[i];
             if (any(neighbor < 0) || any(neighbor >= int2(Size)))
                 continue;
-            const NativeRadianceSample neighborSample = LoadNativeSample(RawRadiance, NativeRadianceAddress(uint2(neighbor)));
-            if (!CompatibleNativeSamples(center, neighborSample, 0.025f))
+            const NativeRadianceSample n = LoadNativeHistory(RawRadiance, NativeRadianceAddress(uint2(neighbor)));
+            if (!CompatibleNativeSamples(center, n, 0.025f))
                 continue;
-            const float weight = 0.5f * saturate(dot(center.normal, neighborSample.normal));
-            sumI += neighborSample.indirect * weight;
-            sumR += neighborSample.reflected * weight;
-            totalWeight += weight;
-            minI = min(minI, neighborSample.indirect); maxI = max(maxI, neighborSample.indirect);
-            minR = min(minR, neighborSample.reflected); maxR = max(maxR, neighborSample.reflected);
+            const float weight = 0.5f * saturate(dot(center.lighting.normal, n.lighting.normal));
+            sumI += n.lighting.indirect * weight;
+            totalI += weight;
+            minI = min(minI, n.lighting.indirect); maxI = max(maxI, n.lighting.indirect);
+            if (CompatibleReflection(center, n))
+            {
+                sumR += n.lighting.reflected * weight * reflectionFilter;
+                totalR += weight * reflectionFilter;
+                minR = min(minR, n.lighting.reflected); maxR = max(maxR, n.lighting.reflected);
+            }
         }
-        center.indirect = sumI / totalWeight;
-        center.reflected = sumR / totalWeight;
+        center.lighting.indirect = sumI / totalI;
+        center.lighting.reflected = sumR / totalR;
         if ((GuideFlags & kNativeRadianceHistoryValid) != 0u && all(isfinite(center.motion)))
         {
             const float2 previousPixel = float2(pixel) + center.motion * float2(Size);
             if (all(previousPixel >= 0.0f) && all(previousPixel < float2(Size)))
             {
                 const uint2 previous = min(uint2(previousPixel + 0.5f), Size - 1u);
-                const NativeRadianceSample history = LoadNativeSample(PreviousRadiance, NativeRadianceAddress(previous));
+                const NativeRadianceSample history = LoadNativeHistory(PreviousRadiance, NativeHistoryAddress(previous));
                 if (CompatibleNativeSamples(center, history, 0.05f))
                 {
                     center.age = min(history.age + 1u, 8u);
                     const float weight = float(center.age - 1u) / float(center.age);
                     const float3 padI = max((maxI - minI) * 0.25f, 0.02f);
                     const float3 padR = max((maxR - minR) * 0.25f, 0.02f);
-                    center.indirect = lerp(center.indirect, clamp(history.indirect, max(minI - padI, 0.0f), maxI + padI), weight);
-                    center.reflected = lerp(center.reflected, clamp(history.reflected, max(minR - padR, 0.0f), maxR + padR), weight * 0.65f);
+                    center.lighting.indirect = lerp(center.lighting.indirect,
+                        clamp(history.lighting.indirect, max(minI - padI, 0.0f), maxI + padI), weight);
+                    if (CompatibleReflection(center, history))
+                        center.lighting.reflected = lerp(center.lighting.reflected,
+                            clamp(history.lighting.reflected, max(minR - padR, 0.0f), maxR + padR), weight * 0.65f * reflectionFilter);
                 }
             }
         }
     }
-    StoreNativeSample(CurrentRadiance, address, center);
-    Diagnostic[pixel] = float4(FiniteRadiance(center.base + center.indirect + center.reflected), 1.0f);
+    StoreNativeHistory(CurrentRadiance, NativeHistoryAddress(pixel), center);
+    Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
 }
 #endif

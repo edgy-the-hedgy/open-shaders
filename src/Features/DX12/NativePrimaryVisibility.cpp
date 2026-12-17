@@ -185,18 +185,25 @@ namespace DX12Native
 
 		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked)
 		{
-			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(extent.width) * extent.height * kNativeRadianceRecordBytes,
+			const auto pixels = uint64_t(extent.width) * extent.height;
+			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceRecordBytes,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-			const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+			const auto historyDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceHistoryRecordBytes,
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			const auto rawBytes = device->GetResourceAllocationInfo(0, 1, &rawDesc).SizeInBytes;
+			const auto historyBytes = device->GetResourceAllocationInfo(0, 1, &historyDesc).SizeInBytes;
 			const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
-			if (!NativeRays::AdmitRadianceHistory(bytes, tracked, allowance))
+			if (!NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance))
 				return {};
 			auto result = std::make_shared<RadianceHistory>();
 			result->extent = extent;
-			result->bytes = bytes * 3;
-			result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-			for (auto& buffer : result->history)
-				buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			result->bytes = rawBytes + historyBytes * 2;
+			result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			result->scratch->SetName(L"NativeRays::RawRadiance");
+			for (auto& buffer : result->history) {
+				buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				buffer->SetName(L"NativeRays::RadianceHistory");
+			}
 			return result;
 		}
 
