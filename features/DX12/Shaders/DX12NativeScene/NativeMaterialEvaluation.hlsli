@@ -175,16 +175,9 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     return true;
 }
 
-void ApplyWaterMaterial(inout MaterialSample m)
-{
-    m.ior = 1.333f;
-    m.specular = 0.0204f;
-    m.roughness = clamp(m.roughness * 0.25f, 0.045f, 0.22f);
-    m.transmission = 0.9f;
-    m.scatterColor = lerp(float3(0.7f, 0.85f, 0.9f), saturate(m.baseColor), 0.25f);
-}
+#include "NativeProceduralMaterials.hlsli"
 
-MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
+MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary)
 {
     MaterialSample m = (MaterialSample)0;
     m.baseColor = 0.5f;
@@ -210,7 +203,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
         {
             m.kind = s.materialKind;
             if (m.kind == MaterialWater)
-                ApplyWaterMaterial(m);
+                ApplyWaterMaterial(m, worldPosition, hit.distance);
+            else
+                ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary);
         }
         return m;
     }
@@ -333,11 +328,14 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view)
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
     else if (m.kind == MaterialWater)
-        ApplyWaterMaterial(m);
+        ApplyWaterMaterial(m, worldPosition, hit.distance);
     else if (m.kind == MaterialLandscape || m.kind == MaterialDistant)
         m.roughness = max(m.roughness, 0.5f);
     if (m.kind == MaterialPBR && (s.materialFeatures & 8u) != 0u)
         m.ior = 1.5f;
+    const float vertexAlpha = (s.flags & kGeometryHasColor) != 0u ?
+        dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
+    ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
     return m;
 }
 #endif

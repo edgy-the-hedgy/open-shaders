@@ -40,6 +40,17 @@ RayDesc SecondaryRay(float3 p, float3 geometric, float3 direction, float reach)
     return ray;
 }
 
+float NativeWinterExposure(float3 p, float3 normal)
+{
+    if ((SceneDomains & kPrimaryStaticScene) == 0u)
+        return 1.0f;
+    const RayDesc ray = SecondaryRay(p, normal, float3(0, 0, 1), NativeSecondaryReach);
+    PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+    TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        kStaticCasters, 0u, 0u, 0u, ray, hit);
+    return hit.distance < 0.0f ? 1.0f : 0.0f;
+}
+
 float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reach)
 {
     if (reach <= NativeRayBias * 2.0f)
@@ -63,8 +74,8 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     const float vh = saturate(dot(view, halfVector));
     const float a = m.roughness * m.roughness;
     const float a2 = a * a;
-    const float d = nh * nh * (a2 - 1.0f) + 1.0f;
-    const float distribution = a2 / max(NativePi * d * d, 1e-6f);
+    const float d = (1.0f - nh * nh) + nh * nh * a2;
+    const float distribution = a2 / max(NativePi * d * d, 1e-12f);
     const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
     const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), vh);
@@ -72,12 +83,12 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     if (m.kind == MaterialHair && dot(m.tangent, m.tangent) > 0.5f)
         specular *= 0.5f + pow(saturate(1.0f - abs(dot(m.tangent, halfVector))), 8.0f);
     const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
-    const float3 back = m.scatterColor * m.transmission * saturate(-dot(m.normal, light)) / NativePi;
+    const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * saturate(-dot(m.normal, light)) / NativePi : 0.0f;
     const float coatA = m.coatRoughness * m.coatRoughness;
     const float coatA2 = coatA * coatA;
-    const float coatD = nh * nh * (coatA2 - 1.0f) + 1.0f;
+    const float coatD = (1.0f - nh * nh) + nh * nh * coatA2;
     const float3 coatF = Fresnel(float3(0.04f, 0.04f, 0.04f), vh) * m.coatColor * m.coat;
-    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-5f) * geometryTerm / max(4.0f * nv * nl, 1e-4f);
+    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * geometryTerm / max(4.0f * nv * nl, 1e-4f);
     const float3 fuzzLobe = m.baseColor * m.fuzz * pow(1.0f - nv, 3.0f) / NativePi;
     return ((diffuse + specular) * (1.0f - coatF) + coatLobe + fuzzLobe) * nl + back;
 }
@@ -206,24 +217,26 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     return max(result, 0.0f);
 }
 
-float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, out float distance)
+float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
 {
-    const RayDesc ray = SecondaryRay(p, normal, direction, NativeSecondaryReach);
+    const RayDesc ray = SecondaryRay(p, normal, direction, reach);
     const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
     distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
-    const MaterialSample m = EvaluateMaterial(hit, -direction);
+    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, false);
     const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
-        (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
+        (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, shadows);
     const float4 atmosphere = NativeAtmosphere(hit.distance);
     return local * atmosphere.w + atmosphere.rgb;
 }
 
+#include "NativeSpatialRadianceCache.hlsli"
+
 float2 PixelRandom(uint2 pixel)
 {
     uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
-    if ((GuideFlags & kNativeReconstruct) != 0u)
+    if ((GuideFlags & (kNativeReconstruct | kNativeCacheEnabled)) != 0u)
         h ^= GuidePadding.x * 0xc2b2ae35u;
     h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u;
     return float2(h & 65535u, h >> 16u) / 65536.0f;
@@ -267,35 +280,47 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const float3 view = -ray.Direction;
-    const MaterialSample m = EvaluateMaterial(hit, view);
+    const MaterialSample m = EvaluateMaterial(hit, view, p, true);
     result.emission = m.emission;
     result.normal = m.normal;
     result.roughness = m.roughness;
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
     result.direct = DirectLighting(m, p, view, true);
-    const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
+    const bool optical = m.transmission > 0.0f && m.ior > 1.0f;
+    const float eta = m.kind == MaterialWater && ray.Direction.z > 0.0f ? m.ior : rcp(m.ior);
+    const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
+    const bool totalInternalReflection = optical && dot(transmitted, transmitted) < 1e-6f;
+    const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
     const float2 random = PixelRandom(pixel);
     const float3 bounce = Hemisphere(m.normal, random);
     float unusedDistance;
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (any(result.indirectWeight > 0.0f) && dot(bounce, m.geometricNormal) > 0.0f)
-        result.indirect = SecondaryRadiance(p, m.geometricNormal, bounce, unusedDistance);
+        result.indirect = NativeCachedDiffuse(hit, m, p, bounce, pixel);
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
     const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
         Hemisphere(m.normal, frac(random + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);
     result.reflectedWeight = f;
     if (any(f > 0.0f) && dot(reflected, m.geometricNormal) > 0.0f)
-        result.reflected = SecondaryRadiance(p, m.geometricNormal, reflected, result.reflectionDistance);
+        result.reflected = SecondaryRadiance(p, m.geometricNormal, reflected, m.kind == MaterialWater ? NativeSecondaryReach * 8.0f : NativeSecondaryReach, m.kind == MaterialWater, result.reflectionDistance);
     // Thin subsurface materials use the direct backlight lobe; only optical
     // interfaces trace refracted scene visibility, avoiding transparent skin.
-    if (m.transmission > 0.0f && m.ior > 1.0f)
+    if (optical && !totalInternalReflection)
     {
-        const float3 transmitted = refract(ray.Direction, m.normal, rcp(m.ior));
         result.transmittedWeight = m.scatterColor * m.transmission * (1.0f - f);
         if (any(result.transmittedWeight > 0.0f) && dot(transmitted, transmitted) > 1e-6f &&
             dot(transmitted, m.geometricNormal) < 0.0f)
-            result.transmitted = SecondaryRadiance(p, m.geometricNormal, normalize(transmitted), unusedDistance);
+        {
+            result.transmitted = SecondaryRadiance(p, m.geometricNormal, normalize(transmitted), NativeSecondaryReach, false, unusedDistance);
+            if (m.kind == MaterialWater && ray.Direction.z < 0.0f) {
+                // Approximate water-column extinction and in-scattering using the actual refracted hit.
+                const float depth = unusedDistance >= 0.0f ? unusedDistance : NativeSecondaryReach;
+                const float3 attenuation = exp(-depth * float3(0.012f, 0.0045f, 0.0025f));
+                const float3 deepColor = m.baseColor * EnvironmentIrradiance(float3(0, 0, 1));
+                result.transmitted = result.transmitted * attenuation + deepColor * (1.0f - attenuation);
+            }
+        }
     }
     const float4 atmosphere = NativeAtmosphere(hit.distance);
     result.transmittance = atmosphere.w;

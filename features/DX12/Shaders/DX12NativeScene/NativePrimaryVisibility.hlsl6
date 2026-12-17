@@ -24,6 +24,8 @@ RWTexture2D<float> UpscaleComposition : register(u5);
 RWByteAddressBuffer RawRadiance : register(u6);
 RWByteAddressBuffer PreviousRadiance : register(u7);
 RWByteAddressBuffer CurrentRadiance : register(u8);
+RWByteAddressBuffer PreviousSpatialCache : register(u9);
+RWByteAddressBuffer CurrentSpatialCache : register(u10);
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -46,7 +48,9 @@ cbuffer PrimaryInputs : register(b0)
     uint GuideFlags;
     uint3 GuidePadding;
     float4 SunDirection, SunColor, Ambient, AmbientX, AmbientY, AmbientZ, SkySunColor;
-    float4 SkyUpper, SkyLower, SkyHorizon, FogNearColor, FogFarColor, FogParameters;
+    float4 SkyUpper, SkyLower, SkyHorizon, FogNearColor, FogFarColor, FogParameters, SurfaceEnvironment;
+    float4 WinterAngles, WinterClimate, WinterMap, WinterMainTint, WinterAltTint, WinterOptions;
+    uint4 WinterMainIndices, WinterAltIndices;
 };
 
 struct PrimaryPayload

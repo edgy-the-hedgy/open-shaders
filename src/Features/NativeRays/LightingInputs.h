@@ -1,12 +1,25 @@
 #pragma once
 
 #include <array>
+#include <string>
 #include <memory>
 
 namespace NativeLLF { struct Frame; }
 
 namespace NativeRays
 {
+	struct WinterInputs
+	{
+		std::array<float, 4> angles{ 0.3f, 0.9f, 0.45f, 0.9f };
+		std::array<float, 4> climate{ 0, 5000, 75000, 0.5f };
+		std::array<float, 4> mapTransform{};
+		std::array<float, 4> mainTint{ 1, 1, 1, 1 }, altTint{ 1, 1, 1, 1 };
+		std::array<float, 4> options{ 0.02f, 0.02f, 0, 1 }; // F0 scales, seasonal enable, weather enable.
+		std::array<std::string, 7> textures; // Snow albedo/normal/RMAOS, ice equivalents, height map.
+		float summerHeight = 20000, winterHeight = -20000, snowSpeed = 1, meltSpeed = 1;
+		unsigned summerMonth = 6, winterMonth = 0;
+	};
+
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
@@ -18,5 +31,7 @@ namespace NativeRays
 		std::array<float, 4> skySunColor{};
 		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
+		WinterInputs winter;
+		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.
 	};
 }

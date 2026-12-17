@@ -38,6 +38,10 @@ namespace DX12Native
 	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryRecordBytes = 32u;
 	NATIVE_VISIBILITY_CONST kNativeReconstruct = 4u;
 	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryValid = 8u;
+	NATIVE_VISIBILITY_CONST kNativeCacheEnabled = 16u;
+	NATIVE_VISIBILITY_CONST kNativeCachePreviousValid = 32u;
+	NATIVE_VISIBILITY_CONST kNativeCacheEntries = 65536u;
+	NATIVE_VISIBILITY_CONST kNativeCacheRecordBytes = 32u;
 
 #undef NATIVE_VISIBILITY_CONST
 #ifdef __cplusplus

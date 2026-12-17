@@ -2060,3 +2060,27 @@ TEST_CASE("Static native ownership requires matching source slice and live trans
 	different.firstIndex = 0;
 	CHECK_FALSE(DX12::SameCasterSource(source, different, pose, pose, true));
 }
+
+TEST_CASE("Native spatial radiance cache memory is independent of render extent", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	constexpr auto bytes = uint64_t(DX12Native::kNativeCacheEntries) * DX12Native::kNativeCacheRecordBytes;
+	CHECK(bytes == 2ull * 1024 * 1024);
+	CHECK((DX12Native::kNativeCacheEntries & (DX12Native::kNativeCacheEntries - 1)) == 0u);
+	CHECK(AdmitRadianceCache(bytes, 0, bytes * 2));
+	CHECK_FALSE(AdmitRadianceCache(bytes, 1, bytes * 2));
+	CHECK_FALSE(AdmitRadianceCache(UINT64_MAX, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceCache(bytes, bytes + 1, bytes));
+	CHECK_FALSE(AdmitRadianceCache(0, 0, bytes));
+}
+
+TEST_CASE("Native winter materials preserve authored classification", "[dx12][geometry]")
+{
+	using namespace NativeMaterials;
+	CHECK(WinterMaterialFeatures("textures\\landscape\\snow01.dds", 0, false) == kSnowSurface);
+	CHECK(WinterMaterialFeatures("textures\\landscape\\ice\\glacier01.dds", 0, false) == kIceSurface);
+	CHECK(WinterMaterialFeatures("textures\\architecture\\roof.dds", kSnowNifFlag, false) == kAuthoredSnow);
+	CHECK(WinterMaterialFeatures("textures\\architecture\\ice01.dds", kSnowNifFlag, true) == 0u);
+	CHECK(WinterMaterialFeatures("textures\\clutter\\spice.dds", 0, false) == 0u);
+	CHECK(WinterMaterialFeatures("textures\\architecture\\roof.dds", 1ull << 23, false) == 0u);
+}

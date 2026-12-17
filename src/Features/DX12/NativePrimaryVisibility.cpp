@@ -50,13 +50,17 @@ namespace DX12Native
 			float4 previousPositionAdjust;
 			uint32_t guideFlags, guidePadding[3]{};
 			std::array<float, 4> sunDirection{}, sunColor{}, ambient{}, ambientX{}, ambientY{}, ambientZ{}, skySunColor{};
-			std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{}, fogNearColor{}, fogFarColor{}, fogParameters{};
+			std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{}, fogNearColor{}, fogFarColor{}, fogParameters{}, surfaceEnvironment{};
+			std::array<float, 4> winterAngles{}, winterClimate{}, winterMap{}, winterMainTint{}, winterAltTint{}, winterOptions{};
+			std::array<uint32_t, 8> winterTextureIndices{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 624);
+		static_assert(sizeof(Constants) == 768);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
+
+		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4 };
 
 		struct Pipeline
 		{
@@ -75,7 +79,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[14]{};
+				D3D12_ROOT_PARAMETER params[16]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -95,7 +99,7 @@ namespace DX12Native
 				params[9].Descriptor.RegisterSpace = 3;
 				params[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[10].Descriptor.RegisterSpace = 4;
-				for (uint32_t i = 0; i < 3; ++i) {
+				for (uint32_t i = 0; i < 5; ++i) {
 					params[11 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 					params[11 + i].Descriptor.ShaderRegister = 6 + i;
 				}
@@ -120,7 +124,8 @@ namespace DX12Native
 					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ReconstructRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"ReconstructRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"ClearSpatialCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -142,8 +147,8 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen" };
-				std::array<std::byte, 4 * kTableAlignment> records{};
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen" };
+				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < std::size(names); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
 					if (!identifier)
@@ -155,11 +160,11 @@ namespace DX12Native
 				Util::WriteNativeUpload(table.get(), records.data(), records.size());
 			}
 
-			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, bool reconstruct = false) const
+			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, PrimaryPass pass = PrimaryPass::Visibility) const
 			{
 				const auto address = table->GetGPUVirtualAddress();
 				D3D12_DISPATCH_RAYS_DESC rays{};
-				rays.RayGenerationShaderRecord = { address + (reconstruct ? 3 * kTableAlignment : 0), D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
+				rays.RayGenerationShaderRecord = { address + uint32_t(pass) * kTableAlignment, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
 				rays.MissShaderTable = { address + kTableAlignment, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
 				rays.HitGroupTable = { address + 2 * kTableAlignment, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES };
 				rays.Width = width;
@@ -176,9 +181,11 @@ namespace DX12Native
 		{
 			NativeComposite::Extent extent;
 			winrt::com_ptr<ID3D12Resource> scratch;
-			std::array<winrt::com_ptr<ID3D12Resource>, 2> history;
+			std::array<winrt::com_ptr<ID3D12Resource>, 2> history, cache;
 			std::optional<NativeComposite::FrameIdentity> identity;
-			uint32_t current = 0;
+			uint32_t current = 0, scope = 0;
+			uint64_t geometryRevision = 0;
+			bool cachePreviousValid = false, cacheInitialized = false;
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0;
 		};
@@ -193,18 +200,35 @@ namespace DX12Native
 			const auto rawBytes = device->GetResourceAllocationInfo(0, 1, &rawDesc).SizeInBytes;
 			const auto historyBytes = device->GetResourceAllocationInfo(0, 1, &historyDesc).SizeInBytes;
 			const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
-			if (!NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance))
-				return {};
 			auto result = std::make_shared<RadianceHistory>();
 			result->extent = extent;
-			result->bytes = rawBytes + historyBytes * 2;
-			result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-			result->scratch->SetName(L"NativeRays::RawRadiance");
-			for (auto& buffer : result->history) {
-				buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				buffer->SetName(L"NativeRays::RadianceHistory");
+			if (NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
+				try {
+					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
+						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RawRadiance");
+					for (auto& buffer : result->history)
+						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc,
+							D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RadianceHistory");
+					result->bytes = rawBytes + historyBytes * 2;
+				} catch (const std::exception&) {
+					result->scratch = nullptr;
+					result->history = {};
+				}
 			}
-			return result;
+			const auto cacheDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(kNativeCacheEntries) * kNativeCacheRecordBytes,
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			const auto cacheBytes = device->GetResourceAllocationInfo(0, 1, &cacheDesc).SizeInBytes;
+			if (NativeRays::AdmitRadianceCache(cacheBytes, tracked + result->bytes, allowance)) {
+				try {
+					for (auto& buffer : result->cache)
+						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, cacheDesc,
+							D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::SpatialRadianceCache");
+					result->bytes += cacheBytes * 2;
+				} catch (const std::exception&) {
+					result->cache = {};
+				}
+			}
+			return result->bytes ? result : nullptr;
 		}
 
 		struct Frame
@@ -764,7 +788,14 @@ namespace DX12Native
 					temporalIdentity = camera.identity;
 				}
 				frame->previousCharacters = camera.historyValid ? temporalPrevious : nullptr;
-				const auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
+				auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
+				std::array<uint32_t, 8> winterIndices;
+				winterIndices.fill(UINT32_MAX);
+				if (traversal && mode == kPrimaryRendered && lighting.winter.options[2] > 0.0f) {
+					dynamicBindings.textures.IndexExisting();
+					for (size_t i = 0; i < lighting.winter.textures.size(); ++i)
+						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
+				}
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
@@ -800,15 +831,22 @@ namespace DX12Native
 					}
 					frame->radiance = radiance;
 					if (radiance && (!radiance->identity || *radiance->identity != camera.identity)) {
-						radiance->previousValid = radiance->valid && radiance->identity &&
+						const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
+						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope &&
 							NativeRays::ConsecutiveRadianceFrame(radiance->identity->frame, radiance->identity->generation,
 								camera.identity.frame, camera.identity.generation, camera.historyValid);
+						const auto geometryRevision = frame->scene ? frame->scene->geometryRevision : 0ull;
+						radiance->cachePreviousValid = radiance->previousValid && radiance->geometryRevision == geometryRevision;
+						if (!radiance->previousValid)
+							radiance->cacheInitialized = false;
+						radiance->geometryRevision = geometryRevision;
+						radiance->scope = frameScope;
 						radiance->current ^= 1u;
 						radiance->identity = camera.identity;
 						radiance->valid = false;
 					}
 				} else if (radiance) {
-					radiance->valid = radiance->previousValid = false;
+					radiance->valid = radiance->previousValid = radiance->cachePreviousValid = false;
 				}
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -839,11 +877,18 @@ namespace DX12Native
 						camera.entry.viewData.previousViewProjMatrixUnjittered.Transpose(),
 						float4(camera.entry.previousPosAdjust.x, camera.entry.previousPosAdjust.y, camera.entry.previousPosAdjust.z, 0),
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
+					constants.guidePadding[0] = camera.identity.frame;
 					if (frame->radiance) {
-						constants.guideFlags |= kNativeReconstruct;
-						if (frame->radiance->previousValid && camera.historyValid)
-							constants.guideFlags |= kNativeRadianceHistoryValid;
-						constants.guidePadding[0] = uint32_t(camera.identity.frame);
+						if (frame->radiance->scratch) {
+							constants.guideFlags |= kNativeReconstruct;
+							if (frame->radiance->previousValid && camera.historyValid)
+								constants.guideFlags |= kNativeRadianceHistoryValid;
+						}
+						if (frame->radiance->cache[0] && frame->radiance->cache[1]) {
+							constants.guideFlags |= kNativeCacheEnabled;
+							if (frame->radiance->cachePreviousValid && camera.historyValid)
+								constants.guideFlags |= kNativeCachePreviousValid;
+						}
 					}
 					constants.sunDirection = lighting.sunDirection;
 					constants.sunColor = lighting.sunColor;
@@ -858,6 +903,14 @@ namespace DX12Native
 					constants.fogNearColor = lighting.fogNearColor;
 					constants.fogFarColor = lighting.fogFarColor;
 					constants.fogParameters = lighting.fogParameters;
+					constants.surfaceEnvironment = lighting.surfaceEnvironment;
+					constants.winterAngles = lighting.winter.angles;
+					constants.winterClimate = lighting.winter.climate;
+					constants.winterMap = lighting.winter.mapTransform;
+					constants.winterMainTint = lighting.winter.mainTint;
+					constants.winterAltTint = lighting.winter.altTint;
+					constants.winterOptions = lighting.winter.options;
+					constants.winterTextureIndices = winterIndices;
 					if (!lightGridSerial || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
 						lightGrid = NativeRays::BuildLightPublication(lighting);
 						lightInventory = lighting.inventory;
@@ -897,9 +950,13 @@ namespace DX12Native
 					commands->SetComputeRootDescriptorTable(3, gpu);
 					const auto fallback = frame->visibility->GetGPUVirtualAddress();
 					const auto history = frame->radiance;
-					commands->SetComputeRootUnorderedAccessView(11, history ? history->scratch->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(12, history ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(13, history ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
+					commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
+					commands->SetComputeRootUnorderedAccessView(12, history && history->scratch ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
+					commands->SetComputeRootUnorderedAccessView(13, history && history->scratch ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
+					commands->SetComputeRootUnorderedAccessView(14, history && history->cache[0] ?
+						history->cache[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
+					commands->SetComputeRootUnorderedAccessView(15, history && history->cache[0] ?
+						history->cache[history->current]->GetGPUVirtualAddress() : fallback);
 					if (history) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
@@ -909,11 +966,18 @@ namespace DX12Native
 					if (frame->timestamps)
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
-					if (history) {
+					if (history && history->cache[0] && !history->cacheInitialized) {
+						constexpr uint32_t clearWidth = 256u;
+						static_assert(kNativeCacheEntries % clearWidth == 0u);
+						pipeline->Dispatch(commands, clearWidth, kNativeCacheEntries / clearWidth, PrimaryPass::CacheClear);
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
-						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, true);
+					}
+					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
+					if (history && history->scratch) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+						commands->ResourceBarrier(1, &ordered);
+						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
 					}
 #ifdef TRACY_ENABLE
 					if (frame->timestamps) {
@@ -965,8 +1029,10 @@ namespace DX12Native
 				backend.commandQueue->ExecuteCommandLists(1, lists);
 				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
 				frame->readyValue = ready;
-				if (frame->radiance)
+				if (frame->radiance) {
 					frame->radiance->valid = true;
+					frame->radiance->cacheInitialized = bool(frame->radiance->cache[0]);
+				}
 #ifdef TRACY_ENABLE
 				frame->timingPending = traversal && bool(frame->timestamps);
 #endif
@@ -979,7 +1045,7 @@ namespace DX12Native
 				lastHeight.store(camera.renderExtent.height, std::memory_order_relaxed);
 				lastDomains.store((frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u), std::memory_order_relaxed);
 				lastBytes.store(TrackedBytes(), std::memory_order_relaxed);
-				TracyPlot("NativeRays.ReconstructionBytes", int64_t(radiance ? radiance->bytes : 0));
+				TracyPlot("NativeRays.RadianceAllocationBytes", int64_t(radiance ? radiance->bytes : 0));
 				budgetAvailable.store(VideoMemoryBudget{}.Query(device, 0).effectiveBytes, std::memory_order_relaxed);
 				NativeComposite::Output output;
 				output.identity = camera.identity;

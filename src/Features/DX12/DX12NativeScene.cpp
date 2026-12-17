@@ -1,5 +1,6 @@
 #include "DX12NativeScene.h"
 #include "../Upscaling.h"
+#include "../SnowCoverMath.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
@@ -34,6 +35,8 @@
 #include "Utils/ActiveClusteredLighting.h"
 #include "Utils/D3D.h"
 #include "Utils/Game.h"
+#include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 #include "Utils/PerfUtils.h"
 #include "Utils/TracyZones.h"
 #include <Windows.h>
@@ -41,6 +44,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -554,6 +558,78 @@ bool DX12NativeScene::WantsPrimaryDiagnostic() const
 		!globals::features::upscaling.IsNativeCompatibilityView();
 }
 
+namespace
+{
+	NativeRays::WinterInputs LoadNativeWinter()
+	{
+		NativeRays::WinterInputs result;
+		const auto name = Util::GetCurrentWorldspaceOrCellEditorID();
+		if (!Util::IsSinglePathComponent(name))
+			return result;
+		const auto path = Util::PathHelpers::GetShadersPath() / "SnowCover" / (std::string(name) + ".json");
+		std::error_code error;
+		if (!std::filesystem::exists(path, error))
+			return result;
+		std::string readError;
+		const auto config = Util::FileHelpers::ReadJsonFile(path, "Native Snow Cover", 0, &readError);
+		if (!config)
+			return result;
+		try {
+			const auto number = [&](const char* key, float fallback, float low, float high) {
+				const auto value = config->value(key, fallback);
+				return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+			};
+			const bool enabled = config->value("EnableSnowCover", true);
+			result.options[2] = result.options[3] = enabled ? 1.0f : 0.0f;
+			result.angles[0] = number("MinAngle", 0.3f, 0.0f, 0.99f);
+			result.angles[1] = number("MaxAngle", 0.9f, result.angles[0] + 0.01f, 1.0f);
+			result.angles[2] = number("PeakMainAngle", 0.45f, 0.0f, 1.0f);
+			result.angles[3] = number("PeakAltAngle", 0.9f, 0.0f, 1.0f);
+			result.climate[1] = number("BlendSmoothness", 5000.0f, 1.0f, 10000.0f);
+			result.climate[2] = number("MapZscale", 75000.0f, 0.0f, 200000.0f);
+			result.climate[3] = number("UVScale", 0.5f, 0.001f, 10.0f);
+			result.options[0] = number("MainSpec", 0.02f, 0.0f, 1.0f);
+			result.options[1] = number("AltSpec", 0.02f, 0.0f, 1.0f);
+			result.summerHeight = number("SummerHeightOffset", 20000.0f, -100000.0f, 100000.0f);
+			result.winterHeight = number("WinterHeightOffset", -20000.0f, -100000.0f, 100000.0f);
+			result.summerMonth = std::min(config->value("MaxSummerMonth", 6u), 11u);
+			result.winterMonth = std::min(config->value("MaxWinterMonth", 0u), 11u);
+			result.snowSpeed = number("SnowingSpeed", 1.0f, 0.0f, 100.0f);
+			result.meltSpeed = number("MeltingSpeed", 1.0f, 0.0f, 100.0f);
+			const auto minimum = config->value("MapMin", float2(-233472.0f, 208896.0f));
+			const auto maximum = config->value("MapMax", float2(253952.0f, -176128.0f));
+			const auto dx = maximum.x - minimum.x, dy = maximum.y - minimum.y;
+			if (std::isfinite(dx) && std::isfinite(dy) && std::abs(dx) > 1.0f && std::abs(dy) > 1.0f)
+				result.mapTransform = { 1.0f / dx, 1.0f / dy, -minimum.x / dx, -minimum.y / dy };
+			const auto tint = [&](const char* key) {
+				const auto value = config->value(key, float4(1, 1, 1, 1));
+				const auto sane = [](float x) { return std::isfinite(x) ? std::clamp(x, 0.0f, 4.0f) : 1.0f; };
+				return std::array<float, 4>{ sane(value.x), sane(value.y), sane(value.z), std::min(sane(value.w), 1.0f) };
+			};
+			result.mainTint = tint("MainTint");
+			result.altTint = tint("AltTint");
+			const auto asset = [&](std::string_view base, std::string_view suffix) {
+				if (base.empty())
+					return std::string{};
+				auto source = Util::NormalizeTexturePath(std::string(base) + std::string(suffix));
+				return Util::IsValidTexturePath(source) ? source : std::string{};
+			};
+			const auto main = config->value("MainTexture", std::string{});
+			const auto alt = config->value("AltTexture", std::string{});
+			constexpr std::array suffixes{ ".dds", "_n.dds", "_rmaos.dds" };
+			for (size_t i = 0; i < suffixes.size(); ++i) {
+				result.textures[i] = asset(main, suffixes[i]);
+				result.textures[i + 3] = asset(alt, suffixes[i]);
+			}
+			result.textures[6] = asset(config->value("MapTexture", std::string{}), ".dds");
+		} catch (const std::exception& e) {
+			logger::warn("[Native Snow Cover] Invalid world settings: {}", e.what());
+			return {};
+		}
+		return result;
+	}
+}
+
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)
 {
 	if (!WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
@@ -584,6 +660,29 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.inventory.reset();
 		const auto* manager = globals::game::smState;
 		const bool exterior = !Util::IsInterior();
+		const auto now = std::chrono::steady_clock::now().time_since_epoch();
+		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
+		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;
+		if (scope != nativeWinterScope) {
+			nativeWinter = exterior ? LoadNativeWinter() : NativeRays::WinterInputs{};
+			nativeWinterScope = scope;
+		}
+		lighting.winter = nativeWinter;
+		if (exterior && globals::game::sky && globals::game::calendar) {
+			const auto* weather = globals::game::sky->currentWeather;
+			const bool snowing = weather && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow);
+			const bool raining = weather && !snowing && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy);
+			const float hours = globals::game::calendar->GetHoursPassed();
+			if (std::isfinite(hours)) {
+				const float elapsed = nativeSnowHours < 0.0f ? 0.0f : std::clamp(hours - nativeSnowHours, 0.0f, 4.0f);
+				nativeWeatherSnow = SnowCoverMath::Accumulate(nativeWeatherSnow, elapsed, snowing, raining, nativeWinter.snowSpeed, nativeWinter.meltSpeed);
+				nativeSnowHours = hours;
+			}
+			lighting.winter.climate[0] = SnowCoverMath::SeasonalAltitude(Util::GetFractionalGameMonth(*globals::game::calendar),
+				nativeWinter.summerMonth, nativeWinter.winterMonth, nativeWinter.summerHeight, nativeWinter.winterHeight);
+			lighting.surfaceEnvironment[1] = nativeWeatherSnow;
+			lighting.surfaceEnvironment[2] = weather ? Util::GetPrecipitationIntensity(weather) : 0.0f;
+		}
 		if (manager) {
 			const auto& transform = manager->directionalAmbientTransform;
 			const auto& m = transform.rotate;
@@ -1195,6 +1294,10 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 void DX12NativeScene::ResetNativeFrameState()
 {
 	primaryVisibility.Reset();
+	nativeSnowHours = -1.0f;
+	nativeWeatherSnow = 0.0f;
+	nativeWinterScope = 0;
+	nativeWinter = {};
 	nativeReadyFrame.store(UINT32_MAX, std::memory_order_release);
 	nativeSceneScope.store(0, std::memory_order_release);
 	publishedCharacters.store({}, std::memory_order_release);

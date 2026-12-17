@@ -57,6 +57,8 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
                 "${_native_source_dir}/NativeLighting.hlsli"
+                "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
+                "${_native_source_dir}/NativeProceduralMaterials.hlsli"
                 "${_native_source_dir}/NativeRadianceReconstruction.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
                 "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"

@@ -8,6 +8,22 @@ namespace NativeMaterials
 	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u, kFaceTint = 32u, kHairTint = 64u, kModelSpaceNormal = 128u;
 	inline constexpr uint32_t kHeightAlpha = 256u;
+	inline constexpr uint32_t kAuthoredSnow = 512u, kSnowSurface = 1024u, kIceSurface = 2048u;
+	inline constexpr uint64_t kSnowNifFlag = 1ull << 60;
+
+	constexpr uint32_t WinterMaterialFeatures(std::string_view path, uint64_t flags, bool actor)
+	{
+		if (actor)
+			return 0;
+		const auto slash = path.find_last_of('\\');
+		const auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+		if (name.starts_with("ice") || name.starts_with("glacier") ||
+			path.find("\\ice\\") != std::string_view::npos || path.find("\\glaciers\\") != std::string_view::npos)
+			return kIceSurface;
+		if (name.starts_with("snow") || path.find("\\snow\\") != std::string_view::npos)
+			return kSnowSurface;
+		return (flags & kSnowNifFlag) != 0 ? kAuthoredSnow : 0u;
+	}
 	// NIF/TXST slots differ from shader register numbers and from TruePBR's repurposed layout.
 	inline constexpr uint32_t kLegacyEnvironmentMaskSlot = 2, kLegacyGlowSlot = 3, kLegacyHeightSlot = 4;
 	inline constexpr uint32_t kPbrEmissionSlot = 2, kPbrHeightSlot = 3, kPbrPropertiesSlot = 5;

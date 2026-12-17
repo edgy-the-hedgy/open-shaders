@@ -16,6 +16,11 @@ namespace NativeRays
 			rawBytes <= remaining && historyBytes <= (remaining - rawBytes) / 2;
 	}
 
+	constexpr bool AdmitRadianceCache(uint64_t bytes, uint64_t tracked, uint64_t allowance)
+	{
+		return bytes && tracked <= allowance && bytes <= (allowance - tracked) / 2;
+	}
+
 	constexpr bool ConsecutiveRadianceFrame(uint32_t previous, uint64_t previousGeneration,
 		uint32_t current, uint64_t generation, bool cameraHistoryValid)
 	{

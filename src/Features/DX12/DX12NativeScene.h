@@ -83,6 +83,9 @@ private:
 	void ResetNativeFrameState();
 	std::optional<GraphicsBackend> backend, shadowBackend;
 	DX12Native::PrimaryVisibility primaryVisibility;
+	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
+	uint32_t nativeWinterScope = 0;
+	NativeRays::WinterInputs nativeWinter;
 	uint32_t primaryDiagnosticMode = 0;
 	uint32_t EffectivePrimaryMode() const;
 	bool EnsureGeometryBackend();

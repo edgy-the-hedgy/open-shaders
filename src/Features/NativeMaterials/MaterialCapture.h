@@ -210,6 +210,8 @@ namespace NativeMaterials
 			if (std::isfinite(level))
 				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
 		}
+		result.features |= WinterMaterialFeatures(result.diffusePath,
+			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
 		// Include the effective path even when it came from a live texture binding.
 		add(0xff);
 		for (const auto* path : { &result.diffusePath, &result.normalPath, &result.propertiesPath, &result.heightPath, &result.emissionPath, &result.featurePath, &result.feature2Path }) {
