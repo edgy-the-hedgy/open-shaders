@@ -55,6 +55,8 @@ if(NATIVE_SHADOW_DXC)
             set(_entry)
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
+                "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
+                "${_native_source_dir}/NativeLighting.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
                 "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"
                 "${_native_common_dir}/NativeGeometryABI.hlsli"

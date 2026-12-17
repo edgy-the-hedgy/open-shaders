@@ -1,0 +1,195 @@
+#ifndef NATIVE_RAYS_LIGHTING_HLSLI
+#define NATIVE_RAYS_LIGHTING_HLSLI
+
+static const float NativePi = 3.14159265f;
+static const uint NativeLightsPerCell = 16u;
+static const float NativeRayBias = 0.2f;
+static const float NativeSecondaryReach = 8192.0f;
+
+PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
+{
+    PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+    if ((SceneDomains & kPrimaryStaticScene) != 0u)
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | (shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0u),
+            staticMask, 0u, 0u, 0u, ray, hit);
+    if ((SceneDomains & kPrimaryDynamicScene) != 0u && (!shadow || hit.distance < 0.0f))
+    {
+        if (hit.distance >= 0.0f)
+            ray.TMax = min(ray.TMax, hit.distance);
+        PrimaryPayload moving = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+        TraceRay(DynamicScene, shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE,
+            movingMask, 0u, 0u, 0u, ray, moving);
+        if (moving.distance >= 0.0f && (hit.distance < 0.0f || moving.distance < hit.distance))
+        {
+            if (moving.surface != kPrimaryUnavailableSurface)
+                moving.surface |= kPrimaryDynamicSurfaceBit;
+            hit = moving;
+        }
+    }
+    return hit;
+}
+
+RayDesc SecondaryRay(float3 p, float3 geometric, float3 direction, float reach)
+{
+    RayDesc ray;
+    ray.Origin = p + geometric * (dot(geometric, direction) >= 0.0f ? NativeRayBias : -NativeRayBias);
+    ray.Direction = direction;
+    ray.TMin = NativeRayBias;
+    ray.TMax = max(reach - NativeRayBias, NativeRayBias);
+    return ray;
+}
+
+float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reach)
+{
+    if (reach <= NativeRayBias * 2.0f)
+        return 1.0f;
+    const PrimaryPayload hit = TraceNative(SecondaryRay(p, geometric, direction, reach), kStaticCasters, kDynamicCaster, true);
+    return hit.distance < 0.0f ? 1.0f : 0.0f;
+}
+
+float3 Fresnel(float3 f0, float cosine)
+{
+    const float a = 1.0f - saturate(cosine);
+    return f0 + (1.0f - f0) * (a * a * a * a * a);
+}
+
+float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
+{
+    const float nv = max(dot(m.normal, view), 1e-4f);
+    const float nl = saturate(dot(m.normal, light));
+    const float3 halfVector = SafeNormal(view + light, m.normal);
+    const float nh = saturate(dot(m.normal, halfVector));
+    const float vh = saturate(dot(view, halfVector));
+    const float a = m.roughness * m.roughness;
+    const float a2 = a * a;
+    const float d = nh * nh * (a2 - 1.0f) + 1.0f;
+    const float distribution = a2 / max(NativePi * d * d, 1e-6f);
+    const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
+    const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
+    const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), vh);
+    float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
+    if (m.kind == MaterialHair && dot(m.tangent, m.tangent) > 0.5f)
+        specular *= 0.5f + pow(saturate(1.0f - abs(dot(m.tangent, halfVector))), 8.0f);
+    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * m.baseColor / NativePi;
+    const float3 back = m.scatterColor * m.transmission * saturate(-dot(m.normal, light)) / NativePi;
+    const float coatA = m.coatRoughness * m.coatRoughness;
+    const float coatA2 = coatA * coatA;
+    const float coatD = nh * nh * (coatA2 - 1.0f) + 1.0f;
+    const float3 coatF = Fresnel(float3(0.04f, 0.04f, 0.04f), vh) * m.coatColor * m.coat;
+    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-5f) * geometry / max(4.0f * nv * nl, 1e-4f);
+    const float3 fuzzLobe = m.baseColor * m.fuzz * pow(1.0f - nv, 3.0f) / NativePi;
+    return ((diffuse + specular) * (1.0f - coatF) + coatLobe + fuzzLobe) * nl + back;
+}
+
+float3 SkyRadiance(float3 direction)
+{
+    const float horizon = saturate(direction.z * 0.5f + 0.5f);
+    const float daylight = saturate(max(SunColor.r, max(SunColor.g, SunColor.b)));
+    const float3 sky = lerp(float3(0.03f, 0.035f, 0.05f), float3(0.35f, 0.50f, 0.75f) * daylight, horizon);
+    return Ambient.rgb + sky * daylight;
+}
+
+float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
+{
+    float3 result = 0.0f;
+    if (any(SunColor.rgb > 0.0f))
+    {
+        const float3 l = SafeNormal(SunDirection.xyz, float3(0, 0, 1));
+        const float3 brdf = EvaluateBRDF(m, view, l);
+        if (any(brdf > 0.0f))
+            result += brdf * SunColor.rgb * (shadows ? VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
+    }
+    if (LightGrid.Load(12u) == 0u)
+        return result;
+    const float3 origin = asfloat(LightGrid.Load3(0u));
+    const float3 inverseExtent = asfloat(LightGrid.Load3(16u));
+    const uint3 dims = LightGrid.Load3(32u);
+    const float3 cellFloat = floor((p - origin) * inverseExtent);
+    if (any(cellFloat < 0.0f) || any(cellFloat >= float3(dims)))
+        return result;
+    const uint3 cell = uint3(cellFloat);
+    const uint offset = LightGrid.Load(28u) + 4u * (NativeLightsPerCell + 1u) * (cell.x + dims.x * (cell.y + dims.y * cell.z));
+    const uint count = min(LightGrid.Load(offset), NativeLightsPerCell);
+    [loop] for (uint i = 0; i < count; ++i)
+    {
+        const uint light = LightGrid.Load(offset + 4u * (i + 1u));
+        const uint address = 64u + light * 64u;
+        const float4 pos = asfloat(LightGrid.Load4(address));
+        const float4 color = asfloat(LightGrid.Load4(address + 16u));
+        const float4 cone = asfloat(LightGrid.Load4(address + 32u));
+        const float4 attenuation = asfloat(LightGrid.Load4(address + 48u));
+        const float3 delta = pos.xyz - p;
+        const float d2 = dot(delta, delta);
+        if (d2 <= 1e-6f || d2 >= pos.w * pos.w)
+            continue;
+        const float distance = sqrt(d2);
+        const float3 l = delta / distance;
+        float falloff = pow(saturate(1.0f - d2 / (pos.w * pos.w)), attenuation.w);
+        if (attenuation.z > 0.0f)
+        {
+            const float edge = saturate((pos.w - distance) * attenuation.x);
+            falloff = attenuation.z * edge * edge * (3.0f - 2.0f * edge) / max(d2 + attenuation.y, 1e-6f);
+        }
+        if (cone.w > 0.0f)
+        {
+            const float cosine = saturate(dot(cone.xyz, -l));
+            const float c2 = cosine * cosine;
+            falloff *= cosine > 0.0f ? saturate(1.0f - (1.0f - c2) * cone.w / max(c2, 1e-6f)) : 0.0f;
+        }
+        const float3 brdf = EvaluateBRDF(m, view, l);
+        if (falloff > 0.0f && any(brdf > 0.0f))
+            result += brdf * color.rgb * color.w * falloff * (shadows ? VisibilityToLight(p, m.geometricNormal, l, distance) : 1.0f);
+    }
+    return result;
+}
+
+float3 SecondaryRadiance(float3 p, float3 normal, float3 direction)
+{
+    const RayDesc ray = SecondaryRay(p, normal, direction, NativeSecondaryReach);
+    const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+    if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
+        return SkyRadiance(direction);
+    const MaterialSample m = EvaluateMaterial(hit, -direction);
+    return m.emission + m.baseColor * Ambient.rgb * m.ao + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, false);
+}
+
+float2 PixelRandom(uint2 pixel)
+{
+    uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u;
+    return float2(h & 65535u, h >> 16u) / 65536.0f;
+}
+
+float3 Hemisphere(float3 n, float2 u)
+{
+    const float radius = sqrt(u.x);
+    const float angle = 2.0f * NativePi * u.y;
+    const float3 tangent = SafeNormal(cross(abs(n.z) < 0.99f ? float3(0, 0, 1) : float3(1, 0, 0), n), float3(1, 0, 0));
+    return SafeNormal(tangent * (radius * cos(angle)) + cross(n, tangent) * (radius * sin(angle)) + n * sqrt(1.0f - u.x), n);
+}
+
+float3 RenderNativeSurface(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+{
+    if (hit.surface == kPrimaryMissSurface)
+        return SkyRadiance(ray.Direction);
+    if (hit.surface == kPrimaryUnavailableSurface)
+        return float3(1, 0, 1);
+    const float3 p = ray.Origin + ray.Direction * hit.distance;
+    const float3 view = -ray.Direction;
+    const MaterialSample m = EvaluateMaterial(hit, view);
+    float3 radiance = m.emission + DirectLighting(m, p, view, true);
+    const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
+    const float3 bounce = Hemisphere(m.normal, PixelRandom(pixel));
+    if (dot(bounce, m.geometricNormal) > 0.0f)
+        radiance += SecondaryRadiance(p, m.geometricNormal, bounce) * m.baseColor * (1.0f - f) * (1.0f - m.metallic) * m.ao;
+    if (m.roughness < 0.65f)
+    {
+        const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal), bounce, m.roughness * m.roughness), m.normal);
+        if (dot(reflected, m.geometricNormal) > 0.0f)
+            radiance += SecondaryRadiance(p, m.geometricNormal, reflected) * f;
+    }
+    if (m.transmission > 0.0f)
+        radiance += SecondaryRadiance(p, m.geometricNormal, ray.Direction) * m.scatterColor * m.transmission;
+    return all(isfinite(radiance)) ? max(radiance, 0.0f) : 0.0f;
+}
+#endif

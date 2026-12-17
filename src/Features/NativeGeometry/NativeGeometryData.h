@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../NativeMaterials/MaterialPolicy.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -59,8 +61,10 @@ namespace NativeGeometry
 	struct MaterialSource
 	{
 		uint64_t identity = 0;
-		std::string diffusePath, normalPath;
-		uint64_t Bytes() const { return diffusePath.size() + normalPath.size(); }
+		std::string diffusePath, normalPath, propertiesPath, heightPath, emissionPath, featurePath, feature2Path;
+		NativeMaterials::Kind kind = NativeMaterials::Kind::Legacy;
+		uint32_t features = 0;
+		uint64_t Bytes() const { return diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size(); }
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		uint32_t clampMode = 3;
 	};

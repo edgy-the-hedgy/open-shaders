@@ -52,14 +52,7 @@ namespace NativeGeometry
 			attributeRecords.push_back(uint32_t(records.size() - 1));
 			attributeMeshes.push_back(shape.attributes);
 			alphaProvenance.push_back(shape.alphaProvenance);
-			if (!shape.material.diffusePath.empty()) {
-				const auto [material, added] = materialIndices.try_emplace(shape.material.diffusePath, uint32_t(diffusePaths.size()));
-				if (added)
-					diffusePaths.push_back(shape.material.diffusePath);
-				record.materialIndex = material->second;
-				record.uvTransform = shape.material.uvTransform;
-				record.clampMode = shape.material.clampMode;
-			}
+			materialTextures.Bind(record, shape.material);
 		}
 	}
 
@@ -131,7 +124,8 @@ namespace NativeGeometry
 					result->attributeBytes = attrAllocation;
 				}
 			}
-			result->diffusePaths = std::move(diffusePaths);
+			result->diffusePaths = std::move(materialTextures.paths);
+			result->linearTextures = std::move(materialTextures.linear);
 			Util::WriteNativeUpload(result->table.get(), records.data(), size_t(bytes));
 			result->surfaces = uint32_t(records.size());
 			result->supportedSurfaces = supported;

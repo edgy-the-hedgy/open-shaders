@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace NativeMaterials
+{
+	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage };
+	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u;
+
+	constexpr bool PackedPbr(std::string_view path)
+	{
+		return path.ends_with("_rmaos.dds") || path.ends_with("_rma.dds");
+	}
+
+	constexpr bool HeightMap(std::string_view path)
+	{
+		return path.ends_with("_p.dds") || path.ends_with("_h.dds") || path.ends_with("_height.dds");
+	}
+
+	constexpr bool EmissionMap(std::string_view path)
+	{
+		return path.ends_with("_g.dds") || path.ends_with("_e.dds") || path.ends_with("_emissive.dds");
+	}
+
+	constexpr Kind Classify(std::string_view diffuse, std::string_view properties, std::string_view height)
+	{
+		if (PackedPbr(properties))
+			return Kind::PBR;
+		if (properties.ends_with("_m.dds") || properties.ends_with("_cm.dds"))
+			return Kind::Complex;
+		if (HeightMap(height))
+			return Kind::Parallax;
+		if (diffuse.starts_with("textures\\actors\\character\\")) {
+			if (diffuse.find("eyes\\") != std::string_view::npos)
+				return Kind::Eye;
+			if (diffuse.find("hair") != std::string_view::npos)
+				return Kind::Hair;
+			if (diffuse.find("body") != std::string_view::npos || diffuse.find("head") != std::string_view::npos)
+				return Kind::Skin;
+		}
+		if (diffuse.starts_with("textures\\plants\\") || diffuse.starts_with("textures\\grass\\"))
+			return Kind::Foliage;
+		return Kind::Legacy;
+	}
+}

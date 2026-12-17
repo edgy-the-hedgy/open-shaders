@@ -21,6 +21,7 @@
 #include "Globals.h"
 #include "GpuPass.h"
 #include "RE/M/MainMenu.h"
+#include "RE/N/NiDirectionalLight.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/U/UI.h"
 #include "State.h"
@@ -194,14 +195,14 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness", "DXR world-space tangents" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness", "DXR world-space tangents", "DXR rendered lighting" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
 			primaryVisibility.Reset();
 		}
 		const char* descriptions[]{
-			"Native unlit textured world; no diagnostic override.",
+			"Native material and lighting evaluation; no diagnostic override.",
 			"Uniform test color: validates native image publication and composition.",
 			"White = ray hit; black = miss; magenta = unavailable.",
 			"Hashed colors = surface identities; black = miss; magenta = unavailable.",
@@ -215,7 +216,8 @@ void DX12NativeScene::DrawDevSettings()
 			"RGB = authored diffuse color, without lighting.",
 			"Hashed colors = authored material identities.",
 			"Green = positive tangent handedness; orange = negative handedness.",
-			"RGB = interpolated world-space tangent, mapped from [-1, 1] to [0, 1]."
+			"RGB = interpolated world-space tangent, mapped from [-1, 1] to [0, 1].",
+			"Native materials, clustered lights, shadows and secondary rays."
 		};
 		ImGui::TextWrapped("%s", descriptions[primaryDiagnosticMode < IM_ARRAYSIZE(descriptions) ? primaryDiagnosticMode : 0u]);
 		if (primaryDiagnosticMode >= DX12Native::kPrimaryDiagnosticNormals)
@@ -537,7 +539,7 @@ uint32_t DX12NativeScene::EffectivePrimaryMode() const
 {
 	if (globals::state && globals::state->IsDeveloperMode() && primaryDiagnosticMode != DX12Native::kPrimaryDiagnosticOff)
 		return primaryDiagnosticMode;
-	return DX12Native::kPrimaryDiagnosticTextured;
+	return DX12Native::kPrimaryRendered;
 }
 
 bool DX12NativeScene::WantsPrimaryDiagnostic() const
@@ -569,7 +571,23 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (mode != DX12Native::kPrimaryDiagnosticClear)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
-	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, mode, std::move(diffuse), required);
+	NativeRays::LightingInputs lighting;
+	if (mode == DX12Native::kPrimaryRendered) {
+		lighting.inventory = NativeLLF::Get().GetLatest();
+		if (lighting.inventory && lighting.inventory->scope != scope)
+			lighting.inventory.reset();
+		if (!Util::IsInterior()) {
+			const auto* manager = globals::game::smState;
+			const auto* sun = manager && manager->shadowSceneNode[0] ? manager->shadowSceneNode[0]->GetRuntimeData().sunLight : nullptr;
+			if (auto* directional = sun ? skyrim_cast<RE::NiDirectionalLight*>(sun->light.get()) : nullptr) {
+				const auto& data = directional->GetLightRuntimeData();
+				const auto& direction = directional->GetWorldDirection();
+				lighting.sunDirection = { -direction.x, -direction.y, -direction.z, 0 };
+				lighting.sunColor = { data.diffuse.red * data.fade, data.diffuse.green * data.fade, data.diffuse.blue * data.fade, 0 };
+			}
+		}
+	}
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, mode, std::move(diffuse), required, std::move(lighting));
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
@@ -1025,7 +1043,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		const auto* property = geometryRuntime.shaderProperty.get();
 		candidate.attributes = NativeGeometry::CaptureLayout(desc);
 		if (property && property->material) {
-			candidate.material = NativeGeometry::CaptureMaterial(property->material);
+			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property);
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
 		}
 	}

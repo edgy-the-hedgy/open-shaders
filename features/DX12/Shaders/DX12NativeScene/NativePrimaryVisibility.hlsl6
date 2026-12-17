@@ -14,6 +14,7 @@ Texture2D<float4> DiffuseTextures[] : register(t0, space1);
 SamplerState DiffuseSampler : register(s0);
 ByteAddressBuffer DiffuseReady : register(t0, space2);
 StructuredBuffer<NativeDynamicPart> DynamicParts : register(t0, space3);
+ByteAddressBuffer LightGrid : register(t0, space4);
 RWStructuredBuffer<uint4> Visibility : register(u0);
 RWTexture2D<float4> Diagnostic : register(u1);
 RWTexture2D<float> UpscaleDepth : register(u2);
@@ -41,6 +42,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 PreviousPositionAdjust;
     uint GuideFlags;
     uint3 GuidePadding;
+    float4 SunDirection, SunColor, Ambient;
 };
 
 struct PrimaryPayload
@@ -274,6 +276,9 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
     return all(isfinite(normal));
 }
 
+#include "NativeMaterialEvaluation.hlsli"
+#include "NativeLighting.hlsli"
+
 // FSR wants current device depth and previous-minus-current motion in normalized
 // screen UV. Reconstruct both from the same primary hit that supplied scene color.
 void WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
@@ -306,8 +311,17 @@ void WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
                 const float4 p = float4(local, 1.0f);
                 previousWorld = float3(dot(surface.previousRow0, p), dot(surface.previousRow1, p), dot(surface.previousRow2, p));
             }
+            else if (ReadTriangle(hit, kGeometryHasPreviousPositions, surface, indices, firstVertex) &&
+                surface.previousPositionBuffer < GeometryBufferCount)
+            {
+                const uint buffer = NonUniformResourceIndex(surface.previousPositionBuffer);
+                const float3 weights = DecodeBarycentrics(hit.barycentrics);
+                previousWorld = asfloat(GeometryBuffers[buffer].Load3(indices.x * 12u)) * weights.x +
+                    asfloat(GeometryBuffers[buffer].Load3(indices.y * 12u)) * weights.y +
+                    asfloat(GeometryBuffers[buffer].Load3(indices.z * 12u)) * weights.z;
+            }
             else
-                reactive = 1.0f; // Deforming skin has no previous vertex stream yet.
+                reactive = 1.0f;
         }
         if ((GuideFlags & 1u) != 0u)
         {
@@ -347,29 +361,15 @@ void PrimaryRayGen()
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin))
     {
-        payload.surface = kPrimaryMissSurface;
-        if ((SceneDomains & kPrimaryStaticScene) != 0u)
-            TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, payload);
-        if ((SceneDomains & kPrimaryDynamicScene) != 0u)
-        {
-            RayDesc movingRay = ray;
-            if (payload.distance >= 0.0f)
-                movingRay.TMax = min(movingRay.TMax, payload.distance);
-            PrimaryPayload moving = { kPrimaryMissSurface, 0u, 0u, -1.0f };
-            TraceRay(DynamicScene, RAY_FLAG_NONE, kDynamicReceiver, 0u, 0u, 0u, movingRay, moving);
-            if (moving.distance >= 0.0f && (payload.distance < 0.0f || moving.distance < payload.distance))
-            {
-                if (moving.surface != kPrimaryUnavailableSurface)
-                    moving.surface |= kPrimaryDynamicSurfaceBit;
-                payload = moving;
-            }
-        }
+        payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
 
     float3 color = 0.0f;
-    if (payload.surface == kPrimaryUnavailableSurface)
+    if (DiagnosticMode == kPrimaryRendered)
+        color = RenderNativeSurface(payload, ray, pixel);
+    else if (payload.surface == kPrimaryUnavailableSurface)
         color = float3(1.0f, 0.0f, 1.0f);
     else if (payload.surface != kPrimaryMissSurface)
     {

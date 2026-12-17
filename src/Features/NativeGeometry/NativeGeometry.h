@@ -2,6 +2,7 @@
 
 #include "../../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "NativeGeometryData.h"
+#include "../NativeMaterials/MaterialBindings.h"
 
 #include <d3d12.h>
 #include <memory>
@@ -23,6 +24,7 @@ namespace NativeGeometry
 		std::vector<winrt::com_ptr<ID3D12Resource>> buffers;
 		uint32_t surfaces = 0, supportedSurfaces = 0, alphaSurfaces = 0, attributeSurfaces = 0;
 		std::vector<std::string> diffusePaths;
+		std::vector<uint8_t> linearTextures;
 		uint64_t geometryBytes = 0, tableBytes = 0, attributeBytes = 0;
 	};
 
@@ -39,8 +41,7 @@ namespace NativeGeometry
 		std::vector<std::shared_ptr<const AttributeMesh>> attributeMeshes;
 		std::vector<std::shared_ptr<const AlphaProvenance>> alphaProvenance;
 		std::vector<uint32_t> attributeRecords;
-		std::vector<std::string> diffusePaths;
-		std::unordered_map<std::string, uint32_t> materialIndices;
+		NativeMaterials::TextureBindings materialTextures;
 		uint32_t supported = 0, alpha = 0;
 	};
 }

@@ -1,3 +1,5 @@
+#include "Features/NativeMaterials/MaterialBindings.h"
+#include "Features/NativeRays/LightGrid.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
@@ -1749,8 +1751,8 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	using namespace DX12Native;
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
-	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 176);
-	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 208);
+	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 224);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 256);
 	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
 	const NativeGeometry::DynamicPartRecord opaquePart;
 	CHECK(opaquePart.alphaTest == 0);
@@ -1888,4 +1890,43 @@ TEST_CASE("Player reconciliation preserves ambiguous surfaces and remaps survivi
 	CHECK(indices.front() == 3);
 	CHECK(indices.back() == 11);
 	CHECK(NativeGeometry::ReconcilePlayer(parts, indices).removed == 0);
+}
+
+TEST_CASE("Native material bindings separate color and linear views", "[dx12][geometry]")
+{
+	using namespace NativeMaterials;
+	CHECK(Classify("textures\\wall.dds", "textures\\wall_rmaos.dds", "") == Kind::PBR);
+	CHECK(Classify("textures\\wall.dds", "", "textures\\wall_p.dds") == Kind::Parallax);
+	CHECK(Classify("textures\\actors\\character\\eyes\\eye.dds", "", "") == Kind::Eye);
+	TextureBindings table;
+	NativeGeometry::MaterialSource material;
+	material.diffusePath = material.normalPath = "textures\\shared.dds";
+	material.kind = Kind::PBR;
+	NativeGeometry::SurfaceRecord a, b;
+	table.Bind(a, material);
+	table.Bind(b, material);
+	CHECK(a.materialIndex != a.normalIndex);
+	CHECK(a.normalIndex == b.normalIndex);
+	REQUIRE(table.paths.size() == 2);
+	CHECK(table.linear[0] == 0);
+	CHECK(table.linear[1] == 1);
+	CHECK(a.heightIndex == UINT32_MAX);
+}
+
+TEST_CASE("Native rays cluster publication bounds cell membership", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	const auto empty = BuildLightGrid({});
+	REQUIRE(empty.words.size() == 16);
+	CHECK(empty.words[3] == 0);
+	const LightRecord light{ { -100, 0, 0, 150 }, { 1, 1, 1, 1 }, { 0, 0, 0, 0 }, { 0, 0, 0, 1 } };
+	const auto grid = BuildLightGrid(std::vector<LightRecord>(kLightsPerCell + 1, light));
+	CHECK(grid.lights == kLightsPerCell + 1);
+	CHECK(grid.overflow > 0);
+	REQUIRE(grid.words[7] == (16 + grid.lights * 16) * 4);
+	for (size_t i = grid.words[7] / 4; i < grid.words.size(); i += kLightsPerCell + 1)
+		CHECK(grid.words[i] <= kLightsPerCell);
+	auto invalid = light;
+	invalid.positionRadius[3] = 0;
+	CHECK(BuildLightGrid({ invalid }).lights == 0);
 }

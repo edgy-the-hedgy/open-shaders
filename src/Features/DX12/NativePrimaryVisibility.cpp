@@ -1,5 +1,6 @@
 #include "NativePrimaryVisibility.h"
 #include "NativeProjectionPolicy.h"
+#include "../NativeRays/LightPublication.h"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
@@ -47,10 +48,11 @@ namespace DX12Native
 			Matrix unjitteredViewProjection, previousViewProjection;
 			float4 previousPositionAdjust;
 			uint32_t guideFlags, guidePadding[3]{};
+			std::array<float, 4> sunDirection{}, sunColor{}, ambient{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 416);
+		static_assert(sizeof(Constants) == 464);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -71,7 +73,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[10]{};
+				D3D12_ROOT_PARAMETER params[11]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -89,6 +91,8 @@ namespace DX12Native
 				params[8].Descriptor.RegisterSpace = 2;
 				params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[9].Descriptor.RegisterSpace = 3;
+				params[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				params[10].Descriptor.RegisterSpace = 4;
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -96,7 +100,7 @@ namespace DX12Native
 				sampler.MaxLOD = D3D12_FLOAT32_MAX;
 				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-				const D3D12_ROOT_SIGNATURE_DESC signature{ 10, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				const D3D12_ROOT_SIGNATURE_DESC signature{ 11, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				const auto serializedResult = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put());
 				if (FAILED(serializedResult) && errors)
@@ -168,19 +172,21 @@ namespace DX12Native
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid;
 			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 			std::shared_ptr<const Pipeline> pipeline;
 			std::shared_ptr<const TopLevel> scene;
-			std::shared_ptr<const CharacterCasterFrame> characters;
+			std::shared_ptr<const CharacterCasterFrame> characters, previousCharacters;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
 			bool dynamicDescriptors = false;
 			winrt::com_ptr<ID3D12Resource> dynamicPartTable;
 			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
+			std::vector<uint8_t> linearTextures;
+			uint64_t lightGridSerial = 0;
 #ifdef TRACY_ENABLE
 			winrt::com_ptr<ID3D12QueryHeap> timestamps;
 			winrt::com_ptr<ID3D12Resource> timestampReadback;
@@ -200,23 +206,60 @@ namespace DX12Native
 		{
 			std::vector<NativeGeometry::DynamicPartRecord> parts;
 			std::vector<ID3D12Resource*> buffers;
-			std::vector<std::string> paths;
+			NativeMaterials::TextureBindings textures;
 			std::vector<uint32_t> alphaPaths;
 		};
 
-		DynamicBindings CollectDynamicBindings(const NativeGeometry::Publication* geometry, const CharacterCasterFrame* characters)
+		const CharacterCasterFrame* ActorTopology(const CharacterCasterFrame* frame, CharacterSurface::Kind kind)
+		{
+			if (!frame)
+				return nullptr;
+			if (kind == CharacterSurface::Kind::PlayerGroup && frame->playerSource)
+				return frame->playerSource.get();
+			if (kind == CharacterSurface::Kind::NPCGroup && frame->actorSource)
+				return frame->actorSource.get();
+			return frame;
+		}
+
+		const CharacterSurface* CompatiblePrevious(const CharacterCasterFrame* current, const CharacterCasterFrame* previous,
+			const CharacterSurface& source)
+		{
+			if (!previous || !current || current->scope != previous->scope || source.kind == CharacterSurface::Kind::RigidMover)
+				return nullptr;
+			const auto* oldTopology = ActorTopology(previous, source.kind);
+			const auto* newTopology = ActorTopology(current, source.kind);
+			if (!oldTopology || !newTopology || oldTopology->topologyIndices.empty() ||
+				oldTopology->topologyIndices != newTopology->topologyIndices)
+				return nullptr;
+			for (const auto& candidate : previous->surfaces) {
+				if (candidate.kind != source.kind || !candidate.renderPositions || candidate.vertexCount != source.vertexCount ||
+					uint64_t(candidate.vertexCount) * 12u > candidate.renderPositions->GetDesc().Width ||
+					!candidate.partRecords || candidate.partRecords->size() != source.partRecords->size())
+					continue;
+				const auto compatible = std::ranges::equal(*candidate.partRecords, *source.partRecords, [](const auto& a, const auto& b) {
+					return a.objectIdentity && a.objectIdentity == b.objectIdentity && a.firstPrimitive == b.firstPrimitive &&
+						a.primitiveCount == b.primitiveCount && a.firstVertex == b.firstVertex && a.vertexCount == b.vertexCount;
+				});
+				if (compatible)
+					return &candidate;
+			}
+			return nullptr;
+		}
+
+		DynamicBindings CollectDynamicBindings(const NativeGeometry::Publication* geometry, const CharacterCasterFrame* characters,
+			const CharacterCasterFrame* previous)
 		{
 			using namespace NativeGeometry;
 			DynamicBindings result;
-			if (geometry)
-				result.paths = geometry->diffusePaths;
+			if (geometry) {
+				result.textures.paths = geometry->diffusePaths;
+				result.textures.linear = geometry->linearTextures;
+			}
 			if (!characters)
 				return result;
 			const auto bufferBase = geometry ? uint32_t(geometry->buffers.size()) : 0u;
 			std::unordered_map<ID3D12Resource*, uint32_t> bufferIndices;
-			std::unordered_map<std::string, uint32_t> materialIndices;
-			for (uint32_t i = 0; i < result.paths.size(); ++i)
-				materialIndices.try_emplace(result.paths[i], i);
+			result.textures.IndexExisting();
 			const auto bufferIndex = [&](ID3D12Resource* resource) {
 				const auto [found, inserted] = bufferIndices.try_emplace(resource, bufferBase + uint32_t(result.buffers.size()));
 				if (inserted)
@@ -231,6 +274,8 @@ namespace DX12Native
 					continue;
 				const auto positionBuffer = bufferIndex(source.renderPositions.get());
 				const auto indexBuffer = bufferIndex(source.renderIndices.get());
+				const auto* previousSurface = CompatiblePrevious(characters, previous, source);
+				const auto previousBuffer = previousSurface ? bufferIndex(previousSurface->renderPositions.get()) : UINT32_MAX;
 				for (size_t i = 0; i < source.partRecords->size(); ++i) {
 					const auto& part = (*source.partRecords)[i];
 					if (!ValidDynamicRange(part.firstPrimitive, part.primitiveCount, source.triangleCount) ||
@@ -247,6 +292,10 @@ namespace DX12Native
 					record.triangleCount = part.primitiveCount;
 					record.vertexCount = source.vertexCount;
 					record.flags = kGeometryHasTriangles;
+					if (previousBuffer != UINT32_MAX) {
+						record.previousPositionBuffer = previousBuffer;
+						record.flags |= kGeometryHasPreviousPositions;
+					}
 					const auto identity = uint64_t(part.objectIdentity);
 					record.stableIdentityLow = uint32_t(identity);
 					record.stableIdentityHigh = uint32_t(identity >> 32);
@@ -269,20 +318,13 @@ namespace DX12Native
 							(source.kind == CharacterSurface::Kind::RigidMover || posed ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
 						if (posed)
 							record.flags |= kGeometryPosedAttributes;
-						if (!part.material.diffusePath.empty()) {
-							const auto [found, inserted] = materialIndices.try_emplace(part.material.diffusePath, uint32_t(result.paths.size()));
-							if (inserted)
-								result.paths.push_back(part.material.diffusePath);
-							record.materialIndex = found->second;
-							record.clampMode = part.material.clampMode;
-							record.uvTransform = part.material.uvTransform;
-							if (part.alphaTest && (record.flags & kGeometryHasUV)) {
-								entry.alphaTest = 1;
-								entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
-								entry.alphaThreshold = part.alphaThreshold;
-								entry.materialAlpha = part.materialAlpha;
-								result.alphaPaths.push_back(record.materialIndex);
-							}
+						result.textures.Bind(record, part.material);
+						if (record.materialIndex != UINT32_MAX && part.alphaTest && (record.flags & kGeometryHasUV)) {
+							entry.alphaTest = 1;
+							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
+							entry.alphaThreshold = part.alphaThreshold;
+							entry.materialAlpha = part.materialAlpha;
+							result.alphaPaths.push_back(record.materialIndex);
 						}
 					}
 				}
@@ -347,13 +389,13 @@ namespace DX12Native
 				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
 				colorView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse) {
+				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse || frame.linearTextures != dynamic.textures.linear) {
 					std::vector<uint32_t> ready(diffuseCount, 0u);
 					for (size_t i = 0; i < diffuseCount; ++i) {
 						handle.ptr += step;
 						auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
 						const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
-						if (sameTextureSlots && texture == previous &&
+						if (sameTextureSlots && texture == previous && frame.linearTextures == dynamic.textures.linear &&
 							i < std::max<size_t>(1, frame.diffuseTextures.size())) {
 							ready[i] = texture ? 1u : 0u;
 							continue;
@@ -363,7 +405,9 @@ namespace DX12Native
 							texture.reset();
 						}
 						ready[i] = texture ? 1u : 0u;
-						colorView.Format = texture ? DirectX::MakeSRGB(texture->format) : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+						const bool linear = i < dynamic.textures.linear.size() && dynamic.textures.linear[i];
+						colorView.Format = texture ? (linear ? DirectX::MakeLinear(texture->format) : DirectX::MakeSRGB(texture->format)) :
+							DXGI_FORMAT_R8G8B8A8_UNORM;
 						colorView.Texture2D.MipLevels = texture ? texture->mips : 1;
 						device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &colorView, handle);
 					}
@@ -398,6 +442,7 @@ namespace DX12Native
 			frame.descriptorGeometry = geometry;
 			frame.dynamicDescriptors = bool(characters);
 			frame.diffuseTextures = std::move(diffuse);
+			frame.linearTextures = dynamic.textures.linear;
 		}
 
 		std::shared_ptr<Frame> CreateFrame(const GraphicsBackend& backend, NativeComposite::Extent extent,
@@ -507,7 +552,13 @@ namespace DX12Native
 		uint32_t mailboxMode = 0;
 		std::weak_ptr<const TopLevel> offeredScene;
 		std::weak_ptr<const CharacterCasterFrame> offeredCharacters;
-		uint64_t offeredSceneValue = 0, offeredCharacterValue = 0;
+		std::shared_ptr<const CharacterCasterFrame> temporalCurrent, temporalPrevious;
+		std::optional<NativeComposite::FrameIdentity> temporalIdentity;
+		uint64_t offeredSceneValue = 0, offeredCharacterValue = 0, offeredLightRevision = 0;
+		std::weak_ptr<const NativeLLF::Frame> lightInventory;
+		NativeRays::LightGrid lightGrid;
+		uint64_t lightGridSerial = 0;
+		bool lightInventoryPresent = false;
 		std::atomic<bool> busy{ false };
 		bool warned = false, pipelineUnavailable = false, retrySlot = false;
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
@@ -529,7 +580,7 @@ namespace DX12Native
 
 		void Run(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene,
 			std::shared_ptr<const CharacterCasterFrame> characters, DXGI_FORMAT format, uint32_t mode,
-			const NativeTextures::DiffuseResolver& resolveDiffuse)
+			const NativeTextures::DiffuseResolver& resolveDiffuse, const NativeRays::LightingInputs& lighting)
 		{
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish {
@@ -575,8 +626,10 @@ namespace DX12Native
 					}
 					// The compositor needs only the color image. Release actor/BLAS ownership as soon
 					// as the DXR producer retires, even when DX11 still owns the output slot.
-					if (slot && slot->characters && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))
+					if (slot && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
 						slot->characters.reset();
+						slot->previousCharacters.reset();
+					}
 #ifdef TRACY_ENABLE
 					if (slot && slot->timingPending && slot->readyValue &&
 						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
@@ -636,21 +689,35 @@ namespace DX12Native
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
-				const auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get());
+				if (!temporalIdentity || *temporalIdentity != camera.identity) {
+					const bool continuous = temporalIdentity && temporalIdentity->generation == camera.identity.generation &&
+						camera.identity.frame - temporalIdentity->frame == 1u && camera.historyValid;
+					temporalPrevious = continuous ? std::move(temporalCurrent) : nullptr;
+					temporalIdentity = camera.identity;
+				}
+				frame->previousCharacters = camera.historyValid ? temporalPrevious : nullptr;
+				const auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
 				NativeTextures::DiffuseSnapshot diffuse;
-				if (resolveDiffuse && !dynamicBindings.paths.empty()) {
+				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
-					if (mode == kPrimaryDiagnosticTextured)
-						diffuse = resolveDiffuse(dynamicBindings.paths, scope);
+					if (mode == kPrimaryRendered)
+						diffuse = resolveDiffuse(dynamicBindings.textures.paths, scope);
+					else if (mode == kPrimaryDiagnosticTextured) {
+						auto paths = dynamicBindings.textures.paths;
+						for (size_t i = 0; i < paths.size(); ++i)
+							if (dynamicBindings.textures.linear[i])
+								paths[i].clear();
+						diffuse = resolveDiffuse(paths, scope);
+					}
 					else if (!dynamicBindings.alphaPaths.empty()) {
 						// Keep descriptor indices stable without requesting unrelated diffuse textures.
-						std::vector<std::string> coveragePaths(dynamicBindings.paths.size());
+						std::vector<std::string> coveragePaths(dynamicBindings.textures.paths.size());
 						for (const auto index : dynamicBindings.alphaPaths)
-							coveragePaths[index] = dynamicBindings.paths[index];
+							coveragePaths[index] = dynamicBindings.textures.paths[index];
 						diffuse = resolveDiffuse(coveragePaths, scope);
 					}
 				}
-				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse)
+				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse || frame->linearTextures != dynamicBindings.textures.linear)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -671,7 +738,7 @@ namespace DX12Native
 						const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(guide.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 						commands->ResourceBarrier(1, &barrier);
 					}
-					const Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
+					Constants constants{ camera.inverseProjection.Transpose(), camera.inverseView.Transpose(),
 						float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0),
 						camera.renderExtent.width, camera.renderExtent.height, ProjectionMode(camera.inverseProjection.Transpose()), mode, camera.entry.viewData.viewProjMat.Transpose(),
 						(frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u),
@@ -681,6 +748,25 @@ namespace DX12Native
 						camera.entry.viewData.previousViewProjMatrixUnjittered.Transpose(),
 						float4(camera.entry.previousPosAdjust.x, camera.entry.previousPosAdjust.y, camera.entry.previousPosAdjust.z, 0),
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
+					constants.sunDirection = lighting.sunDirection;
+					constants.sunColor = lighting.sunColor;
+					constants.ambient = lighting.ambient;
+					if (!lightGridSerial || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
+						lightGrid = NativeRays::BuildLightPublication(lighting);
+						lightInventory = lighting.inventory;
+						lightInventoryPresent = bool(lighting.inventory);
+						++lightGridSerial;
+					}
+					if (frame->lightGridSerial != lightGridSerial) {
+						const auto lightBytes = uint64_t(lightGrid.words.size()) * sizeof(uint32_t);
+						if (!frame->lightingGrid || frame->lightingGrid->GetDesc().Width < lightBytes)
+							frame->lightingGrid = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+								CD3DX12_RESOURCE_DESC::Buffer(lightBytes), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeRays::LightGrid");
+						Util::WriteNativeUpload(frame->lightingGrid.get(), lightGrid.words.data(), size_t(lightBytes));
+						frame->lightGridSerial = lightGridSerial;
+						TracyPlot("NativeRays.ClusteredLights", int64_t(lightGrid.lights));
+						TracyPlot("NativeRays.ClusterOverflow", int64_t(lightGrid.overflow));
+					}
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					commands->SetComputeRootSignature(pipeline->root.get());
 					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
@@ -699,6 +785,7 @@ namespace DX12Native
 					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
 					commands->SetComputeRootShaderResourceView(8, frame->diffuseReady->GetGPUVirtualAddress());
 					commands->SetComputeRootShaderResourceView(9, frame->dynamicPartCount ? frame->dynamicPartTable->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
+					commands->SetComputeRootShaderResourceView(10, frame->lightingGrid->GetGPUVirtualAddress());
 					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 					commands->SetComputeRootDescriptorTable(3, gpu);
 #ifdef TRACY_ENABLE
@@ -733,6 +820,11 @@ namespace DX12Native
 				DX::ThrowIfFailed(commands->Close());
 				const auto ready = frame->ready.Next();
 				const auto consumerFenceValue = frame->consumed.Next();
+				if (frame->previousCharacters) {
+					const auto& previous = *frame->previousCharacters;
+					if (previous.readyFence && previous.readyFence->GetCompletedValue() < previous.readyValue)
+						DX::ThrowIfFailed(backend.commandQueue->Wait(previous.readyFence.get(), previous.readyValue));
+				}
 				if (frame->characters) {
 					const auto& dynamic = *frame->characters;
 					const auto completed = dynamic.readyFence->GetCompletedValue();
@@ -790,12 +882,14 @@ namespace DX12Native
 				TracyPlot("NativeVisibility.dispatchPixels", int64_t(traversal ? uint64_t(camera.renderExtent.width) * camera.renderExtent.height : 0));
 				TracyPlot("NativeVisibility.slotBytes", int64_t(frame->allocationBytes));
 				std::scoped_lock lock(mutex);
+				temporalCurrent = frame->characters;
 				mailbox = std::move(output);
 				mailboxMode = mode;
 				offeredScene = sceneInput;
 				offeredCharacters = characterInput;
 				offeredSceneValue = sceneValue;
 				offeredCharacterValue = characterValue;
+				offeredLightRevision = lighting.inventory ? lighting.inventory->revision : 0;
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -814,9 +908,9 @@ namespace DX12Native
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, bool required)
+		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, bool required, NativeRays::LightingInputs lighting)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticTangents || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryRendered || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (!required && mode != kPrimaryDiagnosticClear && !scene && !characters)
@@ -833,6 +927,7 @@ namespace DX12Native
 				NativeComposite::MatchesDiagnostic(current->mailbox->identity, current->mailbox->cameraRevision,
 					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
 				current->mailbox->format == format &&
+				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
 				(mode == kPrimaryDiagnosticClear ||
 					((!scene || (current->offeredScene.lock() == scene && current->offeredSceneValue == scene->producerValue)) &&
 						(!characters || (current->offeredCharacters.lock() == characters && current->offeredCharacterValue == characters->readyValue))));
@@ -856,8 +951,8 @@ namespace DX12Native
 				continue;
 			}
 			const auto scheduler = DX12::GetTaskScheduler();
-			auto task = [current, camera, scene, characters, format, mode, diffuse] {
-				current->Run(*camera, scene, characters, format, mode, diffuse);
+			auto task = [current, camera, scene, characters, format, mode, diffuse, lighting] {
+				current->Run(*camera, scene, characters, format, mode, diffuse, lighting);
 			};
 			if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, task)) {
 				++current->rejected;

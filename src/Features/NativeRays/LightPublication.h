@@ -1,0 +1,34 @@
+#pragma once
+
+#include "LightGrid.h"
+#include "LightingInputs.h"
+#include "../NativeLLF/NativeLLF.h"
+#include "Utils/PointLightFlags.h"
+#include "../LightLimitFix/RadiusMath.h"
+
+namespace NativeRays
+{
+	inline LightGrid BuildLightPublication(const LightingInputs& inputs)
+	{
+		using namespace DX12Native::WorldClusters;
+		std::vector<LightRecord> lights;
+		if (inputs.inventory) {
+			for (const auto& source : inputs.inventory->sources) {
+				const auto& l = source.light;
+				if (l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::Disabled))
+					continue;
+				const Sphere sphere{ { l.position.x, l.position.y, l.position.z }, l.radius };
+				if (!Valid(sphere) || !std::isfinite(l.fade) || l.fade <= 0 ||
+					!std::isfinite(l.color.x) || !std::isfinite(l.color.y) || !std::isfinite(l.color.z))
+					continue;
+				lights.push_back({ { l.position.x, l.position.y, l.position.z, l.radius },
+					{ std::max(l.color.x, 0.0f), std::max(l.color.y, 0.0f), std::max(l.color.z, 0.0f), l.fade },
+					{ l.nativeSpot.x, l.nativeSpot.y, l.nativeSpot.z, l.nativeSpot.w },
+					{ source.attenuation.fadeZone, source.attenuation.sizeBias,
+						(l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::InverseSquare)) ? ISLMath::ScaledUnitsSq : 0.0f,
+						(l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::Particle)) ? 4.0f : std::max(l.falloffExponent, 1.0f) } });
+			}
+		}
+		return BuildLightGrid(std::move(lights));
+	}
+}

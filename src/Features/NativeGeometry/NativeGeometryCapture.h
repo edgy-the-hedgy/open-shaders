@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NativeGeometryData.h"
+#include "../NativeMaterials/MaterialCapture.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
 #include "../../../package/Shaders/Common/NativeGeometryABI.hlsli"
 #include "RE/B/BSLightingShaderMaterialBase.h"
@@ -73,66 +74,5 @@ namespace NativeGeometry
 		return result->flags ? result : nullptr;
 	}
 
-	// Capture a representative source diffuse for every lighting material. Specialized
-	// shading (parallax, multilayer, face tint, etc.) is evaluated separately.
-	inline MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {})
-	{
-		MaterialSource result;
-		if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
-			return result;
-		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(material);
-		uint64_t hash = 14695981039346656037ull;
-		const auto add = [&](uint8_t byte) { hash = (hash ^ byte) * 1099511628211ull; };
-		if (const auto textures = lighting.GetTextureSet(); textures) {
-			for (uint32_t slot = 0; slot < NativeTextures::kAuthoredSlots; ++slot) {
-				std::string path;
-				if (const auto* authored = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot)))
-					path = Util::NormalizeTexturePath(authored);
-				add(uint8_t(slot));
-				for (const unsigned char byte : path)
-					add(byte);
-				add(0);
-				if (slot == 0)
-					result.diffusePath = path;
-				else if (slot == NativeTextures::kNormalSlot && Util::IsValidTexturePath(path))
-					result.normalPath = path;
-			}
-		}
-		const auto validSource = [](std::string_view path) {
-			return Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix);
-		};
-		// Alpha-baked geometry must sample the same original diffuse as its coverage.
-		const auto alphaSource = Util::NormalizeTexturePath(alphaDiffusePath);
-		if (validSource(alphaSource))
-			result.diffusePath = alphaSource;
-		else if (!validSource(result.diffusePath) && lighting.diffuseTexture)
-			result.diffusePath = Util::NormalizeTexturePath(lighting.diffuseTexture->name.c_str());
-		if (!validSource(result.diffusePath))
-			result.diffusePath.clear();
-		// Include the effective path even when it came from a live texture binding.
-		add(0xff);
-		for (const unsigned char byte : result.diffusePath)
-			add(byte);
-		add(0);
-		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
-			const auto feature = uint32_t(material->GetFeature());
-			for (uint32_t shift = 0; shift < 32; shift += 8)
-				add(uint8_t(feature >> shift));
-		}
-		result.uvTransform = { lighting.texCoordScale[0].x, lighting.texCoordScale[0].y,
-			lighting.texCoordOffset[0].x, lighting.texCoordOffset[0].y };
-		for (float value : result.uvTransform)
-			if (!std::isfinite(value))
-				result.diffusePath.clear();
-		result.clampMode = uint32_t(lighting.textureClampMode) & 3u;
-		add(uint8_t(result.clampMode));
-		for (const auto value : result.uvTransform) {
-			const auto bits = std::bit_cast<uint32_t>(value);
-			for (uint32_t shift = 0; shift < 32; shift += 8)
-				add(uint8_t(bits >> shift));
-		}
-		if (!result.diffusePath.empty() || !result.normalPath.empty())
-			result.identity = hash ? hash : 1;
-		return result;
-	}
+	using NativeMaterials::CaptureMaterial;
 }

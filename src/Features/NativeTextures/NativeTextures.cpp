@@ -90,7 +90,7 @@ namespace NativeTextures
 			if (source.header != HeaderState::Ready || source.resident || source.residencyQueued || source.residencyFailed)
 				return;
 			const bool diffuse = source.diffuseRequested && Clock::now() - source.lastDiffuseRequest < kDiagnosticIdle &&
-				DiffuseSourceEligible(source.metadata, source.bytes);
+				!source.metadata.IsCubemap() && MaterialSourceEligible(source.metadata, source.bytes);
 			if (!diffuse && (!source.substituted || !MaterialSourceEligible(source.metadata, source.bytes)))
 				return;
 			if (diffuse && prioritize)
@@ -404,7 +404,7 @@ namespace NativeTextures
 				if (inserted)
 					current->pending.push_back(path);
 				current->QueueResidency(path, source);
-				if (source.resident && DiffuseSourceEligible(source.metadata, source.bytes))
+				if (source.resident && !source.metadata.IsCubemap() && MaterialSourceEligible(source.metadata, source.bytes))
 					result[i] = source.resident;
 			}
 			return result;
@@ -494,7 +494,7 @@ namespace NativeTextures
 					++diffuseHeaderPending;
 				else if (source.header == HeaderState::Unavailable)
 					++diffuseHeaderUnavailable;
-				else if (!DiffuseSourceEligible(source.metadata, source.bytes))
+				else if (source.metadata.IsCubemap() || !MaterialSourceEligible(source.metadata, source.bytes))
 					++diffuseIneligible;
 				else if (source.residencyFailed)
 					++diffuseUploadFailed;

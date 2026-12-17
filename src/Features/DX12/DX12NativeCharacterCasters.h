@@ -460,17 +460,18 @@ namespace DX12Native
 		}
 
 		// Reuse the static alpha capture convention; animated cutouts are evaluated at ray hits.
-		static void CaptureRenderingMaterial(CharacterPart& part, const RE::BSShaderMaterial* material,
+		static void CaptureRenderingMaterial(CharacterPart& part, const RE::BSShaderProperty* property,
 			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc)
 		{
-			part.material = NativeGeometry::CaptureMaterial(material);
+			const auto* material = property ? property->material : nullptr;
+			part.material = NativeGeometry::CaptureMaterial(material, {}, property);
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 				return;
 			const auto coverage = DX12::CaptureAlphaBakeMaterial(*alpha,
 				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc);
 			if (!coverage || !part.attributes || !(part.attributes->flags & NativeGeometry::kGeometryHasUV))
 				return;
-			part.material = NativeGeometry::CaptureMaterial(material, coverage->path);
+			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property);
 			if (part.material.diffusePath.empty())
 				return;
 			part.alphaTest = true;
@@ -536,7 +537,7 @@ namespace DX12Native
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				CaptureRenderingMaterial(part, runtime.shaderProperty ? runtime.shaderProperty->material : nullptr,
+				CaptureRenderingMaterial(part, runtime.shaderProperty.get(),
 					runtime.alphaProperty.get(), desc);
 				out.partRecords.push_back(std::move(part));
 			}
@@ -625,7 +626,7 @@ namespace DX12Native
 				part.bindPose = true;
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
-				CaptureRenderingMaterial(part, property ? property->material : nullptr, runtime.alphaProperty.get(), desc);
+				CaptureRenderingMaterial(part, property, runtime.alphaProperty.get(), desc);
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
