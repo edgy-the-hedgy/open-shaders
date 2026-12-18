@@ -273,6 +273,31 @@ bool SkyMap(uint index, float2 uv, bool repeatMap, out float4 texel)
     return SampleSourceDiffuse(s, uv, texel);
 }
 
+// The DDS alpha convention and the NiAlphaProperty operator are independent.
+// Convert to straight linear RGB before blending two different weather maps.
+float4 NativeSkyTexel(float4 texel, uint mode, uint state)
+{
+    if (mode == 2u || (mode == 0u && (state & 255u) == 0x71u))
+        texel.rgb = texel.a > 0.0f ? texel.rgb / texel.a : 0.0f;
+    if (mode == 3u) texel.a = 1.0f;
+    return texel;
+}
+
+float3 BlendNativeSkyLayer(float3 sky, float4 texel, float4 tint, uint state, float coverage)
+{
+    const float alpha = saturate(texel.a * tint.a);
+    if (coverage <= 0.0f || alpha <= 0.0f ||
+        !NativeAlphaPass(alpha, float((state >> 8u) & 255u) / 255.0f, (state >> 16u) & 7u))
+        return sky;
+    uint blend = state & 255u;
+    // Sky passes without explicit blending still need texture coverage.
+    if (blend == 0u || blend == 0x11u) blend = 0x77u;
+    float3 src = texel.rgb * tint.rgb;
+    if (blend == 0x71u) src *= alpha; // ONE, INV_SRC_ALPHA
+    else if (((blend - 1u) & 15u) == 0u) src *= tint.a; // emissive ONE
+    return lerp(sky, NativeBlend(src, sky, alpha, blend), saturate(coverage));
+}
+
 // The same two extinction profiles as Effects11/SkyScattering. Remove the
 // zenith optical depth because Skyrim has already exposed the source colors.
 float3 NativeCelestialTransmittance(float elevation)
@@ -314,6 +339,14 @@ float3 SkyRadiance(float3 direction)
     const float solarAngle = clamp(dot(direction, solarAxis), -1.0f, 1.0f);
     const float sunCosine = saturate(solarAngle);
     const float3 transmission = NativeCelestialTransmittance(altitude);
+    // Far terrain converges to the weather's fog color. Carry that boundary
+    // onto the dome through the same optical column, without fogging it twice.
+    if (FogFarColor.w > 0.0f && SubmergedColor.w <= 0.0f)
+    {
+        const float3 horizonTransmission = direction.z >= 0.0f ? transmission : NativeCelestialTransmittance(-direction.z);
+        const float haze = 1.0f - dot(horizonTransmission, float3(0.2126f, 0.7152f, 0.0722f));
+        sky = lerp(sky, FogFarColor.rgb, saturate(haze * FogParameters.w));
+    }
     const float3 sunTint = max(0.0f, SkySunColor.rgb) * smoothstep(-0.15f, 0.04f, solarAxis.z);
     const float3 sunGlow = sunTint * max(SunGlare.rgb, 0.0f) * NativeSkyPhase(solarAngle, 0.76f);
     float3 moonGlow = 0.0f;
@@ -345,8 +378,11 @@ float3 SkyRadiance(float3 direction)
         if (SkyMap(CelestialMaps.w, starUV, true, stars))
             sky += transmission * starTint * stars.rgb * stars.a * SkyLayers.x * fade;
     }
-    bool sunReady = false;
-    [unroll] for (uint i = 0u; i < 3u; ++i)
+    // Only a missing sun asset needs an analytic disc. A ray outside the
+    // authored quad must never switch to a second sun at its edge.
+    if (DiscDirections[0].w > 0.0f && !NativeTextureReady(CelestialMaps.x))
+        sky += transmission * sunTint * pow(sunCosine, 16384.0f);
+    [loop] for (uint i = 0u; i < 3u; ++i)
     {
         const float4 axis = DiscDirections[i];
         const float depth = dot(axis.xyz, direction);
@@ -354,13 +390,26 @@ float3 SkyRadiance(float3 direction)
         const float3 right = SafeNormal(cross(axis.xyz, float3(0, 0, 1)), float3(1, 0, 0));
         const float3 up = cross(right, axis.xyz);
         const float2 uv = 0.5f + float2(dot(direction, right), -dot(direction, up)) * (0.5f / (depth * axis.w));
-        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        // The bounding sphere encloses a square. Reject its corners before
+        // sampling, including for textures which have no authored alpha.
+        const float radius = length(2.0f * uv - 1.0f);
+        if (radius >= 1.0f) continue;
         float4 disc;
         if (!SkyMap(CelestialMaps[i], uv, false, disc)) continue;
-        if (i == 0u) sunReady = true;
-        sky = lerp(sky, transmission * disc.rgb * DiscColors[i].rgb, saturate(disc.a * DiscColors[i].a));
+        const uint state = DiscModes[i];
+        const uint mode = (state >> 20u) & 7u;
+        disc = NativeSkyTexel(disc, mode, state);
+        const float pixelRadius = abs(InverseProjection[1][1]) * 2.0f / (max(float(Size.y), 1.0f) * axis.w);
+        float edge = saturate((1.0f - radius) / max(pixelRadius, 1e-5f));
+        // Legacy DDS files often have no alpha declaration. An opaque corner
+        // identifies black-backed maps without suppressing a dark moon phase
+        // inside an authored cutout. The threshold is one encoded 8-bit step.
+        if (mode == 3u || (mode == 0u && disc.a >= 1.0f &&
+            DiffuseTextures[NonUniformResourceIndex(CelestialMaps[i])].Load(int3(0, 0, 0)).a >= 1.0f))
+            edge *= saturate(max(disc.r, max(disc.g, disc.b)) * (255.0f * 12.92f));
+        disc.rgb *= transmission;
+        sky = BlendNativeSkyLayer(sky, disc, DiscColors[i], state, edge);
     }
-    if (!sunReady) sky += transmission * sunTint * pow(sunCosine, 16384.0f);
     // The projected cloud dome is shared by camera and reflected sky rays.
     if (altitude > 0.0f && SkyLayers.w > 0.0f)
     {
@@ -380,14 +429,21 @@ float3 SkyRadiance(float3 direction)
             const float2 uv = projected.xy + layer.uv.xy;
             float4 cloud, prior;
             const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
+            const uint modes = uint(layer.uv.w);
+            cloud = NativeSkyTexel(cloud, modes & 7u, uint(layer.uv.z));
             const float blend = saturate(asfloat(layer.textures.z));
             if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, uv, true, prior))
+            {
+                prior = NativeSkyTexel(prior, (modes >> 3u) & 7u, uint(layer.uv.z));
                 cloud = resident ? lerp(prior, cloud, blend) : prior;
+            }
             else if (!resident) continue;
-            const float alpha = saturate(layer.color.a * cloud.a * projected.z);
+            const float opacity = saturate(layer.color.a * projected.z);
+            const float alpha = saturate(opacity * cloud.a);
             const float luminance = saturate(dot(cloud.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
             const float visibility = luminance * exp(-alpha * max(SkyLayers.y, 1.0f) * 2.0f);
-            sky = lerp(sky, cloud.rgb * layer.color.rgb + relight * visibility, alpha);
+            cloud.rgb = cloud.rgb * layer.color.rgb + relight * visibility;
+            sky = BlendNativeSkyLayer(sky, cloud, float4(1, 1, 1, opacity), uint(layer.uv.z), 1.0f);
         }
     }
     return max(sky, 0.0f);
@@ -592,7 +648,9 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
     const float3 direction = ray.Direction;
     // Only transparent hits need deferred evaluation. RGB blend factors
     // can depend on the resolved destination, so evaluate from back to front.
-    uint4 layers[16];
+    // The terminal probe may itself be transparent. Retain it for normal
+    // back-to-front blending instead of promoting its whole quad to opaque.
+    uint4 layers[17];
     uint count = 0u;
     float remainingLight = 1.0f;
     float traveled = startDistance;
@@ -614,7 +672,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
         traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
-        if (layer == layerLimit || code == 0x11u || (code == 0x77u && opacity >= 1.0f))
+        if (code == 0x11u || (code == 0x77u && opacity >= 1.0f))
         {
             background = local;
             reachedSky = false;

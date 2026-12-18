@@ -39,6 +39,9 @@
 #	include "RE/B/BSStripPSysData.h"
 #endif
 #include "RE/B/BSSkyShaderProperty.h"
+#include "RE/B/BSMultiBoundNode.h"
+#include "RE/I/ImageSpaceManager.h"
+#include "RE/T/TESObjectSTAT.h"
 #include "RE/S/Sky.h"
 #include "RE/S/Stars.h"
 #include "RE/T/TES.h"
@@ -70,6 +73,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <numbers>
 #include <ranges>
 #include <tuple>
 #include <string_view>
@@ -976,6 +980,52 @@ namespace
 		return std::isfinite(value) ? std::max(value, 0.f) : fallback;
 	}
 
+	// The sky and lighting constants are authored colors. DDS SRVs already
+	// decode sRGB, so decode only their tints here, once per frame.
+	float WeatherLinear(float x)
+	{
+		x = EnvironmentValue(x, 0.f);
+		return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f);
+	}
+
+	std::array<float, 4> WeatherColorLinear(const RE::NiColor& color)
+	{
+		return { WeatherLinear(color.red), WeatherLinear(color.green), WeatherLinear(color.blue), 1.f };
+	}
+
+	// Prepared references already exclude sky statics. Apply the same rule
+	// to live observations, including effect quads attached to the sky root.
+	bool IsSkySurface(RE::BSGeometry& geometry, RE::TESObjectREFR* owner)
+	{
+		if (owner) {
+			const auto* base = owner->GetBaseObject();
+			const auto* object = base ? base->As<RE::TESObjectSTAT>() : nullptr;
+			if (object && object->IsSkyObject())
+				return true;
+			if (owner->IsActor() || object)
+				return false;
+		}
+		const auto* sky = globals::game::sky;
+		if (!sky) return false;
+		uint32_t depth = 0;
+		for (RE::NiAVObject* node = &geometry; node && depth++ < NativeGeometry::kSceneOwnerDepth; node = node->parent) {
+			if (node == sky->root.get() || node == sky->moonsRoot.get())
+				return true;
+		}
+		return false;
+	}
+
+	uint32_t SkyBlendState(RE::BSGeometry& geometry)
+	{
+		const auto* alpha = geometry.GetGeometryRuntimeData().alphaProperty.get();
+		uint32_t flags = NativeMaterials::BlendCode(alpha);
+		if (alpha && alpha->GetAlphaTesting()) {
+			flags |= uint32_t(alpha->alphaThreshold) << 8u;
+			flags |= ((uint32_t(alpha->alphaFlags) >> 10u) & 7u) << 16u;
+		}
+		return flags;
+	}
+
 	// Keep the filenames for one five-cell neighborhood. Only the texture
 	// catalog does file I/O, and only if a published mesh requests flow.
 	void CaptureFlowGrid(NativeRays::EnvironmentInputs& environment, const RE::TESWorldSpace* world,
@@ -1088,12 +1138,15 @@ namespace
 			if (!property) return;
 			const auto& color = property->kBlendColor;
 			const float radius = Util::GetBillboardHalfTan(geometry, sky.root->world.translate, 0.f);
-			if (!(radius > 0.f && color.alpha > 0.f)) return;
+			if (!(radius > 0.f && color.alpha > 0.f) || !std::isfinite(radius)) return;
 			environment.disc[i] = { direction.x, direction.y, direction.z, radius };
-			environment.tint[i] = { color.red, color.green, color.blue, color.alpha };
+			environment.tint[i] = { WeatherLinear(color.red), WeatherLinear(color.green), WeatherLinear(color.blue),
+				std::clamp(EnvironmentValue(color.alpha, 0.f), 0.f, 1.f) };
+			environment.discModes[i] = SkyBlendState(*geometry);
 			environment.textures[i] = baseMap(property);
 		};
-		if (sky.sun) captureDisc(0, sky.sun->sunBase.get(), Util::GetSunDirection());
+		if (sky.sun && Util::GetSunVisibility() > 0.f)
+			captureDisc(0, sky.sun->sunBase.get(), Util::GetSunDirection());
 		const auto captureMoon = [&](size_t i, const RE::Moon* moon) {
 			if (moon && moon->root && !moon->root->GetAppCulled() && moon->moonNode && !moon->moonNode->GetAppCulled())
 				captureDisc(i, moon->moonMesh.get(), Util::GetMoonDirection(moon));
@@ -1106,7 +1159,7 @@ namespace
 			const auto& stars = sky.skyColor[RE::TESWeather::ColorTypes::kStars];
 			const std::array<float, 3> tint{ stars.red, stars.green, stars.blue };
 			for (size_t i = 0; i < 3; ++i)
-				environment.starBasis[i] = { rotation[0][i], rotation[1][i], rotation[2][i], EnvironmentValue(tint[i], 1.f) };
+				environment.starBasis[i] = { rotation[0][i], rotation[1][i], rotation[2][i], WeatherLinear(tint[i]) };
 			Util::ForEachGeometryWhile(sky.stars->stars.get(), [&](RE::BSGeometry* geometry) {
 				if (geometry && !geometry->GetAppCulled())
 					environment.textures[3] = baseMap(skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get()));
@@ -1140,8 +1193,8 @@ namespace
 			if (!property || !(property->kBlendColor.alpha > 0.f)) continue;
 			NativeRays::EnvironmentInputs::Cloud layer;
 			const auto& tint = property->kBlendColor;
-			layer.color = { EnvironmentValue(tint.red, 1.f), EnvironmentValue(tint.green, 1.f),
-				EnvironmentValue(tint.blue, 1.f), std::min(EnvironmentValue(tint.alpha, 0.f), 1.f) };
+			layer.color = { WeatherLinear(tint.red), WeatherLinear(tint.green),
+				WeatherLinear(tint.blue), std::min(EnvironmentValue(tint.alpha, 0.f), 1.f) };
 			// Live properties carry the actual TEXLERP pairing and fraction. Weather
 			// paths remain authoritative when either source was replaced by a dummy.
 			const auto authored = property->usCloudLayer;
@@ -1158,6 +1211,7 @@ namespace
 			layer.uv = domes.CloudOffset(slot, hours, {
 				std::lerp(double(from->cloudLayerSpeedX[slot]), double(to->cloudLayerSpeedX[slot]), double(layer.blend)),
 				std::lerp(double(from->cloudLayerSpeedY[slot]), double(to->cloudLayerSpeedY[slot]), double(layer.blend)) });
+			layer.uv[2] = float(SkyBlendState(*geometry));
 			const auto base = baseMap(property);
 			const auto blend = texturePath(property->pBlendTexture ? property->pBlendTexture->name.c_str() : nullptr);
 			if (currentEnabled && previousEnabled && !base.empty() && !blend.empty() && base != blend && std::isfinite(property->fBlendValue)) {
@@ -1292,18 +1346,25 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			const auto& transform = manager->directionalAmbientTransform;
 			const auto& m = transform.rotate;
 			const auto& t = transform.translate;
-			lighting.ambient = { t.x, t.y, t.z, exterior ? 1.0f : 0.0f };
-			lighting.ambientX = { m.entry[0][0], m.entry[1][0], m.entry[2][0], 0 };
-			lighting.ambientY = { m.entry[0][1], m.entry[1][1], m.entry[2][1], 0 };
-			lighting.ambientZ = { m.entry[0][2], m.entry[1][2], m.entry[2][2], 0 };
+			// Match State's six DALC directions before fitting linear first-order
+			// coefficients. Decoding signed derivatives individually loses hue.
+			const float center[]{ t.x, t.y, t.z };
+			float* slopes[]{ lighting.ambientX.data(), lighting.ambientY.data(), lighting.ambientZ.data() };
+			lighting.ambient = { 0.f, 0.f, 0.f, exterior ? 1.f : 0.f };
+			for (size_t c = 0; c < 3; ++c) {
+				for (size_t axis = 0; axis < 3; ++axis) {
+					const float positive = WeatherLinear(center[c] + m.entry[c][axis]);
+					const float negative = WeatherLinear(center[c] - m.entry[c][axis]);
+					lighting.ambient[c] += (positive + negative) / 6.f;
+					slopes[axis][c] = (positive - negative) * 0.5f;
+				}
+			}
 		}
 		// The engine's interpolated fog remains valid when an interior hides the sky.
 		if (const auto* sky = globals::game::sky; sky && std::isfinite(sky->fogNear) && std::isfinite(sky->fogFar) &&
 			sky->fogFar > std::max(0.f, sky->fogNear) && std::isfinite(sky->fogClamp) && sky->fogClamp > 0.f) {
 			const auto fogColor = [&](auto index) {
-				const auto& c = sky->skyColor[static_cast<uint32_t>(index)];
-				const auto clean = [](float x) { return std::isfinite(x) ? std::max(x, 0.f) : 0.f; };
-				return std::array<float, 4>{ clean(c.red), clean(c.green), clean(c.blue), 1.f };
+				return WeatherColorLinear(sky->skyColor[static_cast<uint32_t>(index)]);
 			};
 			lighting.fogNearColor = fogColor(RE::TESWeather::ColorTypes::kFogNear);
 			lighting.fogFarColor = fogColor(RE::TESWeather::ColorTypes::kFogFar);
@@ -1316,14 +1377,19 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				const auto& data = directional->GetLightRuntimeData();
 				const auto& direction = directional->GetWorldDirection();
 				lighting.sunDirection = { -direction.x, -direction.y, -direction.z, 0 };
-				lighting.sunColor = { data.diffuse.red * data.fade, data.diffuse.green * data.fade, data.diffuse.blue * data.fade, 0 };
+				// State.cpp applies image-space sunlight scale before Color::DirectionalLight.
+				// Its pi factor converts Skyrim's Lambert response to irradiance.
+				auto* image = RE::ImageSpaceManager::GetSingleton();
+				const float gain = EnvironmentValue(data.fade, 0.f) *
+					(image ? EnvironmentValue(image->GetImageSpaceData().baseData.hdr.sunlightScale, 1.f) : 1.f);
+				const auto solar = [gain](float channel) { return std::numbers::pi_v<float> * WeatherLinear(channel * gain); };
+				lighting.sunColor = { solar(data.diffuse.red), solar(data.diffuse.green), solar(data.diffuse.blue), 0.f };
 			}
 			if (auto sky = globals::game::sky; sky && !sky->flags.any(RE::Sky::Flags::kHideSky)) {
 				// Sky owns already-interpolated weather/time-of-day colors. Capture the
 				// values, not mutable weather pointers, before submitting the native job.
 				const auto color = [&](auto index) {
-					const auto& c = sky->skyColor[index];
-					return std::array<float, 4>{ c.red, c.green, c.blue, 1.0f };
+					return WeatherColorLinear(sky->skyColor[index]);
 				};
 				using WeatherColor = RE::TESWeather::ColorTypes;
 				for (size_t i = 0; i < skyTuning.size(); ++i)
@@ -1335,11 +1401,8 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				lighting.skyHorizon = color(WeatherColor::kHorizon);
 				lighting.environment.waterMultiplier = color(WeatherColor::kWaterMultiplier);
 				CaptureCelestialLayers(lighting.environment, *sky, skyDomeCache);
-				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
-					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
-						const auto& c = property->kBlendColor;
-						lighting.skySunColor = { c.red * c.alpha, c.green * c.alpha, c.blue * c.alpha, c.alpha };
-					}
+				const auto& disc = lighting.environment.tint[0];
+				lighting.skySunColor = { disc[0] * disc[3], disc[1] * disc[3], disc[2] * disc[3], disc[3] };
 			} else {
 				lighting.ambient[3] = 0.0f;
 			}
@@ -1890,7 +1953,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 				bool read = false;
 				auto* reference = Util::FindSceneOwner(&geometry, false, &read, NativeGeometry::kSceneOwnerDepth, true);
 				const auto* player = globals::game::player;
-				if ((read && reference && reference->IsActor() && NativeGeometry::IsUnderRoot(&geometry, reference->Get3D(false))) ||
+				if (IsSkySurface(geometry, read ? reference : nullptr) ||
+					(read && reference && reference->IsActor() && NativeGeometry::IsUnderRoot(&geometry, reference->Get3D(false))) ||
 					(player && (NativeGeometry::IsUnderRoot(&geometry, player->Get3D(true)) ||
 						NativeGeometry::IsUnderRoot(&geometry, player->Get3D(false))))) {
 					if (characterCasters)
@@ -1960,6 +2024,12 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		fullNative ? NativeGeometry::kSceneOwnerDepth : 16u, fullNative);
 	if (!ancestryRead)
 		return;
+	if (fullNative && IsSkySurface(geometry, reference)) {
+		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
+		if (characterCasters)
+			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
+		return;
+	}
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
 	// Blended material state and transforms stay live even on fixed references.
 	using ShaderFlag = RE::BSShaderProperty::EShaderPropertyFlag;

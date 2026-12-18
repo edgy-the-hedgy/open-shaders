@@ -58,6 +58,7 @@ namespace DX12Native
 			};
 			std::array<Cloud, 32> clouds{};
 			std::array<uint32_t, 4> textures{};
+			std::array<uint32_t, 4> discModes{};
 			std::array<std::array<float, 4>, 3> disc{}, tint{};
 			std::array<std::array<float, 4>, 3> starBasis{};
 			std::array<float, 4> sunGlare{}, moonGlare{}, skyTuning{};
@@ -67,7 +68,7 @@ namespace DX12Native
 			std::array<float, 4> flowGrid{};
 			std::array<std::array<uint32_t, 4>, 7> flowCells{};
 		};
-		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 21 + 8) * 16);
+		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 22 + 8) * 16);
 
 		struct Constants
 		{
@@ -1498,6 +1499,7 @@ namespace DX12Native
 					auto& textures = dynamicBindings.textures;
 					textures.IndexExisting();
 					environment.disc = source.disc;
+					environment.discModes = source.discModes;
 					environment.tint = source.tint;
 					environment.sky = source.sky;
 					environment.starBasis = source.starBasis;
@@ -1550,6 +1552,18 @@ namespace DX12Native
 				}
 				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse || frame->linearTextures != dynamicBindings.textures.linear)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
+				// Native SRVs decode sRGB but never premultiply. Carry the DDS
+				// authoring convention alongside each independent NiAlpha mode.
+				const auto alphaMode = [&](uint32_t index) {
+					return index < frame->diffuseTextures.size() && frame->diffuseTextures[index] ?
+						frame->diffuseTextures[index]->alphaMode & 7u : 0u;
+				};
+				for (size_t i = 0; i < environment.disc.size(); ++i)
+					environment.discModes[i] |= alphaMode(environment.textures[i]) << 20u;
+				for (size_t i = 0; i < size_t(environment.sky[3]); ++i) {
+					auto& layer = environment.clouds[i];
+					layer.uv[3] = float(alphaMode(layer.textures[0]) | (alphaMode(layer.textures[1]) << 3u));
+				}
 				frame->radiance.reset();
 				frame->exposure = nullptr;
 				const bool requestedExposure = traversal && mode == kPrimaryRendered && lighting.eyeAdaptation && !lighting.cacheOverlay && pipeline->composite.HasExposure();

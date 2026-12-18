@@ -91,6 +91,7 @@ namespace NativeRays
 		std::vector<Cloud> clouds;
 		SkyDome stars;
 		std::array<std::string, 4> textures; // Sun, Masser, Secunda, stars
+		std::array<uint32_t, 4> discModes{}; // NiAlpha factors and test packed by CaptureCelestialLayers
 		std::array<std::array<float, 4>, 3> disc{}, tint{};
 		std::array<float, 4> sky{}; // Star visibility, aerosol load, weather blend, cloud count
 		std::array<std::array<float, 4>, 3> starBasis{}; // World-to-star axes and RGB tint

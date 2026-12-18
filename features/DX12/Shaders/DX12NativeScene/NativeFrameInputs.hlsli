@@ -1,6 +1,6 @@
 struct NativeCloudLayer
 {
-    float4 color, uv;
+    float4 color, uv; // xy shared scroll, z NiAlpha state, w two DDS alpha modes
     uint4 textures;
 };
 cbuffer PrimaryInputs : register(b0)
@@ -33,6 +33,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 TransportTuning, SpatialTuning, AmdTuning;
     NativeCloudLayer CloudLayers[32];
     uint4 CelestialMaps;
+    uint4 DiscModes; // NiAlpha factors, alpha reference and comparison, DDS alpha mode
     float4 DiscDirections[3], DiscColors[3];
     float4 StarBasis[3];
     float4 SunGlare, MoonGlare, SkyTuning;
