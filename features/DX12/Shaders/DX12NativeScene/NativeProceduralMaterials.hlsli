@@ -23,7 +23,6 @@ bool SampleWinterTexture(NativeGeometrySurface s, uint index, float2 uv, bool cl
     return SampleSourceDiffuse(s, uv, texel);
 }
 
-float NativeWinterExposure(float3 p, float3 normal);
 
 float NativeWaterHeight(float2 p)
 {
@@ -49,7 +48,7 @@ float NativeSnowMelt(float3 p)
 float NativeExposureAtHit(float3 p, inout MaterialSample m)
 {
     if (m.skyExposure < 0.0f)
-        m.skyExposure = NativeWinterExposure(p, m.geometricNormal);
+        m.skyExposure = NativeWinterExposure(p, m.normal);
     return m.skyExposure;
 }
 
@@ -187,7 +186,7 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     float climate = saturate(saturate(max(environment, accumulation)) - waterMask) *
         smoothstep(WinterAngles.x, WinterAngles.y, slope) * objectFade;
     if (climate > 0.0f && painted < 1.0f)
-        climate *= NativeExposureAtHit(p, m) * (1.0f - NativeSnowMelt(p));
+        climate *= smoothstep(0.0f, 0.75f, NativeExposureAtHit(p, m)) * (1.0f - NativeSnowMelt(p));
     // Seasonal accumulation covers only the exposed portion of the receiver.
     // The alternate world texture is a second snow recipe, never an ice switch.
     const float coverage = painted + (1.0f - painted) * saturate(climate);
@@ -388,7 +387,8 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     if (NativeWetness.EnableWetnessEffects && NativeWetness.EnableRaindropFx && NativeWetness.EnableRipples &&
         NativeWetness.Raining > 0.0f && SurfaceEnvironment.w > 0.5f && rainDistance2 < range2 && m.normal.z > 0.0f)
     {
-        const float exposure = NativeExposureAtHit(p, m);
+        const float sky = NativeExposureAtHit(p, m);
+		const float exposure = sky * sky;
         if (exposure > 0.05f)
         {
             const float strength = exposure * exposure * saturate(3.0f * (1.0f - rainDistance2 / range2));

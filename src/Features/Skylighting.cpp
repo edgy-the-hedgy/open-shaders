@@ -720,6 +720,30 @@ enum class ShaderTechnique
 
 //////////////////////////////////////////////////////////////
 
+bool Skylighting::IsWeatherOccluder(const RE::BSShaderProperty& property, RE::BSGeometry* geometry)
+{
+	using enum RE::BSShaderProperty::EShaderPropertyFlag;
+	if (!property.flags.any(kZBufferWrite) ||
+		property.flags.any(kRefraction, kTempRefraction, kLODLandscape, kEyeReflect, kDecal, kDynamicDecal) ||
+		(property.flags.any(kSkinned) && property.flags.none(kTreeAnim)))
+		return false;
+
+	// Prepared material records may have no live scene node.
+	if (!geometry) return true;
+	if (!(geometry->worldBound.radius > 32.0f)) return false;
+	if (geometry->GetUserData()) {
+		for (auto* parent = geometry->parent; parent; parent = parent->parent) {
+			if (auto* fadeNode = parent->AsFadeNode()) {
+				static const RE::BSFixedString bsxKey{ "BSX" };
+				if (auto* extra = fadeNode->GetExtraData(bsxKey))
+					return !(static_cast<int32_t>(static_cast<RE::BSXFlags*>(extra)->value) & Util::kDynamicGeometryBSXFlags);
+				break;
+			}
+		}
+	}
+	return true;
+}
+
 RE::BSShaderProperty::RenderPassArray* Skylighting::BSLightingShaderProperty_GetPrecipitationOcclusionMapRenderPassesImpl::thunk(
 	RE::BSLightingShaderProperty* property,
 	RE::BSGeometry* geometry,
@@ -740,46 +764,14 @@ RE::BSShaderProperty::RenderPassArray* Skylighting::BSLightingShaderProperty_Get
 
 	precipitationOcclusionMapRenderPassList->Clear();
 	if (skylighting.inOcclusion) {
-		if (property->flags.any(kSkinned) && property->flags.none(kTreeAnim))
+		if (!Skylighting::IsWeatherOccluder(*property, geometry) ||
+			geometry->worldBound.center.z + geometry->worldBound.radius < skylighting.probeGridBottomZ - OCCLUSION_BELOW_GRID_MARGIN)
 			return precipitationOcclusionMapRenderPassList;
-	} else {
-		if (property->flags.any(kSkinned))
-			return precipitationOcclusionMapRenderPassList;
-	}
-
-	constexpr float minOccluderRadius = 32.0f;
-	const bool validOccluder = property->flags.any(kZBufferWrite) &&
-	                           property->flags.none(kRefraction, kTempRefraction, kLODLandscape, kEyeReflect, kDecal, kDynamicDecal) &&
-	                           (skylighting.inOcclusion || property->flags.none(kMultiTextureLandscape, kNoLODLandBlend));
-	if (!validOccluder || !(geometry->worldBound.radius > minOccluderRadius))
+	} else if (property->flags.any(kSkinned, kMultiTextureLandscape, kNoLODLandBlend) ||
+	           !property->flags.any(kZBufferWrite) ||
+	           property->flags.any(kRefraction, kTempRefraction, kLODLandscape, kEyeReflect, kDecal, kDynamicDecal) ||
+	           !(geometry->worldBound.radius > 32.0f)) {
 		return precipitationOcclusionMapRenderPassList;
-
-	if (skylighting.inOcclusion) {
-		// Only occluders above a probe lie on its ray to the sky
-		if (geometry->worldBound.center.z + geometry->worldBound.radius < skylighting.probeGridBottomZ - OCCLUSION_BELOW_GRID_MARGIN)
-			return precipitationOcclusionMapRenderPassList;
-
-		if (geometry->GetUserData()) {
-			RE::BSFadeNode* fadeNode = nullptr;
-
-			RE::NiNode* parent = geometry->parent;
-			while (parent && !fadeNode) {
-				fadeNode = parent->AsFadeNode();
-				parent = parent->parent;
-			}
-
-			if (fadeNode) {
-				static const RE::BSFixedString bsxKey{ "BSX" };
-				if (auto extraData = fadeNode->GetExtraData(bsxKey)) {
-					auto bsxFlags = (RE::BSXFlags*)extraData;
-					auto value = static_cast<int32_t>(bsxFlags->value);
-
-					if (value & Util::kDynamicGeometryBSXFlags) {
-						return precipitationOcclusionMapRenderPassList;
-					}
-				}
-			}
-		}
 	}
 
 	stl::enumeration<RE::BSUtilityShader::Flags> technique;

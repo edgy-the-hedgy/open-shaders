@@ -34,7 +34,6 @@ bool NativeSignalActive(uint2 pixel, uint signal)
 #ifdef NATIVE_LIGHTING_COMPUTE
 // Disocclusion fallback uses unshadowed local lights and a secondary
 // material footprint. No geometric queries are reachable in this stage.
-float NativeWinterExposure(float3 p, float3 normal) { return 1.0f; }
 float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reach) { return 1.0f; }
 #else
 PrimaryPayload MergeDynamicVisibility(RayDesc ray, uint movingMask, bool shadow, PrimaryPayload hit, bool terminal = false)
@@ -75,17 +74,6 @@ RayDesc SecondaryRay(float3 p, float3 geometric, float3 direction, float reach)
     ray.TMin = NativeRayBias;
     ray.TMax = max(reach - NativeRayBias, NativeRayBias);
     return ray;
-}
-
-float NativeWinterExposure(float3 p, float3 normal)
-{
-    if ((SceneDomains & kPrimaryStaticScene) == 0u)
-        return 1.0f;
-    const RayDesc ray = SecondaryRay(p, normal, float3(0, 0, 1), NativeSecondaryReach);
-    PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
-    TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-        kStaticCasters, 0u, 0u, 0u, ray, hit);
-    return hit.distance < 0.0f ? 1.0f : 0.0f;
 }
 
 float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reach)

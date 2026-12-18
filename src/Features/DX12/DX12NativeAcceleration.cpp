@@ -412,7 +412,8 @@ namespace DX12Native
 			desc.InstanceID = UINT(instances.size());
 			const bool prepared = instances.size() < target->preparedInstanceCount;
 			desc.InstanceMask = (input->primaryReceiver ? (prepared ? kPreparedReceiver : kRuntimeReceiver) : 0u) |
-			                    (input->shadowCaster ? (prepared ? kPreparedCaster : kRuntimeCaster) : 0u);
+			                    (input->shadowCaster ? (prepared ? kPreparedCaster : kRuntimeCaster) : 0u) |
+					(renderingGeometry && input->material.weatherOccluder ? kStaticWeatherOccluder : 0u);
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);

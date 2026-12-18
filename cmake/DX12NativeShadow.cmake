@@ -50,7 +50,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
             )
-        elseif(_name MATCHES "^(NativePrimaryVisibility|NativeStaticVisibility|NativeAmdCacheApply|ReconstructNativeLighting|PackNativeRayRegeneration|ClearNativeCaches)$")
+        elseif(_name MATCHES "^(NativePrimaryVisibility|NativeStaticVisibility|NativeAmdCacheApply|ReconstructNativeLighting|PackNativeRayRegeneration|ClearNativeCaches|UpdateNativeWeather)$")
             set(_source_name "NativePrimaryVisibility")
             if(_name MATCHES "^(NativePrimaryVisibility|NativeStaticVisibility|NativeAmdCacheApply)$")
                 set(_profile lib_6_5)
@@ -67,6 +67,7 @@ if(NATIVE_SHADOW_DXC)
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
                 "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_source_dir}/NativeWeatherField.hlsli"
                 "${_native_common_dir}/WetnessEffectsSettings.hlsli"
                 "${_native_source_dir}/NativeCompositionShared.hlsli"
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"

@@ -22,6 +22,7 @@
 #include "DX12TaskScheduler.h"
 #include "GraphicsInterop.h"
 #include "NativeResourceUpload.h"
+#include "NativeWeatherField.h"
 #include "NativeStats.h"
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
@@ -101,15 +102,16 @@ namespace DX12Native
 			std::array<float, 4> materialLighting{};
 			SubsurfaceScattering::BlurCB diffusion{};
 			NativeRays::WeatherInputs weather{};
+			WeatherFieldConstants field{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
 		static_assert(sizeof(SubsurfaceScattering::BlurCB) == 48 * 16);
-		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants) + sizeof(SubsurfaceScattering::BlurCB) + sizeof(NativeRays::WeatherInputs));
+		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants) + sizeof(SubsurfaceScattering::BlurCB) + sizeof(NativeRays::WeatherInputs) + sizeof(WeatherFieldConstants));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Diagnostic = 3 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Diagnostic = 3, WeatherDepth = 4 };
 
 		// Per-tile lists have a separate frame-owned upload from the light inventory. Offsets
 		// are absolute bytes. A tile retains its nearest layers on overflow.
@@ -249,7 +251,7 @@ namespace DX12Native
 
 			std::shared_ptr<Pipeline> amdApply;
 			NativeComposite::ComputePasses composite;
-			winrt::com_ptr<ID3D12PipelineState> reconstruct, clearCaches, packRR;
+			winrt::com_ptr<ID3D12PipelineState> reconstruct, clearCaches, weatherUpdate, packRR;
 
 			static void Compute(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pass, uint32_t width, uint32_t height)
 			{
@@ -270,7 +272,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[25]{};
+				D3D12_ROOT_PARAMETER params[26]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -300,6 +302,8 @@ namespace DX12Native
 				params[23].Descriptor.ShaderRegister = 35;
 				params[24].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 				params[24].Descriptor.ShaderRegister = 36;
+				params[25].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+				params[25].Descriptor.ShaderRegister = 37;
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -342,7 +346,8 @@ namespace DX12Native
 					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"DiagnosticRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"DiagnosticRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"WeatherDepthRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, staticOnly ? 3u : amdOnly ? 4u : UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -367,7 +372,7 @@ namespace DX12Native
 				}
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"DiagnosticRayGen" };
+				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"DiagnosticRayGen", L"WeatherDepthRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < (staticOnly || amdOnly ? 3u : std::size(names)); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -395,7 +400,7 @@ namespace DX12Native
 			}
 		};
 
-		constexpr uint32_t kRequiredPassCount = 4 + NativeComposite::ComputePasses::Count;
+		constexpr uint32_t kRequiredPassCount = 5 + NativeComposite::ComputePasses::Count;
 		// Optional members are written once and read only after acquiring their ready bit.
 		// The frame holds the primary program and its extensions through GPU retirement.
 		struct Programs
@@ -547,8 +552,11 @@ namespace DX12Native
 					auto& target = index == 2 ? main.reconstruct : main.clearCaches;
 					target = LoadNativeCompute(device.get(), main.root.get(), main.rootHash,
 						index == 2 ? "ReconstructNativeLighting.dxil" : "ClearNativeCaches.dxil", kMaxBytecodeBytes);
+				} else if (index == 4) {
+					main.weatherUpdate = LoadNativeCompute(device.get(), main.root.get(), main.rootHash,
+						"UpdateNativeWeather.dxil", kMaxBytecodeBytes);
 				} else {
-					main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 4);
+					main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 5);
 				}
 			} else {
 				const auto left = programs->startupOptions & ~programs->attempted.load(std::memory_order_relaxed);
@@ -823,7 +831,7 @@ namespace DX12Native
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure, distortionSource;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure, weatherField, distortionSource;
 			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -1410,6 +1418,7 @@ namespace DX12Native
 		std::shared_ptr<RadianceHistory> radiance;
 		winrt::com_ptr<ID3D12Resource> exposure;
 		std::optional<NativeComposite::FrameIdentity> exposureIdentity;
+		NativeWeatherField weatherField;
 		// Two normal slots plus one budget-admitted spill slot when presentation
 		// or FG still owns both. Prefer a retired matching allocation every time.
 		static constexpr size_t kSlotCount = 3;
@@ -1475,7 +1484,7 @@ namespace DX12Native
 
 		uint64_t TrackedBytes() const
 		{
-			uint64_t bytes = radiance ? radiance->bytes : 0;
+			uint64_t bytes = weatherField.bytes + (radiance ? radiance->bytes : 0);
 			std::array<const RadianceHistory*, kSlotCount> counted{};
 			size_t count = 0;
 			for (const auto& slot : slots) {
@@ -1851,6 +1860,10 @@ namespace DX12Native
 					}
 				}
 				frame->pipeline = traversal ? pipeline : nullptr;
+				auto nextWeather = weatherField;
+				frame->weatherField = nullptr;
+				if (!traversal || !frame->scene || !lighting.weatherField.side)
+					nextWeather = {};
 				const bool seedGlints = traversal && !pipeline->glintNoiseReady.load(std::memory_order_acquire);
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
@@ -1988,6 +2001,10 @@ namespace DX12Native
 						cb.MeanFreePathHuman = cfg.MeanFreePathHuman;
 					}
 					constants.weather = lighting.weather;
+					if (frame->scene && lighting.weatherField.side) {
+						constants.field = nextWeather.Prepare(device, TrackedBytes(), lighting.weatherField, camera, frame->scene->scope);
+						frame->weatherField = nextWeather.buffer;
+					}
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;
@@ -2097,6 +2114,7 @@ namespace DX12Native
 						commands->SetComputeRootDescriptorTable(3, gpu);
 						const auto fallback = frame->visibility->GetGPUVirtualAddress();
 						commands->SetComputeRootUnorderedAccessView(24, pipeline->glintNoise->GetGPUVirtualAddress());
+						commands->SetComputeRootUnorderedAccessView(25, frame->weatherField ? frame->weatherField->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(23, frame->exposure ? frame->exposure->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(12, history && history->history[0] ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
@@ -2157,6 +2175,20 @@ namespace DX12Native
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
 						commands->SetComputeRoot32BitConstant(22, rrMask, 0);
+					}
+					const auto& field = constants.field;
+					if (field.center[3] || field.shape[3]) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(frame->weatherField.get());
+						commands->ResourceBarrier(1, &ordered);
+						const auto n = field.shape[0];
+						if (field.center[3]) {
+							pipeline->Dispatch(commands, n * 2u, n * 4u, PrimaryPass::WeatherDepth);
+							commands->ResourceBarrier(1, &ordered);
+						}
+						if (field.shape[3]) {
+							Pipeline::Compute(commands, pipeline->weatherUpdate.get(), n, n * field.shape[3]);
+							commands->ResourceBarrier(1, &ordered);
+						}
 					}
 					frame->gpu.Mark(commands, 2);
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height,
@@ -2281,6 +2313,7 @@ namespace DX12Native
 				backend.commandQueue->ExecuteCommandLists(1, lists);
 				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
 				frame->readyValue = ready;
+				weatherField = std::move(nextWeather);
 				if (seedGlints) pipeline->glintNoiseReady.store(true, std::memory_order_release);
 				if (frame->exposure) exposureIdentity = camera.identity;
 				if (frame->radiance) {

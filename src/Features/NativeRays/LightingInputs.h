@@ -121,6 +121,12 @@ namespace NativeRays
 	};
 	static_assert(sizeof(WeatherInputs) == (20 + 19) * 16);
 
+	struct WeatherFieldConfig
+	{
+		uint32_t side = 0, slices = 0, captureInterval = 1, updateInterval = 1;
+		float width = 0, maxZenith = 0;
+	};
+
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
@@ -135,6 +141,7 @@ namespace NativeRays
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
 		WeatherInputs weather;
+		WeatherFieldConfig weatherField;
 		EnvironmentInputs environment;
 		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
 		uint32_t cacheLogSize = 16, cacheReset = 0, amdCacheMode = 0;

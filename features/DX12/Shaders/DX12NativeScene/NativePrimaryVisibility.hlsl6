@@ -372,6 +372,7 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
     return all(isfinite(normal));
 }
 
+#include "NativeWeatherField.hlsli"
 #include "NativeMaterialEvaluation.hlsli"
 #include "NativeLighting.hlsli"
 #include "NativeRadianceReconstruction.hlsli"

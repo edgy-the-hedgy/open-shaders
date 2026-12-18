@@ -997,7 +997,7 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 						} else if (feature == &snowCover)
 							snowCover.LoadNativeSettings(settings.value(feature->GetName(), json::object()),
 								disabledFeatures.contains(featureName) && disabledFeatures[featureName]);
-						else if (feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||
+						else if (feature == &skylighting || feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||
 							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
 							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {
 							auto values = settings.value(feature->GetName(), json::object());
@@ -1005,6 +1005,7 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 							if (feature == &subsurfaceScattering)
 								subsurfaceScattering.nativeDiffusionEnabled = !disabledFeatures.contains(featureName) || !disabledFeatures[featureName];
 							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
+								if (feature == &skylighting) skylighting.settings.EnableSkylighting = false;
 								if (feature == &skin) skin.settings.EnableSkin = false;
 								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;
 								if (feature == &vanillaFresnel) vanillaFresnel.settings.Enable = false;

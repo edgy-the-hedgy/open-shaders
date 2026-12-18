@@ -4,6 +4,7 @@
 #include "CharacterMaterialCapture.h"
 #include "Terrain.h"
 #include "../SnowCover.h"
+#include "../Skylighting.h"
 #include "../ExtendedTranslucency.h"
 #include "../LODBlending.h"
 #include "RE/B/BSLightingShaderProperty.h"
@@ -378,6 +379,9 @@ namespace NativeMaterials
 		const auto feature = material->GetFeature();
 		using Feature = RE::BSShaderMaterial::Feature;
 		const bool terrain = IsTerrain(property);
+		result.weatherOccluder = !actorMaterial && property &&
+			Skylighting::IsWeatherOccluder(*property, const_cast<RE::BSGeometry*>(geometry));
+		add(uint8_t(result.weatherOccluder));
 		const bool useVertexColor = IsLayeredTerrain(feature) || feature == Feature::kTreeAnim ||
 			(property && property->flags.any(Flag::kVertexColors));
 		if (useVertexColor && !(terrain && globals::features::lodBlending.settings.DisableTerrainVertexColors))
