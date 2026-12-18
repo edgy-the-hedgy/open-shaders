@@ -169,7 +169,7 @@ void DX12Control::DrawModeSelector()
 	if (HasAnyPendingRestart())
 		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; the current renderer remains active until then."));
 	if (GetSelectedMode() == RendererMode::FullNative)
-		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Experimental foundation: baseline features are disabled at boot; DX12 and upscaling remain available."));
+		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Full Native keeps DX12, upscaling and optional HDR Display available. Other baseline features are disabled at startup."));
 }
 
 void DX12Control::DrawSimpleSettings()

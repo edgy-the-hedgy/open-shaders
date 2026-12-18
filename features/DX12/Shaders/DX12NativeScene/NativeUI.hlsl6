@@ -30,6 +30,88 @@ float4 MenuPS(float4 position : SV_Position) : SV_Target0
 	return float4(overlay.rgb + menuTexture.Load(pixel).rgb * (1.0f - overlay.a), 1.0f);
 }
 
+// DX12SwapChain::HDRTransform. Input is FP16 menu color, linear native
+// radiance after exposure, or the pre-UI HDR10 history for a brief replay.
+cbuffer NativeHDR : register(b0)
+{
+	float paperWhite;
+	float peakNits;
+	float uiBrightness;
+	float sceneLinear;
+	float sceneBT2020;
+	float autoHDR;
+	float skipUI;
+	float inputPQ;
+	float blackBackground;
+	float3 padding;
+};
+
+float3 SignedGamma(float3 color, float exponent)
+{
+	return sign(color) * pow(abs(color), exponent);
+}
+
+float3 EncodePQ(float3 nits)
+{
+	float3 y = pow(saturate(nits / 10000.0f), 2610.0f / 16384.0f);
+	return pow((0.8359375f + 18.8515625f * y) / (1.0f + 18.6875f * y), 2523.0f / 32.0f);
+}
+
+float3 DecodePQ(float3 encoded)
+{
+	float3 y = pow(saturate(encoded), 32.0f / 2523.0f);
+	return 10000.0f * pow(max(y - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * y), 16384.0f / 2610.0f);
+}
+
+float4 HDRPS(FullscreenVertex vertex) : SV_Target0
+{
+	const float3x3 to2020 = float3x3(
+		0.627403915f, 0.329283029f, 0.043313067f,
+		0.069097288f, 0.919540405f, 0.011362315f,
+		0.016391439f, 0.088013306f, 0.895595253f);
+	const float3x3 to709 = float3x3(
+		1.660490990f, -0.587641120f, -0.072849862f,
+		-0.124550477f, 1.132899880f, -0.008349422f,
+		-0.018150764f, -0.100578897f, 1.118729711f);
+
+	const float white = max(paperWhite, 1.0f);
+	float3 scene = 0.0f;
+	if (blackBackground < 0.5f) {
+		uint width, height;
+		menuTexture.GetDimensions(width, height);
+		const uint2 extent = uint2(width, height);
+		const uint2 pixel = min(uint2(saturate(vertex.uv) * float2(extent)), extent - 1u);
+		scene = menuTexture.Load(int3(pixel, 0)).rgb;
+		if (!all(isfinite(scene)))
+			scene = 0.0f;
+	}
+	const float4 overlay = skipUI > 0.5f ? float4(0, 0, 0, 0) : uiTexture.Load(int3(int2(vertex.position.xy), 0));
+	const bool covered = any(overlay != 0.0f);
+	if (inputPQ > 0.5f && !covered)
+		return float4(scene, 1.0f);
+
+	// Match HDROutputCS. PumboAutoHDR at full saturation expansion reduces to
+	// the per-channel shoulder. Scaleform coverage is premultiplied in gamma 709.
+	if (inputPQ > 0.5f)
+		scene = DecodePQ(scene) / white;
+	else if (sceneLinear < 0.5f)
+		scene = SignedGamma(scene, 2.2f);
+	if (autoHDR > 0.5f)
+		scene += pow(saturate(scene), 2.75f) * max(peakNits / white - 1.0f, 0.0f);
+
+	const bool wide = sceneBT2020 > 0.5f || inputPQ > 0.5f;
+	if (covered) {
+		if (wide)
+			scene = mul(to709, scene);
+		const float3 gammaScene = SignedGamma(scene, 1.0f / 2.2f);
+		scene = SignedGamma(overlay.rgb * pow(max(uiBrightness, 0.0f), 1.0f / 2.2f) +
+			gammaScene * (1.0f - saturate(overlay.a)), 2.2f);
+	}
+	if (!wide || covered)
+		scene = mul(to2020, scene);
+	return float4(EncodePQ(max(0.0f, scene) * white), 1.0f);
+}
+
 // Presentation only: normalized coordinate mapping and swap-chain format conversion.
 // No tone mapping, exposure adjustment, sharpening or scene post-processing.
 float4 ScenePS(FullscreenVertex vertex) : SV_Target0

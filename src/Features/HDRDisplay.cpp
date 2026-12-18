@@ -300,6 +300,13 @@ namespace
 		}
 	}
 
+	bool NativeHDROutputUnavailable()
+	{
+		const auto& upscaling = globals::features::upscaling;
+		const auto& presentation = upscaling.dx12SwapChain;
+		return upscaling.d3d12SwapChainActive && presentation.HasNativeScenePresentation() && !presentation.HasNativeHDRPresentation();
+	}
+
 	DXGI_FORMAT GetPresentSwapChainFormat()
 	{
 		auto& upscaling = globals::features::upscaling;
@@ -318,12 +325,14 @@ bool HDRDisplay::wasExclusiveFullscreen = false;
 
 void HDRDisplay::HoldHDROffWithoutHDRSwapChain()
 {
-	if (swapChainSupportsHDR || !settings.enableHDR)
+	if (!settings.enableHDR || (swapChainSupportsHDR && !NativeHDROutputUnavailable()))
 		return;
 	settings.enableHDR = false;
 	hdrHeldOffBySwapChain = true;
-	logger::warn("[HDR] HDR held off: the swap chain is {}, which cannot carry an HDR signal. Another mod may be creating the swap chain.",
-		GetSwapChainFormatName(presentFormat));
+	if (swapChainSupportsHDR)
+		logger::warn("[HDR] Native HDR presentation unavailable. Keeping the saved HDR preference and presenting SDR.");
+	else
+		logger::warn("[HDR] HDR held off: the swap chain is {}, which cannot carry an HDR signal.", GetSwapChainFormatName(presentFormat));
 }
 
 bool HDRDisplay::DetectHDR()
@@ -392,7 +401,7 @@ void HDRDisplay::DrawSettings()
 	// Disable the checkbox only when no HDR monitor is detected AND HDR is not already on
 	// (allow disabling HDR even on SDR if it was enabled from saved settings).
 	{
-		auto _ = Util::DisableGuard(!swapChainSupportsHDR || (!isHDRMonitor && !currentEnableHDR));
+		auto _ = Util::DisableGuard(!swapChainSupportsHDR || NativeHDROutputUnavailable() || (!isHDRMonitor && !currentEnableHDR));
 		if (const SettingsControl::ProxyScope proxy(&settings.enableHDR, 1.0f);
 			ImGui::Checkbox(T(TKEY("enable_hdr"), "Enable HDR"), &currentEnableHDR)) {
 			std::lock_guard<std::mutex> lock(settingsMutex);
@@ -428,8 +437,11 @@ void HDRDisplay::DrawSettings()
 		Util::Text::WrappedWarning(T(TKEY("sdr_swap_chain_warning_detail"), "Another mod (an ENB or ReShade d3d11.dll, a display tweak) may be creating the swap chain. Your Enable HDR choice is kept and returns once the swap chain supports HDR."));
 	}
 
+	if (swapChainSupportsHDR && NativeHDROutputUnavailable())
+		Util::Text::WrappedWarning("%s", T(TKEY("native_output_unavailable"), "Native HDR output is unavailable. Check NativeHDRPS.dxil and the DX12 initialization log."));
+
 	// Advanced override button — shown when HDR is neither active nor auto-detected
-	if (!isHDRMonitor && !oldEnableHDR && swapChainSupportsHDR) {
+	if (!isHDRMonitor && !oldEnableHDR && swapChainSupportsHDR && !NativeHDROutputUnavailable()) {
 		ImGui::SameLine();
 		if (Util::Button(T(TKEY("advanced"), "Advanced"))) {
 			bool dontShowWarning;
@@ -777,7 +789,20 @@ void HDRDisplay::SetupResources()
 	srvDesc.Format = texDesc.Format;
 	uavDesc.Format = texDesc.Format;
 
-	hdrTexture = new Texture2D(texDesc, "HDR::HdrTexture");
+	auto& presentation = globals::features::upscaling.dx12SwapChain;
+	if (!globals::game::isVR && globals::features::upscaling.d3d12SwapChainActive && presentation.HasNativeHDRPresentation()) {
+		try {
+			// Share the actual engine surface. No per-frame FP16 staging copy is required.
+			WrappedResource shared(texDesc, presentation.d3d11Device.get(), presentation.d3d12Device.get(), "HDR::NativeMenu");
+			hdrTexture = new Texture2D(shared.resource11);
+			shared.resource11 = nullptr;  // Texture2D adopted the D3D11 reference.
+			nativeMenuHDR = std::move(shared.resource);
+		} catch (const std::exception& e) {
+			logger::warn("[HDR] Shared menu surface unavailable, using HDR output compatibility pass: {}", e.what());
+		}
+	}
+	if (!hdrTexture)
+		hdrTexture = new Texture2D(texDesc, "HDR::HdrTexture");
 	hdrTexture->CreateSRV(srvDesc);
 	hdrTexture->CreateUAV(uavDesc);
 
@@ -825,8 +850,12 @@ void HDRDisplay::SetupResources()
 
 	UpdateHDRData();
 
-	GetHDROutputCS();
-	GetUIBrightnessCS();
+	// Native presentation only needs these shaders for legacy fallbacks, capture
+	// previews or FSR's independent UI resource. Compile on first use in that mode.
+	if (!nativeMenuHDR) {
+		GetHDROutputCS();
+		GetUIBrightnessCS();
+	}
 
 	UpgradeLDRRenderTargets();
 }
@@ -893,11 +922,15 @@ void HDRDisplay::RedirectFramebuffer()
 	if (!settings.enableHDR || !hdrTexture || !hdrTexture->rtv)
 		return;
 
-	if (!GetHDROutputCS())
+	auto& presentation = globals::features::upscaling.dx12SwapChain;
+	const bool nativeMenu = nativeMenuHDR && presentation.HasNativeHDRPresentation();
+	if (!nativeMenu && !GetHDROutputCS())
 		return;
 
 	if (framebufferRedirected)
 		return;
+	if (nativeMenu)
+		nativeMenuRevision = State::NativePreviewRevision();
 
 	auto& fb = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
 
@@ -946,7 +979,10 @@ HDRDisplay::D3D12UIBufferMode HDRDisplay::GetD3D12UIBufferMode()
 		return mode;
 
 	const bool hdrReady = loaded && settings.enableHDR && hdrDataCB && outputTexture;
-	const bool hdrShaderAvailable = hdrReady && GetHDROutputCS() != nullptr;
+	auto& upscaling = globals::features::upscaling;
+	const bool nativeHDR = upscaling.dx12SwapChain.HasNativeHDRPresentation() &&
+		(nativeMenuHDR || upscaling.UseNativeWorldPresentation());
+	const bool hdrShaderAvailable = hdrReady && (nativeHDR || GetHDROutputCS() != nullptr);
 
 	mode.useUIBuffer = hdrShaderAvailable || IsFGCompositingThisFrame() ||
 		(!hdrReady && globals::features::upscaling.dx12SwapChain.HasNativeUIComposition());
@@ -992,9 +1028,13 @@ void HDRDisplay::SetUIBuffer()
 		                                                                   upscaling.dx12SwapChain.swapChainBufferWrapped->rtv;
 
 		if (uiBufferMode.useUIBuffer) {
-			float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-			CS_GPU_PASS("HDRDisplay::ClearUI");
-			globals::d3d::context->ClearRenderTargetView(targetRTV, clearColor);
+			// Full Native clears once after present (and on creation). A second
+			// redirect for Scaleform must preserve movies and earlier menu layers.
+			if (!upscaling.dx12SwapChain.HasNativeScenePresentation()) {
+				float clearColor[4]{};
+				CS_GPU_PASS("HDRDisplay::ClearUI");
+				globals::d3d::context->ClearRenderTargetView(targetRTV, clearColor);
+			}
 			++uiGeneration;
 		}
 
@@ -1284,9 +1324,35 @@ void HDRDisplay::ApplyHDR()
 	if (!hdrDataCB || !hdrTexture || !outputTexture)
 		return;
 
-	CS_GPU_PASS("HDRDisplay::ApplyHDR");
-
 	auto& upscaling = globals::features::upscaling;
+	auto& presentation = upscaling.dx12SwapChain;
+	if (settings.enableHDR && !globals::game::isVR && upscaling.d3d12SwapChainActive && presentation.HasNativeHDRPresentation()) {
+		const bool movie = movieDrawnFrame == globals::state->frameCount;
+		if (movie || upscaling.IsNativeCompatibilityView()) {
+			const auto data = BuildHDRData();
+			const bool wide = data.pad0 == 0.f && globals::features::postProcessing.loaded &&
+				globals::features::postProcessing.GetCommonBufferData().DisableVanillaTonemapping != 0;
+			const DX12SwapChain::HDRTransform transform{
+				.paperWhite = data.paperWhite,
+				.peakNits = data.peakNits,
+				.uiBrightness = data.pad0 > 0.f ? 1.f : data.uiBrightness,
+				.sceneLinear = wide ? 1.f : data.isSceneLinear,
+				.sceneBT2020 = wide ? 1.f : 0.f,
+				.autoHDR = data.applyAutoHDR,
+				.blackBackground = movie || nativeMenuRevision != State::NativePreviewRevision() ? 1.f : 0.f
+			};
+			if (presentation.PublishNativeHDRMenu(nativeMenuHDR.get(), transform)) {
+				upscaling.frameGenerationPrepared = false;
+				return;
+			}
+		} else if (globals::game::graphicsState && presentation.IsNativeSceneFramePending(globals::game::graphicsState->GetFrameCount())) {
+			// Native Composite already produced linear eye-adapted radiance.
+			// The engine's retained menu surface is unrelated to this world frame.
+			nativeMenuRevision.reset();
+			return;
+		}
+	}
+	CS_GPU_PASS("HDRDisplay::ApplyHDR");
 
 	auto context = globals::d3d::context;
 	auto renderer = globals::game::renderer;
@@ -1490,6 +1556,8 @@ ID3D11Texture2D* HDRDisplay::ComposeCleanCapture(ID3D11ShaderResourceView* scene
 
 void HDRDisplay::DestroyResources()
 {
+	nativeMenuHDR = nullptr;
+	nativeMenuRevision.reset();
 	if (hdrTexture) {
 		hdrTexture->srv = nullptr;
 		hdrTexture->uav = nullptr;

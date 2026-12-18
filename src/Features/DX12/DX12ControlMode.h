@@ -39,7 +39,9 @@ namespace DX12Native
 
 	constexpr bool SuppressesBaselineFeature(RendererMode mode, std::string_view feature)
 	{
-		return mode == RendererMode::FullNative && feature != "DX12" && feature != "Upscaling";
+		// HDR Display owns monitor settings and the engine's floating-point menu
+		// input. It stays optional. The native presentation queue encodes HDR10.
+		return mode == RendererMode::FullNative && feature != "DX12" && feature != "Upscaling" && feature != "HDRDisplay";
 	}
 
 	constexpr bool RequiresUpscaling(RendererMode mode, std::string_view feature)

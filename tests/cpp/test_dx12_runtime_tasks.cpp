@@ -156,10 +156,10 @@ TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]
 TEST_CASE("Full Native excludes baseline features without affecting other renderer modes", "[dx12][mode]")
 {
 	using namespace DX12Native;
-	for (const auto name : { "DX12", "Upscaling", "TruePBR", "ReverseZ", "LightLimitFix", "DynamicCubemaps", "PostProcessing", "NewFeature" }) {
+	for (const auto name : { "DX12", "Upscaling", "HDRDisplay", "TruePBR", "ReverseZ", "LightLimitFix", "DynamicCubemaps", "PostProcessing", "NewFeature" }) {
 		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::Off, name));
 		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::RTShadows, name));
-		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (std::string_view(name) != "DX12" && std::string_view(name) != "Upscaling"));
+		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (std::string_view(name) != "DX12" && std::string_view(name) != "Upscaling" && std::string_view(name) != "HDRDisplay"));
 		CHECK(RequiresUpscaling(RendererMode::FullNative, name) == (std::string_view(name) == "Upscaling"));
 		CHECK_FALSE(RequiresUpscaling(RendererMode::Off, name));
 		CHECK_FALSE(RequiresUpscaling(RendererMode::RTShadows, name));

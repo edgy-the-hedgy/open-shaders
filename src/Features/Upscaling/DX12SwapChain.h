@@ -143,9 +143,22 @@ public:
 	// Set by the UI redirect and by completed HDR output copies. Cleared with the surface.
 	void SetNativeMenuUISeparate(bool separate)
 	{
-		if (HasNativeScenePresentation())
+		if (HasNativeScenePresentation()) {
 			nativeMenuUISeparate = separate;
+			if (!separate)
+				pendingHDRMenu.reset();
+		}
 	}
+	struct HDRTransform
+	{
+		float paperWhite = 203.f, peakNits = 1000.f, uiBrightness = 1.f, sceneLinear = 1.f;
+		float sceneBT2020 = 0.f, autoHDR = 0.f, skipUI = 0.f, inputPQ = 0.f;
+		float blackBackground = 0.f;
+		float padding[3]{};
+	};
+	static_assert(sizeof(HDRTransform) == 12 * sizeof(float));
+	bool HasNativeHDRPresentation() const { return HasNativeScenePresentation() && nativeHDRPipeline && nativeHDRHeap; }
+	bool PublishNativeHDRMenu(ID3D12Resource* scene, const HDRTransform& transform);
 	void BeginNativeSceneFrame(uint32_t frame);
 	void CancelNativeSceneFrame();
 	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous);
@@ -209,6 +222,17 @@ private:
 	winrt::com_ptr<ID3D12RootSignature> nativeUiRoot;
 	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline, nativeScenePipeline, nativeMenuPipeline;
 	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap, nativeSceneSrvHeap;
+	winrt::com_ptr<ID3D12PipelineState> nativeHDRPipeline;
+	winrt::com_ptr<ID3D12DescriptorHeap> nativeHDRHeap;
+	struct HDRMenu
+	{
+		winrt::com_ptr<ID3D12Resource> scene;
+		HDRTransform transform;
+		uint32_t frame = 0;
+		uint32_t previewRevision = 0;
+	};
+	std::optional<HDRMenu> pendingHDRMenu;
+	std::array<std::optional<HDRMenu>, kMaxBackBuffers> inFlightHDRMenus;
 	struct NativeSceneImage
 	{
 		uint32_t frame = 0;
@@ -227,12 +251,18 @@ private:
 	uint32_t lastWorldPreviewRevision = 0;
 	uint32_t lastWorldCell = 0, lastWorldFrame = 0, worldReplays = 0;
 	bool lastWorldHDR = false;
+	float lastWorldPaperWhite = 0.f;
 	std::optional<bool> nativeMenuUISeparate;
 	bool CanReplayWorld(const NativeSceneImage& image) const;
 	std::optional<NativeSceneImage> pendingNativeScene;
 	std::array<std::optional<NativeSceneImage>, kMaxBackBuffers> inFlightNativeScenes;
 	void DrawNativeFullscreen(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline,
-		ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv);
+		ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+		const HDRTransform* transform = nullptr);
+	void DrawNativeHDR(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, ID3D12Resource* scene, const HDRTransform& transform,
+		const NativeSceneImage* cache = nullptr);
+	void RecordNativeHDRWorld(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image, HDRTransform transform);
+	void CacheNativeWorld(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void CreateNativeUIComposition(DXGI_FORMAT format);
 	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, bool menu = false);
