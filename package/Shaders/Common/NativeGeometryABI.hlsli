@@ -21,7 +21,7 @@ namespace NativeGeometry
 		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, alphaProvenanceOffset = 0, attributeVertexCount = 0;
 		uint32_t normalIndex = UINT32_MAX, propertiesIndex = UINT32_MAX, heightIndex = UINT32_MAX, emissionIndex = UINT32_MAX;
 		uint32_t materialKind = 0, featureIndex = UINT32_MAX, feature2Index = UINT32_MAX, materialFeatures = 0;
-		uint32_t previousPositionBuffer = UINT32_MAX, landWeightOffset = UINT32_MAX, previousPositionPadding[2]{};
+		uint32_t previousPositionBuffer = UINT32_MAX, landWeightOffset = UINT32_MAX, translucency = 0, translucencyAlpha = 255;
 		std::array<uint32_t, 5> landDiffuse{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
 		std::array<uint32_t, 5> landNormal{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
 		uint32_t materialTint = 0xffffffffu, materialGloss = 0x0a3db851u;
@@ -62,7 +62,7 @@ struct NativeGeometrySurface
 	uint alphaProvenanceOffset, attributeVertexCount;
 	uint normalIndex, propertiesIndex, heightIndex, emissionIndex;
 	uint materialKind, featureIndex, feature2Index, materialFeatures;
-	uint previousPositionBuffer, landWeightOffset; uint2 previousPositionPadding;
+	uint previousPositionBuffer, landWeightOffset; uint translucency, translucencyAlpha;
 	uint landDiffuse[5];
 	uint landNormal[5];
 	uint materialTint, materialGloss;

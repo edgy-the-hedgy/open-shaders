@@ -188,7 +188,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> scratch;
 			std::array<winrt::com_ptr<ID3D12Resource>, 2> history, cache;
 			std::optional<NativeComposite::FrameIdentity> identity;
-			uint32_t current = 0, scope = 0, samplingKey = 0;
+			uint32_t current = 0, scope = 0, samplingKey = 0, layoutKey = 0;
 			uint64_t geometryRevision = 0;
 			bool cachePreviousValid = false, cacheInitialized = false;
 			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
@@ -197,10 +197,10 @@ namespace DX12Native
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
-		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested)
+		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling)
 		{
 			const auto pixels = uint64_t(extent.width) * extent.height;
-			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceRecordBytes,
+			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(sampling.RawBytes(extent.width, extent.height),
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 			const auto historyDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceHistoryRecordBytes,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -210,6 +210,7 @@ namespace DX12Native
 			auto result = std::make_shared<RadianceHistory>();
 			result->extent = extent;
 			result->cacheRequested = cacheRequested;
+			result->layoutKey = sampling.PackLayout();
 			if (NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
@@ -685,6 +686,7 @@ namespace DX12Native
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
 		std::atomic<double> lastGpuMs{ 0.0 };
 		std::atomic<bool> timingValid{ false }, amdCacheActive{ false };
+		std::atomic<uint32_t> activeSamplingLayout{ 0 };
 		std::atomic<uint32_t> amdCacheFrames{ 0 };
 
 		explicit State(const GraphicsBackend& value) : backend(value) {}
@@ -863,11 +865,11 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache) {
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout()) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
-							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache);
+							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache, lighting.sampling);
 						} catch (const std::exception&) {
 							// Raw native lighting remains available under memory pressure.
 						}
@@ -924,9 +926,12 @@ namespace DX12Native
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
 					constants.guidePadding[0] = camera.identity.frame;
 					constants.guidePadding[1] = lighting.sampling.Pack();
+					activeSamplingLayout.store(0, std::memory_order_relaxed);
 					if (frame->radiance) {
 						if (frame->radiance->scratch) {
 							constants.guideFlags |= kNativeReconstruct;
+							constants.guidePadding[2] = lighting.sampling.PackLayout();
+							activeSamplingLayout.store(constants.guidePadding[2], std::memory_order_relaxed);
 							if (frame->radiance->previousValid && camera.historyValid)
 								constants.guideFlags |= kNativeRadianceHistoryValid;
 						}
@@ -1305,6 +1310,6 @@ namespace DX12Native
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
-			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
+			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "samplingLayoutActive", current->activeSamplingLayout.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
 	}
 }

@@ -196,6 +196,18 @@ void DX12NativeScene::DrawSettings()
 			else
 				ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
 		}
+		ImGui::TextWrapped("Native reconstruction; AMD checkerboard-compatible trace layout. Sparse tracing requires sufficient history memory.");
+		for (size_t i = 0; i < nativeSamples.size(); ++i) {
+			ImGui::PushID(int(i));
+			ImGui::SeparatorText(SamplingPolicy::signalLabels[i]);
+			bool checker = nativeCheckerboard[i].load(std::memory_order_relaxed);
+			if (ImGui::Checkbox("Checkerboarding", &checker))
+				nativeCheckerboard[i].store(checker, std::memory_order_relaxed);
+			bool quarter = nativeQuarter[i].load(std::memory_order_relaxed);
+			if (ImGui::Checkbox("Quarter resolution (experimental)", &quarter))
+				nativeQuarter[i].store(quarter, std::memory_order_relaxed);
+			ImGui::PopID();
+		}
 		for (size_t i = 0; i < nativeSamples.size(); ++i) {
 			int count = nativeSamples[i].load(std::memory_order_relaxed);
 			if (ImGui::SliderInt(NativeRays::SamplingPolicy::labels[i], &count, NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
@@ -215,6 +227,36 @@ void DX12NativeScene::DrawSettings()
 			shadowSoftness.store(softness, std::memory_order_relaxed);
 		ImGui::EndDisabled();
 	}
+}
+
+namespace
+{
+	struct SnowControl { const char* key; const char* label; float initial, low, high; };
+	constexpr SnowControl snowControls[]{
+		{ "MinAngle", "Minimum slope", 0.3f, 0.0f, 0.99f },
+		{ "MaxAngle", "Maximum slope", 0.9f, 0.01f, 1.0f },
+		{ "PeakMainAngle", "Snow slope preference", 0.45f, 0.0f, 1.0f },
+		{ "PeakAltAngle", "Ice slope preference", 0.9f, 0.0f, 1.0f },
+		{ "UVScale", "Texture scale", 0.5f, 0.001f, 10.0f },
+		{ "MainSpec", "Snow specularity", 0.02f, 0.0f, 1.0f },
+		{ "AltSpec", "Ice specularity", 0.02f, 0.0f, 1.0f },
+		{ "WeatherStrength", "Weather accumulation strength", 1.0f, 0.0f, 2.0f }
+	};
+}
+void DX12NativeScene::DrawMaterialSettings()
+{
+	ImGui::SeparatorText("Procedural snow and ice");
+	bool enabled = snowOverride.load(std::memory_order_relaxed);
+	if (ImGui::Checkbox("Override world snow properties", &enabled))
+		snowOverride.store(enabled, std::memory_order_relaxed);
+	ImGui::BeginDisabled(!enabled);
+	for (size_t i = 0; i < std::size(snowControls); ++i) {
+		const auto& c = snowControls[i];
+		float value = snowValues[i].load(std::memory_order_relaxed);
+		if (ImGui::SliderFloat(c.label, &value, c.low, c.high, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+			snowValues[i].store(value, std::memory_order_relaxed);
+	}
+	ImGui::EndDisabled();
 }
 
 void DX12NativeScene::DrawDevSettings()
@@ -447,8 +489,18 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
 	const auto legacyCache = profile.value("RadianceCache", true) ? NativeRays::RadianceCacheMode::NativeSpatial : NativeRays::RadianceCacheMode::Off;
 	radianceCache.store(NativeRays::SanitizeCacheMode(profile.value("RadianceCacheMode", uint32_t(legacyCache))), std::memory_order_relaxed);
-	for (size_t i = 0; i < nativeSamples.size(); ++i)
+	for (size_t i = 0; i < nativeSamples.size(); ++i) {
+		const std::string prefix = NativeRays::SamplingPolicy::signalNames[i];
+		nativeCheckerboard[i].store(profile.value(prefix + "Checkerboard", false), std::memory_order_relaxed);
+		nativeQuarter[i].store(profile.value(prefix + "QuarterResolution", false), std::memory_order_relaxed);
 		nativeSamples[i].store(std::clamp(profile.value(NativeRays::SamplingPolicy::keys[i], NativeRays::SamplingPolicy::defaults[i]), NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum), std::memory_order_relaxed);
+	}
+	snowOverride.store(profile.value("SnowOverride", false), std::memory_order_relaxed);
+	for (size_t i = 0; i < std::size(snowControls); ++i) {
+		const auto& c = snowControls[i];
+		const float v = profile.value(std::string("Snow") + c.key, c.initial);
+		snowValues[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	softShadows.store(profile.value("SoftShadows", SettingsDefaults::softShadows), std::memory_order_relaxed);
 	const float softness = profile.value("ShadowSoftness", SettingsDefaults::shadowSoftness);
 	shadowSoftness.store(std::isfinite(softness) ? std::clamp(softness, 0.0f, 1.0f) : SettingsDefaults::shadowSoftness, std::memory_order_relaxed);
@@ -474,8 +526,15 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
 		{ "RTShadowsOverdrive", instance ? instance->RTShadowsOverdrive() : SettingsDefaults::overdrive } };
-	for (size_t i = 0; i < NativeRays::SamplingPolicy::keys.size(); ++i)
+	for (size_t i = 0; i < NativeRays::SamplingPolicy::keys.size(); ++i) {
+		const std::string prefix = NativeRays::SamplingPolicy::signalNames[i];
+		output[prefix + "Checkerboard"] = instance && instance->nativeCheckerboard[i].load(std::memory_order_relaxed);
+		output[prefix + "QuarterResolution"] = instance && instance->nativeQuarter[i].load(std::memory_order_relaxed);
 		output[NativeRays::SamplingPolicy::keys[i]] = instance ? instance->nativeSamples[i].load(std::memory_order_relaxed) : NativeRays::SamplingPolicy::defaults[i];
+	}
+	output["SnowOverride"] = instance && instance->snowOverride.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < std::size(snowControls); ++i)
+		output[std::string("Snow") + snowControls[i].key] = instance ? instance->snowValues[i].load(std::memory_order_relaxed) : snowControls[i].initial;
 }
 
 bool DX12NativeScene::AllowsNativeSceneWork() const
@@ -689,8 +748,11 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
 	lighting.radianceCache = NativeRays::EffectiveCacheMode(radianceCache.load(std::memory_order_relaxed), NativeRays::kAmdRadianceCacheImplemented);
-	for (size_t i = 0; i < nativeSamples.size(); ++i)
+	for (size_t i = 0; i < nativeSamples.size(); ++i) {
 		lighting.sampling.counts[i] = nativeSamples[i].load(std::memory_order_relaxed);
+		lighting.sampling.checkerboard[i] = nativeCheckerboard[i].load(std::memory_order_relaxed);
+		lighting.sampling.quarter[i] = nativeQuarter[i].load(std::memory_order_relaxed);
+	}
 	if (mode == DX12Native::kPrimaryRendered) {
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
@@ -707,6 +769,15 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			nativeWeatherSnow = 0.0f;
 		}
 		lighting.winter = nativeWinter;
+		const bool overrideSnow = snowOverride.load(std::memory_order_relaxed);
+		if (overrideSnow) {
+			for (size_t i = 0; i < 4; ++i)
+				lighting.winter.angles[i] = snowValues[i].load(std::memory_order_relaxed);
+			lighting.winter.angles[1] = std::max(lighting.winter.angles[1], lighting.winter.angles[0] + 0.01f);
+			lighting.winter.climate[3] = snowValues[4].load(std::memory_order_relaxed);
+			lighting.winter.options[0] = snowValues[5].load(std::memory_order_relaxed);
+			lighting.winter.options[1] = snowValues[6].load(std::memory_order_relaxed);
+		}
 		if (exterior && globals::game::sky && globals::game::calendar) {
 			const auto* weather = globals::game::sky->currentWeather;
 			const bool snowing = weather && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow);
@@ -719,7 +790,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			}
 			lighting.winter.climate[0] = SnowCoverMath::SeasonalAltitude(Util::GetFractionalGameMonth(*globals::game::calendar),
 				nativeWinter.summerMonth, nativeWinter.winterMonth, nativeWinter.summerHeight, nativeWinter.winterHeight);
-			lighting.surfaceEnvironment[1] = nativeWeatherSnow;
+			lighting.surfaceEnvironment[1] = std::clamp(nativeWeatherSnow * (overrideSnow ? snowValues[7].load(std::memory_order_relaxed) : 1.0f), 0.0f, 1.0f);
 			lighting.surfaceEnvironment[2] = weather ? Util::GetPrecipitationIntensity(weather) : 0.0f;
 		}
 		if (manager) {
@@ -1292,7 +1363,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		const auto* property = geometryRuntime.shaderProperty.get();
 		candidate.attributes = NativeGeometry::CaptureLayout(desc);
 		if (property && property->material) {
-			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property);
+			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property, nullptr, false, false, &geometry);
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
 		}
 	}

@@ -34,8 +34,8 @@ namespace DX12Native
 	NATIVE_VISIBILITY_CONST kPrimaryUnavailableSurface = 0xfffffffeu;
 	NATIVE_VISIBILITY_CONST kPrimaryMaxInstanceIndex = 0x00ffffffu;
 	NATIVE_VISIBILITY_CONST kPrimaryVisibilityRecordBytes = 16u;
-	NATIVE_VISIBILITY_CONST kNativeRadianceRecordBytes = 64u;
-	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryRecordBytes = 32u;
+	NATIVE_VISIBILITY_CONST kNativeRadianceRecordBytes = 68u;
+	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryRecordBytes = 36u;
 	NATIVE_VISIBILITY_CONST kNativeReconstruct = 4u;
 	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryValid = 8u;
 	NATIVE_VISIBILITY_CONST kNativeCacheEnabled = 16u;

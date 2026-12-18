@@ -7,8 +7,28 @@ static const uint NativeLocalShadowBudget = 8u;
 
 uint NativeSamples(uint signalIndex)
 {
-    return min((GuidePadding.y >> (4u * signalIndex)) & 15u, 8u);
+    const uint count = min((GuidePadding.y >> (4u * signalIndex)) & 15u, 8u);
+    if (signalIndex == 1u && (GuidePadding.z & 32u) != 0u) return 1u;
+    return count;
 }
+uint NativeSignalLayout(uint signal)
+{
+    return (GuidePadding.z >> (2u * signal)) & 3u;
+}
+
+bool NativeSignalActive(uint2 pixel, uint signal)
+{
+    const uint layout = NativeSignalLayout(signal);
+    uint frame = GuidePadding.x;
+    if ((layout & 2u) != 0u)
+    {
+        if (any((pixel & 1u) != uint2(frame & 1u, (frame >> 1u) & 1u))) return false;
+        pixel >>= 1u;
+        frame >>= 2u;
+    }
+    return (layout & 1u) == 0u || ((pixel.x + pixel.y + frame) & 1u) == 0u;
+}
+
 static const float NativeRayBias = 0.2f;
 static const float NativeSecondaryReach = 8192.0f;
 
@@ -87,7 +107,7 @@ float NativeLongitudinal(float theta, float center, float width)
 
 // Strand-local reflective / transmission / internally reflected lobes.
 // No screen-space light vectors or raster derivatives are required.
-float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light)
+float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     const float3 t = SafeNormal(m.tangent - m.normal * dot(m.tangent, m.normal), m.tangent);
     const float3 h = SafeNormal(view + light, m.normal);
@@ -118,13 +138,14 @@ float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light)
         scattering = (f * r + (1.0f - f) * (1.0f - f) * tt * absorption * m.transmission +
             f * (1.0f - f) * (1.0f - f) * trt * absorption * absorption) / NativePi;
     }
-    return max(0.0f, (scattering * m.hairSpecular + m.baseColor * m.hairDiffuse * (1.0f - m.transmission) * 0.25f / NativePi) * fiberCos);
+    diffuseLobe = max(0.0f, m.baseColor * m.hairDiffuse * (1.0f - m.transmission) * 0.25f / NativePi * fiberCos);
+    return max(0.0f, scattering * m.hairSpecular * fiberCos) + diffuseLobe;
 }
 
-float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
+float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     if (m.hair && m.hairGloss > 0.0f && dot(m.tangent, m.tangent) > 0.5f)
-        return NativeHairBRDF(m, view, light);
+        return NativeHairBRDF(m, view, light, diffuseLobe);
     const float nv = max(dot(m.normal, view), 1e-4f);
     const float nl = saturate(dot(m.normal, light));
     const float3 halfVector = SafeNormal(view + light, m.normal);
@@ -154,7 +175,8 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     const float3 coatF = Fresnel(m.coatSpecular.xxx, vh) * m.coatColor * m.coat;
     const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * coatGeometry / max(4.0f * coatNv * coatNl, 1e-4f);
     const float3 fuzzLobe = m.fuzzColor * m.fuzz * pow(1.0f - nv, lerp(6.0f, 1.0f, saturate(m.fuzzRoughness))) / NativePi;
-    return ((diffuse + specular) * (1.0f - coatF) + fuzzLobe) * nl + coatLobe * coatNl + back;
+    diffuseLobe = (diffuse * (1.0f - coatF) + fuzzLobe) * nl + back;
+    return diffuseLobe + specular * (1.0f - coatF) * nl + coatLobe * coatNl;
 }
 
 float3 EnvironmentIrradiance(float3 direction)
@@ -218,15 +240,22 @@ float NativeReliefVisibility(MaterialSample m, float3 light)
     return visibility;
 }
 
-float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
+float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows, out float3 diffuseResult, uint activeLobes)
 {
+    diffuseResult = 0.0f;
     float3 result = 0.0f;
     if (any(SunColor.rgb > 0.0f))
     {
         const float3 l = SafeNormal(SunDirection.xyz, float3(0, 0, 1));
-        const float3 brdf = EvaluateBRDF(m, view, l) * (shadows ? NativeReliefVisibility(m, l) : 1.0f);
+        float3 diffuse;
+        const float3 total = EvaluateBRDF(m, view, l, diffuse);
+        const float3 brdf = ((activeLobes & 1u) != 0u ? diffuse : 0.0f) + ((activeLobes & 2u) != 0u ? total - diffuse : 0.0f);
         if (any(brdf > 0.0f))
-            result += brdf * SunColor.rgb * (shadows ? VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
+        {
+            const float3 scale = SunColor.rgb * (shadows ? NativeReliefVisibility(m, l) * VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
+            result += brdf * scale;
+            if ((activeLobes & 1u) != 0u) diffuseResult += diffuse * scale;
+        }
     }
     if (LightGrid.Load(12u) == 0u)
         return result;
@@ -241,12 +270,13 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     const uint count = min(LightGrid.Load(offset), NativeLightsPerCell);
     const uint shadowBudget = NativeSamples(0u);
     float4 shadowRays[NativeLocalShadowBudget];
-    float3 shadowContributions[NativeLocalShadowBudget];
+    float3 shadowContributions[NativeLocalShadowBudget], shadowDiffuse[NativeLocalShadowBudget];
     float shadowScores[NativeLocalShadowBudget];
     [unroll] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
     {
         shadowRays[slot] = 0.0f;
         shadowContributions[slot] = 0.0f;
+        shadowDiffuse[slot] = 0.0f;
         shadowScores[slot] = 0.0f;
     }
     [loop] for (uint i = 0; i < count; ++i)
@@ -275,11 +305,15 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
             const float c2 = cosine * cosine;
             falloff *= cosine > 0.0f ? saturate(1.0f - (1.0f - c2) * cone.w / max(c2, 1e-6f)) : 0.0f;
         }
-        const float3 brdf = EvaluateBRDF(m, view, l);
+        float3 diffuse;
+        const float3 total = EvaluateBRDF(m, view, l, diffuse);
+        const float3 brdf = ((activeLobes & 1u) != 0u ? diffuse : 0.0f) + ((activeLobes & 2u) != 0u ? total - diffuse : 0.0f);
         if (falloff <= 0.0f || !any(brdf > 0.0f))
             continue;
         const float3 contribution = brdf * color.rgb * color.w * falloff;
         result += contribution;
+        const float3 diffuseContribution = (activeLobes & 1u) != 0u ? diffuse * color.rgb * color.w * falloff : 0.0f;
+        diffuseResult += diffuseContribution;
         if (shadows && shadowBudget > 0u)
         {
             const float score = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
@@ -292,6 +326,7 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
                 shadowScores[weakest] = score;
                 shadowRays[weakest] = float4(l, distance);
                 shadowContributions[weakest] = contribution;
+                shadowDiffuse[weakest] = diffuseContribution;
             }
         }
     }
@@ -300,9 +335,20 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     {
         [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
             if (shadowScores[slot] > 0.0f)
-                result -= shadowContributions[slot] * (1.0f - VisibilityToLight(p, m.geometricNormal, shadowRays[slot].xyz, shadowRays[slot].w));
+                {
+                const float occluded = 1.0f - VisibilityToLight(p, m.geometricNormal, shadowRays[slot].xyz, shadowRays[slot].w);
+                result -= shadowContributions[slot] * occluded;
+                diffuseResult -= shadowDiffuse[slot] * occluded;
+            }
     }
+    diffuseResult = max(diffuseResult, 0.0f);
     return max(result, 0.0f);
+}
+
+float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
+{
+    float3 diffuse;
+    return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
 }
 
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
@@ -430,11 +476,11 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, bool allowAmd = tr
 
 struct NativeRadiance
 {
-    float3 direct, indirect, reflected, transmitted, emission;
+    float3 direct, directSpecular, indirect, reflected, transmitted, emission;
     float3 indirectWeight, reflectedWeight, transmittedWeight;
     float3 atmosphere, normal;
     float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
-    uint indirectSampled;
+    uint indirectSampled, sampleMask;
 };
 
 float3 FiniteRadiance(float3 value)
@@ -465,7 +511,13 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.roughness = m.roughness;
     result.parallaxPixels = m.parallaxPixels;
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
-    result.direct = DirectLighting(m, p, view, true);
+    [unroll] for (uint signal = 0u; signal < 4u; ++signal)
+        if (NativeSignalActive(pixel, signal)) result.sampleMask |= 1u << signal;
+    if ((result.sampleMask & 3u) != 0u)
+    {
+        const float3 total = DirectLightingLobes(m, p, view, true, result.direct, result.sampleMask & 3u);
+        result.directSpecular = max(total - result.direct, 0.0f);
+    }
     const bool optical = m.transmission > 0.0f && m.ior > 1.0f;
     const float eta = m.kind == MaterialWater && ray.Direction.z > 0.0f ? m.ior : rcp(m.ior);
     const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
@@ -473,11 +525,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
-    if (any(result.indirectWeight > 0.0f))
+    if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
             result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
-        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
+        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u || NativeSignalLayout(2u) != 0u)
         {
             result.indirect = SampleDiffuse(m, p, pixel);
             result.indirectSampled = 1u;
@@ -485,11 +537,12 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         else
             result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled);
     }
+    if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
     result.reflectedWeight = f;
-    if (any(f > 0.0f))
+    if ((result.sampleMask & 8u) != 0u && any(f > 0.0f))
     {
-        const uint count = max(NativeSamples(2u), 1u);
+        const uint count = NativeSignalLayout(3u) & 2u ? 1u : max(NativeSamples(2u), 1u);
         [loop] for (uint i = 0u; i < count; ++i)
         {
             const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
@@ -535,6 +588,19 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             result.transmitted /= float(count);
         }
     }
+    // Alpha blended fabric is a thin sheet, not a refractive dielectric.
+    // Continue the viewing ray once; retain directional opacity for the front layer.
+    if (m.sheetOpacity < 0.999f && !optical)
+    {
+        float distance;
+        result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);
+        result.transmittedWeight = 1.0f - m.sheetOpacity;
+        result.direct *= m.sheetOpacity;
+        result.directSpecular *= m.sheetOpacity;
+        result.indirectWeight *= m.sheetOpacity;
+        result.reflectedWeight *= m.sheetOpacity;
+        result.emission *= m.sheetOpacity;
+    }
     const float4 atmosphere = NativeAtmosphere(hit.distance);
     result.transmittance = atmosphere.w;
     result.atmosphere = atmosphere.rgb;
@@ -543,7 +609,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
 
 float3 CompositeNativeRadiance(NativeRadiance r)
 {
-    const float3 surface = FiniteRadiance(r.direct) + FiniteRadiance(r.indirect * r.indirectWeight) +
+    const float3 surface = FiniteRadiance(r.direct) + FiniteRadiance(r.directSpecular) + FiniteRadiance(r.indirect * r.indirectWeight) +
         FiniteRadiance(r.reflected * r.reflectedWeight) + FiniteRadiance(r.transmitted * r.transmittedWeight) +
         FiniteRadiance(r.emission);
     return surface * saturate(r.transmittance) + FiniteRadiance(r.atmosphere);

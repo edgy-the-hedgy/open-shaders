@@ -2,6 +2,10 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "CharacterMaterialCapture.h"
+#include "../ExtendedTranslucency.h"
+#include "RE/B/BSLightingShaderProperty.h"
+#include "RE/N/NiAlphaProperty.h"
+#include "RE/N/NiIntegerExtraData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
 #include "../NativeTextures/NativeTextures.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
@@ -274,6 +278,30 @@ namespace NativeMaterials
 		add(uint8_t(result.kind));
 		for (uint32_t shift = 0; shift < 32; shift += 8)
 			add(uint8_t(result.features >> shift));
+		// Match the baseline admission rule: alpha blended geometry with an explicit
+		// model override or the configured default. Do not treat cutout hair as glass.
+		if (geometry && property && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+			const auto& runtime = geometry->GetGeometryRuntimeData();
+			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
+				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
+			const float alpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
+			const auto& settings = globals::features::extendedTranslucency.settings;
+			if (alpha < 0.999f || (alphaProperty && alphaProperty->GetAlphaBlending())) {
+				uint32_t model = (!settings.SkinnedOnly || runtime.skinInstance) ? settings.AlphaMode : 0u;
+				if (const auto* data = const_cast<RE::BSGeometry*>(geometry)->GetExtraData(ExtendedTranslucency::NiExtraDataName_AnisotropicAlphaMaterial))
+					model = data->GetRTTI() == globals::rtti::NiIntegerExtraDataRTTI.get() ?
+						uint32_t(static_cast<const RE::NiIntegerExtraData*>(data)->value) & 7u : 0u;
+				const auto pack = [](float v) { return uint32_t(std::clamp(std::isfinite(v) ? v : 0.f, 0.f, 1.f) * 255.f + 0.5f); };
+				if (model >= 1u && model <= 3u) {
+					result.translucency = model | (pack(settings.AlphaReduction) << 8u) |
+						(pack(settings.AlphaSoftness) << 16u) | (pack(settings.AlphaStrength) << 24u);
+					result.translucencyAlpha = pack(alpha);
+				}
+			}
+		}
+		for (uint32_t shift = 0; shift < 32; shift += 8)
+			add(uint8_t(result.translucency >> shift));
+		add(uint8_t(result.translucencyAlpha));
 		const auto hashFloat = [&](float value) {
 			const auto bits = std::bit_cast<uint32_t>(value);
 			for (uint32_t shift = 0; shift < 32; shift += 8)

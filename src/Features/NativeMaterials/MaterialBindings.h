@@ -51,6 +51,8 @@ namespace NativeMaterials
 			record.pbrFuzz = material.pbr.fuzz;
 			record.pbrExtra = material.pbr.extra;
 			record.materialFeatures = material.features;
+			record.translucency = material.translucency;
+			record.translucencyAlpha = material.translucencyAlpha;
 			const auto unorm = [](float value, uint32_t scale) {
 				return uint32_t(std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f) * float(scale) + 0.5f);
 			};

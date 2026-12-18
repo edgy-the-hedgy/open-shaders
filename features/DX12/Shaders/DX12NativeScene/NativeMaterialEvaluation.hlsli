@@ -16,7 +16,7 @@ static const uint MaterialDistant = 10u;
 struct MaterialSample
 {
     float3 baseColor, normal, geometricNormal, tangent, emission;
-    float roughness, metallic, ao, specular, transmission;
+    float roughness, metallic, ao, specular, transmission, sheetOpacity;
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
     float coatSpecular, fuzzRoughness, subsurfaceBalance;
@@ -325,6 +325,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.ao = 1.0f;
     m.specular = 0.04f;
     m.ior = 1.0f;
+    m.sheetOpacity = 1.0f;
     m.coatRoughness = 0.25f;
     m.coatSpecular = 0.04f;
     m.fuzzColor = 0.5f;
@@ -422,8 +423,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.tangent = tangent;
     float4 texel;
     const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
+    float textureAlpha = 1.0f;
     if (!landscape && SampleSourceDiffuseLevel(s, uv, materialMip, texel))
+    {
         m.baseColor = max(texel.rgb, 0.0f);
+        textureAlpha = saturate(texel.a);
+    }
     const float3 vertexColor = (s.flags & kGeometryHasColor) != 0u ?
         UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z : 1.0f;
     const float3 tint = UnpackRGBA(s.materialTint).rgb;
@@ -619,6 +624,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     {
         m.roughness = max(m.roughness, 0.3f);
         m.transmission = 0.18f;
+        // A missing specialized profile must not silently turn strands into
+        // an isotropic GGX surface. Derive a bounded fallback from roughness.
+        m.hairGloss = max(2.0f, 2.0f / max(m.roughness * m.roughness, 0.01f) - 2.0f);
+        m.hairSpecular = m.hairDiffuse = 1.0f;
+        m.hairAbsorption = -log(clamp(m.baseColor, 0.02f, 0.999f));
         if ((s.materialFeatures & 262144u) != 0u)
         {
             m.hairGloss = s.pbrScales.x;
@@ -647,6 +657,30 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.roughness = max(m.roughness, 0.5f);
     const float vertexAlpha = (s.flags & kGeometryHasColor) != 0u ?
         dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
+    const uint model = s.translucency & 255u;
+    if (model >= 1u && model <= 3u)
+    {
+        const float alpha = saturate(textureAlpha * vertexAlpha * (float(s.translucencyAlpha & 255u) / 255.0f));
+        const float reduction = float((s.translucency >> 8u) & 255u) / 255.0f;
+        const float softness = float((s.translucency >> 16u) & 255u) / 255.0f;
+        const float strength = float(s.translucency >> 24u) / 255.0f;
+        const float coverage = alpha * (1.0f - reduction);
+        const float normalView = max(abs(dot(view, m.normal)), 0.02f);
+        float modeled = coverage;
+        if (model == 1u)
+            modeled = lerp(1.0f, coverage, pow(normalView, lerp(2.0f, 0.5f, softness)));
+        else
+        {
+            float path = rcp(normalView);
+            if (model == 3u && dot(tangent, tangent) > 0.5f && dot(bitangent, bitangent) > 0.5f)
+            {
+                const float surfaceView = max(abs(dot(view, m.geometricNormal)), 0.02f);
+                path = (1.0f + abs(dot(view, tangent)) + abs(dot(view, bitangent))) / surfaceView;
+            }
+            modeled = 1.0f - pow(max(1.0f - coverage, 1e-5f), lerp(path, 1.0f, softness));
+        }
+        m.sheetOpacity = saturate(lerp(alpha, modeled, strength));
+    }
     ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
     return m;
 }

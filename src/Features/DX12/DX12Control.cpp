@@ -197,6 +197,10 @@ void DX12Control::DrawSettings()
 		Resources().DrawResourceStatus();
 		Util::EndPillTabItem();
 	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.materials", "Materials"))) {
+		Scene().DrawMaterialSettings();
+		Util::EndPillTabItem();
+	}
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.settings", "Settings"))) {
 		DrawSimpleSettings();
 		Util::EndPillTabItem();
