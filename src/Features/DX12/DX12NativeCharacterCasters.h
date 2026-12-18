@@ -2032,7 +2032,7 @@ namespace DX12Native
 						surface.renderIndices = mesh.renderIndices;
 						surface.renderAttributes = mesh.renderAttributes;
 						surface.vertexCount = mesh.vertexCount;
-						if (combined && combined->scope == scope && frame - combined->frame <= 1u) {
+						if (combined && combined->scope == scope && frame - combined->frame == 1u) {
 							for (const auto& previous : combined->surfaces) {
 								if (previous.kind == surface.kind && previous.objectIdentity == surface.objectIdentity &&
 									previous.partRecords == surface.partRecords) {

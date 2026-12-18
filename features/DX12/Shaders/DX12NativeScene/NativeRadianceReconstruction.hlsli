@@ -369,8 +369,20 @@ void ReconstructRayGen()
             const float2 previousPixel = float2(pixel) + center.motion * float2(Size);
             if (all(previousPixel >= 0.0f) && all(previousPixel < float2(Size)))
             {
-                history = LoadNativeHistory(PreviousRadiance, NativeHistoryAddress(min(uint2(previousPixel + 0.5f), Size - 1u)));
-                historyValid = history.temporalEligible && CompatibleNativeSamples(center, history, RayTuning.z);
+                // Prefer the nearest valid reprojection. At silhouettes the nearest
+                // texel may belong to another actor, so inspect the rest of the footprint.
+                const int2 nearest = int2(floor(previousPixel + 0.5f));
+                const int2 stepDir = int2(previousPixel.x < nearest.x ? -1 : 1, previousPixel.y < nearest.y ? -1 : 1);
+                const bool yFirst = abs(previousPixel.y - nearest.y) > abs(previousPixel.x - nearest.x);
+                [loop] for (uint tap = 0u; tap < 4u; ++tap)
+                {
+                    const int2 offset = int2(tap & 1u, tap >> 1u);
+                    const int2 coord = nearest + (yFirst ? offset.yx : offset) * stepDir;
+                    if (any(coord < 0) || any(coord >= int2(Size))) continue;
+                    history = LoadNativeHistory(PreviousRadiance, NativeHistoryAddress(uint2(coord)));
+                    historyValid = history.temporalEligible && CompatibleNativeSamples(center, history, RayTuning.z);
+                    if (historyValid) break;
+                }
                 if (historyValid) center.age = min(history.age + 1u, uint(RayTuning.w));
             }
         }

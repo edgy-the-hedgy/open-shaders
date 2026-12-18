@@ -406,7 +406,7 @@ namespace DX12Native
 					!candidate.partRecords || candidate.partRecords->size() != source.partRecords->size())
 					continue;
 				const auto compatible = std::ranges::equal(*candidate.partRecords, *source.partRecords, [](const auto& a, const auto& b) {
-					return a.objectIdentity && a.objectIdentity == b.objectIdentity && a.firstPrimitive == b.firstPrimitive &&
+					return a.objectIdentity && a.objectIdentity == b.objectIdentity && a.sourceVertices == b.sourceVertices && a.firstPrimitive == b.firstPrimitive &&
 						a.primitiveCount == b.primitiveCount && a.firstVertex == b.firstVertex && a.vertexCount == b.vertexCount;
 				});
 				if (compatible)
@@ -465,7 +465,9 @@ namespace DX12Native
 						record.previousPositionBuffer = previousBuffer;
 						record.flags |= kGeometryHasPreviousPositions;
 					}
-					const auto identity = uint64_t(part.objectIdentity);
+					// A recycled geometry address must not inherit history from a different mesh.
+					const auto identity = uint64_t(part.objectIdentity) ^ (uint64_t(part.sourceVertices) * 0x9e3779b97f4a7c15ull) ^
+						(uint64_t(part.vertexCount) << 32) ^ uint64_t(part.primitiveCount);
 					record.stableIdentityLow = uint32_t(identity);
 					record.stableIdentityHigh = uint32_t(identity >> 32);
 					record.transform = source.transform;
@@ -1349,6 +1351,14 @@ namespace DX12Native
 					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
 				current->mailbox->format == format &&
 				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
+				current->offeredLighting.nativeReconstruction == lighting.nativeReconstruction &&
+				current->offeredLighting.sampling.Pack() == lighting.sampling.Pack() &&
+				current->offeredLighting.sampling.PackLayout() == lighting.sampling.PackLayout() &&
+				current->offeredLighting.radianceCache == lighting.radianceCache &&
+				current->offeredLighting.rayTuning == lighting.rayTuning &&
+				current->offeredLighting.cacheTuning == lighting.cacheTuning &&
+				current->offeredLighting.eyeAdaptation == lighting.eyeAdaptation &&
+				current->offeredLighting.exposureTuning == lighting.exposureTuning &&
 				current->offeredLighting.ambient == lighting.ambient &&
 				current->offeredLighting.ambientX == lighting.ambientX &&
 				current->offeredLighting.ambientY == lighting.ambientY &&
