@@ -39,12 +39,6 @@ uint PackRadiance(float3 v)
     return q.x | (q.y << 9u) | (q.z << 18u) | (exponent << 27u);
 }
 
-float3 UnpackRadiance(uint v)
-{
-    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) *
-        exp2(float(v >> 27u) - 24.0f);
-}
-
 float2 NativeOctNormal(float3 normal)
 {
     normal = SafeNormal(normal, float3(0, 0, 1));
@@ -168,17 +162,8 @@ NativeRadianceSample LoadNativeRaw(uint2 pixel)
     [unroll] for (uint i = 0u; i < 4u; ++i)
         if ((s.lighting.sampleMask & (1u << i)) != 0u)
             SetNativeSignal(s.lighting, i, UnpackRadiance(RawRadiance.Load(NativeSignalAddress(pixel, i))));
-    s.lighting.transmitted = UnpackRadiance(a.y);
-    s.lighting.emission = UnpackRadiance(a.z);
-    s.lighting.atmosphere = UnpackRadiance(a.w);
-    s.lighting.indirectWeight = UnpackRadiance(b.x);
-    s.lighting.reflectedWeight = UnpackRadiance(b.y);
-    s.lighting.transmittedWeight = UnpackRadiance(b.z);
+    DecodeNativeComposition(s.lighting, a, b);
     s.motion = UnpackHalf2(b.w);
-    const uint composition = a.x;
-    s.lighting.transmittance = f16tof32(composition & 65535u);
-    s.lighting.blendCode = composition >> 24u;
-    s.lighting.blendOpacity = float((composition >> 16u) & 255u) / 255.0f;
     return s;
 }
 
@@ -387,6 +372,21 @@ bool CompatibleLobe(NativeRadianceSample a, NativeRadianceSample b, uint signal,
         abs(rough - b.lighting.roughness) <= lerp(0.025f, 0.12f, rough);
 }
 
+void PublishNativeLighting(uint2 pixel, NativeRadiance r, uint resolved)
+{
+    if ((GuideFlags & kNativeCacheOverlay) != 0u) return;
+    if ((GuideFlags & kNativeCompositeLighting) == 0u)
+    {
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
+        return;
+    }
+    // The last visibility consumer reads only its own pixel. Neighbor
+    // reconstruction reads RawRadiance, which stays immutable throughout.
+    // Reuse the now-dead 16-byte visibility record until composition.
+    Visibility[pixel.y * Size.x + pixel.x] = uint4(PackRadiance(r.direct + r.directSpecular),
+        PackRadiance(r.indirect), PackRadiance(r.reflected), resolved);
+}
+
 [shader("raygeneration")]
 void ReconstructRayGen()
 {
@@ -398,8 +398,7 @@ void ReconstructRayGen()
     {
         if (center.isEffect && (GuideFlags & kNativeFilterEnabled) != 0u)
             StoreNativeHistory(CurrentRadiance, NativeHistoryAddress(pixel), center);
-        if ((GuideFlags & kNativeCacheOverlay) == 0u)
-            Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
+        PublishNativeLighting(pixel, center.lighting, 0u);
         return;
     }
     float3 rrResults[4];
@@ -561,7 +560,6 @@ void ReconstructRayGen()
             if (signal == 2u) center.lighting.indirectWeight = 1.0f;
             if (signal == 3u) center.lighting.reflectedWeight = 1.0f;
         }
-    if ((GuideFlags & kNativeCacheOverlay) == 0u)
-        Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
+    PublishNativeLighting(pixel, center.lighting, rrResolved);
 }
 #endif

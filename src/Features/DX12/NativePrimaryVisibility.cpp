@@ -1283,6 +1283,8 @@ namespace DX12Native
 					if (frame->radiance) {
 						if (frame->radiance->scratch) {
 							constants.guideFlags |= kNativeReconstruct;
+							if (!lighting.cacheOverlay && pipeline->composite.HasLighting())
+								constants.guideFlags |= kNativeCompositeLighting;
 							if (lighting.nativeReconstruction)
 								constants.guideFlags |= kNativeFilterEnabled;
 							constants.guidePadding[2] = lighting.sampling.PackLayout();
@@ -1542,6 +1544,8 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
 					}
+					if (constants.guideFlags & kNativeCompositeLighting)
+						pipeline->composite.ComposeLighting(commands, constants.width, constants.height);
 					// Lighting and reconstruction are complete. Reuse the root signature
 					// and replace only the grid SRV for screen-space effects.
 					if (constants.padding[2]) {

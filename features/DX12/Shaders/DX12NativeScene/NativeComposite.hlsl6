@@ -1,10 +1,13 @@
 #include "Common/NativeGeometryABI.hlsli"
+#include "Common/NativePrimaryVisibilityABI.hlsli"
 #include "NativeFrameInputs.hlsli"
 
 Texture2D<float4> DiffuseTextures[] : register(t0, space1);
 SamplerState DiffuseSampler : register(s0);
 ByteAddressBuffer DiffuseReady : register(t0, space2);
 ByteAddressBuffer EffectTiles : register(t0, space4);
+RWStructuredBuffer<uint4> ReconstructedLighting : register(u0);
+RWByteAddressBuffer RawRadiance : register(u6);
 RWTexture2D<float4> Diagnostic : register(u1);
 RWTexture2D<float> UpscaleDepth : register(u2);
 RWTexture2D<float> UpscaleReactive : register(u4);
@@ -12,6 +15,27 @@ RWTexture2D<float> UpscaleComposition : register(u5);
 RWByteAddressBuffer NativeExposure : register(u35);
 
 #include "NativeCompositionShared.hlsli"
+
+// Fold the current material, optical layers, emission and atmosphere into
+// filtered radiance before any particle reads the undistorted world image.
+[numthreads(8, 8, 1)]
+void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
+{
+    const uint2 pixel = threadID.xy;
+    if (any(pixel >= Size)) return;
+    const uint index = pixel.y * Size.x + pixel.x;
+    const uint4 light = ReconstructedLighting[index];
+    const uint address = index * kNativeRawGuideBytes;
+    NativeRadiance r = (NativeRadiance)0;
+    DecodeNativeComposition(r, RawRadiance.Load4(address + 16u), RawRadiance.Load4(address + 32u));
+    r.direct = UnpackRadiance(light.x);
+    r.indirect = UnpackRadiance(light.y);
+    r.reflected = UnpackRadiance(light.z);
+    // Successful Ray Regeneration lobes already include material modulation.
+    if ((light.w & 4u) != 0u) r.indirectWeight = 1.0f;
+    if ((light.w & 8u) != 0u) r.reflectedWeight = 1.0f;
+    Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
+}
 
 // Particles have no persistent triangle identity. Composite them after native
 // reconstruction and publish coverage to the upscaler before exposure metering.

@@ -678,17 +678,6 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel)
 
 #include "NativeSpatialRadianceCache.hlsli"
 
-struct NativeRadiance
-{
-    float3 direct, directSpecular, indirect, reflected, transmitted, emission;
-    float3 indirectWeight, reflectedWeight, transmittedWeight;
-    float3 atmosphere, normal, rrDiffuseAlbedo, rrSpecularAlbedo;
-    float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
-    float diffuseDistance;
-    uint indirectSampled, sampleMask, rrMaterial, blendCode;
-    float blendOpacity;
-};
-
 NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel)
 {
     NativeRadiance result = (NativeRadiance)0;
@@ -864,12 +853,4 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     return result;
 }
 
-float3 CompositeNativeRadiance(NativeRadiance r)
-{
-    const float3 front = FiniteRadiance(r.direct) + FiniteRadiance(r.directSpecular) + FiniteRadiance(r.indirect * r.indirectWeight) +
-        FiniteRadiance(r.reflected * r.reflectedWeight) + FiniteRadiance(r.emission);
-    const float3 surface = r.blendCode != 0u ? NativeBlend(front, FiniteRadiance(r.transmitted), r.blendOpacity, r.blendCode) :
-        front + FiniteRadiance(r.transmitted * r.transmittedWeight);
-    return surface * saturate(r.transmittance) + FiniteRadiance(r.atmosphere);
-}
 #endif

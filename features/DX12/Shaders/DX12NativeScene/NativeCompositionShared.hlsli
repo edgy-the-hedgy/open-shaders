@@ -103,3 +103,42 @@ float3 FiniteRadiance(float3 value)
 {
     return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
 }
+
+struct NativeRadiance
+{
+    float3 direct, directSpecular, indirect, reflected, transmitted, emission;
+    float3 indirectWeight, reflectedWeight, transmittedWeight;
+    float3 atmosphere, normal, rrDiffuseAlbedo, rrSpecularAlbedo;
+    float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
+    float diffuseDistance;
+    uint indirectSampled, sampleMask, rrMaterial, blendCode;
+    float blendOpacity;
+};
+
+float3 UnpackRadiance(uint v)
+{
+    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) *
+        exp2(float(v >> 27u) - 24.0f);
+}
+
+void DecodeNativeComposition(inout NativeRadiance r, uint4 a, uint4 b)
+{
+    r.transmitted = UnpackRadiance(a.y);
+    r.emission = UnpackRadiance(a.z);
+    r.atmosphere = UnpackRadiance(a.w);
+    r.indirectWeight = UnpackRadiance(b.x);
+    r.reflectedWeight = UnpackRadiance(b.y);
+    r.transmittedWeight = UnpackRadiance(b.z);
+    r.transmittance = f16tof32(a.x & 65535u);
+    r.blendCode = a.x >> 24u;
+    r.blendOpacity = float((a.x >> 16u) & 255u) / 255.0f;
+}
+
+float3 CompositeNativeRadiance(NativeRadiance r)
+{
+    const float3 front = FiniteRadiance(r.direct) + FiniteRadiance(r.directSpecular) + FiniteRadiance(r.indirect * r.indirectWeight) +
+        FiniteRadiance(r.reflected * r.reflectedWeight) + FiniteRadiance(r.emission);
+    const float3 surface = r.blendCode != 0u ? NativeBlend(front, FiniteRadiance(r.transmitted), r.blendOpacity, r.blendCode) :
+        front + FiniteRadiance(r.transmitted * r.transmittedWeight);
+    return surface * saturate(r.transmittance) + FiniteRadiance(r.atmosphere);
+}
