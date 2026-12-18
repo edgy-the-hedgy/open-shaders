@@ -1346,6 +1346,8 @@ namespace DX12Native
 
 		~NativeCharacterCasters()
 		{
+			if (pendingMovers)
+				pendingMovers->canceled.store(true, std::memory_order_release);
 			CancelActorWork();
 			combined.reset();
 			for (auto& actor : actorFrames)
@@ -1410,19 +1412,19 @@ namespace DX12Native
 					return;
 				auto mesh = std::make_shared<RigidMesh>();
 				mesh->geometry = RE::NiPointer<RE::BSGeometry>(&geometry);
-				mesh->positions.reserve(snapshot.vertices.size());
+				mesh->buffers->positions.reserve(snapshot.vertices.size());
 				for (const auto& vertex : snapshot.vertices) {
-					mesh->positions.push_back(vertex.position);
-					mesh->localBounds.IncludePoint(vertex.position);
+					mesh->buffers->positions.push_back(vertex.position);
+					mesh->buffers->localBounds.IncludePoint(vertex.position);
 				}
-				mesh->indices = std::move(snapshot.indices);
+				mesh->buffers->indices = std::move(snapshot.indices);
 				if (renderingMetadata && geometry.AsDynamicTriShape()) {
 					uint64_t hash = 14695981039346656037ull;
-					for (const auto index : mesh->indices)
+					for (const auto index : mesh->buffers->indices)
 						hash = (hash ^ index) * 1099511628211ull;
-					mesh->deformationTopology = hash;
+					mesh->buffers->deformationTopology = hash;
 				}
-				mesh->triangleCount = uint32_t(mesh->indices.size() / 3);
+				mesh->buffers->triangleCount = uint32_t(mesh->buffers->indices.size() / 3);
 				if (renderingMetadata)
 					mesh->partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
 				found = moverMeshes.insert_or_assign(key, std::move(mesh)).first;
@@ -1548,12 +1550,16 @@ namespace DX12Native
 		uint64_t ActorRevision() const { return actorRevision; }
 		bool HasCompletedActorWork(uint32_t scope) const
 		{
+			if (pendingMovers && pendingMovers->scope == scope && pendingMovers->done.load(std::memory_order_acquire))
+				return true;
 			return pendingActors && pendingActors->scope == scope &&
 			       (pendingActors->readyGroups.load(std::memory_order_acquire) & ~pendingActors->harvestedGroups) != 0;
 		}
 
 		void Reset()
 		{
+			if (pendingMovers)
+				pendingMovers->canceled.store(true, std::memory_order_release);
 			CancelActorWork();
 			++moverRevision;
 			refreshedMoverFrame = UINT32_MAX;
@@ -1588,8 +1594,8 @@ namespace DX12Native
 			if (!renderingMetadata || !scope)
 				return;
 			HarvestActorWork(scope);
-			if (finalOffer && (attemptedFrame != frame || attemptedScope != scope ||
-				attemptedMoverRevision != moverRevision || attemptedActorRevision != actorRevision || !combined ||
+			HarvestMovers(frame, scope);
+			if (finalOffer && (combinedMoversVersion != moverRevision || combinedActorsVersion != actorRevision || !combined ||
 				!combined->Submitted(frame, scope))) {
 				// Reassemble from the latest submitted groups. Do not recapture
 				// animation or publish an isolated player over a complete scene.
@@ -1675,6 +1681,11 @@ namespace DX12Native
 				return;
 			RefreshKnownMovers(frame, scope);
 			PrepareActors(backend, frame, scope, npcInterval, playerInterval);
+			// The early refresh contains only previously verified live references.
+			// Draw-only movers have not been observed yet, so do not discard their
+			// last age-validated scene here in favor of an actor-only submission.
+			if (renderingMetadata && (!movers.empty() || !combined || !combined->rigidInstances))
+				PublishMovers(backend, frame, scope);
 		}
 
 		void Publish(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
@@ -1683,6 +1694,7 @@ namespace DX12Native
 				return;
 			RefreshKnownMovers(frame, scope);
 			HarvestActorWork(scope);
+			HarvestMovers(frame, scope);
 			if (attemptedFrame == frame && attemptedScope == scope && attemptedMoverRevision == moverRevision && attemptedActorRevision == actorRevision)
 				return;
 			PrepareActors(backend, frame, scope, npcInterval, playerInterval);
@@ -1706,7 +1718,11 @@ namespace DX12Native
 	private:
 		void BeginMoverFrame(uint32_t frame, uint32_t scope)
 		{
+			if (renderingMetadata && moverFrame != frame && pendingMovers)
+				HarvestMovers(frame, scope);
 			if (moverScope != scope) {
+				if (pendingMovers)
+					pendingMovers->canceled.store(true, std::memory_order_release);
 				moverMeshes.clear();
 				moverScope = scope;
 				moverFrame = refreshedMoverFrame = UINT32_MAX;
@@ -2394,8 +2410,388 @@ namespace DX12Native
 			}
 		}
 
+		// Engine-owned geometry and observation state never enter the scheduler.
+		// Only one job at a time can mutate a local mesh's GPU publication.
+		struct RigidBuffers
+		{
+			std::vector<std::array<float, 3>> positions;
+			CasterBounds localBounds;
+			uint64_t deformationTopology = 0;
+			std::vector<uint32_t> indices;
+			winrt::com_ptr<ID3D12Resource> blas;
+			uint32_t triangleCount = 0;
+			winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
+			std::shared_ptr<const CharacterAttributes> renderAttributes;
+			uint32_t vertexCount = 0;
+		};
+
+		struct MoverInput
+		{
+			std::shared_ptr<RigidBuffers> mesh;
+			std::shared_ptr<const std::vector<CharacterPart>> partRecords;
+			uintptr_t identity = 0;
+			Bone transform{};
+			uint32_t mask = 0;
+		};
+
+		struct MoverWork
+		{
+			NativeActorBackend backend;
+			VideoMemoryBudget budget;
+			std::vector<MoverInput> inputs;
+			std::shared_ptr<CharacterCasterFrame> npc, player, worldBody, slot;
+			winrt::com_ptr<ID3D12Fence> completion;
+			uint32_t frame = 0, scope = 0, capacity = 0, buildLimit = 0;
+			uint64_t signal = 0, moversVersion = 0, actorsVersion = 0, viewEpoch = 0;
+			size_t slotIndex = 0;
+			bool native = false, submitted = false;
+			std::atomic<bool> canceled{ false }, done{ false };
+			std::string failure;
+
+			~MoverWork()
+			{
+				// If the renderer was destroyed while work was running, this job
+				// owns the slot through the queue fence without an owner-thread wait.
+				if (slot && slot->readyValue && !GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
+					const auto value = slot->readyValue;
+					RetireAfterFences(std::move(slot), backend.d3d12Device, { FencePoint(completion.get(), value) });
+				}
+			}
+		};
+
+		void HarvestMovers(uint32_t frame, uint32_t scope)
+		{
+			if (!pendingMovers || !pendingMovers->done.load(std::memory_order_acquire))
+				return;
+			auto work = std::move(pendingMovers);
+			auto& slot = moverSlots[work->slotIndex];
+			slot = std::move(work->slot);
+			moverBudget = std::move(work->budget);
+			if (!work->failure.empty()) {
+				failure = std::move(work->failure);
+				if (slot && !slot->readyValue)
+					slot.reset();
+				return;
+			}
+			if (!work->submitted) {
+				if (slot && !slot->readyValue)
+					slot.reset();
+				return;
+			}
+			if (work->canceled.load(std::memory_order_acquire) || scope != work->scope ||
+				work->viewEpoch != playerViewEpoch || !slot->Submitted(frame, scope))
+				return;
+			if (work->native && work->actorsVersion != actorRevision &&
+				((work->npc && !actorFrames[0]) || (work->player && !actorFrames[1]) ||
+					(work->worldBody && !actorFrames[kWorldBodyGroup])))
+				return;
+			if (work->native && work->moversVersion != moverRevision) {
+				// A later observation may have excluded a duplicate, replaced a
+				// deforming mesh or moved a rigid prop. Only accept an exact match.
+				if (moverFrame != frame || moverScope != scope || work->inputs.size() != movers.size() ||
+					!std::equal(work->inputs.begin(), work->inputs.end(), movers.begin(), [](const auto& snapshot, const auto& live) {
+						return snapshot.mesh == live.mesh->buffers && snapshot.partRecords == live.mesh->partRecords &&
+							snapshot.transform == live.transform && snapshot.mask == live.mask;
+					}))
+					return;
+			}
+			combined = slot;
+			combinedMoversVersion = moverRevision;
+			combinedActorsVersion = work->actorsVersion;
+			if (work->native)
+				TracyPlot("DX12.Characters.CombinedPublicationAge", int64_t(frame - work->frame));
+		}
+
+		static void RecordMoverWork(MoverWork& work)
+		{
+			ZoneScopedN("DX12::Characters::CombinedPrepare");
+			const auto& backend = work.backend;
+			const auto device = backend.d3d12Device.try_as<ID3D12Device5>();
+			if (!device || work.canceled.load(std::memory_order_acquire))
+				return;
+			const auto frame = work.frame, scope = work.scope;
+			const auto& npc = work.npc;
+			const auto& player = work.player;
+			const auto& worldBody = work.worldBody;
+			const bool multipleActors = (npc && player) || (worldBody && (npc || player));
+			const bool hasMovers = !work.inputs.empty();
+			const auto& next = work.slot;
+			if (work.native && next->readyValue)
+				next->gpu.ReportBatch(Stats::moverBuildMs, "DX12.GPU.MoverASBatchMs");
+			const bool retiredLayout = work.native && next->readyValue && next->scope == scope && next->instance;
+			next->readyValue = 0;
+			next->frame = frame;
+			next->scope = scope;
+			next->allowedAge = work.native ? (hasMovers ? DX12::kMaximumCharacterPoseAge : kFullNativeCharacterPoseAge) : 0u;
+			next->validateSourceAge = work.native;
+			next->actorSource = npc;
+			next->playerSource = player;
+			next->worldBodySource = worldBody;
+			next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u) + (worldBody ? worldBody->parts : 0u);
+			next->vertices = (npc ? npc->vertices : 0u) + (player ? player->vertices : 0u) + (worldBody ? worldBody->vertices : 0u);
+			next->triangles = (npc ? npc->triangles : 0u) + (player ? player->triangles : 0u) + (worldBody ? worldBody->triangles : 0u);
+			next->rigidResources.clear();
+			next->surfaces.clear();
+			next->rigidInstances = 0;
+			next->bounds = {};
+			constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
+				const auto flags = heap == D3D12_HEAP_TYPE_DEFAULT ? uav : D3D12_RESOURCE_FLAG_NONE;
+				const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
+				const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				if (!allocation || allocation == UINT64_MAX || allocation > work.budget.Query(device.get(), 0).effectiveBytes)
+					throw std::runtime_error("Rigid caster allocation exceeds DXGI allowance");
+				return Buffer(device.get(), bytes, heap, state, flags);
+			};
+			if (!next->allocator) {
+				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
+				DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), nullptr, IID_PPV_ARGS(next->commands.put())));
+			} else {
+				DX::ThrowIfFailed(next->allocator->Reset());
+				DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), nullptr));
+			}
+			auto* cmd = next->commands.get();
+			if (work.native) {
+				next->gpu.Initialize(device.get(), backend.commandQueue.get());
+				next->gpu.Mark(cmd);
+			}
+			std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
+			instances.reserve(work.inputs.size() + kActorGroupCount);
+			// Effect draws can reach the mover queue before scene-owner classification.
+			// Only suppress objects actually present in a submitted actor BLAS.
+			std::unordered_set<uintptr_t> actorObjects;
+			uint32_t duplicateMovers = 0;
+			for (const auto& actor : { npc, player, worldBody }) {
+				if (!actor)
+					continue;
+				D3D12_RAYTRACING_INSTANCE_DESC instance{};
+				instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
+				instance.InstanceID = UINT(instances.size());
+				instance.InstanceMask = actor->VisibilityMask();
+				instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
+				instances.push_back(instance);
+				if (work.native) {
+					if (!actor->surfaces.empty()) {
+						const auto& surface = actor->surfaces.front();
+						next->surfaces.push_back(surface);
+						if (hasMovers && surface.partRecords) {
+							for (const auto& part : *surface.partRecords)
+								if (part.objectIdentity && part.primitiveCount)
+									actorObjects.insert(part.objectIdentity);
+						}
+					} else
+						next->surfaces.push_back({ actor == player ? CharacterSurface::Kind::PlayerGroup : CharacterSurface::Kind::NPCGroup,
+							actor->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } });
+				}
+				next->bounds.Include(actor->bounds);
+			}
+			std::vector<std::pair<std::shared_ptr<RigidBuffers>, winrt::com_ptr<ID3D12Resource>>> built;
+			for (const auto& mover : work.inputs) {
+				auto& mesh = *mover.mesh;
+				if (!actorObjects.empty() && actorObjects.contains(mover.identity)) {
+					++duplicateMovers;
+					continue;
+				}
+				auto blas = mesh.blas;
+				if (!blas) {
+					const auto pending = std::ranges::find_if(built, [&](const auto& entry) { return entry.first == mover.mesh; });
+					if (pending != built.end())
+						blas = pending->second;
+					else {
+						if (built.size() >= work.buildLimit || mesh.positions.empty() || mesh.indices.empty())
+							continue;
+						auto positions = Table(device.get(), mesh.positions);
+						auto indices = Table(device.get(), mesh.indices);
+						if (work.native) {
+							mesh.renderPositions = positions;
+							mesh.renderIndices = indices;
+							mesh.vertexCount = uint32_t(mesh.positions.size());
+							mesh.renderAttributes = PublishCharacterAttributes(device.get(), mover.partRecords);
+						}
+						D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+						geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+						geometry.Flags = work.native && mover.partRecords && !mover.partRecords->empty() && (mover.partRecords->front().alphaTest || mover.partRecords->front().material.translucency != 0u) ?
+							D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+						geometry.Triangles.VertexBuffer = { positions->GetGPUVirtualAddress(), sizeof(mesh.positions.front()) };
+						geometry.Triangles.VertexCount = UINT(mesh.positions.size());
+						geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+						geometry.Triangles.IndexBuffer = indices->GetGPUVirtualAddress();
+						geometry.Triangles.IndexCount = UINT(mesh.indices.size());
+						geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+						D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS input{};
+						input.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+						input.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+						input.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+						input.NumDescs = 1;
+						input.pGeometryDescs = &geometry;
+						D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+						device->GetRaytracingAccelerationStructurePrebuildInfo(&input, &info);
+						if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
+							continue;
+						blas = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+						auto scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON);
+						D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+						build.Inputs = input;
+						build.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
+						build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+						next->rigidResources.insert(next->rigidResources.end(), { positions, indices, scratch, blas });
+						cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+						if (!work.native) {
+							const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(blas.get());
+							cmd->ResourceBarrier(1, &barrier);
+						}
+						built.emplace_back(mover.mesh, blas);
+					}
+				}
+				next->rigidResources.push_back(blas);
+				D3D12_RAYTRACING_INSTANCE_DESC instance{};
+				std::memcpy(instance.Transform, mover.transform.data(), sizeof(instance.Transform));
+				instance.InstanceID = UINT(instances.size());
+				instance.InstanceMask = mover.mask;
+				instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+				// Alpha flags can change without changing the property pointer
+				// used in the mesh key. Override an older opaque BLAS in the TLAS.
+				if (work.native && mover.partRecords && !mover.partRecords->empty() &&
+					(mover.partRecords->front().alphaTest || mover.partRecords->front().material.translucency != 0u))
+					instance.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+				instance.AccelerationStructure = blas->GetGPUVirtualAddress();
+				instances.push_back(instance);
+				if (work.native) {
+					auto& surface = next->surfaces.emplace_back(CharacterSurface{ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
+						mover.identity, mover.transform });
+					surface.partRecords = mover.partRecords;
+					surface.renderPositions = mesh.renderPositions;
+					surface.renderIndices = mesh.renderIndices;
+					surface.renderAttributes = mesh.renderAttributes;
+					surface.vertexCount = mesh.vertexCount;
+					surface.deformationTopology = mesh.deformationTopology;
+				}
+				next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
+				++next->rigidInstances;
+			}
+			if (work.native)
+				TracyPlot("DX12.Characters.ActorMoverDuplicatesRemoved", int64_t(duplicateMovers));
+			if (!next->rigidInstances && !duplicateMovers && !multipleActors) {
+				DX::ThrowIfFailed(cmd->Close());
+				return;
+			}
+			// Each new rigid BLAS has independent scratch storage. Order the
+			// results together just before consuming them in the combined TLAS.
+			if (work.native && !built.empty()) {
+				std::vector<D3D12_RESOURCE_BARRIER> readyBottoms;
+				readyBottoms.reserve(built.size());
+				for (const auto& entry : built)
+					readyBottoms.push_back(CD3DX12_RESOURCE_BARRIER::UAV(entry.second.get()));
+				cmd->ResourceBarrier(UINT(readyBottoms.size()), readyBottoms.data());
+			}
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS top{};
+			top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+			top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+			if (work.native)
+				top.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+			top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+			top.NumDescs = work.capacity + kActorGroupCount;
+			if (!next->acceleration || !next->scratch || !next->instance) {
+				D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+				device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
+				if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
+					throw std::runtime_error("Rigid TLAS unsupported");
+				next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+				next->allowMoverRefit = work.native && info.UpdateScratchDataSizeInBytes != 0;
+				const auto scratchBytes = next->allowMoverRefit ?
+					std::max(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes) : info.ScratchDataSizeInBytes;
+				next->scratch = makeBuffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON);
+				next->instance = makeBuffer(uint64_t(work.capacity + kActorGroupCount) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+			}
+			bool refit = false;
+			if (retiredLayout && next->moverInstances.size() == instances.size()) {
+				// A slot is writable only after its fence retires and all consumers
+				// release it. Never infer unchanged poses from descriptor equality:
+				// an actor can update the referenced BLAS at the same address.
+				refit = next->allowMoverRefit && next->moverRefits < 16 && built.empty();
+				size_t first = instances.size(), last = 0;
+				for (size_t i = 0; i < instances.size(); ++i) {
+					const auto& before = next->moverInstances[i];
+					const auto& after = instances[i];
+					if (std::memcmp(&before, &after, sizeof(after)) == 0)
+						continue;
+					first = std::min(first, i);
+					last = i + 1;
+					refit &= before.AccelerationStructure == after.AccelerationStructure &&
+						before.InstanceID == after.InstanceID && before.InstanceMask == after.InstanceMask &&
+						before.Flags == after.Flags;
+				}
+				if (first < last) {
+					Util::NativeUploadMapping mapping(next->instance.get());
+					mapping.Write(first * sizeof(instances.front()), instances.data() + first,
+						(last - first) * sizeof(instances.front()));
+				}
+			} else {
+				UpdateTable(next->instance.get(), instances);
+			}
+			top.NumDescs = UINT(instances.size());
+			top.InstanceDescs = next->instance->GetGPUVirtualAddress();
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+			build.Inputs = top;
+			build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
+			build.ScratchAccelerationStructureData = next->scratch->GetGPUVirtualAddress();
+			if (refit) {
+				build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+				build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+			}
+			if (work.native) {
+				next->moverRefits = refit ? next->moverRefits + 1 : 0;
+				next->moverInstances = std::move(instances);
+				TracyPlot("DX12.Characters.MoverTLASRefit", int64_t(refit));
+			}
+			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+			const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
+			cmd->ResourceBarrier(1, &ready);
+			if (work.native)
+				next->gpu.Finish(cmd);
+			DX::ThrowIfFailed(cmd->Close());
+			if (work.canceled.load(std::memory_order_acquire))
+				return;
+			next->readyFence = work.completion;
+			next->readyValue = UINT64_MAX;
+			ID3D12CommandList* lists[]{ cmd };
+			backend.commandQueue->ExecuteCommandLists(1, lists);
+			const auto value = work.signal;
+			DX::ThrowIfFailed(backend.commandQueue->Signal(work.completion.get(), value));
+			next->readyValue = value;
+			for (auto& [mesh, blas] : built) {
+				mesh->blas = std::move(blas);
+				if (work.native) {
+					decltype(mesh->positions){}.swap(mesh->positions);
+					decltype(mesh->indices){}.swap(mesh->indices);
+				} else {
+					mesh->positions.clear();
+					mesh->indices.clear();
+				}
+			}
+			work.submitted = true;
+		}
+
+		static void RunMoverWork(const std::shared_ptr<MoverWork>& work) noexcept
+		{
+			try {
+				RecordMoverWork(*work);
+			} catch (const std::exception& error) {
+				try { work->failure = error.what(); } catch (...) {}
+			} catch (...) {
+				try { work->failure = "Rigid acceleration recording failed"; } catch (...) {}
+			}
+			work->done.store(true, std::memory_order_release);
+		}
+
 		void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope)
 		{
+			HarvestMovers(frame, scope);
+			if (pendingMovers)
+				return;
+			if (renderingMetadata && combined && combined->frame == frame && combined->Submitted(frame, scope) &&
+				combinedMoversVersion == moverRevision && combinedActorsVersion == actorRevision)
+				return;
 			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
 			const auto npc = actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? actorFrames[0] : nullptr;
 			const auto player = actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? actorFrames[1] : nullptr;
@@ -2411,7 +2807,6 @@ namespace DX12Native
 			if (renderingMetadata && !hasMovers && combined && !combined->rigidInstances &&
 				combined->actorSource == npc && combined->playerSource == player && combined->worldBodySource == worldBody && combined->Submitted(frame, scope))
 				return;
-			std::shared_ptr<CharacterCasterFrame>* attempted = nullptr;
 			try {
 				if (!Initialize(backend))
 					return;
@@ -2430,268 +2825,45 @@ namespace DX12Native
 				});
 				if (selected == moverSlots.end())
 					return;
-				auto next = *selected ? *selected : std::make_shared<CharacterCasterFrame>();
-				if (renderingMetadata && next->readyValue)
-					next->gpu.ReportBatch(Stats::moverBuildMs, "DX12.GPU.MoverASBatchMs");
-				const bool retiredLayout = renderingMetadata && next->readyValue && next->scope == scope && next->instance;
-				attempted = &*selected;
-				*attempted = next;
-				next->readyValue = 0;
-				next->frame = frame;
-				next->scope = scope;
-				next->allowedAge = renderingMetadata ? (hasMovers ? DX12::kMaximumCharacterPoseAge : kFullNativeCharacterPoseAge) : 0u;
-				next->validateSourceAge = renderingMetadata;
-				next->actorSource = npc;
-				next->playerSource = player;
-				next->worldBodySource = worldBody;
-				next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u) + (worldBody ? worldBody->parts : 0u);
-				next->vertices = (npc ? npc->vertices : 0u) + (player ? player->vertices : 0u) + (worldBody ? worldBody->vertices : 0u);
-				next->triangles = (npc ? npc->triangles : 0u) + (player ? player->triangles : 0u) + (worldBody ? worldBody->triangles : 0u);
-				next->rigidResources.clear();
-				next->surfaces.clear();
-				next->rigidInstances = 0;
-				next->bounds = {};
-				constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-				const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
-					const auto flags = heap == D3D12_HEAP_TYPE_DEFAULT ? uav : D3D12_RESOURCE_FLAG_NONE;
-					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
-					const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-					if (!allocation || allocation == UINT64_MAX || allocation > moverBudget.Query(device.get(), 0).effectiveBytes)
-						throw std::runtime_error("Rigid caster allocation exceeds DXGI allowance");
-					return Buffer(device.get(), bytes, heap, state, flags);
-				};
-				if (!next->allocator) {
-					DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
-					DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), nullptr, IID_PPV_ARGS(next->commands.put())));
-				} else {
-					DX::ThrowIfFailed(next->allocator->Reset());
-					DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), nullptr));
+				auto work = std::make_shared<MoverWork>();
+				work->backend = { backend.d3d12Device, backend.commandQueue };
+				work->budget = moverBudget;
+				work->frame = frame;
+				work->scope = scope;
+				work->moversVersion = moverRevision;
+				work->actorsVersion = actorRevision;
+				work->viewEpoch = playerViewEpoch;
+				work->native = renderingMetadata;
+				work->capacity = MoverCapacity();
+				work->buildLimit = NewMoverLimit();
+				work->npc = npc;
+				work->player = player;
+				work->worldBody = worldBody;
+				work->completion = moverCompletion;
+				work->signal = ++nextMoverFence;
+				if (hasMovers) {
+					work->inputs.reserve(movers.size());
+					for (const auto& mover : movers)
+						work->inputs.push_back({ mover.mesh->buffers, mover.mesh->partRecords,
+							reinterpret_cast<uintptr_t>(mover.mesh->geometry.get()), mover.transform, mover.mask });
 				}
-				auto* cmd = next->commands.get();
-				if (renderingMetadata) {
-					next->gpu.Initialize(device.get(), backend.commandQueue.get());
-					next->gpu.Mark(cmd);
-				}
-				std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
-				instances.reserve((hasMovers ? movers.size() : 0u) + kActorGroupCount);
-				// Effect draws can reach the mover queue before scene-owner classification.
-				// Only suppress objects actually present in a submitted actor BLAS.
-				std::unordered_set<uintptr_t> actorObjects;
-				uint32_t duplicateMovers = 0;
-				for (const auto& actor : { npc, player, worldBody }) {
-					if (!actor)
-						continue;
-					D3D12_RAYTRACING_INSTANCE_DESC instance{};
-					instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-					instance.InstanceID = UINT(instances.size());
-					instance.InstanceMask = actor->VisibilityMask();
-					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
-					instances.push_back(instance);
-					if (renderingMetadata) {
-						if (!actor->surfaces.empty()) {
-							const auto& surface = actor->surfaces.front();
-							next->surfaces.push_back(surface);
-							if (hasMovers && surface.partRecords) {
-								for (const auto& part : *surface.partRecords)
-									if (part.objectIdentity && part.primitiveCount)
-										actorObjects.insert(part.objectIdentity);
-							}
-						} else
-							next->surfaces.push_back({ actor == player ? CharacterSurface::Kind::PlayerGroup : CharacterSurface::Kind::NPCGroup,
-								actor->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } });
-					}
-					next->bounds.Include(actor->bounds);
-				}
-				std::vector<std::pair<std::shared_ptr<RigidMesh>, winrt::com_ptr<ID3D12Resource>>> built;
-				for (const auto& mover : movers) {
-					if (!hasMovers)
-						break;
-					auto& mesh = *mover.mesh;
-					if (!actorObjects.empty() && actorObjects.contains(reinterpret_cast<uintptr_t>(mesh.geometry.get()))) {
-						++duplicateMovers;
-						continue;
-					}
-					auto blas = mesh.blas;
-					if (!blas) {
-						const auto pending = std::ranges::find_if(built, [&](const auto& entry) { return entry.first == mover.mesh; });
-						if (pending != built.end())
-							blas = pending->second;
-						else {
-							if (built.size() >= NewMoverLimit() || mesh.positions.empty() || mesh.indices.empty())
-								continue;
-							auto positions = Table(device.get(), mesh.positions);
-							auto indices = Table(device.get(), mesh.indices);
-							if (renderingMetadata) {
-								mesh.renderPositions = positions;
-								mesh.renderIndices = indices;
-								mesh.vertexCount = uint32_t(mesh.positions.size());
-								mesh.renderAttributes = PublishCharacterAttributes(device.get(), mesh.partRecords);
-							}
-							D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
-							geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-							geometry.Flags = renderingMetadata && mesh.partRecords && !mesh.partRecords->empty() && (mesh.partRecords->front().alphaTest || mesh.partRecords->front().material.translucency != 0u) ?
-								D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
-							geometry.Triangles.VertexBuffer = { positions->GetGPUVirtualAddress(), sizeof(mesh.positions.front()) };
-							geometry.Triangles.VertexCount = UINT(mesh.positions.size());
-							geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-							geometry.Triangles.IndexBuffer = indices->GetGPUVirtualAddress();
-							geometry.Triangles.IndexCount = UINT(mesh.indices.size());
-							geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
-							D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS input{};
-							input.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-							input.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-							input.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-							input.NumDescs = 1;
-							input.pGeometryDescs = &geometry;
-							D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
-							device->GetRaytracingAccelerationStructurePrebuildInfo(&input, &info);
-							if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
-								continue;
-							blas = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-							auto scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON);
-							D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-							build.Inputs = input;
-							build.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
-							build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
-							next->rigidResources.insert(next->rigidResources.end(), { positions, indices, scratch, blas });
-							cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-							if (!renderingMetadata) {
-								const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(blas.get());
-								cmd->ResourceBarrier(1, &barrier);
-							}
-							built.emplace_back(mover.mesh, blas);
-						}
-					}
-					next->rigidResources.push_back(blas);
-					D3D12_RAYTRACING_INSTANCE_DESC instance{};
-					std::memcpy(instance.Transform, mover.transform.data(), sizeof(instance.Transform));
-					instance.InstanceID = UINT(instances.size());
-					instance.InstanceMask = mover.mask;
-					instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-					// Alpha flags can change without changing the property pointer
-					// used in the mesh key. Override an older opaque BLAS in the TLAS.
-					if (renderingMetadata && mesh.partRecords && !mesh.partRecords->empty() &&
-						(mesh.partRecords->front().alphaTest || mesh.partRecords->front().material.translucency != 0u))
-						instance.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
-					instance.AccelerationStructure = blas->GetGPUVirtualAddress();
-					instances.push_back(instance);
-					if (renderingMetadata) {
-						auto& surface = next->surfaces.emplace_back(CharacterSurface{ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
-							reinterpret_cast<uintptr_t>(mesh.geometry.get()), mover.transform });
-						surface.partRecords = mesh.partRecords;
-						surface.renderPositions = mesh.renderPositions;
-						surface.renderIndices = mesh.renderIndices;
-						surface.renderAttributes = mesh.renderAttributes;
-						surface.vertexCount = mesh.vertexCount;
-						surface.deformationTopology = mesh.deformationTopology;
-					}
-					next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
-					++next->rigidInstances;
-				}
-				if (renderingMetadata)
-					TracyPlot("DX12.Characters.ActorMoverDuplicatesRemoved", int64_t(duplicateMovers));
-				if (!next->rigidInstances && !duplicateMovers && !multipleActors) {
-					DX::ThrowIfFailed(cmd->Close());
+				work->slotIndex = size_t(selected - moverSlots.begin());
+				work->slot = *selected ? std::move(*selected) : std::make_shared<CharacterCasterFrame>();
+				if (!renderingMetadata) {
+					RunMoverWork(work);
+					pendingMovers = std::move(work);
+					HarvestMovers(frame, scope);
 					return;
 				}
-				// Each new rigid BLAS has independent scratch storage. Order the
-				// results together just before consuming them in the combined TLAS.
-				if (renderingMetadata && !built.empty()) {
-					std::vector<D3D12_RESOURCE_BARRIER> readyBottoms;
-					readyBottoms.reserve(built.size());
-					for (const auto& entry : built)
-						readyBottoms.push_back(CD3DX12_RESOURCE_BARRIER::UAV(entry.second.get()));
-					cmd->ResourceBarrier(UINT(readyBottoms.size()), readyBottoms.data());
+				if (auto scheduler = DX12::GetTaskScheduler();
+					scheduler && scheduler->TrySubmit(DX12::TaskLane::CharacterPrepare, [work] { RunMoverWork(work); })) {
+					pendingMovers = std::move(work);
+					return;
 				}
-				D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS top{};
-				top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-				top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
-				if (renderingMetadata)
-					top.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-				top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-				top.NumDescs = MoverCapacity() + kActorGroupCount;
-				if (!next->acceleration || !next->scratch || !next->instance) {
-					D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
-					device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
-					if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
-						throw std::runtime_error("Rigid TLAS unsupported");
-					next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-					next->allowMoverRefit = renderingMetadata && info.UpdateScratchDataSizeInBytes != 0;
-					const auto scratchBytes = next->allowMoverRefit ?
-						std::max(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes) : info.ScratchDataSizeInBytes;
-					next->scratch = makeBuffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON);
-					next->instance = makeBuffer(uint64_t(MoverCapacity() + kActorGroupCount) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
-				}
-				bool refit = false;
-				if (retiredLayout && next->moverInstances.size() == instances.size()) {
-					// A slot is writable only after its fence retires and all consumers
-					// release it. Never infer unchanged poses from descriptor equality:
-					// an actor can update the referenced BLAS at the same address.
-					refit = next->allowMoverRefit && next->moverRefits < 16 && built.empty();
-					size_t first = instances.size(), last = 0;
-					for (size_t i = 0; i < instances.size(); ++i) {
-						const auto& before = next->moverInstances[i];
-						const auto& after = instances[i];
-						if (std::memcmp(&before, &after, sizeof(after)) == 0)
-							continue;
-						first = std::min(first, i);
-						last = i + 1;
-						refit &= before.AccelerationStructure == after.AccelerationStructure &&
-							before.InstanceID == after.InstanceID && before.InstanceMask == after.InstanceMask &&
-							before.Flags == after.Flags;
-					}
-					if (first < last) {
-						Util::NativeUploadMapping mapping(next->instance.get());
-						mapping.Write(first * sizeof(instances.front()), instances.data() + first,
-							(last - first) * sizeof(instances.front()));
-					}
-				} else {
-					UpdateTable(next->instance.get(), instances);
-				}
-				top.NumDescs = UINT(instances.size());
-				top.InstanceDescs = next->instance->GetGPUVirtualAddress();
-				D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-				build.Inputs = top;
-				build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
-				build.ScratchAccelerationStructureData = next->scratch->GetGPUVirtualAddress();
-				if (refit) {
-					build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-					build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
-				}
-				if (renderingMetadata) {
-					next->moverRefits = refit ? next->moverRefits + 1 : 0;
-					next->moverInstances = std::move(instances);
-					TracyPlot("DX12.Characters.MoverTLASRefit", int64_t(refit));
-				}
-				cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-				const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
-				cmd->ResourceBarrier(1, &ready);
-				if (renderingMetadata)
-					next->gpu.Finish(cmd);
-				DX::ThrowIfFailed(cmd->Close());
-				next->readyFence = moverCompletion;
-				next->readyValue = UINT64_MAX;
-				ID3D12CommandList* lists[]{ cmd };
-				backend.commandQueue->ExecuteCommandLists(1, lists);
-				const auto value = ++nextMoverFence;
-				DX::ThrowIfFailed(backend.commandQueue->Signal(moverCompletion.get(), value));
-				next->readyValue = value;
-				for (auto& [mesh, blas] : built) {
-					mesh->blas = std::move(blas);
-					if (renderingMetadata) {
-						decltype(mesh->positions){}.swap(mesh->positions);
-						decltype(mesh->indices){}.swap(mesh->indices);
-					} else {
-						mesh->positions.clear();
-						mesh->indices.clear();
-					}
-				}
-				combined = std::move(next);
+				*selected = std::move(work->slot);
+				TracyPlot("DX12.Characters.DeferredMoverSubmission", int64_t(1));
 			} catch (const std::exception& error) {
 				failure = error.what();
-				// Only the attempted unsubmitted slot is invalidated; submitted work retains its fence ownership.
-				if (attempted && *attempted && !(*attempted)->readyValue)
-					attempted->reset();
 			}
 		}
 
@@ -2705,20 +2877,12 @@ namespace DX12Native
 		struct RigidMesh
 		{
 			RE::NiPointer<RE::BSGeometry> geometry;
-			std::vector<std::array<float, 3>> positions;
-			CasterBounds localBounds;
-			uint64_t deformationTopology = 0;
-			std::vector<uint32_t> indices;
-			winrt::com_ptr<ID3D12Resource> blas;
-			uint32_t triangleCount = 0;
+			std::shared_ptr<RigidBuffers> buffers = std::make_shared<RigidBuffers>();
 			std::shared_ptr<const std::vector<CharacterPart>> partRecords;
-			winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
-			std::shared_ptr<const CharacterAttributes> renderAttributes;
-			uint32_t vertexCount = 0;
 			uint32_t lastFrame = 0, lastTransformFrame = 0, lastMask = 0, lastSkipFrame = UINT32_MAX;
 			Bone lastTransform{}, lastObservedTransform{};
 			bool refreshableOwner = false;
-		uint32_t lastOwnerValidation = 0, lastObservedMask = 0;
+			uint32_t lastOwnerValidation = 0, lastObservedMask = 0;
 			uint64_t ownerEpoch = 0;
 			uintptr_t parentIdentity = 0;
 			bool hasTransform = false;
@@ -2734,6 +2898,8 @@ namespace DX12Native
 		std::vector<RigidInstance> movers;
 		std::array<std::shared_ptr<CharacterCasterFrame>, 4> moverSlots;
 		std::shared_ptr<CharacterCasterFrame> combined;
+		std::shared_ptr<MoverWork> pendingMovers;
+		uint64_t combinedMoversVersion = 0, combinedActorsVersion = 0;
 		uint32_t moverScope = 0, newMoverMeshes = 0;
 		std::array<float, 3> moverPlayerPosition{};
 		bool moverPlayerValid = false;
