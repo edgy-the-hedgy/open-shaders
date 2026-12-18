@@ -2159,13 +2159,13 @@ TEST_CASE("Native ray sample counts remain independent and bounded in the shader
 	sampling.counts = { 0, 3, 5, 7 };
 	CHECK(sampling.Pack() == 0x7530u);
 	CHECK(sampling.PackLayout() == 0u);
-	CHECK(sampling.RawBytes(1920, 1080) == 1920ull * 1080 * 68);
+	CHECK(sampling.RawBytes(1920, 1080) == 1920ull * 1080 * DX12Native::kNativeRadianceRecordBytes);
 	sampling.checkerboard[0] = true;
 	sampling.quarter[1] = true;
 	sampling.checkerboard[2] = sampling.quarter[2] = true;
 	CHECK(sampling.PackLayout() == 0x39u);
 	// Odd extents must round up to avoid compact latched-pixel overruns.
-	CHECK(sampling.RawBytes(7, 5) == 35ull * 52 + (4ull * 5 + 4ull * 3 + 2ull * 3 + 35ull) * 4);
+	CHECK(sampling.RawBytes(7, 5) == 35ull * DX12Native::kNativeRawGuideBytes + (4ull * 5 + 4ull * 3 + 2ull * 3 + 35ull) * 4);
 	const auto rr = sampling.RegenerationGroups(1920, 1080);
 	CHECK(rr[0].signals == 0x9u);
 	CHECK(rr[0].checker == 0x1u);

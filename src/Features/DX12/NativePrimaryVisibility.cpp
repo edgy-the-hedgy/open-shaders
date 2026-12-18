@@ -317,17 +317,22 @@ namespace DX12Native
 			result->filterEnabled = filterEnabled;
 			result->rayTuning = rayTuning;
 			result->cacheTuning = cacheTuning;
-			if ((filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr) &&
-				NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
+			// Spatial reconstruction and cache inference only require the raw signal buffer.
+			// Never bind a partially allocated history pair after an allocation failure.
+			const bool useRaw = filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
+			if (useRaw && rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes &&
+				tracked <= allowance && rawBytes <= allowance - tracked) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
 						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RawRadiance");
-					for (auto& buffer : result->history)
-						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc,
-							D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RadianceHistory");
-					result->bytes = rawBytes + historyBytes * 2;
+					result->bytes = rawBytes;
+					if (filterEnabled && NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
+						for (auto& buffer : result->history)
+							buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc,
+								D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RadianceHistory");
+						result->bytes += historyBytes * 2;
+					}
 				} catch (const std::exception&) {
-					result->scratch = nullptr;
 					result->history = {};
 				}
 			}
@@ -1181,8 +1186,11 @@ namespace DX12Native
 								constants.guideFlags |= kNativeFilterEnabled;
 							constants.guidePadding[2] = lighting.sampling.PackLayout();
 							activeSamplingLayout.store(constants.guidePadding[2], std::memory_order_relaxed);
-							if (frame->radiance->previousValid && camera.historyValid)
-								constants.guideFlags |= kNativeRadianceHistoryValid;
+							if (frame->radiance->history[0]) {
+								constants.guideFlags |= kNativeWriteHistory;
+								if (frame->radiance->previousValid && camera.historyValid)
+									constants.guideFlags |= kNativeRadianceHistoryValid;
+							}
 						}
 						if (auto* amd = frame->radiance->amdCache.get(); amd && !amd->failed) {
 							amd->SetOrigin(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z,
@@ -1277,8 +1285,8 @@ namespace DX12Native
 						const auto fallback = frame->visibility->GetGPUVirtualAddress();
 						commands->SetComputeRootUnorderedAccessView(23, frame->exposure ? frame->exposure->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
-						commands->SetComputeRootUnorderedAccessView(12, history && history->scratch ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
-						commands->SetComputeRootUnorderedAccessView(13, history && history->scratch ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(12, history && history->history[0] ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(13, history && history->history[0] ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(14, history && history->cache[0] ?
 							history->cache[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(15, history && history->cache[0] ?
@@ -1427,6 +1435,7 @@ namespace DX12Native
 				lastHeight.store(camera.renderExtent.height, std::memory_order_relaxed);
 				lastDomains.store((frame->scene ? kPrimaryStaticScene : 0u) | (frame->characters ? kPrimaryDynamicScene : 0u), std::memory_order_relaxed);
 				lastBytes.store(TrackedBytes(), std::memory_order_relaxed);
+				TracyPlot("NativeRays.TemporalHistoryAllocated", int64_t(radiance && radiance->history[0]));
 				TracyPlot("NativeRays.ReconstructionBytes", int64_t(radiance ? radiance->bytes - radiance->cacheBytes : 0));
 				TracyPlot("NativeRays.SpatialCacheBytes", int64_t(radiance ? radiance->cacheBytes : 0));
 				budgetAvailable.store(VideoMemoryBudget{}.Query(device, 0).effectiveBytes, std::memory_order_relaxed);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -61,7 +63,7 @@ namespace NativeRays
 
 		constexpr uint64_t RawBytes(uint32_t width, uint32_t height) const
 		{
-			uint64_t bytes = uint64_t(width) * height * 52;
+			uint64_t bytes = uint64_t(width) * height * DX12Native::kNativeRawGuideBytes;
 			for (std::size_t i = 0; i < quarter.size(); ++i) {
 				uint64_t w = width, h = height;
 				if (quarter[i]) { w = (w + 1) / 2; h = (h + 1) / 2; }
