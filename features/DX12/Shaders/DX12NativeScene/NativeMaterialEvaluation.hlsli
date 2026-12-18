@@ -8,6 +8,9 @@
 #define NATIVE_GLINT_TABLE
 #include "Common/Glints/Glints2023.hlsli"
 #undef NATIVE_GLINT_TABLE
+#define NATIVE_WET_SURFACES
+#include "WetnessEffects/WetnessEffects.hlsli"
+#undef NATIVE_WET_SURFACES
 
 // Matches NativeMaterials::Kind. The underlying authored maps remain immutable.
 static const uint MaterialPBR = 1u;
@@ -38,6 +41,8 @@ struct MaterialSample
     float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
     float snowCoverage, skyExposure;
     float2 surfaceHeight;
+    WetnessEffects::SurfaceWetnessState film;
+    float skinWetness, skinResponse, environmentMask;
     uint reliefIndex, reliefClamp, reliefAlpha;
     Glints::GlintCachedVars glintCache;
     float4 glintProfile;
@@ -562,6 +567,7 @@ void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 
 }
 
 #include "NativeSkin.hlsli"
+#include "NativeWetSurfaces.hlsli"
 
 MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax, uint2 pixel)
 {
@@ -571,6 +577,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.specularTint = 1.0f;
     m.reliefIndex = 0xffffffffu;
     m.roughness = 0.72f;
+    m.film = WetnessEffects::InitSurfaceWetnessState(float3(0, 0, 1), 1.0f);
+    m.skinResponse = 1.0f;
     m.ao = 1.0f;
     m.specular = 0.04f;
     m.ior = 1.0f;
@@ -625,6 +633,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
                 ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary, m.geometricNormal, edge1, edge2);
                 m.glintWeight = 0.0f; // No usable UV chart.
+                ApplyNativeWetSurface(m, s, hit, worldPosition, m.geometricNormal, edge1, edge2,
+                    0.0f, 0.0f, 0.0f, primary);
             }
         }
         return m;
@@ -877,6 +887,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         else
         {
             const float strength = saturate(mask * s.pbrExtra.x);
+            m.environmentMask = strength;
             float4 coarse;
             const bool complexMask = MaterialOptions.x != 0u && maskReady && texel.g > NativeHeightMaskEpsilon &&
                 MaterialMapLevel(s, s.propertiesIndex, uv, 15.0f, coarse) && IsNativeComplexMask(coarse);
@@ -1098,6 +1109,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, primary, projectionNormal, edge1, edge2);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
+    ApplyNativeWetSurface(m, s, hit, worldPosition, projectionNormal, edge1, edge2, uv - originalUv, dx, dy, primary);
     // The baseline uses the original, pre-displacement UV chart for glints
     // on all layers. Secondary rays use the same chart with a cone footprint.
     [branch] if (m.glintWeight > 0.0f)

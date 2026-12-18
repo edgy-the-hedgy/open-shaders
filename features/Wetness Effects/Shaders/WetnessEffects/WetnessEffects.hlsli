@@ -3,16 +3,27 @@
 
 #include "Common/BRDF.hlsli"
 #include "Common/Game.hlsli"
+#ifndef NATIVE_WET_SURFACES
 #include "Common/LightDisk.hlsli"
+#endif
 #include "Common/Random.hlsli"
 #include "Common/Shading.hlsli"
+#ifndef NATIVE_WET_SURFACES
 #include "Common/SharedData.hlsli"
+#else
+namespace SharedData
+{
+	static const WetnessEffectsSettings wetnessEffectsSettings = NativeWetness;
+}
+#endif
 #include "WetnessEffects/PuddleFill.hlsli"
 #include "WetnessEffects/optimized-ggx.hlsli"
 
 namespace WetnessEffects
 {
+#ifndef NATIVE_WET_SURFACES
 	Texture2D<float4> TexPrecipOcclusion : register(t70);
+#endif
 
 	// https://github.com/BelmuTM/Noble/blob/master/LICENSE.txt
 
@@ -615,6 +626,9 @@ namespace WetnessEffects
 		float rainWetnessAdd,
 		bool enablePuddleEffects,
 		bool enableRainFlowEffects,
+#ifdef NATIVE_WET_SURFACES
+		float3 worldDx, float3 worldDy, float3 attachedDx, float3 attachedDy, float heightWidth,
+#endif
 		bool attachToModel = false,
 		float2 parallaxOffset = float2(0.0, 0.0),
 		float2 surfaceHeight = float2(0.5, 0.0),
@@ -626,8 +640,16 @@ namespace WetnessEffects
 		float3 rainPosition = puddlePosition;
 		float3 rainPositionDx = 0.0;
 		float3 rainPositionDy = 0.0;
-		float heightEdge = max(fwidth(surfaceHeight.x), 0.01);
 		float rainExposure = smoothstep(-0.35, 0.0, vertexNormal.z);
+#ifdef NATIVE_WET_SURFACES
+		float heightEdge = max(heightWidth, 0.01);
+		positionDx = worldDx;
+		positionDy = worldDy;
+		rainPosition = attachToModel ? ripplePosition : puddlePosition;
+		rainPositionDx = attachToModel ? attachedDx : worldDx;
+		rainPositionDy = attachToModel ? attachedDy : worldDy;
+#else
+		float heightEdge = max(fwidth(surfaceHeight.x), 0.01);
 		if (enableRainFlowEffects) {
 			[branch] if (attachToModel)
 			{
@@ -647,6 +669,7 @@ namespace WetnessEffects
 			}
 		}
 
+#endif
 		rainPosition += rainPositionDx * parallaxOffset.x + rainPositionDy * parallaxOffset.y;
 
 		float wetnessDistToWater = abs(worldPosition.z - waterHeight);
@@ -786,7 +809,11 @@ namespace WetnessEffects
 
 		const float3 N = wetnessState.normal;
 		const float3 V = viewDirection;
+#ifdef NATIVE_WET_SURFACES
+		const float3 L = lightDirection;
+#else
 		const float3 L = LightDisk::SpecularDirection(N, V, lightDirection, lightDisk);
+#endif
 		const float3 H = normalize(V + L);
 
 		float NdotL = clamp(dot(N, L), EPSILON_DOT_CLAMP, 1);
@@ -794,7 +821,10 @@ namespace WetnessEffects
 		float NdotH = saturate(dot(N, H));
 		float VdotH = saturate(dot(V, H));
 
-		float D = BRDF::D_GGX(wetnessState.roughness, NdotH) * LightDisk::GGXNormalization(wetnessState.roughness, lightDisk);
+		float D = BRDF::D_GGX(wetnessState.roughness, NdotH);
+#ifndef NATIVE_WET_SURFACES
+		D *= LightDisk::GGXNormalization(wetnessState.roughness, lightDisk);
+#endif
 		float G = BRDF::Vis_SmithJointApprox(wetnessState.roughness, NdotV, NdotL);
 		float3 F = BRDF::F_Schlick(wetnessF0, VdotH);
 		float3 wetnessF = F * wetnessStrength;
@@ -809,7 +839,7 @@ namespace WetnessEffects
 
 	float3 ApplySurfaceWetnessIndirectLobeWeights(inout float3 diffuseLobeWeight, inout float3 specularLobeWeight, SurfaceWetnessState wetnessState, float3 viewDirection)
 	{
-#if defined(DYNAMIC_CUBEMAPS)
+#if defined(DYNAMIC_CUBEMAPS) || defined(NATIVE_WET_SURFACES)
 		if (wetnessState.roughness >= 1.0)
 			return 0.0;
 

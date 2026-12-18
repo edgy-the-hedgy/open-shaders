@@ -5,6 +5,7 @@
 #include "../NativeTextures/NativeTextures.h"
 #include "../Skin.h"
 #include "../SubsurfaceScattering.h"
+#include "../WetnessEffects.h"
 #include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
@@ -431,6 +432,7 @@ void DX12Control::DataLoaded()
 	if (GetNativeTextures()) {
 		globals::features::skin.DataLoaded();
 		globals::features::subsurfaceScattering.DataLoaded();
+		globals::features::wetnessEffects.CalibrateRainDensity();
 	}
 }
 

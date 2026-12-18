@@ -1,3 +1,5 @@
+#include "Common/WetnessEffectsSettings.hlsli"
+
 struct NativeCloudLayer
 {
     float4 color, uv; // xy shared scroll, z NiAlpha state, w two DDS alpha modes
@@ -56,4 +58,5 @@ cbuffer PrimaryInputs : register(b0)
     float4 WeatherWaterGrid, WeatherWaterHeights[7];
     float4 WinterFade, WinterGlint, WinterRoof, WinterMelt;
     float4 WinterFires[8];
+    SharedData::WetnessEffectsSettings NativeWetness;
 };

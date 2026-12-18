@@ -3,6 +3,7 @@
 #include "../Upscaling.h"
 #include "../SnowCoverMath.h"
 #include "../SnowCover.h"
+#include "../WetnessEffects.h"
 #include "../FurShells.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
@@ -1552,6 +1553,20 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (!cover.settings.Enable && !overrideSnow)
 			lighting.winter.options[2] = lighting.winter.options[3] = 0.f;
 		auto& weatherInputs = lighting.weather;
+		// The engine-owned weather transition and character drying clock are
+		// sampled here. The visibility worker only sees immutable frame data.
+		auto rain = globals::features::wetnessEffects.GetCommonBufferData();
+		static_assert(sizeof(rain) == sizeof(weatherInputs.wetness));
+		if (!exterior) rain.Raining = rain.Wetness = rain.PuddleWetness = 0.f;
+		auto& wet = rain.settings;
+		wet.ShoreRange = std::max(wet.ShoreRange, 1u);
+		wet.PuddleRadius = std::max(wet.PuddleRadius, 0.001f);
+		wet.PuddleMaxAngle = std::clamp(wet.PuddleMaxAngle, 0.001f, 0.99999f);
+		wet.PuddleMinWetness = std::clamp(wet.PuddleMinWetness, 0.f, 0.99999f);
+		wet.RippleBreadth = std::max(wet.RippleBreadth, 0.001f);
+		if (!std::isfinite(wet.RaindropGridSize) || !std::isfinite(wet.RaindropInterval) || !std::isfinite(wet.RippleLifetime))
+			wet.EnableRaindropFx = 0;
+		std::memcpy(weatherInputs.wetness.data(), &rain, sizeof(rain));
 		weatherInputs.fade = nativeWinter.fade;
 		weatherInputs.glint = nativeWinter.glint;
 		weatherInputs.roof = { cover.settings.RooftopSnow, cover.settings.RooftopHeight, cover.settings.RooftopExposure, nativeWinter.objectFade };

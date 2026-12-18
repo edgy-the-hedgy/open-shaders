@@ -45,6 +45,7 @@
 #include "Features/SceneSelector.h"
 #include "Features/Skin.h"
 #include "Features/SubsurfaceScattering.h"
+#include "Features/WetnessEffects.h"
 #include "Features/SnowCover.h"
 #include "Features/HairSpecular.h"
 #include "Features/FurShells.h"
@@ -989,7 +990,11 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 					// the replaced features' shaders, hooks or D3D11 resources.
 					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
 						using namespace globals::features;
-						if (feature == &snowCover)
+						if (feature == &wetnessEffects) {
+							wetnessEffects.LoadSurfaceSettings(settings.value(feature->GetName(), json::object()));
+							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName])
+								wetnessEffects.settings.EnableWetnessEffects = 0;
+						} else if (feature == &snowCover)
 							snowCover.LoadNativeSettings(settings.value(feature->GetName(), json::object()),
 								disabledFeatures.contains(featureName) && disabledFeatures[featureName]);
 						else if (feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||

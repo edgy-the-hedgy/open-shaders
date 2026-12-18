@@ -116,8 +116,10 @@ namespace NativeRays
 		std::array<float, 28> waterHeights{};
 		std::array<float, 4> fade{}, glint{}, roof{}, melt{};
 		std::array<std::array<float, 4>, 8> fires{};
+		// WetnessEffects::PerFrame. Keep D3D11 headers out of the ray input contract.
+		std::array<uint32_t, 76> wetness{};
 	};
-	static_assert(sizeof(WeatherInputs) == 20 * 16);
+	static_assert(sizeof(WeatherInputs) == (20 + 19) * 16);
 
 	struct LightingInputs
 	{

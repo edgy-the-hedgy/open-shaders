@@ -142,7 +142,10 @@ float3 NativeIndirectSpecular(MaterialSample m, float3 view)
         reflected *= SpecularOcclusion(nv, rough * rough, m.ao) * (1.0f - m.fuzzSpecularLoss);
         if (m.thinSurface) reflected *= m.thinSpecular;
     }
-    return saturate(reflected);
+    // The path throughput already uses (1 - reflected) for diffuse.
+    float3 unused = 0.0f;
+    const float3 wet = WetnessEffects::ApplySurfaceWetnessIndirectLobeWeights(unused, reflected, m.film, view);
+    return saturate(reflected + wet);
 }
 
 // Skin::SkinDirectLightInput evaluated along the sampled light direction.
@@ -285,7 +288,7 @@ float3 NativeMaterialScattering(MaterialSample m, float3 view, float3 light, flo
     return scatter * (1.0f - f) / NativePi;
 }
 
-float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
+float3 EvaluateDryBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     if (m.skinProfile)
         return NativeSkinBRDF(m, view, light, diffuseLobe);
@@ -355,6 +358,17 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
         lerp(1.0f, ApproximateDirectOcculusion(saturate(m.ao), nl), MaterialLighting.x) : 1.0f;
     diffuseLobe *= microShadow;
     return diffuseLobe + specular * microShadow;
+}
+
+float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
+{
+    const float3 dry = EvaluateDryBRDF(m, view, light, diffuseLobe);
+    if (m.film.roughness >= 1.0f || dot(view + light, view + light) < 1e-8f) return dry;
+    float3 specular = max(dry - diffuseLobe, 0.0f);
+    float3 wet = 0.0f;
+    WetnessEffects::ApplySurfaceWetnessDirectLighting(m.film, view, light, 1.0f.xxx, 1.0f,
+        diffuseLobe, specular, wet);
+    return diffuseLobe + specular + wet;
 }
 
 float3 EnvironmentIrradiance(float3 direction)
@@ -1080,6 +1094,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.emission = m.emission;
     result.normal = m.normal;
     result.roughness = NativeReflectionRoughness(m);
+    WetnessEffects::ApplySurfaceWetnessOutput(m.film, result.normal, result.roughness);
     result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
     const float3 specularFresnel = NativeIndirectSpecular(m, view);
     result.rrSpecularAlbedo = saturate(specularFresnel);
@@ -1179,8 +1194,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             float3 direction;
             if (reflection)
             {
-                direction = SafeNormal(lerp(reflect(ray.Direction, m.normal),
-                    Hemisphere(m.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), result.roughness * result.roughness), m.normal);
+                direction = SafeNormal(lerp(reflect(ray.Direction, result.normal),
+                    Hemisphere(result.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), result.roughness * result.roughness), result.normal);
                 if (dot(direction, m.geometricNormal) <= 0.0f) continue;
             }
             else

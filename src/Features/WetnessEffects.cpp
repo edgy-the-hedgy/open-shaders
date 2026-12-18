@@ -1198,6 +1198,12 @@ void WetnessEffects::Prepass()
 
 void WetnessEffects::LoadSettings(json& o_json)
 {
+	LoadSurfaceSettings(o_json);
+	Ripples::UpdateSettings();
+}
+
+void WetnessEffects::LoadSurfaceSettings(const json& o_json)
+{
 	settings = o_json;
 	if (!o_json.contains("HairWetness") && o_json.contains("SkinWetness"))
 		settings.HairWetness = o_json["SkinWetness"].get<float>();
@@ -1208,7 +1214,6 @@ void WetnessEffects::LoadSettings(json& o_json)
 	// Auto-detect which preset matches the loaded settings
 	DetectCurrentPreset();
 
-	Ripples::UpdateSettings();  // Sync cached values after loading
 
 	if (o_json.contains("DebugSettings")) {
 		debugSettings = o_json["DebugSettings"].get<DebugSettings>();

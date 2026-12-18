@@ -94,6 +94,7 @@ void EvaluateNativeSkin(inout MaterialSample m, NativeGeometrySurface s, float2 
     const float water = dynamicWet.y * (1.0f - smoothstep(waterLevel - 2.5f, waterLevel + 2.5f, z));
     const float strength = clamp(dynamicWet.x + water + s.pbrExtra.w, 0.0f, 2.0f);
     float wet = 0.0f;
+    m.skinResponse = saturate(s.pbrExtra.z);
     if (strength > 0.001f && s.pbrExtra.z > 0.0f)
     {
         wet = NativeSkinWetness(uv * s.landPbrScales[1].w, s.landPbrScales[3], strength) * s.pbrExtra.z;
@@ -101,12 +102,16 @@ void EvaluateNativeSkin(inout MaterialSample m, NativeGeometrySurface s, float2 
             MaterialMapLevel(s, s.featureIndex, uv, NativeMapMip(s.featureIndex, dx, dy), texel))
         {
             wet *= saturate(texel.a);
+            m.skinResponse *= saturate(texel.a);
             const float3 n = texel.xyz * 2.0f - 1.0f;
             const float3 wetNormal = SafeNormal(m.normal * n.z + t * n.x + b * n.y, m.normal);
             if (dot(wetNormal, m.geometricNormal) > 0.0f)
                 m.normal = SafeNormal(lerp(m.normal, wetNormal, saturate(wet) * saturate(2.0f - s.pbrExtra.w)), m.normal);
         }
     }
+    m.skinWetness = saturate(wet);
+    // The shared wetness film supplies the highlight when enabled.
+    if (NativeWetness.EnableWetnessEffects) wet = 0.0f;
     const float edge = (0.04f + 0.96f * pow(1.0f - saturate(dot(m.normal, view)), 5.0f)) * s.pbrSubsurface.z;
     m.roughness = lerp(clamp(m.roughness + edge, 0.02f, 1.0f), 0.18f, saturate(wet));
     m.skinSecondaryRoughness = lerp(clamp(m.skinSecondaryRoughness + edge, 0.02f, 1.0f), 0.08f, saturate(wet));

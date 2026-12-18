@@ -483,7 +483,7 @@ void ReconstructNativeLighting(uint3 id : SV_DispatchThreadID)
                 if ((missing & 2u) != 0u) center.lighting.directSpecular = max(total - diffuse, 0.0f);
             }
             if ((missing & 4u) != 0u) center.lighting.indirect = EnvironmentIrradiance(m.normal);
-            if ((missing & 8u) != 0u) center.lighting.reflected = EnvironmentIrradiance(reflect(ray.Direction, m.normal));
+            if ((missing & 8u) != 0u) center.lighting.reflected = EnvironmentIrradiance(reflect(ray.Direction, m.film.roughness < 1.0f ? m.film.normal : m.normal));
         }
     }
     [unroll] for (uint signal = 0u; signal < 4u; ++signal)

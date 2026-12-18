@@ -67,11 +67,17 @@ if(NATIVE_SHADOW_DXC)
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
                 "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_common_dir}/WetnessEffectsSettings.hlsli"
                 "${_native_source_dir}/NativeCompositionShared.hlsli"
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
                 "${_native_source_dir}/NativeLighting.hlsli"
                 "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
                 "${_native_source_dir}/NativeProceduralMaterials.hlsli"
+                "${_native_source_dir}/NativeWetSurfaces.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/WetnessEffects.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/PuddleFill.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/optimized-ggx.hlsli"
+                "${_native_common_dir}/Game.hlsli"
                 "${_native_source_dir}/NativeSnowMaterial.hlsli"
                 "${_native_source_dir}/NativeSkin.hlsli"
                 "${_native_common_dir}/Random.hlsli"
@@ -93,6 +99,7 @@ if(NATIVE_SHADOW_DXC)
             set(_entry -E ${_name})
             set(_contracts
                 "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_common_dir}/WetnessEffectsSettings.hlsli"
                 "${_native_source_dir}/NativeCompositionShared.hlsli"
                 "${_native_source_dir}/NativeCompositeExposure.hlsli"
                 "${_native_source_dir}/NativeSkinDiffusion.hlsli"
@@ -137,7 +144,7 @@ if(NATIVE_SHADOW_DXC)
             COMMAND
                 "${NATIVE_SHADOW_DXC}" -T ${_profile} ${_entry} -HV 2021 -O3
                 ${NATIVE_SHADER_VALIDATION_FLAGS} ${_defines} -I
-                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo "${_dxil}"
+                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -I "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders" -Fo "${_dxil}"
                 "${_source}"
             DEPENDS "${_source}" ${_contracts}
             VERBATIM

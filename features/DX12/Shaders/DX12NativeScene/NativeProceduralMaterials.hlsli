@@ -389,6 +389,19 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         m.waterFoam = fade * smoothstep(0.08f, 0.32f, length(detail) * clamp(WaterMotion[0].w, 0.5f, 2.0f));
     const float3 gradient = objectUV ? tangent * slope.x + bitangent * slope.y : float3(slope, 0.0f);
     m.normal = NativeProceduralNormal(m.geometricNormal, gradient);
+    if (NativeWetness.EnableWetnessEffects && NativeWetness.EnableRaindropFx &&
+        NativeWetness.Raining > 0.0f && SurfaceEnvironment.w > 0.5f &&
+        (NativeWetness.EnableSplashes || NativeWetness.EnableRipples) &&
+        distance < NativeWetness.RaindropFxRange && m.geometricNormal.z > 0.0f)
+    {
+        if (NativeExposureAtHit(p, m) > 0.5f)
+        {
+            const float4 drops = WetnessEffects::GetRainDrops(p, NativeWetness.Time, float3(0, 0, 1),
+                1.0f, 0.0f.xx, NativeWetness.EnableRipples, NativeWetness.EnableSplashes);
+            const float rainFade = 1.0f - smoothstep(0.0f, NativeWetness.RaindropFxRange, distance);
+            m.normal = SafeNormal(lerp(m.normal, ReorientNormal(drops.xyz, m.normal), rainFade), m.normal);
+        }
+    }
     m.ior = 1.333f;
     m.specular = 0.0204f;
     m.baseColor = float3(0.012f, 0.035f, 0.048f);
