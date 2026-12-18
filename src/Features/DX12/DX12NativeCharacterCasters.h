@@ -63,6 +63,7 @@ namespace DX12Native
 		uintptr_t objectIdentity = 0, nameIdentity = 0, sourceVertices = 0;
 		std::array<float, 12> sourcePose{};
 		uint32_t actorIdentity = 0, equipmentSlot = UINT32_MAX;
+		uint64_t localTopology = 0;
 		bool activeEquipment = false;
 		uint32_t firstPrimitive = 0, primitiveCount = 0, firstVertex = 0, vertexCount = 0;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
@@ -1661,6 +1662,24 @@ namespace DX12Native
 								TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
 							} else {
 								TracyPlot("DX12.Characters.NPCDuplicatesRemoved", int64_t(status.removed));
+							}
+							// Hash connectivity relative to this mesh on the preparation
+							// worker. Changes elsewhere in the BLAS do not change this key.
+							for (auto& part : snapshot.partRecords) {
+								const size_t offset = size_t(part.firstPrimitive) * 3;
+								const size_t count = size_t(part.primitiveCount) * 3;
+								if (!count || offset > snapshot.indices.size() || count > snapshot.indices.size() - offset)
+									continue;
+								uint64_t key = 14695981039346656037ull;
+								for (size_t j = offset; j < offset + count; ++j) {
+									const auto local = snapshot.indices[j] - part.firstVertex;
+									if (local >= part.vertexCount) {
+										key = 0;
+										break;
+									}
+									key = (key ^ local) * 1099511628211ull;
+								}
+								part.localTopology = key;
 							}
 							if (input.viewModel)
 								ApplyViewModelProjection(snapshot, input.projectionCorrection);

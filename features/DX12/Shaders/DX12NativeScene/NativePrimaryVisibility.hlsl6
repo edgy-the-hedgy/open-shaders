@@ -401,8 +401,14 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
                 previousWorld = float3(dot(surface.previousRow0, p), dot(surface.previousRow1, p), dot(surface.previousRow2, p));
             }
             else if (ReadTriangle(hit, kGeometryHasPreviousPositions, surface, indices, firstVertex) &&
-                surface.previousPositionBuffer < GeometryBufferCount)
+                surface.previousPositionBuffer < GeometryBufferCount &&
+                (surface.flags & (kGeometryRigidMover | kGeometryAlphaBaked)) == 0u &&
+                all(indices >= firstVertex))
             {
+                // Actor batches may reorder every frame. Rebase the current
+                // triangle's local indices into the matched prior part.
+                const uint previousFirstVertex = surface.alphaProvenanceOffset;
+                indices = indices - firstVertex + previousFirstVertex;
                 const uint buffer = NonUniformResourceIndex(surface.previousPositionBuffer);
                 const float3 weights = DecodeBarycentrics(hit.barycentrics);
                 previousWorld = asfloat(GeometryBuffers[buffer].Load3(indices.x * 12u)) * weights.x +

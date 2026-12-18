@@ -18,7 +18,13 @@ namespace NativeGeometry
 		uint32_t attributeBuffer = 0, attributeOffset = 0, materialIndex = UINT32_MAX, clampMode = 3;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		std::array<float, 12> previousTransform{};
-		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0, alphaProvenanceOffset = 0, attributeVertexCount = 0;
+		uint32_t materialIdentityLow = 0, materialIdentityHigh = 0;
+		// Static alpha-baked geometry and animated actor positions are mutually exclusive.
+		union {
+			uint32_t alphaProvenanceOffset = 0;
+			uint32_t previousFirstVertex;
+		};
+		uint32_t attributeVertexCount = 0;
 		uint32_t normalIndex = UINT32_MAX, propertiesIndex = UINT32_MAX, heightIndex = UINT32_MAX, emissionIndex = UINT32_MAX;
 		uint32_t materialKind = 0, featureIndex = UINT32_MAX, feature2Index = UINT32_MAX, materialFeatures = 0;
 		uint32_t previousPositionBuffer = UINT32_MAX, landWeightOffset = UINT32_MAX, translucency = 0, translucencyAlpha = 255;
@@ -59,7 +65,7 @@ struct NativeGeometrySurface
 	float4 uvTransform;
 	float4 previousRow0, previousRow1, previousRow2;
 	uint materialIdentityLow, materialIdentityHigh;
-	uint alphaProvenanceOffset, attributeVertexCount;
+	uint alphaProvenanceOffset, attributeVertexCount; // previousFirstVertex on non-rigid animated parts
 	uint normalIndex, propertiesIndex, heightIndex, emissionIndex;
 	uint materialKind, featureIndex, feature2Index, materialFeatures;
 	uint previousPositionBuffer, landWeightOffset; uint translucency, translucencyAlpha;

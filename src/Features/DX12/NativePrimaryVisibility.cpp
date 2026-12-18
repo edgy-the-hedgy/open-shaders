@@ -464,41 +464,22 @@ namespace DX12Native
 			std::vector<uint32_t> alphaPaths;
 		};
 
-		const CharacterCasterFrame* ActorTopology(const CharacterCasterFrame* frame, CharacterSurface::Kind kind)
+		struct RenderedActorPart
 		{
-			if (!frame)
-				return nullptr;
-			if (kind == CharacterSurface::Kind::PlayerGroup && frame->playerSource)
-				return frame->playerSource.get();
-			if (kind == CharacterSurface::Kind::NPCGroup && frame->actorSource)
-				return frame->actorSource.get();
-			return frame;
-		}
+			const CharacterSurface* surface = nullptr;
+			const CharacterPart* part = nullptr;
 
-		const CharacterSurface* CompatiblePrevious(const CharacterCasterFrame* current, const CharacterCasterFrame* previous,
-			const CharacterSurface& source)
-		{
-			if (!previous || !current || current->scope != previous->scope || source.kind == CharacterSurface::Kind::RigidMover)
-				return nullptr;
-			const auto* oldTopology = ActorTopology(previous, source.kind);
-			const auto* newTopology = ActorTopology(current, source.kind);
-			if (!oldTopology || !newTopology || oldTopology->topologyIndices.empty() ||
-				oldTopology->topologyIndices != newTopology->topologyIndices)
-				return nullptr;
-			for (const auto& candidate : previous->surfaces) {
-				if (candidate.kind != source.kind || !candidate.renderPositions || candidate.vertexCount != source.vertexCount ||
-					uint64_t(candidate.vertexCount) * 12u > candidate.renderPositions->GetDesc().Width ||
-					!candidate.partRecords || candidate.partRecords->size() != source.partRecords->size())
-					continue;
-				const auto compatible = std::ranges::equal(*candidate.partRecords, *source.partRecords, [](const auto& a, const auto& b) {
-					return a.objectIdentity && a.objectIdentity == b.objectIdentity && a.sourceVertices == b.sourceVertices && a.firstPrimitive == b.firstPrimitive &&
-						a.primitiveCount == b.primitiveCount && a.firstVertex == b.firstVertex && a.vertexCount == b.vertexCount;
-				});
-				if (compatible)
-					return &candidate;
+			bool Matches(const CharacterSurface& current, const CharacterPart& mesh) const
+			{
+				return surface && part && surface->kind == current.kind &&
+					mesh.localTopology && mesh.localTopology == part->localTopology &&
+					mesh.actorIdentity && mesh.actorIdentity == part->actorIdentity &&
+					mesh.equipmentSlot == part->equipmentSlot && mesh.nameIdentity == part->nameIdentity &&
+					mesh.sourceVertices == part->sourceVertices && mesh.bindPose == part->bindPose &&
+					mesh.primitiveCount == part->primitiveCount && mesh.vertexCount == part->vertexCount &&
+					NativeGeometry::ValidDynamicRange(part->firstVertex, part->vertexCount, surface->vertexCount);
 			}
-			return nullptr;
-		}
+		};
 
 		DynamicBindings CollectDynamicBindings(const NativeGeometry::Publication* geometry, const CharacterCasterFrame* characters,
 			const CharacterCasterFrame* previous)
@@ -523,10 +504,27 @@ namespace DX12Native
 			// Match against the preceding rendered publication, not an earlier
 			// same-frame TLAS. Index once instead of scanning for every mover.
 			std::unordered_map<uintptr_t, const CharacterSurface*> previousMovers;
-			if (previous && previous->scope == characters->scope)
-				for (const auto& candidate : previous->surfaces)
-					if (candidate.kind == CharacterSurface::Kind::RigidMover && candidate.objectIdentity)
-						previousMovers.emplace(candidate.objectIdentity, &candidate);
+			std::unordered_map<uintptr_t, RenderedActorPart> previousParts;
+			if (previous && previous->scope == characters->scope) {
+				for (const auto& candidate : previous->surfaces) {
+					if (candidate.kind == CharacterSurface::Kind::RigidMover) {
+						if (candidate.objectIdentity)
+							previousMovers.emplace(candidate.objectIdentity, &candidate);
+						continue;
+					}
+					if (!candidate.partRecords || !candidate.renderPositions ||
+						uint64_t(candidate.vertexCount) * 12u > candidate.renderPositions->GetDesc().Width)
+						continue;
+					for (const auto& part : *candidate.partRecords) {
+						if (!part.objectIdentity || !part.localTopology)
+							continue;
+						const auto [found, unique] = previousParts.try_emplace(part.objectIdentity, RenderedActorPart{ &candidate, &part });
+						if (!unique)
+							found->second = {}; // Ambiguous ownership cannot supply motion.
+					}
+				}
+			}
+			uint32_t matchedActorParts = 0, rejectedActorParts = 0;
 			for (uint32_t instance = 0; instance < characters->surfaces.size(); ++instance) {
 				const auto& source = characters->surfaces[instance];
 				if (!source.partRecords || !source.renderPositions || !source.renderIndices ||
@@ -535,7 +533,7 @@ namespace DX12Native
 					continue;
 				const auto positionBuffer = bufferIndex(source.renderPositions.get());
 				const auto indexBuffer = bufferIndex(source.renderIndices.get());
-				const auto* previousSurface = CompatiblePrevious(characters, previous, source);
+				const CharacterSurface* previousSurface = nullptr;
 				const CharacterSurface* previousMover = nullptr;
 				if (source.kind == CharacterSurface::Kind::RigidMover) {
 					const auto prior = previousMovers.find(source.objectIdentity);
@@ -569,13 +567,25 @@ namespace DX12Native
 					record.triangleCount = part.primitiveCount;
 					record.vertexCount = source.vertexCount;
 					record.flags = kGeometryHasTriangles;
-					if (previousBuffer != UINT32_MAX) {
+					if (source.kind != CharacterSurface::Kind::RigidMover) {
+						const auto candidate = previousParts.find(part.objectIdentity);
+						if (candidate != previousParts.end() && candidate->second.Matches(source, part)) {
+							record.previousPositionBuffer = bufferIndex(candidate->second.surface->renderPositions.get());
+							record.previousFirstVertex = candidate->second.part->firstVertex;
+							record.flags |= kGeometryHasPreviousPositions;
+							++matchedActorParts;
+						} else {
+							++rejectedActorParts;
+						}
+					} else if (previousBuffer != UINT32_MAX) {
 						record.previousPositionBuffer = previousBuffer;
 						record.flags |= kGeometryHasPreviousPositions;
 					}
 					// A recycled geometry address must not inherit history from a different mesh.
 					const auto identity = uint64_t(part.objectIdentity) ^ (uint64_t(part.sourceVertices) * 0x9e3779b97f4a7c15ull) ^
-						(uint64_t(part.vertexCount) << 32) ^ uint64_t(part.primitiveCount);
+						(uint64_t(part.vertexCount) << 32) ^ uint64_t(part.primitiveCount) ^
+						(part.localTopology * 0xd6e8feb86659fd93ull) ^ source.deformationTopology ^
+						(uint64_t(part.actorIdentity) << 32) ^ uint64_t(part.equipmentSlot);
 					record.stableIdentityLow = uint32_t(identity);
 					record.stableIdentityHigh = uint32_t(identity >> 32);
 					record.transform = source.transform;
@@ -627,6 +637,8 @@ namespace DX12Native
 					}
 				}
 			}
+			TracyPlot("NativeGeometry.MatchedActorParts", int64_t(matchedActorParts));
+			TracyPlot("NativeGeometry.RejectedActorParts", int64_t(rejectedActorParts));
 			std::ranges::sort(result.parts, [](const auto& a, const auto& b) {
 				return a.instance == b.instance ? a.firstPrimitive < b.firstPrimitive : a.instance < b.instance;
 			});
