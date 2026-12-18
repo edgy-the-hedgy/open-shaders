@@ -2276,9 +2276,27 @@ namespace DX12Native
 							!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, next->vertices))
 							continue;
 						std::copy(part.attributes->vertices.begin(), part.attributes->vertices.end(), attributes.begin() + part.firstVertex);
-						// 127 is reserved in the bind tangent high byte. Model-space maps
-						// use all three normalized palette axes in the existing two words.
-						if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
+						if (part.material.kind == NativeMaterials::Kind::Eye && (part.attributes->flags & NativeGeometry::kGeometryHasEye)) {
+							// Transform position minus the selected center by the vertex's
+							// actual skin matrix. Translation cancels in this difference.
+							const auto& left = part.material.pbr.subsurface;
+							const auto& right = part.material.pbr.coat;
+							for (uint32_t j = part.firstVertex; j < part.firstVertex + part.vertexCount; ++j) {
+								auto& packed = attributes[j].normal;
+								const float selector = float(packed >> 24u) / 255.f;
+								std::array<float, 3> delta;
+								for (uint32_t axis = 0; axis < 3; ++axis)
+									delta[axis] = snapshot.vertices[j].position[axis] - std::lerp(left[axis], right[axis], selector);
+								const float len = std::sqrt(delta[0]*delta[0] + delta[1]*delta[1] + delta[2]*delta[2]);
+								if (!std::isfinite(len) || len <= 1e-8f) {
+									packed = 0;
+									continue;
+								}
+								packed = 0;
+								for (uint32_t axis = 0; axis < 3; ++axis)
+									packed |= uint32_t(std::clamp(delta[axis] / len * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) << (axis * 8u);
+							}
+						} else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
 							part.material.kind != NativeMaterials::Kind::Effect) {
 							for (uint32_t j = 0; j < part.vertexCount; ++j)
 								attributes[part.firstVertex + j].tangent = 127u << 24u;

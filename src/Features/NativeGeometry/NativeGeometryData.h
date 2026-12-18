@@ -14,8 +14,8 @@ namespace NativeGeometry
 	struct AttributeLayout
 	{
 		static constexpr uint32_t Missing = UINT32_MAX;
-		uint32_t uv = Missing, normal = Missing, tangent = Missing, color = Missing, bitangentX = Missing, landWeights = Missing;
-		bool Present() const { return uv != Missing || normal != Missing || tangent != Missing || color != Missing || landWeights != Missing; }
+		uint32_t uv = Missing, normal = Missing, tangent = Missing, color = Missing, bitangentX = Missing, landWeights = Missing, eye = Missing;
+		bool Present() const { return uv != Missing || normal != Missing || tangent != Missing || color != Missing || landWeights != Missing || eye != Missing; }
 	};
 
 	// Half UVs and packed UNORM normal/tangent/color; tangent high byte encodes handedness (0/255, 128 unavailable).

@@ -75,6 +75,23 @@ namespace NativeGeometry
 			if (anyTangent)
 				result->flags |= kGeometryHasHandedness;
 		}
+		// Once the split tangent is unpacked, normal.w can hold EyeParameter.
+		// Only publish the selector if the complete stream is well formed.
+		if (layout.eye <= stride - sizeof(float)) {
+			bool valid = true;
+			for (uint32_t i = 0; i < count; ++i) {
+				float selector;
+				std::memcpy(&selector, vertices + size_t(i) * stride + layout.eye, sizeof(selector));
+				if (!std::isfinite(selector) || selector < 0.f || selector > 1.f) {
+					valid = false;
+					break;
+				}
+				auto& normal = result->vertices[i].normal;
+				normal = (normal & 0x00ffffffu) | (uint32_t(selector * 255.f + 0.5f) << 24u);
+			}
+			if (valid)
+				result->flags |= kGeometryHasEye;
+		}
 		return result->flags ? result : nullptr;
 	}
 

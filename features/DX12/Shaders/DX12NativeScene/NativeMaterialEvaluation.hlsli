@@ -962,12 +962,22 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     else if (m.kind == MaterialEye)
     {
-        const float3 left = float3(dot(s.row0, s.pbrSubsurface), dot(s.row1, s.pbrSubsurface), dot(s.row2, s.pbrSubsurface));
-        const float3 right = float3(dot(s.row0, s.pbrCoat), dot(s.row1, s.pbrCoat), dot(s.row2, s.pbrCoat));
-        const float3 deltaL = worldPosition - left, deltaR = worldPosition - right;
-        const float3 eyeNormal = SafeNormal(dot(deltaL, deltaL) < dot(deltaR, deltaR) ? deltaL : deltaR, m.normal);
-        if (dot(eyeNormal, m.geometricNormal) > 0.0f)
-            m.normal = eyeNormal;
+        if ((s.flags & kGeometryHasEye) != 0u)
+        {
+            if ((s.flags & kGeometryPosedAttributes) != 0u)
+                m.normal = projectionNormal;
+            else if (hasTriangle)
+            {
+                const float3 left = float3(dot(s.row0, s.pbrSubsurface), dot(s.row1, s.pbrSubsurface), dot(s.row2, s.pbrSubsurface));
+                const float3 right = float3(dot(s.row0, s.pbrCoat), dot(s.row1, s.pbrCoat), dot(s.row2, s.pbrCoat));
+                const float3 selector = float3(uint3(a.y, b.y, c.y) >> 24u) / 255.0f;
+                const float3 origin = worldPosition - w.y * edge1 - w.z * edge2;
+                const float3 na = SafeNormal(origin - lerp(left, right, selector.x), m.normal);
+                const float3 nb = SafeNormal(origin + edge1 - lerp(left, right, selector.y), m.normal);
+                const float3 nc = SafeNormal(origin + edge2 - lerp(left, right, selector.z), m.normal);
+                m.normal = SafeNormal(na * w.x + nb * w.y + nc * w.z, m.normal);
+            }
+        }
         m.roughness = 0.1f;
         m.specular = saturate(0.08f * s.pbrScales.x * nativeSpecularMask);
     }
