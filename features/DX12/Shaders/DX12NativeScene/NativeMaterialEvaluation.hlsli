@@ -44,6 +44,11 @@ struct MaterialSample
     float3 hairAbsorption;
     float3 waterShallow;
     float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
+    // Until the destination is known, a soft sheet stores the pre-fade
+    // BaseColor alpha in sheetOpacity and defers the property and palette.
+    float effectProperty;
+    uint effectPaletteKey;
+    bool effectDiscard;
     float snowCoverage, skyExposure;
     float2 surfaceHeight;
     WetnessEffects::SurfaceWetnessState film;
@@ -438,7 +443,17 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
     if (m.blendCode == 1u) m.emission *= falloff;
     m.sheetOpacity = saturate(tint.a);
     m.effectSoftDepth = s.pbrScales.z;
-    if ((s.materialFeatures & 2u) != 0u)
+    if (m.effectSoftDepth > 0.0f)
+    {
+        m.sheetOpacity = base;
+        m.effectProperty = s.pbrScales.w;
+        m.effectDiscard = NativeSoftDiscardEnabled(s, m.blendCode);
+        // A shader-visible texture index fits in 20 bits. Reserve zero for
+        // regular opacity, leaving 11 bits for the grayscale coordinate.
+        if ((s.materialFeatures & 2u) != 0u)
+            m.effectPaletteKey = 0x80000000u | (uint(round(saturate(texel.a) * 2047.0f)) << 20u) | s.featureIndex;
+    }
+    else if ((s.materialFeatures & 2u) != 0u)
         m.sheetOpacity = NativeEffectPaletteAlpha(s.featureIndex, texel.a, m.sheetOpacity);
     m.additiveEffect = (s.translucency & 255u) == 5u;
     m.baseColor = 0.0f;

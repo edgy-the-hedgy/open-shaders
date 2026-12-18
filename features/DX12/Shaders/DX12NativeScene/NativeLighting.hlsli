@@ -913,6 +913,27 @@ float NativeEffectFade(float softDepth, float t, float opaqueT, float3 direction
     return saturate((opaqueT - t) * (viewScale > 1e-6f ? viewScale : 1.0f) / softDepth);
 }
 
+// Effect.hlsl fades and clips the base mask before applying the live
+// property and indexing the grayscale palette. Scaling the palette output
+// instead can leave a bright card at the intersection with opaque geometry.
+void ResolveSoftEffect(float fade, bool clipBase, float propertyAlpha, uint paletteKey,
+    inout float3 source, inout float opacity, inout uint blend)
+{
+    opacity *= fade;
+    if (clipBase && opacity < 0.003f)
+    {
+        // Even ONE/ONE or ONE/ZERO must leave the entire destination intact.
+        source = 0.0f;
+        opacity = 0.0f;
+        blend = 0x77u;
+        return;
+    }
+    opacity *= propertyAlpha;
+    if (paletteKey != 0u)
+        opacity = NativeEffectPaletteAlpha(paletteKey & 0xfffffu, float((paletteKey >> 20u) & 2047u) / 2047.0f, opacity);
+    if (blend == 1u) source *= fade;
+}
+
 float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
     uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance, out PrimaryPayload backdrop)
 {
@@ -926,6 +947,7 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
     // can depend on the resolved destination, so evaluate from back to front.
     // Retain up to 17 layers and reserve one final trace for the opaque destination.
     uint4 layers[17];
+    uint softPalettes[17];
     uint count = 0u;
     float remainingLight = 1.0f;
     float traveled = startDistance;
@@ -975,7 +997,7 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
-        if (code == 0x11u || (code == 0x77u && opacity >= 1.0f && m.effectSoftDepth <= 0.0f))
+        if (m.effectSoftDepth <= 0.0f && (code == 0x11u || (code == 0x77u && opacity >= 1.0f)))
         {
             backdrop = hit;
             background = local;
@@ -985,8 +1007,16 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         // eighteenth layer or promote a remaining transparent card to opaque.
         if (terminal) break;
         const float3 rgb = clamp(local, 0.0f, 65504.0f);
+        uint metadata = code;
+        if (m.effectSoftDepth > 0.0f)
+        {
+            // Soft depth is non-negative. Its unused sign bit selects the clip rule.
+            metadata |= (uint(round(m.effectProperty * 255.0f)) << 8u) |
+                (max(1u, f32tof16(m.effectSoftDepth)) << 16u) | (m.effectDiscard ? 0x80000000u : 0u);
+            softPalettes[count] = m.effectPaletteKey;
+        }
         layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
-            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code | (f32tof16(m.effectSoftDepth) << 16u));
+            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), metadata);
         if (code == 0x77u && m.effectSoftDepth <= 0.0f) remainingLight *= 1.0f - opacity;
         if (remainingLight <= TransportTuning.z) break;
         ray.TMin = NextLayerT(hit.distance);
@@ -999,11 +1029,17 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         const uint4 data = layers[--count];
         const float4 nearFog = NativeAtmosphere(asfloat(data.z), direction.z);
         const float3 dst = (background * farFog.w + max(farFog.rgb - nearFog.rgb, 0.0f)) / max(nearFog.w, 1e-5f);
-        const float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
-        const uint blend = data.w & 255u;
-        const float fade = NativeEffectFade(f16tof32(data.w >> 16u), asfloat(data.z), backdrop.distance, direction);
-        const float alpha = f16tof32(data.y >> 16u) * fade;
-        background = NativeBlend(blend == 1u ? src * fade : src, dst, alpha, blend);
+        float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
+        uint blend = data.w & 255u;
+        float alpha = f16tof32(data.y >> 16u);
+        if ((data.w >> 16u) != 0u)
+        {
+            const float softDepth = f16tof32((data.w >> 16u) & 32767u);
+            const float fade = NativeEffectFade(softDepth, asfloat(data.z), backdrop.distance, direction);
+            ResolveSoftEffect(fade, (data.w & 0x80000000u) != 0u, float((data.w >> 8u) & 255u) / 255.0f,
+                softPalettes[count], src, alpha, blend);
+        }
+        background = NativeBlend(src, dst, alpha, blend);
         farFog = nearFog;
     }
     const float4 firstFog = NativeAtmosphere(startDistance, direction.z);
@@ -1014,8 +1050,9 @@ bool NeedsDestination(MaterialSample m)
 {
     // NiAlpha ONE/ZERO overwrites its destination. Default coverage and
     // SRC_ALPHA/INV_SRC_ALPHA overwrite only when fully opaque.
+    if (m.effectSoftDepth > 0.0f) return true;
     if (m.blendCode == 0x11u) return false;
-    if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f || m.effectSoftDepth > 0.0f;
+    if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f;
     return true;
 }
 
@@ -1241,14 +1278,18 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         PrimaryPayload backdrop;
         float3 value = LayeredRadiance(continuation, differential, shadows, camera ? hit.distance : 0.0f,
             camera, false, pixel, false, unused, distance, backdrop);
-        if (camera && emissionOnly && backdrop.surface != kPrimaryUnavailableSurface)
+        if (camera && emissionOnly)
         {
-            const float fade = NativeEffectFade(m.effectSoftDepth, hit.distance, backdrop.distance, ray.Direction);
-            result.blendOpacity *= fade;
-            if (m.blendCode == 1u) result.emission *= fade;
+            if (m.effectSoftDepth > 0.0f)
+            {
+                const float fade = NativeEffectFade(m.effectSoftDepth, hit.distance, backdrop.distance, ray.Direction);
+                ResolveSoftEffect(fade, m.effectDiscard, m.effectProperty, m.effectPaletteKey,
+                    result.emission, result.blendOpacity, result.blendCode);
+                result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - result.blendOpacity;
+            }
             // Keep the actual hit for shading and history classification. The
             // upscaler follows the receiver visible through the effect sheet.
-            if (m.additiveEffect || result.blendOpacity < 1.0f)
+            if (backdrop.surface != kPrimaryUnavailableSurface && (m.additiveEffect || result.blendOpacity < 1.0f))
             {
                 guideHit = backdrop;
                 const float3 change = abs(NativeBlend(result.emission, value, result.blendOpacity, result.blendCode) - value);
