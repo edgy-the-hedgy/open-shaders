@@ -318,7 +318,12 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (any(result.indirectWeight > 0.0f))
-        result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled);
+    {
+        if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
+            result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
+        else
+            result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled);
+    }
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
     result.reflectedWeight = f;
     if (any(f > 0.0f))

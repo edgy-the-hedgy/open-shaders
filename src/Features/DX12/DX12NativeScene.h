@@ -8,6 +8,7 @@
 #include "NativeLightPublication.h"
 #include "NativeCamera.h"
 #include "NativePrimaryVisibility.h"
+#include "../NativeRays/SamplingPolicy.h"
 
 #include <array>
 #include <atomic>
@@ -125,7 +126,8 @@ private:
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
 	std::atomic<bool> radianceCache{ SettingsDefaults::radianceCache };
-	std::array<std::atomic<int>, 4> nativeSamples{ 4, 1, 1, 1 };
+	std::array<std::atomic<int>, 4> nativeSamples{ NativeRays::SamplingPolicy::defaults[0], NativeRays::SamplingPolicy::defaults[1],
+		NativeRays::SamplingPolicy::defaults[2], NativeRays::SamplingPolicy::defaults[3] };
 	std::atomic<float> shadowSoftness{ SettingsDefaults::shadowSoftness };
 	// One immutable, ordered light selection shared by SCM and the RayQuery dispatch.
 	std::atomic<uint32_t> nativeSceneScope{ 0 };

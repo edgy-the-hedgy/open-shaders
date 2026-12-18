@@ -1,4 +1,5 @@
 #include "Features/NativeRays/RadianceHistoryPolicy.h"
+#include "Features/NativeRays/SamplingPolicy.h"
 #include "Features/NativeMaterials/MaterialBindings.h"
 #include "Features/NativeRays/LightGrid.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
@@ -2141,4 +2142,17 @@ TEST_CASE("Native parallax smoothly rejects grazing and minified relief", "[dx12
 	CHECK(Flatten(1.0f, 1.0f) == 0.0f);
 	CHECK(Flatten(0.15f, 0.0f) == 0.0f);
 	CHECK(Flatten(0.15f, 0.5f) > Flatten(0.3f, 0.5f));
+}
+
+TEST_CASE("Native ray sample counts remain independent and bounded in the shader ABI", "[dx12][rays]")
+{
+	using NativeRays::SamplingPolicy;
+	SamplingPolicy sampling;
+	CHECK(sampling.Pack() == 0x1114u);
+	sampling.counts = { -9, 0, 9, 2 };
+	CHECK(sampling.Pack() == 0x2810u);
+	sampling.counts = { 8, 8, 8, 8 };
+	CHECK(sampling.Pack() == 0x8888u);
+	sampling.counts = { 0, 3, 5, 7 };
+	CHECK(sampling.Pack() == 0x7530u);
 }
