@@ -43,11 +43,10 @@ bool NativeCacheKey(PrimaryPayload hit, MaterialSample m, float3 p, out uint2 ke
     return true;
 }
 
-float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float3 bounce, uint2 pixel, out uint sampled)
+float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2 pixel, out uint sampled)
 {
     uint2 key;
     uint address;
-    float distance;
     sampled = 1u;
     // Rotate one of four 2x2 phases. Without reconstruction trace every pixel
     // that cannot reuse a cache value, preserving raw-mode lighting.
@@ -56,7 +55,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float
     if (!NativeCacheKey(hit, m, p, key, address))
     {
         if (trace)
-            return SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+            return SampleDiffuse(m, p, pixel);
         sampled = 0u;
         return EnvironmentIrradiance(m.normal);
     }
@@ -88,7 +87,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, float
             sampled = 0u;
             return EnvironmentIrradiance(m.normal);
         }
-        value = SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+        value = SampleDiffuse(m, p, pixel);
         if (usable && previousAge < 7u)
         {
             value = lerp(value, estimate, 0.5f);

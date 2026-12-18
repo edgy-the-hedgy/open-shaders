@@ -3,6 +3,7 @@
 #include <array>
 #include <string>
 #include <memory>
+#include "SamplingPolicy.h"
 
 namespace NativeLLF { struct Frame; }
 
@@ -33,6 +34,7 @@ namespace NativeRays
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
 		bool radianceCache = true;
+		SamplingPolicy sampling;
 		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.
 	};
 }

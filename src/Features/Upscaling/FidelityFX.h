@@ -178,6 +178,7 @@ private:
 	uint32_t runtimeUpscalerMaxDisplayWidth = 0;
 	uint32_t runtimeUpscalerMaxDisplayHeight = 0;
 	uint32_t runtimeUpscalerRequestedVersion = 0;
+	bool runtimeUpscalerAutoExposure = true;
 	D3D11_TEXTURE2D_DESC runtimeColorSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeDepthSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeMotionSharedDesc{};
@@ -204,6 +205,8 @@ private:
 		uint64_t fenceValue = 0;
 		bool nativeTimeline = false;
 		winrt::com_ptr<ID3D12DescriptorHeap> compatibilityCpuUavs, compatibilityGpuUavs;
+		winrt::com_ptr<ID3D12Resource> manualExposure;
+		winrt::com_ptr<ID3D12DescriptorHeap> exposureCpuUav, exposureGpuUav;
 	};
 	std::array<RuntimeCommandContext, kRuntimeCommandContextCount> runtimeCommandContexts;
 	uint32_t runtimeCommandContextCursor = 0;

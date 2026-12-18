@@ -3,7 +3,12 @@
 
 static const float NativePi = 3.14159265f;
 static const uint NativeLightsPerCell = 16u;
-static const uint NativeLocalShadowBudget = 4u;
+static const uint NativeLocalShadowBudget = 8u;
+
+uint NativeSamples(uint signalIndex)
+{
+    return min((GuidePadding.y >> (4u * signalIndex)) & 15u, 8u);
+}
 static const float NativeRayBias = 0.2f;
 static const float NativeSecondaryReach = 8192.0f;
 
@@ -152,6 +157,7 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     const uint3 cell = uint3(cellFloat);
     const uint offset = LightGrid.Load(28u) + 4u * (NativeLightsPerCell + 1u) * (cell.x + dims.x * (cell.y + dims.y * cell.z));
     const uint count = min(LightGrid.Load(offset), NativeLightsPerCell);
+    const uint shadowBudget = NativeSamples(0u);
     float4 shadowRays[NativeLocalShadowBudget];
     float3 shadowContributions[NativeLocalShadowBudget];
     float shadowScores[NativeLocalShadowBudget];
@@ -192,11 +198,11 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
             continue;
         const float3 contribution = brdf * color.rgb * color.w * falloff;
         result += contribution;
-        if (shadows)
+        if (shadows && shadowBudget > 0u)
         {
             const float score = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
             uint weakest = 0u;
-            [unroll] for (uint slot = 1u; slot < NativeLocalShadowBudget; ++slot)
+            [loop] for (uint slot = 1u; slot < shadowBudget; ++slot)
                 if (shadowScores[slot] < shadowScores[weakest])
                     weakest = slot;
             if (score > shadowScores[weakest])
@@ -210,7 +216,7 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     // Preserve all light contributions, but spend traversal on the strongest local lobes.
     if (shadows)
     {
-        [unroll] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
+        [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
             if (shadowScores[slot] > 0.0f)
                 result -= shadowContributions[slot] * (1.0f - VisibilityToLight(p, m.geometricNormal, shadowRays[slot].xyz, shadowRays[slot].w));
     }
@@ -231,11 +237,9 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
     return local * atmosphere.w + atmosphere.rgb;
 }
 
-#include "NativeSpatialRadianceCache.hlsli"
-
-float2 PixelRandom(uint2 pixel)
+float2 PixelRandom(uint2 pixel, uint sampleIndex)
 {
-    uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ sampleIndex * 0x27d4eb2du;
     if ((GuideFlags & (kNativeReconstruct | kNativeCacheEnabled)) != 0u)
         h ^= GuidePadding.x * 0xc2b2ae35u;
     h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u;
@@ -249,6 +253,24 @@ float3 Hemisphere(float3 n, float2 u)
     const float3 tangent = SafeNormal(cross(abs(n.z) < 0.99f ? float3(0, 0, 1) : float3(1, 0, 0), n), float3(1, 0, 0));
     return SafeNormal(tangent * (radius * cos(angle)) + cross(n, tangent) * (radius * sin(angle)) + n * sqrt(1.0f - u.x), n);
 }
+
+float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel)
+{
+    const uint count = max(NativeSamples(1u), 1u);
+    float3 sum = 0.0f;
+    [loop] for (uint i = 0u; i < count; ++i)
+    {
+        const float3 bounce = Hemisphere(m.normal, PixelRandom(pixel, i));
+        if (dot(bounce, m.geometricNormal) > 0.0f)
+        {
+            float distance;
+            sum += SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+        }
+    }
+    return sum / float(count);
+}
+
+#include "NativeSpatialRadianceCache.hlsli"
 
 struct NativeRadiance
 {
@@ -293,24 +315,30 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
     const bool totalInternalReflection = optical && dot(transmitted, transmitted) < 1e-6f;
     const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
-    const float2 random = PixelRandom(pixel);
-    const float3 bounce = Hemisphere(m.normal, random);
-    float unusedDistance;
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (any(result.indirectWeight > 0.0f))
-    {
-        if (dot(bounce, m.geometricNormal) > 0.0f)
-            result.indirect = NativeCachedDiffuse(hit, m, p, bounce, pixel, result.indirectSampled);
-        else
-            result.indirectSampled = 1u; // Rejected hemisphere samples are real zero contributions.
-    }
+        result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled);
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
-    const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
-        Hemisphere(m.normal, frac(random + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);
     result.reflectedWeight = f;
-    if (any(f > 0.0f) && dot(reflected, m.geometricNormal) > 0.0f)
-        result.reflected = SecondaryRadiance(p, m.geometricNormal, reflected, m.kind == MaterialWater ? NativeSecondaryReach * 8.0f : NativeSecondaryReach, m.kind == MaterialWater, result.reflectionDistance);
+    if (any(f > 0.0f))
+    {
+        const uint count = max(NativeSamples(2u), 1u);
+        [loop] for (uint i = 0u; i < count; ++i)
+        {
+            const float3 reflected = SafeNormal(lerp(reflect(ray.Direction, m.normal),
+                Hemisphere(m.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);
+            if (dot(reflected, m.geometricNormal) > 0.0f)
+            {
+                float distance;
+                result.reflected += SecondaryRadiance(p, m.geometricNormal, reflected,
+                    m.kind == MaterialWater ? NativeSecondaryReach * 8.0f : NativeSecondaryReach, m.kind == MaterialWater, distance);
+                if (i == 0u || result.reflectionDistance == -2.0f)
+                    result.reflectionDistance = distance; // Representative hit for the native fallback's guide.
+            }
+        }
+        result.reflected /= float(count);
+    }
     // Thin subsurface materials use the direct backlight lobe; only optical
     // interfaces trace refracted scene visibility, avoiding transparent skin.
     if (optical && !totalInternalReflection)
@@ -319,14 +347,26 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         if (any(result.transmittedWeight > 0.0f) && dot(transmitted, transmitted) > 1e-6f &&
             dot(transmitted, m.geometricNormal) < 0.0f)
         {
-            result.transmitted = SecondaryRadiance(p, m.geometricNormal, normalize(transmitted), NativeSecondaryReach, false, unusedDistance);
-            if (m.kind == MaterialWater && ray.Direction.z < 0.0f) {
-                // Approximate water-column extinction and in-scattering using the actual refracted hit.
-                const float depth = unusedDistance >= 0.0f ? unusedDistance : NativeSecondaryReach;
-                const float3 attenuation = exp(-depth * float3(0.012f, 0.0045f, 0.0025f));
-                const float3 deepColor = m.baseColor * EnvironmentIrradiance(float3(0, 0, 1));
-                result.transmitted = result.transmitted * attenuation + deepColor * (1.0f - attenuation);
+            const uint count = m.roughness <= 0.05f ? 1u : max(NativeSamples(3u), 1u);
+            const float3 ideal = normalize(transmitted);
+            [loop] for (uint i = 0u; i < count; ++i)
+            {
+                const float3 direction = count == 1u ? ideal : SafeNormal(lerp(ideal,
+                    Hemisphere(-m.normal, PixelRandom(pixel, i + 17u)), m.roughness * m.roughness), ideal);
+                if (dot(direction, m.geometricNormal) >= 0.0f)
+                    continue;
+                float distance;
+                float3 value = SecondaryRadiance(p, m.geometricNormal, direction, NativeSecondaryReach, false, distance);
+                if (m.kind == MaterialWater && ray.Direction.z < 0.0f)
+                {
+                    const float depth = distance >= 0.0f ? distance : NativeSecondaryReach;
+                    const float3 attenuation = exp(-depth * float3(0.012f, 0.0045f, 0.0025f));
+                    const float3 deepColor = m.baseColor * EnvironmentIrradiance(float3(0, 0, 1));
+                    value = value * attenuation + deepColor * (1.0f - attenuation);
+                }
+                result.transmitted += value;
             }
+            result.transmitted /= float(count);
         }
     }
     const float4 atmosphere = NativeAtmosphere(hit.distance);

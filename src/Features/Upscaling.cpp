@@ -73,6 +73,14 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	dlssgPreset,
 	streamlineLogLevel,
 	sharpnessFSR,
+	nativeFsrAutoExposure,
+	nativeFsrExposure,
+	nativeFsrSharpen,
+	nativeFsrFgAsync,
+	nativeFsrFgDebugTear,
+	nativeFsrFgDebugReset,
+	nativeFsrFgDebugView,
+	nativeFsrFgGeneratedOnly,
 	sharpnessEnabledDLSS,
 	sharpnessDLSS,
 	presetDLSS,
@@ -965,6 +973,13 @@ void Upscaling::DrawUpscalingSettings()
 
 		if (upscaleMethod == UpscaleMethod::kFSR) {
 			ImGui::SliderFloat(T(TKEY("sharpness"), "Sharpness"), &settings.sharpnessFSR, 0.0f, 1.0f, "%.1f");
+			if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+				ImGui::Checkbox("FSR automatic exposure", &settings.nativeFsrAutoExposure);
+				ImGui::BeginDisabled(settings.nativeFsrAutoExposure);
+				ImGui::SliderFloat("FSR manual exposure", &settings.nativeFsrExposure, 0.125f, 8.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+				ImGui::EndDisabled();
+				ImGui::Checkbox("FSR sharpening", &settings.nativeFsrSharpen);
+			}
 			if (fidelityFX.IsRuntimeUpgradeAvailable()) {
 				ImGui::Checkbox(T(TKEY("runtime_upgrade_enable"), "Use runtime upscaler upgrade"), &settings.fsr4RuntimeEnable);
 				Util::UI::RestartGatedAnnotate(bootSnapshot, settings, &Settings::fsr4RuntimeEnable);
@@ -1113,6 +1128,16 @@ void Upscaling::DrawFrameGenerationSettings()
 		if (fgEnabled && settings.enableDLSSFrameGen && !streamlineDX12.featureDLSSG)
 			Util::Text::WrappedWarning("%s", T(TKEY("fg_dlssg_unavailable"), "DLSS-G is unavailable this session; AMD FSR is in use."));
 		ImGui::Text("%s", T(TKEY("fsr_frame_gen_fixed_multiplier"), "AMD FSR Frame Generation: Fixed 2x"));
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+			ImGui::Checkbox("FSR FG asynchronous compute", &settings.nativeFsrFgAsync);
+			if (ImGui::TreeNode("FSR FG diagnostics")) {
+				ImGui::Checkbox("Draw tear lines", &settings.nativeFsrFgDebugTear);
+				ImGui::Checkbox("Draw reset indicators", &settings.nativeFsrFgDebugReset);
+				ImGui::Checkbox("Draw debug view", &settings.nativeFsrFgDebugView);
+				ImGui::Checkbox("Present generated frames only", &settings.nativeFsrFgGeneratedOnly);
+				ImGui::TreePop();
+			}
+		}
 
 		Util::CheckboxFlag(T(TKEY("frame_limit_vrr"), "Limit FPS to display refresh rate"), settings.frameLimitMode);
 		if (auto _tt = Util::HoverTooltipWrapper())

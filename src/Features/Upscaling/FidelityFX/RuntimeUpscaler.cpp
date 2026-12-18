@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <directx/d3dx12.h>
 #include <format>
 #include <limits>
@@ -708,6 +709,9 @@ void FidelityFX::ResetRuntimeCommandContexts()
 		commandContext.commandAllocator = nullptr;
 		commandContext.compatibilityCpuUavs = nullptr;
 		commandContext.compatibilityGpuUavs = nullptr;
+		commandContext.manualExposure = nullptr;
+		commandContext.exposureCpuUav = nullptr;
+		commandContext.exposureGpuUav = nullptr;
 		commandContext.fenceValue = 0;
 	}
 	runtimeCommandContextCursor = 0;
@@ -944,6 +948,8 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 		}
 	}
 
+	const bool fullNative = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	const bool autoExposure = !fullNative || globals::features::upscaling.settings.nativeFsrAutoExposure;
 	const bool needsRecreate =
 		!allContextsValid ||
 		runtimeUpscalerContextCount != a_contextCount ||
@@ -951,7 +957,7 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 		runtimeUpscalerMaxRenderHeight != a_fullRenderHeight ||
 		runtimeUpscalerMaxDisplayWidth != a_fullDisplayWidth ||
 		runtimeUpscalerMaxDisplayHeight != a_fullDisplayHeight ||
-		runtimeUpscalerRequestedVersion != a_requestedVersion;
+		runtimeUpscalerRequestedVersion != a_requestedVersion || runtimeUpscalerAutoExposure != autoExposure;
 
 	if (!needsRecreate && runtimeUpscalerContextCount == a_contextCount)
 		return true;
@@ -965,7 +971,9 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 
 	for (uint32_t i = 0; i < a_contextCount; ++i) {
 		ffx::CreateContextDescUpscale createDesc{};
-		createDesc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+		createDesc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
+		if (autoExposure)
+			createDesc.flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
 		if (globals::features::reverseZ.IsActive())
 			createDesc.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
 		createDesc.maxRenderSize = { a_fullRenderWidth, a_fullRenderHeight };
@@ -986,6 +994,7 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 	runtimeUpscalerMaxDisplayWidth = a_fullDisplayWidth;
 	runtimeUpscalerMaxDisplayHeight = a_fullDisplayHeight;
 	runtimeUpscalerRequestedVersion = a_requestedVersion;
+	runtimeUpscalerAutoExposure = autoExposure;
 
 	uint64_t selectedProviderVersionId = 0;
 	std::string selectedProviderVersionName;
@@ -1358,12 +1367,48 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			beginBarriers.back() = CD3DX12_RESOURCE_BARRIER::Transition(outputResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			commandList->ResourceBarrier(static_cast<UINT>(beginBarriers.size()), beginBarriers.data());
 
+			// The runtime requires a real exposure resource when auto exposure is disabled.
+			// Each in-flight command context owns its texture and descriptors until its fence retires.
+			if (!runtimeUpscalerAutoExposure) {
+				auto* device = swapChain.d3d12Device.get();
+				if (!commandContext->manualExposure || !commandContext->exposureCpuUav || !commandContext->exposureGpuUav) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, 1, 1, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+					const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+					commandContext->manualExposure = nullptr;
+					commandContext->exposureCpuUav = nullptr;
+					commandContext->exposureGpuUav = nullptr;
+					DX::ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(commandContext->manualExposure.put())));
+					D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+					DX::ThrowIfFailed(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(commandContext->exposureCpuUav.put())));
+					heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+					DX::ThrowIfFailed(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(commandContext->exposureGpuUav.put())));
+					D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+					view.Format = DXGI_FORMAT_R32_FLOAT;
+					view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+					const auto cpu = commandContext->exposureCpuUav->GetCPUDescriptorHandleForHeapStart();
+					device->CreateUnorderedAccessView(commandContext->manualExposure.get(), nullptr, &view, cpu);
+					device->CopyDescriptorsSimple(1, commandContext->exposureGpuUav->GetCPUDescriptorHandleForHeapStart(), cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				}
+				ID3D12DescriptorHeap* heaps[]{ commandContext->exposureGpuUav.get() };
+				commandList->SetDescriptorHeaps(1, heaps);
+				const float configured = upscaling.settings.nativeFsrExposure;
+				const float exposure = std::isfinite(configured) ? std::clamp(configured, 0.125f, 8.0f) : 1.0f;
+				const float clear[]{ exposure, exposure, exposure, exposure };
+				commandList->ClearUnorderedAccessViewFloat(commandContext->exposureGpuUav->GetGPUDescriptorHandleForHeapStart(),
+					commandContext->exposureCpuUav->GetCPUDescriptorHandleForHeapStart(), commandContext->manualExposure.get(), clear, 0, nullptr);
+				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(commandContext->manualExposure.get(),
+					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				commandList->ResourceBarrier(1, &barrier);
+			}
+
 			ffx::DispatchDescUpscale dispatchParameters{};
 			dispatchParameters.commandList = commandList;
 			dispatchParameters.color = ffxApiGetResourceDX12(inputs[0], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.depth = ffxApiGetResourceDX12(inputs[1], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.motionVectors = ffxApiGetResourceDX12(inputs[2], FFX_API_RESOURCE_STATE_COMPUTE_READ);
-			dispatchParameters.exposure = FfxApiResource({});
+			dispatchParameters.exposure = runtimeUpscalerAutoExposure ? FfxApiResource({}) :
+				ffxApiGetResourceDX12(commandContext->manualExposure.get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.reactive = ffxApiGetResourceDX12(inputs[3], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.transparencyAndComposition = ffxApiGetResourceDX12(inputs[4], FFX_API_RESOURCE_STATE_COMPUTE_READ);
 			dispatchParameters.output = ffxApiGetResourceDX12(outputResource, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
@@ -1372,7 +1417,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			dispatchParameters.motionVectorScale = { a_motionVectorScaleX, a_motionVectorScaleY };
 			dispatchParameters.renderSize = { a_renderWidth, a_renderHeight };
 			dispatchParameters.upscaleSize = { a_displayWidth, a_displayHeight };
-			dispatchParameters.enableSharpening = true;
+			dispatchParameters.enableSharpening = globals::features::dx12Control.GetActiveMode() != DX12Native::RendererMode::FullNative || upscaling.settings.nativeFsrSharpen;
 			dispatchParameters.sharpness = a_sharpness;
 			dispatchParameters.frameTimeDelta = native ? native->temporal.frameTimeMs : *globals::game::deltaTime * 1000.f;
 			dispatchParameters.preExposure = native ? native->temporal.preExposure : globals::state->preExposure;
@@ -1414,6 +1459,11 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 				}
 			}
 
+			if (!runtimeUpscalerAutoExposure) {
+				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(commandContext->manualExposure.get(),
+					D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				commandList->ResourceBarrier(1, &barrier);
+			}
 			for (auto& barrier : beginBarriers)
 				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 			commandList->ResourceBarrier(static_cast<UINT>(beginBarriers.size()), beginBarriers.data());

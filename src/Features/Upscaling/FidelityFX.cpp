@@ -275,7 +275,16 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	configParameters.swapChain = swapChain.swapChain;
 	configParameters.onlyPresentGenerated = false;
 	configParameters.flags = 0;
-	configParameters.allowAsyncWorkloads = true;
+	configParameters.allowAsyncWorkloads = !nativeFrame || upscaling.settings.nativeFsrFgAsync;
+	if (nativeFrame && a_useFrameGeneration) {
+		configParameters.onlyPresentGenerated = upscaling.settings.nativeFsrFgGeneratedOnly;
+		if (upscaling.settings.nativeFsrFgDebugTear)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
+		if (upscaling.settings.nativeFsrFgDebugReset)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
+		if (upscaling.settings.nativeFsrFgDebugView)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
+	}
 
 	auto state = globals::state;
 

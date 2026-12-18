@@ -183,7 +183,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> scratch;
 			std::array<winrt::com_ptr<ID3D12Resource>, 2> history, cache;
 			std::optional<NativeComposite::FrameIdentity> identity;
-			uint32_t current = 0, scope = 0;
+			uint32_t current = 0, scope = 0, samplingKey = 0;
 			uint64_t geometryRevision = 0;
 			bool cachePreviousValid = false, cacheInitialized = false;
 			bool valid = false, previousValid = false;
@@ -834,6 +834,7 @@ namespace DX12Native
 					if (radiance && (!radiance->identity || *radiance->identity != camera.identity)) {
 						const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope &&
+							radiance->samplingKey == (lighting.sampling.Pack() | (uint32_t(lighting.radianceCache) << 16)) &&
 							NativeRays::ConsecutiveRadianceFrame(radiance->identity->frame, radiance->identity->generation,
 								camera.identity.frame, camera.identity.generation, camera.historyValid);
 						const auto geometryRevision = frame->scene ? frame->scene->geometryRevision : 0ull;
@@ -841,6 +842,7 @@ namespace DX12Native
 						if (!radiance->previousValid)
 							radiance->cacheInitialized = false;
 						radiance->geometryRevision = geometryRevision;
+						radiance->samplingKey = lighting.sampling.Pack() | (uint32_t(lighting.radianceCache) << 16);
 						radiance->scope = frameScope;
 						radiance->current ^= 1u;
 						radiance->identity = camera.identity;
@@ -879,6 +881,7 @@ namespace DX12Native
 						float4(camera.entry.previousPosAdjust.x, camera.entry.previousPosAdjust.y, camera.entry.previousPosAdjust.z, 0),
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
 					constants.guidePadding[0] = camera.identity.frame;
+					constants.guidePadding[1] = lighting.sampling.Pack();
 					if (frame->radiance) {
 						if (frame->radiance->scratch) {
 							constants.guideFlags |= kNativeReconstruct;
