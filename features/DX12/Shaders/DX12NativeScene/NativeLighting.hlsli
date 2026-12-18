@@ -376,37 +376,52 @@ float3 NativeBlend(float3 src, float3 dst, float alpha, uint code)
 float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, float startDistance, out float distance)
 {
     RayDesc ray = SecondaryRay(p, normal, direction, reach);
-    float3 accumulated = 0.0f;
-    float throughput = 1.0f;
-    float4 priorFog = NativeAtmosphere(startDistance);
+    // Only transparent hits need deferred evaluation. RGB blend factors
+    // can depend on the resolved destination, so evaluate from back to front.
+    uint4 layers[16];
+    uint count = 0u;
+    float remainingLight = 1.0f;
+    float traveled = startDistance;
+    float3 background = SkyRadiance(direction);
     distance = -1.0f;
-    // Bounded front-to-back source-over composition. No recursion or new
-    // pipeline state: the same hit supplies opacity and authored lighting.
-    [loop] for (uint layer = 0u; layer < uint(TransportTuning.y); ++layer)
+    [loop] for (uint layer = 0u; layer < min(16u, uint(TransportTuning.y)); ++layer)
     {
         const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
-        if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
-            return accumulated + throughput * SkyRadiance(direction);
+        if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface) break;
         const float3 q = ray.Origin + direction * hit.distance;
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
         const float3 local = m.kind == MaterialEffect ? m.emission : m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
             (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, q, -direction, shadows);
-        // Evaluate just the segment behind the preceding layer. Restarting
-        // the near-fog ramp at every sheet makes stacked glass erase fog.
-        startDistance += hit.distance;
-        const float4 endFog = NativeAtmosphere(startDistance);
-        const float4 atmosphere = float4(max(endFog.rgb - priorFog.rgb, 0.0f), endFog.w) / max(priorFog.w, 1e-5f);
-        priorFog = endFog;
-        const float opacity = NativeSamples(3u) == 0u ? 1.0f : saturate(m.sheetOpacity);
-        accumulated += throughput * (local * opacity * atmosphere.w + atmosphere.rgb);
-        throughput *= (m.additiveEffect && NativeSamples(3u) != 0u ? 1.0f : 1.0f - opacity) * atmosphere.w;
-        if (throughput <= TransportTuning.z) return accumulated;
+        traveled += hit.distance;
+        const float opacity = saturate(m.sheetOpacity);
+        const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
+        if (NativeSamples(3u) == 0u || (code == 0x77u && opacity >= 0.999f))
+        {
+            background = local;
+            break;
+        }
+        const float3 rgb = clamp(local, 0.0f, 65504.0f);
+        layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
+            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code);
+        if (code == 0x77u) remainingLight *= 1.0f - opacity;
+        if (remainingLight <= TransportTuning.z) { background = 0.0f; break; }
         const float remaining = ray.TMax - hit.distance - NativeRayBias;
         if (remaining <= NativeRayBias) break;
         ray = SecondaryRay(q, m.geometricNormal, direction, remaining);
     }
-    return accumulated + throughput * SkyRadiance(direction);
+    float4 farFog = NativeAtmosphere(traveled);
+    [loop] while (count > 0u)
+    {
+        const uint4 data = layers[--count];
+        const float4 nearFog = NativeAtmosphere(asfloat(data.z));
+        const float3 dst = (background * farFog.w + max(farFog.rgb - nearFog.rgb, 0.0f)) / max(nearFog.w, 1e-5f);
+        const float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
+        background = NativeBlend(src, dst, f16tof32(data.y >> 16u), data.w);
+        farFog = nearFog;
+    }
+    const float4 firstFog = NativeAtmosphere(startDistance);
+    return (background * farFog.w + max(farFog.rgb - firstFog.rgb, 0.0f)) / max(firstFog.w, 1e-5f);
 }
 
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)

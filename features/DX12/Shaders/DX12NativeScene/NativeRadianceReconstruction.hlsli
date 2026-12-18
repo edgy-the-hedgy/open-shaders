@@ -10,7 +10,7 @@ struct NativeRadianceSample
     float distance;
     float2 motion;
     uint age;
-    bool temporalEligible, effect;
+    bool temporalEligible, isEffect;
 };
 
 uint PackHalf2(float2 v)
@@ -69,7 +69,7 @@ void SetNativeSignal(inout NativeRadiance r, uint signal, float3 value)
 
 uint NativeSampleState(NativeRadianceSample s)
 {
-    return (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.sampleMask << 8u) | (s.temporalEligible ? 4096u : 0u) | (s.effect ? 8192u : 0u) | s.age;
+    return (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.sampleMask << 8u) | (s.temporalEligible ? 4096u : 0u) | (s.isEffect ? 8192u : 0u) | s.age;
 }
 
 void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide, uint state)
@@ -80,7 +80,7 @@ void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide, uint state)
     s.distance = asfloat(guide.w);
     s.age = state & 255u;
     s.temporalEligible = (state & 4096u) != 0u;
-    s.effect = (state & 8192u) != 0u;
+    s.isEffect = (state & 8192u) != 0u;
     s.lighting.sampleMask = (state >> 8u) & 15u;
     s.lighting.reflectionDistance = f16tof32(state >> 16u);
 }
@@ -175,8 +175,8 @@ void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radi
         s.identity = uint2(surface.stableIdentityLow, surface.stableIdentityHigh) ^
             (uint2(surface.materialIdentityLow, surface.materialIdentityHigh) * 0x9e3779b9u);
         s.age = 1u;
-        s.effect = surface.materialKind == MaterialEffect;
-        s.temporalEligible = !s.effect && guides.z < 0.5f;
+        s.isEffect = surface.materialKind == MaterialEffect;
+        s.temporalEligible = !s.isEffect && guides.z < 0.5f;
     }
     const uint address = NativeRadianceAddress(pixel);
     RawRadiance.Store4(address, uint4(PackNativeGuide(radiance.normal, radiance.roughness), s.identity, asuint(s.distance)));
@@ -320,6 +320,7 @@ void PackRayRegenerationRayGen()
 bool ReadRayRegeneration(uint2 pixel, NativeRadianceSample center, uint signal, out float3 result)
 {
     result = 0.0f;
+    if ((signal == 2u && NativeSamples(1u) == 0u) || (signal == 3u && NativeSamples(2u) == 0u)) return false;
     if (center.age == 0u || center.distance < 0.0f || (RRSignalMask & (1u << signal)) == 0u) return false;
     float3 value = 0.0f;
     float total = 0.0f;
@@ -359,7 +360,7 @@ void ReconstructRayGen()
     if (any(pixel >= Size))
         return;
     NativeRadianceSample center = LoadNativeRaw(pixel);
-    if (center.effect || (GuideFlags & kNativeFilterEnabled) == 0u)
+    if (center.isEffect || (GuideFlags & kNativeFilterEnabled) == 0u)
     {
         if (center.effect && (GuideFlags & kNativeFilterEnabled) != 0u)
             StoreNativeHistory(CurrentRadiance, NativeHistoryAddress(pixel), center);
