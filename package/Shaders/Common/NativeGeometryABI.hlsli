@@ -8,6 +8,7 @@
 namespace NativeGeometry
 {
 	inline constexpr uint32_t kGeometryHasTriangles = 1u;
+	inline constexpr uint32_t kGeometryHasProjection = 4096u;
 	inline constexpr uint32_t kGeometryAlphaBaked = 2u;
 	inline constexpr uint32_t kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u, kGeometryHasLandWeights = 2048u;
 	struct SurfaceRecord
@@ -54,6 +55,7 @@ namespace NativeGeometry
 }
 #else
 static const uint kGeometryHasTriangles = 1u;
+static const uint kGeometryHasProjection = 4096u;
 static const uint kGeometryAlphaBaked = 2u;
 static const uint kGeometryHasUV = 4u, kGeometryHasNormal = 8u, kGeometryHasTangent = 16u, kGeometryHasColor = 32u, kGeometryHasHandedness = 64u, kGeometryHasPreviousTransform = 128u, kGeometryPosedAttributes = 256u, kGeometryRigidMover = 512u, kGeometryHasPreviousPositions = 1024u, kGeometryHasLandWeights = 2048u;
 struct NativeGeometrySurface

@@ -26,11 +26,65 @@ bool SampleWinterTexture(NativeGeometrySurface s, uint index, float2 uv, bool cl
 
 float NativeWinterExposure(float3 p, float3 normal);
 
+// A per-reference single-pass material uses world-space projection. The
+// underlying mesh and texture set can be shared by differently painted statics.
+void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, float3 p, float vertexAlpha, float distance, bool primary)
+{
+    const float4 axisSpec = asfloat(uint4(s.landNormal[0], s.landNormal[1], s.landNormal[2], s.landNormal[3]));
+    const float4 falloff = asfloat(uint4(s.landHeight[0], s.landHeight[1], s.landHeight[2], s.landHeight[3]));
+    const float4 tint = s.landPbrScales[4];
+    const float3 axis = SafeNormal(axisSpec.xyz, float3(0, 0, 1));
+    const float coverage = smoothstep(-0.1f, 0.1f, dot(m.normal, axis) * vertexAlpha -
+        falloff.x * NativeMaterialNoise(p * (0.01f * falloff.z)) - falloff.y);
+    if (coverage <= 0.0f) return;
+    const float scale = 0.01f * falloff.w;
+    const float3 coord = p * scale;
+    const float3 absN = abs(m.geometricNormal);
+    float3 weights = absN * absN;
+    weights *= weights;
+    weights /= max(weights.x + weights.y + weights.z, 1e-6f);
+    const float footprint = max(1e-6f, scale * distance * 2.0f / max(float(Size.y), 1.0f));
+    const float2 dx = float2(footprint, 0), dy = float2(0, footprint);
+    const uint colorMap = s.landProperties[4], normalMap = s.landNormal[4];
+    const float colorMip = NativeMapMip(colorMap, dx, dy);
+    const float normalMip = NativeMapMip(normalMap, dx, dy);
+    float3 color = 0.0f, gradient = 0.0f;
+    s.clampMode = 3u;
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+    {
+        const float2 uv = i == 0u ? coord.yz : (i == 1u ? coord.xz : coord.xy);
+        float4 texel;
+        color += weights[i] * (MaterialMapLevel(s, colorMap, uv, colorMip, texel) ? texel.rgb : 1.0f);
+        if (MaterialMapLevel(s, normalMap, uv, normalMip, texel))
+        {
+            const float2 n = texel.xy * 2.0f - 1.0f;
+            gradient += weights[i] * (i == 0u ? float3(0, n) : (i == 1u ? float3(n.x, 0, n.y) : float3(n, 0)));
+        }
+    }
+    const float3 perturbed = NativeProceduralNormal(m.normal, -gradient);
+    if (dot(perturbed, m.geometricNormal) > 0.0f)
+        m.normal = SafeNormal(lerp(m.normal, perturbed, coverage), m.normal);
+    m.baseColor = lerp(m.baseColor, color * tint.rgb, coverage);
+    m.roughness = lerp(m.roughness, tint.w, coverage);
+    m.specular = lerp(m.specular, axisSpec.w, coverage);
+    m.metallic *= 1.0f - coverage;
+    m.glintWeight *= 1.0f - coverage;
+    if (primary)
+    {
+        const float4 glints = asfloat(uint4(s.landProperties[0], s.landProperties[1], s.landProperties[2], s.landProperties[3]));
+        const float2 uv = weights.x > max(weights.y, weights.z) ? coord.yz : (weights.y > weights.z ? coord.xz : coord.xy);
+        PrepareNativeGlints(glints, uv, dx, dy, coverage, m);
+    }
+}
+
 void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary)
 {
     if (m.kind == MaterialWater || m.kind == MaterialSkin || m.kind == MaterialHair || m.kind == MaterialEye)
         return;
-    const bool authored = (s.materialFeatures & MaterialAuthoredSnow) != 0u;
+    const bool projected = (s.flags & kGeometryHasProjection) != 0u;
+    if (projected)
+        ApplyNativeProjection(m, s, p, vertexAlpha, hit.distance, primary);
+    const bool authored = !projected && (s.materialFeatures & MaterialAuthoredSnow) != 0u;
     const bool snow = (s.materialFeatures & MaterialSnowSurface) != 0u;
     const bool ice = (s.materialFeatures & MaterialIceSurface) != 0u;
     const bool exteriorStatic = SurfaceEnvironment.w > 0.5f && (hit.surface & kPrimaryDynamicSurfaceBit) == 0u;

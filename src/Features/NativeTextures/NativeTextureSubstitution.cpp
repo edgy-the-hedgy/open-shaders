@@ -479,8 +479,9 @@ namespace NativeTextures
 		static std::once_flag once;
 		std::call_once(once, [] {
 			// Full Native skips the raster TruePBR feature. Populate the read-only
-			// TXST table before installing any consumers, including landscape workers.
+			// TXST and material object tables before installing any consumers.
 			globals::features::truePBR.SetupTextureSetData();
+			globals::features::truePBR.SetupMaterialObjectData();
 			stl::detour_thunk<TextureRequest>(REL::RelocationID(98986, 105640));
 			// These are the same engine boundaries used by the existing TruePBR feature,
 			// which is suppressed in Full Native sessions.

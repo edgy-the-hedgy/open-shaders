@@ -66,6 +66,19 @@ namespace NativeMaterials
 			// The layer constants are a tagged union. Non-terrain surfaces use
 			// the first two float4s for HDR emission and normalized legacy F0.
 			if (material.kind != Kind::Landscape) {
+				// A static projection uses the same spare terrain lanes as an actor
+				// membrane. The geometry flag selects the interpretation on the GPU.
+				if (const auto& projected = material.projection; projected && pbr && !material.membrane && !material.fur) {
+					record.flags |= NativeGeometry::kGeometryHasProjection;
+					record.landPbrScales[4] = projected->tintRoughness;
+					for (size_t j = 0; j < 4; ++j) {
+						record.landHeight[j] = std::bit_cast<uint32_t>(projected->falloff[j]);
+						record.landNormal[j] = std::bit_cast<uint32_t>(projected->axisSpecular[j]);
+						record.landProperties[j] = std::bit_cast<uint32_t>(projected->glint[j]);
+					}
+					record.landProperties[4] = Add(projected->diffuse, false);
+					record.landNormal[4] = Add(projected->normal, true);
+				}
 				if (const auto& layer = material.membrane) {
 					// Remaining non-landscape slots carry the animated actor overlay.
 					for (size_t j = 0; j < layer->fill.size(); ++j)

@@ -33,6 +33,7 @@ namespace DX12
 		std::string nifPath;
 		AffineTransform transform{};
 		ReferencePlacement source;
+		std::shared_ptr<const NativeGeometry::MaterialSource::Projection> projection;
 	};
 
 	struct InteriorPreparationBatch

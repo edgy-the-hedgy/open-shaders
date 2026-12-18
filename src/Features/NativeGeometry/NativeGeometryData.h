@@ -89,6 +89,14 @@ namespace NativeGeometry
 			std::array<float, 4> shape{}, color{}, fade{};
 		};
 		std::shared_ptr<const Fur> fur;
+		struct Projection
+		{
+			std::array<float, 4> axisSpecular{}, tintRoughness{}, falloff{}, glint{};
+			std::string diffuse, normal;
+			uint32_t form = 0;
+		};
+		bool acceptsProjection = false;
+		std::shared_ptr<const Projection> projection;
 		struct Membrane
 		{
 			std::array<float, 4> fill{}, rim{}, uv{};
@@ -105,6 +113,8 @@ namespace NativeGeometry
 		std::shared_ptr<const LandscapeLayers> landscape;
 		uint64_t Bytes() const {
 			uint64_t bytes = diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size();
+			if (projection)
+				bytes += sizeof(Projection) + projection->diffuse.size() + projection->normal.size();
 			if (fur)
 				bytes += sizeof(Fur) + fur->path.size();
 			if (membrane)

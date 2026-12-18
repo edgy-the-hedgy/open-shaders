@@ -472,6 +472,8 @@ namespace NativeMaterials
 					result.features |= authoredPbr->features;
 			}
 			CapturePbrOverrides(result, lighting, property, bool(authoredPbr));
+			result.acceptsProjection = !actorMaterial && property && property->flags.any(Flag::kVertexLighting) &&
+				!property->flags.any(Flag::kMultiLayerParallax);
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
 		const auto authoredOrLive = [&](uint32_t slot, const auto& texture) {

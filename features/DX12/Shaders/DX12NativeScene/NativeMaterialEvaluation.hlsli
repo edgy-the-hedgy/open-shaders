@@ -988,7 +988,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         (s.flags & kGeometryHasLandWeights) == 0u)
         ApplyActorFur(m, s, uvTriangle, originalUv, dx, dy, view, hit.distance, primary);
     ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
-    if (m.kind != MaterialLandscape && s.landProperties[3] != 0xffffffffu)
+    if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
     return m;
 }

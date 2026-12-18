@@ -4,6 +4,7 @@
 #include "../SnowCoverMath.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
+#include "../NativeMaterials/ProjectedMaterial.h"
 #include "../../../package/Shaders/Common/NativeLightShadowSlot.hlsli"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
@@ -1887,6 +1888,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		candidate.attributes = NativeGeometry::CaptureLayout(desc);
 		if (property && property->material) {
 			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property, nullptr, false, false, &geometry);
+			if (fullNative && reference && candidate.material.acceptsProjection)
+				NativeMaterials::BindProjection(candidate.material, NativeMaterials::CaptureProjection(reference->GetBaseObject()));
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
 		}
 	}
