@@ -618,7 +618,6 @@ namespace NativeLLF
 		DX12Native::NativeLightSettings settings;
 		std::array<RE::NiPoint3, 2> eyes{};
 		std::vector<Live> live;
-		std::unordered_map<uint64_t, size_t> liveIndices;
 		std::vector<Prepared> prepared;
 		std::shared_ptr<const DX12::Grid> residency;
 		ParticleLighting::Pipeline::NativeSnapshot particles;
@@ -1812,8 +1811,8 @@ namespace NativeLLF
 			input->eyes[0] = *input->playerPosition;
 		}
 		// Prepared geometry residency changes independently of per-frame observations. Avoid rescanning immutable tile arrays on unchanged residency.
-		const bool changedTiles = !observedGrid || !grid || observedGrid->resident != grid->resident ||
-		                          observedGrid->predictiveResident != grid->predictiveResident;
+		const bool changedTiles = (!policy.fullNative || observedGrid != grid) && (!observedGrid || !grid ||
+			observedGrid->resident != grid->resident || observedGrid->predictiveResident != grid->predictiveResident);
 		if (changedTiles) {
 			preparedCandidates = grid ? DX12Resources::CollectPreparedLights(*grid, input->rasterDelivery) : std::vector<DX12::PreparedLight>{};
 			std::unordered_set<uint32_t> resident;
@@ -1840,13 +1839,14 @@ namespace NativeLLF
 		const auto visual = input->workloadPressure > 1.0 ? GetLatest() : nullptr;
 		const bool compatibleVisual = visual && visual->cell == cell && visual->scope == scope &&
 		                              visual->sceneIdentity == input->sceneIdentity && visual->settingsRevision == input->settingsRevision && visual->gameplay;
-		const bool reuseOwner = workloadStage && previous && previous->cell == cell &&
+		// Full Native can reuse the placed owner of a stable light for a short
+		// interval while still refreshing its transform, flags and radiance.
+		const bool retainOwners = workloadStage || (policy.fullNative && input->interval > 1u);
+		const bool reuseOwner = retainOwners && previous && previous->cell == cell &&
 		                        previous->scope == scope && previous->sceneIdentity == input->sceneIdentity &&
 		                        previous->settingsRevision == input->settingsRevision && previous->settings == input->settings &&
 		                        previous->engineEpoch == input->engineEpoch && previous->frame + 1u == frame && input->playerPosition.has_value();
-		const bool reuse = reuseOwner && !changedTiles;
-		if (workloadStage)
-			input->liveIndices.reserve(liveCapacity);
+		const bool reuse = workloadStage && reuseOwner && !changedTiles;
 		[[maybe_unused]] uint32_t skippedLights = 0, ownerReads = 0, ownerReuses = 0;
 		const auto append = [&](Observation::Live value) {
 			input->live.push_back(std::move(value));
@@ -1874,9 +1874,11 @@ namespace NativeLLF
 				const auto& raw = ni->GetLightRuntimeData();
 				observed.rawValues = { raw.radius.x, raw.fade, raw.diffuse.red, raw.diffuse.green, raw.diffuse.blue };
 				if (reuseOwner) {
-					const auto it = previous->liveIndices.find(identity);
-					if (it != previous->liveIndices.end()) {
-						const auto& cached = previous->live[it->second];
+					// Publication already sorts live lights by identity. Avoid building
+					// a second per-frame index solely for next frame's owner lookups.
+					const auto it = std::ranges::lower_bound(previous->live, identity, {}, &Observation::Live::identity);
+					if (it != previous->live.end() && it->identity == identity) {
+						const auto& cached = *it;
 						const auto& player = *input->playerPosition;
 						const bool samePosition = cached.position.x == p.x && cached.position.y == p.y && cached.position.z == p.z;
 						const auto* parent = ni->parent;
@@ -1896,8 +1898,10 @@ namespace NativeLLF
 							}
 							const auto distance = DX12::LightInfluenceDistance(double(p.x) - player.x, double(p.y) - player.y,
 								double(p.z) - player.z, std::max(double(raw.radius.x), double(cached.input.value.radius)));
-							if (!DX12::TaskScheduler::AdmitEngineWork(DX12::EngineWork::LiveLight, identity, frame,
-									cached.lastOwnerUpdate, distance, excluded)) {
+							const bool stableOwner = policy.fullNative && !workloadStage && !changedTiles &&
+								frame - cached.lastOwnerUpdate < std::min(4u, input->interval);
+							if (stableOwner || (workloadStage && !DX12::TaskScheduler::AdmitEngineWork(
+								DX12::EngineWork::LiveLight, identity, frame, cached.lastOwnerUpdate, distance, excluded))) {
 								++ownerReuses;
 								const bool same = reuse && samePosition && !source->portalStrict && source->portalGraph &&
 								                  !cached.input.value.lightFlags.any(F::Spot, F::PortalStrict) && cached.rawValues == observed.rawValues &&
@@ -2040,12 +2044,7 @@ namespace NativeLLF
 		TracyPlot("NativeLLF.preparedAuthoredForms", int64_t(observedForms.size()));
 		input->particles = particleInput.CaptureNative(input->eyes[0], !input->rasterDelivery);
 		std::ranges::sort(input->live, {}, &Observation::Live::identity);
-		if (workloadStage) {
-			input->liveIndices.clear();
-			for (size_t i = 0; i < input->live.size(); ++i)
-				input->liveIndices.emplace(input->live[i].identity, i);
-		}
-		previousObservation = workloadStage ? input : nullptr;
+		previousObservation = retainOwners ? input : nullptr;
 		return input;
 	}
 

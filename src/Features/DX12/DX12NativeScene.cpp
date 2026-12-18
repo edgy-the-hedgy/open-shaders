@@ -1057,10 +1057,10 @@ bool DX12NativeScene::WantsPrimaryDiagnostic() const
 
 namespace
 {
-	NativeRays::WinterInputs LoadNativeWinter()
+	NativeRays::WinterInputs LoadNativeWinter(const std::string& name)
 	{
+		ZoneScopedN("NativeMaterials::ReadWinterSettings");
 		NativeRays::WinterInputs result;
-		const auto name = Util::GetCurrentWorldspaceOrCellEditorID();
 		if (!Util::IsSinglePathComponent(name))
 			return result;
 		const auto path = Util::PathHelpers::GetShadersPath() / "SnowCover" / (std::string(name) + ".json");
@@ -1470,10 +1470,40 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
 		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;
 		if (scope != nativeWinterScope) {
-			nativeWinter = exterior ? LoadNativeWinter() : NativeRays::WinterInputs{};
+			pendingWinter.reset();
+			requestWinter = exterior && scope;
+			nativeWinter = {};
 			nativeWinterScope = scope;
 			nativeSnowHours = -1.0f;
 			nativeWeatherSnow = 0.0f;
+		}
+		// Only the editor ID requires engine access. Each scope owns its own
+		// mailbox, so a late completion can never replace the next world's data.
+		if (requestWinter) {
+			if (const auto scheduler = DX12::GetTaskScheduler()) {
+				auto request = std::make_shared<WinterRequest>();
+				std::string name{ Util::GetCurrentWorldspaceOrCellEditorID() };
+				if (scheduler->TrySubmit(DX12::TaskLane::SceneDecode, [request, name = std::move(name)] {
+					if (request.use_count() == 1)
+						return;
+					try {
+						request->result = LoadNativeWinter(name);
+					} catch (const std::exception& e) {
+						logger::warn("[Native Snow Cover] Unable to read world settings: {}", e.what());
+					}
+					request->ready.store(true, std::memory_order_release);
+				})) {
+					pendingWinter = std::move(request);
+					requestWinter = false;
+				}
+			}
+		}
+		if (pendingWinter && pendingWinter->ready.load(std::memory_order_acquire)) {
+			nativeWinter = std::move(pendingWinter->result);
+			pendingWinter.reset();
+		} else if (pendingWinter && pendingWinter.use_count() == 1) {
+			// A loading transition may cancel a queued decode before it runs.
+			requestWinter = !pendingWinter->ready.load(std::memory_order_acquire);
 		}
 		lighting.winter = nativeWinter;
 		const bool overrideSnow = snowOverride.load(std::memory_order_relaxed);
@@ -2394,6 +2424,8 @@ void DX12NativeScene::ResetNativeFrameState()
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;
 	nativeWinterScope = 0;
+	pendingWinter.reset();
+	requestWinter = false;
 	skyDomeCache = {};
 	nativeWinter = {};
 	nativeFlow.reset();

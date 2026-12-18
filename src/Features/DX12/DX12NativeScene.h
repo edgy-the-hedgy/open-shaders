@@ -104,6 +104,13 @@ private:
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
 	NativeRays::SkyDomeCache skyDomeCache;
+	struct WinterRequest
+	{
+		NativeRays::WinterInputs result;
+		std::atomic<bool> ready{ false };
+	};
+	std::shared_ptr<WinterRequest> pendingWinter;
+	bool requestWinter = false;
 	NativeRays::WinterInputs nativeWinter;
 	std::shared_ptr<const NativeRays::WaterFlowGrid> nativeFlow;
 	std::mutex particleMutex;
