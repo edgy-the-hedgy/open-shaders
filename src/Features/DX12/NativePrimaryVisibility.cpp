@@ -896,7 +896,7 @@ namespace DX12Native
 							// Physical shells share path/shape with the root. Their distance
 							// fade is camera-relative even when intersected by shadow rays.
 							const auto unorm = [](float x) { return uint32_t(std::clamp(x, 0.f, 1.f) * 255.f + 0.5f); };
-							const float h = (float(part.shellIndex) - 0.5f) / float(part.shellCount);
+							const float h = NativeGeometry::FurMotion::ShellHeight(part.shellIndex);
 							const float weight = std::clamp(part.furMotion->Layers() - float(part.shellIndex - 1u), 0.f, 1.f);
 							record.landWeightOffset = unorm(h) | (unorm(weight * part.furMotion->Density()) << 8u) |
 								(unorm(part.furMotion->Wetness()) << 16u);

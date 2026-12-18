@@ -1802,7 +1802,7 @@ namespace DX12Native
 					shell.shellIndex = layer;
 					shell.firstVertex = uint32_t(snapshot.vertices.size());
 					shell.firstPrimitive = uint32_t(snapshot.indices.size() / 3);
-					const auto height = uint32_t((float(layer) - 0.5f) * 65535.f / float(root.shellCount) + 0.5f);
+					const auto height = uint32_t(NativeGeometry::FurMotion::ShellHeight(layer) * 65535.f + 0.5f);
 					for (uint32_t j = 0; j < root.vertexCount; ++j) {
 						auto vertex = snapshot.vertices[root.firstVertex + j];
 						vertex.bones[0] |= motion << 16u;
@@ -1862,7 +1862,7 @@ namespace DX12Native
 									key = (key ^ local) * 1099511628211ull;
 								}
 								if (part.shellIndex && key)
-									key = (key ^ (uint64_t(part.shellIndex) << 32) ^ part.shellCount) * 1099511628211ull;
+									key = (key ^ (uint64_t(part.shellIndex) << 32)) * 1099511628211ull;
 								part.localTopology = key;
 							}
 						}

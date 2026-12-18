@@ -74,6 +74,16 @@ namespace NativeGeometry
 	struct FurMotion
 	{
 		std::array<std::array<float, 12>, 14> palette{};
+		// Subdivide the same growth interval at every LOD. The first three
+		// layers sit at 1/2, 3/4 and 1/4. Admitting more layers only fills gaps.
+		static constexpr float ShellHeight(uint32_t layer)
+		{
+			float height = 1.f;
+			for (float step = 0.5f; layer; layer >>= 1, step *= 0.5f)
+				if (layer & 1u)
+					height -= step;
+			return height;
+		}
 		float Layers() const { return palette[0][7]; }
 		float Density() const { return palette[0][3]; }
 		float Wetness() const { return palette[0][2]; }
