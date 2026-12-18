@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Utils/FileSystem.h"
+#include "../DX12/NativePipelineCache.h"
 #include <directx/d3dx12.h>
 #include <winrt/base.h>
 
@@ -13,24 +13,17 @@ namespace NativeComposite
 		winrt::com_ptr<ID3D12PipelineState> lighting, particles, meter, apply;
 
 	public:
-		void Initialize(ID3D12Device* device, ID3D12RootSignature* signature, size_t limit)
+		static constexpr uint32_t Count = 4;
+
+		void InitializePass(ID3D12Device* device, ID3D12RootSignature* signature, uint64_t rootHash, size_t limit, uint32_t index)
 		{
-			const auto load = [&](const char* name, auto& destination) {
-				try {
-					const auto code = Util::FileHelpers::ReadBoundedBinary(
-						Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / name, limit);
-					D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-					desc.pRootSignature = signature;
-					desc.CS = { code.data(), code.size() };
-					DX::ThrowIfFailed(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(destination.put())));
-				} catch (const std::exception& e) {
-					logger::warn("[NativeComposite] {} unavailable: {}", name, e.what());
-				}
-			};
-			load("CompositeNativeLighting.dxil", lighting);
-			load("CompositeNativeParticles.dxil", particles);
-			load("MeterNativeExposure.dxil", meter);
-			load("ApplyNativeExposure.dxil", apply);
+			constexpr const char* files[]{ "CompositeNativeLighting.dxil", "CompositeNativeParticles.dxil",
+				"MeterNativeExposure.dxil", "ApplyNativeExposure.dxil" };
+			winrt::com_ptr<ID3D12PipelineState>* passes[]{ &lighting, &particles, &meter, &apply };
+			static_assert(std::size(files) == Count && std::size(passes) == Count);
+			if (index >= Count)
+				throw std::out_of_range("NativeComposite pass");
+			*passes[index] = DX12Native::LoadNativeCompute(device, signature, rootHash, files[index], limit);
 		}
 
 		bool HasLighting() const { return bool(lighting); }

@@ -209,6 +209,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> table;
 
 			NativeComposite::ComputePasses composite;
+			uint64_t rootHash = 0;
 
 			explicit Pipeline(ID3D12Device5* device, bool staticOnly = false)
 			{
@@ -266,6 +267,7 @@ namespace DX12Native
 				if (FAILED(serializedResult) && errors)
 					logger::error("[NativeVisibility] Root signature: {}", std::string_view(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()));
 				DX::ThrowIfFailed(serializedResult);
+				rootHash = PipelineFingerprint(serialized->GetBufferPointer(), serialized->GetBufferSize());
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
 
 				const auto bytes = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / "NativePrimaryVisibility.dxil", kMaxBytecodeBytes);
@@ -313,7 +315,8 @@ namespace DX12Native
 					CD3DX12_RESOURCE_DESC::Buffer(records.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
 				Util::WriteNativeUpload(table.get(), records.data(), records.size());
 				if (!staticOnly)
-					composite.Initialize(device, root.get(), kMaxBytecodeBytes);
+					for (uint32_t index = 0; index < NativeComposite::ComputePasses::Count; ++index)
+						composite.InitializePass(device, root.get(), rootHash, kMaxBytecodeBytes, index);
 			}
 
 			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, PrimaryPass pass = PrimaryPass::Visibility) const
