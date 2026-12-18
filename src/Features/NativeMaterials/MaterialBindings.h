@@ -99,7 +99,7 @@ namespace NativeMaterials
 				record.landPbrScales[1] = material.specularTint;
 				if (material.kind != Kind::Water && material.kind != Kind::Effect) {
 					record.landPbrScales[2] = material.pbr.thin;
-					if (pbr && !(material.features & (kCoat | kHair | kFuzz)))
+					if ((material.features & kSkinProfile) || (pbr && !(material.features & (kCoat | kHair | kFuzz))))
 						record.landPbrScales[3] = material.pbr.glint;
 					record.landDiffuse[0] = Add(material.glossPath, true);
 					record.landDiffuse[1] = Add(material.tintPath, true);

@@ -1234,6 +1234,11 @@ namespace DX12Native
 				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				const bool sameTransfer = frame.linearTextures == dynamic.textures.linear;
 				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse || !sameTransfer) {
+					// Bit zero means resident. BC5 normals have neither a Z nor an alpha channel.
+					const auto readiness = [](const auto& texture) {
+						if (!texture) return 0u;
+						return texture->format == DXGI_FORMAT_BC5_UNORM || texture->format == DXGI_FORMAT_BC5_TYPELESS ? 3u : 1u;
+					};
 					std::vector<uint32_t> ready(diffuseCount, 0u);
 					for (size_t i = 0; i < diffuseCount; ++i) {
 						handle.ptr += step;
@@ -1241,14 +1246,14 @@ namespace DX12Native
 						const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
 						if (sameTextureSlots && texture == previous && sameTransfer &&
 							i < std::max<size_t>(1, frame.diffuseTextures.size())) {
-							ready[i] = texture ? 1u : 0u;
+							ready[i] = readiness(texture);
 							continue;
 						}
 						if (texture && !SameDevice(texture->resource.get(), device)) {
 							diffuse[i].reset();
 							texture.reset();
 						}
-						ready[i] = texture ? 1u : 0u;
+						ready[i] = readiness(texture);
 						const bool linear = i < dynamic.textures.linear.size() && dynamic.textures.linear[i];
 						colorView.Format = texture ? (linear ? DirectX::MakeLinear(texture->format) : DirectX::MakeSRGB(texture->format)) :
 							DXGI_FORMAT_R8G8B8A8_UNORM;

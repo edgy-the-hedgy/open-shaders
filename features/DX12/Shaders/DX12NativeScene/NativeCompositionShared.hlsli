@@ -5,6 +5,13 @@ bool NativeTextureReady(uint index)
     return DiffuseReady.Load(index * 4u) != 0u;
 }
 
+bool NativeNormalOnly(uint index)
+{
+    if (index >= DiffuseCount)
+        return false;
+    return (DiffuseReady.Load(index * 4u) & 2u) != 0u;
+}
+
 // The same authored UV transform and clamp convention applies to color and cutout coverage.
 bool SampleSourceDiffuseLevel(NativeGeometrySurface surface, float2 uv, float mip, out float4 sampleColor)
 {

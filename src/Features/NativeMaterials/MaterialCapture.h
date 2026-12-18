@@ -4,6 +4,7 @@
 #include "CharacterMaterialCapture.h"
 #include "Terrain.h"
 #include "../ExtendedTranslucency.h"
+#include "../LODBlending.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSEffectShaderProperty.h"
 #include "RE/B/BSEffectShaderMaterial.h"
@@ -375,6 +376,13 @@ namespace NativeMaterials
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		const auto feature = material->GetFeature();
 		using Feature = RE::BSShaderMaterial::Feature;
+		const bool terrain = IsTerrain(property);
+		const bool useVertexColor = IsLayeredTerrain(feature) || feature == Feature::kTreeAnim ||
+			(property && property->flags.any(Flag::kVertexColors));
+		if (useVertexColor && !(terrain && globals::features::lodBlending.settings.DisableTerrainVertexColors))
+			result.features |= kVertexColor;
+		if (property && property->flags.any(Flag::kSpecular))
+			result.features |= kHasSpecular;
 		const bool skinMaterial = feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint;
 		const auto boundPath = [&](const auto& texture) {
 			return texture && texture->name.c_str() ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
@@ -454,13 +462,15 @@ namespace NativeMaterials
 				}
 			}
 			result.pbr.extra[0] = float(snowMask);
+			const bool pbrTerrain = !result.propertiesPath.empty() ||
+				std::ranges::any_of(layers->properties, [](const auto& path) { return !path.empty(); });
+			result.pbr.extra[1] = pbrTerrain ? std::clamp(globals::features::truePBR.settings.VertexAOStrength, 0.f, 1.f) : -1.f;
 			result.landscape = std::move(layers);
 		} else if (IsTerrain(property)) {
 			result.kind = Kind::Distant;
 		}
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
 		// Terrain has an independent per-tile TXST contract.
-		const bool terrain = IsTerrain(property);
 		const auto authoredPbr = !terrain ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
 		const bool packedSlot = validSource(authoredPaths[kPbrPropertiesSlot]);
 		if (!terrain && UsePbrLayout(bool(authoredPbr), property && property->flags.any(Flag::kMenuScreen), packedSlot)) {

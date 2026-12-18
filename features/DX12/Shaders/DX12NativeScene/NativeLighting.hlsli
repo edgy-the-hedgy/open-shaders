@@ -103,13 +103,66 @@ float3 Fresnel(float3 f0, float cosine)
     return f0 + (1.0f - f0) * (a * a * a * a * a);
 }
 
-float NativeSkinSpecular(float roughness, float nv, float nl, float nh)
+float3 NativeMaterialFresnel(MaterialSample m, float cosine)
 {
-    const float a2 = pow(max(roughness, 0.02f), 4.0f);
-    const float d = 1.0f + nh * nh * (a2 - 1.0f);
-    const float k = pow(roughness + 1.0f, 2.0f) * 0.125f;
-    const float g = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
-    return a2 * g / max(NativePi * d * d * 4.0f * nv * nl, 1e-6f);
+    const float3 f0 = lerp(m.specular * m.specularTint, m.baseColor, m.metallic);
+    return any(f0 > 0.0f) ? Fresnel(f0, cosine) : 0.0f;
+}
+
+float NativeSkinDistribution(float roughness, float nh)
+{
+    const float a2 = pow(roughness, 4.0f);
+    const float d = (1.0f - nh * nh) + nh * nh * a2;
+    return a2 / max(NativePi * d * d, 1e-14f);
+}
+
+float NativeReflectionRoughness(MaterialSample m)
+{
+    return m.skinProfile ? lerp(m.roughness, m.skinSecondaryRoughness, m.skinSecondaryWeight) : m.roughness;
+}
+
+// Skin::SkinDirectLightInput evaluated along the sampled light direction.
+// Both distributions share the visibility of the blended roughness.
+float3 NativeSkinBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
+{
+    const float nv = max(saturate(dot(m.normal, view)), 1e-4f);
+    const float cosine = dot(m.normal, light);
+    const float nl = saturate(cosine);
+    const float3 h = SafeNormal(view + light, m.normal);
+    const float nh = saturate(dot(m.normal, h));
+    const float vh = saturate(dot(view, h));
+    const float rough = NativeReflectionRoughness(m);
+    const float a = rough * rough;
+    const float fd90 = 0.5f + 2.0f * vh * vh * rough;
+    const float burley = lerp(1.0f, fd90, pow(1.0f - nv, 5.0f)) * lerp(1.0f, fd90, pow(1.0f - nl, 5.0f)) / NativePi;
+    const float distribution = lerp(NativeSkinDistribution(m.roughness, nh),
+        NativeSkinDistribution(m.skinSecondaryRoughness, nh), m.skinSecondaryWeight);
+    const float visibility = 0.5f / max(nl * lerp(nv, 1.0f, a) + nv * lerp(nl, 1.0f, a), 1e-6f);
+    const float3 f = NativeMaterialFresnel(m, vh);
+    diffuseLobe = m.baseColor * (1.0f - f) * burley * nl;
+
+    // GGX multiscatter compensation from Common/BRDF.hlsli.
+    const float t = nv / (nv + 1.103665f * a);
+    const float x = 2.0f * t - 1.0f;
+    const float grazingLoss = 1.424916f + x * (0.341704f + x * (-0.646581f - 0.742605f * x)) -
+        rough * (0.847600f + 1.693598f * x);
+    const float roughnessLoss = 1.841562f + 0.210406f * nv - 0.899554f * rough;
+    const float energy = clamp(1.0f - t * ((1.0f - t) * grazingLoss + a * a * roughnessLoss), 1e-4f, 1.0f);
+    float3 specular = distribution * visibility * f * nl * (1.0f + m.specular * (rcp(energy) - 1.0f));
+    if (m.fuzz > 0.0f && nl > 0.0f)
+    {
+        const float3 fuzzF = Fresnel(m.fuzzColor, vh);
+        const float invAlpha = pow(max(m.fuzzRoughness, 0.02f), -4.0f);
+        const float charlie = (2.0f + invAlpha) * pow(saturate(1.0f - nh * nh), invAlpha * 0.5f) / (2.0f * NativePi);
+        const float neubelt = 0.25f / max(nl + nv - nl * nv, 1e-6f);
+        const float3 retained = 1.0f - saturate(fuzzF * m.fuzz);
+        // Sum of the two Lazarov coefficients. Their a004 terms cancel.
+        const float3 compensation = 1.0f + m.fuzzColor * (rcp(max(1.0f - 0.55f * m.fuzzRoughness, 1e-4f)) - 1.0f);
+        diffuseLobe *= retained;
+        specular = specular * retained + charlie * neubelt * fuzzF * nl * compensation * m.fuzz;
+    }
+    diffuseLobe += min(1.0f, m.scatterColor * saturate(0.3f - cosine));
+    return diffuseLobe + specular;
 }
 
 float NativeLongitudinal(float theta, float center, float width)
@@ -139,7 +192,16 @@ float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light, out float3 di
         const float3 t2 = SafeNormal(t + m.normal * m.hairShift2, t);
         const float r = pow(saturate(1.0f - pow(dot(t1, h), 2.0f)), m.hairGloss * 0.5f);
         const float r2 = pow(saturate(1.0f - pow(dot(t2, h), 2.0f)), m.hairGloss * 0.25f);
-        scattering = (r * m.specular + r2 * 0.5f * m.baseColor) / NativePi;
+        const float3 scatterColor = sqrt(max(m.baseColor, 0.0f));
+        const float cosine = dot(m.normal, light);
+        const float nl = saturate(cosine);
+        const float vn = saturate(dot(m.geometricNormal, view));
+        const float3 f = Fresnel(m.specular.xxx, saturate(dot(h, light)));
+        const float3 reflected = 0.25f * f * (r + r2 * scatterColor) * nl * float(vn > 0.0f);
+        const float back = pow(saturate(dot(-view, light)), 9.0f) * pow(1.0f - vn * vn, 12.0f);
+        const float3 transmitted = (back + pow(1.0f - vn, 20.0f) * scatterColor) * m.hairTransmission;
+        diffuseLobe = m.baseColor * saturate(scatterColor + nl) * saturate(cosine + 0.5f) * (m.hairDiffuse / 1.5f);
+        return diffuseLobe + (reflected + transmitted) * m.hairSpecular;
     }
     else
     {
@@ -148,7 +210,7 @@ float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light, out float3 di
         const float tt = NativeLongitudinal(theta, 0.04f, width * 0.65f) * (0.25f + 0.75f * saturate(-azimuth));
         const float trt = NativeLongitudinal(theta, 0.12f + m.hairShift2 * 0.2f, width * 1.5f) * (0.5f + 0.5f * saturate(azimuth));
         const float3 absorption = exp(-m.hairAbsorption * 2.0f);
-        scattering = (f * r + (1.0f - f) * (1.0f - f) * tt * absorption * m.transmission +
+        scattering = (f * r + (1.0f - f) * (1.0f - f) * tt * absorption * m.hairTransmission +
             f * (1.0f - f) * (1.0f - f) * trt * absorption * absorption) / NativePi;
     }
     diffuseLobe = max(0.0f, m.baseColor * m.hairDiffuse * (1.0f - m.transmission) * 0.25f / NativePi * fiberCos);
@@ -177,6 +239,8 @@ float NativeGlintDistribution(MaterialSample m, float3 halfVector, float ggx, fl
 
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
+    if (m.skinProfile)
+        return NativeSkinBRDF(m, view, light, diffuseLobe);
     if (m.hair && m.hairGloss > 0.0f && dot(m.tangent, m.tangent) > 0.5f)
         return NativeHairBRDF(m, view, light, diffuseLobe);
     const float nv = max(dot(m.normal, view), 1e-4f);
@@ -192,10 +256,8 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
         distribution = NativeGlintDistribution(m, halfVector, distribution, rcp(max(NativePi * a2, 1e-12f)));
     const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
-    const float3 f = Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), vh);
+    const float3 f = NativeMaterialFresnel(m, vh);
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
-    if (m.kind == MaterialSkin && m.skinSecondaryWeight > 0.0f)
-        specular = lerp(specular, f * NativeSkinSpecular(m.skinSecondaryRoughness, nv, nl, nh), saturate(m.skinSecondaryWeight));
     const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
     const float scatteringCosine = lerp(nl, saturate(-dot(m.normal, light)), m.subsurfaceBalance);
     const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * scatteringCosine / NativePi : 0.0f;
@@ -732,7 +794,7 @@ bool QueueAmdSample(PrimaryPayload hit, MaterialSample m, float3 q, float3 direc
         training.geometric = m.geometricNormal;
         training.fog = NativeAtmosphere(hit.distance, direction.z);
         training.throughput = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao *
-            (1.0f - Fresnel(m.specular * m.specularTint, saturate(dot(m.normal, -direction))));
+            (1.0f - NativeMaterialFresnel(m, saturate(dot(m.normal, -direction))));
         training.pending = true;
         return false;
     }
@@ -934,9 +996,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const MaterialSample m = EvaluateMaterial(hit, view, p, true, true);
     result.emission = m.emission;
     result.normal = m.normal;
-    result.roughness = m.roughness;
+    result.roughness = NativeReflectionRoughness(m);
     result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
-    const float3 specularFresnel = Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
+    const float3 specularFresnel = NativeMaterialFresnel(m, saturate(dot(m.normal, view)));
     result.rrSpecularAlbedo = saturate(specularFresnel);
     result.rrMaterial = m.kind == MaterialSkin || m.kind == MaterialHair ? 1u : (m.kind == MaterialWater ? 2u : (m.sheetOpacity < 0.999f ? 3u : 0u));
     result.parallaxPixels = m.parallaxPixels;
@@ -961,7 +1023,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             const float3 total = DirectLightingLobes(m, p, view, true, result.direct, result.sampleMask & 3u);
             result.directSpecular = max(total - result.direct, 0.0f);
         }
-        result.indirectWeight = m.baseColor * (1.0f - f) *
+        result.indirectWeight = m.baseColor * m.hairIndirect.x * (1.0f - f) *
             (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
         if (NativeSamples(1u) == 0u)
         {
@@ -977,7 +1039,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
                 result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled, result.diffuseDistance);
         }
         if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
-        result.reflectedWeight = NativeSamples(2u) != 0u ? f : 0.0f;
+        result.reflectedWeight = NativeSamples(2u) != 0u ? f * m.hairIndirect.y : 0.0f;
         if (NativeSamples(2u) == 0u) result.sampleMask |= 8u;
     }
 
@@ -1034,7 +1096,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             if (reflection)
             {
                 direction = SafeNormal(lerp(reflect(ray.Direction, m.normal),
-                    Hemisphere(m.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), m.roughness * m.roughness), m.normal);
+                    Hemisphere(m.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), result.roughness * result.roughness), m.normal);
                 if (dot(direction, m.geometricNormal) <= 0.0f) continue;
             }
             else

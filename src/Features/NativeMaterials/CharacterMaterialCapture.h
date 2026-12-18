@@ -35,6 +35,8 @@ namespace NativeMaterials
 		m.pbr.coat = { d.physicalParams.x, d.physicalParams.y, d.physicalParams.z, d.skinParams.z };
 		m.pbr.fuzz = { d.fuzzParams.x, d.fuzzParams.y, d.fuzzParams.z, d.sssParams.z };
 		m.pbr.extra = { d.skinDetailParams.z * d.skinDetailParams.w, d.skinDetailParams.x, d.physicalParams.w, d.skinParams2.y };
+		m.specularTint[3] = d.skinDetailParams.y;
+		m.pbr.glint = { d.wetParams.x, d.wetParams.y, d.wetParams.z, d.wetParams.w };
 		m.pbr.thin = { profile->wetness.x, profile->wetness.y, profile->wetness.z, profile->wetness.w };
 		m.propertiesPath = NativeSkinPath(profile->textures[0]);
 		m.featurePath = NativeSkinPath(profile->textures[1]);
@@ -59,7 +61,7 @@ namespace NativeMaterials
 		m.features |= kHairProfile;
 		m.pbr.scales = { std::clamp(h.HairGlossiness, 1.f, 256.f), std::max(h.SpecularMult, 0.f),
 			std::max(h.DiffuseMult, 0.f), float(h.HairMode != 0) };
-		m.pbr.extra = { h.PrimaryTangentShift, h.SecondaryTangentShift, std::max(h.HairSaturation, 0.f), std::max(h.Transmission, 0.f) };
+		m.pbr.extra = { h.EnableTangentShift ? h.PrimaryTangentShift : 0.f, h.EnableTangentShift ? h.SecondaryTangentShift : 0.f, std::max(h.HairSaturation, 0.f), std::max(h.Transmission, 0.f) };
 		m.pbr.coat = { std::max(h.BaseColorMult, 0.f), std::max(h.SpecularIndirectMult, 0.f), std::max(h.DiffuseIndirectMult, 0.f), 0.f };
 		if (h.EnableTangentShift)
 			m.featurePath = "shaders\\hair\\tangentshift.dds";
