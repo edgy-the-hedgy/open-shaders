@@ -38,7 +38,7 @@ namespace NativeLLF
 		ClusteredLighting::InstallGeometryHooks({ [] { return globals::features::dx12Control.UsesNativeLLF(); },
 			[](RE::BSRenderPass* pass) { GetRenderer().BeginGeometry(pass); },
 			[](RE::BSRenderPass* pass) { GetRenderer().PopulateGeometry(pass); },
-			[](RE::BSRenderPass* pass) { GetRenderer().EndGeometry(pass); }, false, true });
+			[](RE::BSRenderPass* pass) { GetRenderer().EndGeometry(pass); } });
 	}
 
 	void LightingRenderer::SetupResources()
@@ -144,6 +144,11 @@ namespace NativeLLF
 	void LightingRenderer::Prepass()
 	{
 		CS_GPU_PASS("NativeLLF::Prepass");
+		// The first-person pass moves the camera adjustment near the origin, so keep the world one.
+		for (uint32_t eyeIndex = 0; eyeIndex < Util::EyeCount(); ++eyeIndex) {
+			const auto eye = globals::game::frameBufferCached.GetCameraPosAdjust(eyeIndex);
+			worldEye[eyeIndex] = { eye.x, eye.y, eye.z };
+		}
 		auto* graphics = globals::game::graphicsState;
 		const auto previous = common;
 		common.ClusteredLightCount = 0;
@@ -178,11 +183,9 @@ namespace NativeLLF
 		if (geometryInventory)
 			geometry.RoomIndex = ClusteredLighting::ResolveRoomIndex(pass->geometry, geometryInventory->roomIndices);
 		const bool worldGeometry = ClusteredLighting::IsWorldGeometry();
-		if (worldGeometry && Util::IsFirstPersonPass()) {
-			const auto eye = globals::game::frameBufferCached.GetCameraPosAdjust(0);
-			worldEye = { eye.x, eye.y, eye.z };
+		if (worldGeometry && !globals::game::isVR && Util::IsFirstPersonPass()) {
 			geometry.FirstPerson = 1;
-			geometry.WorldEyePosition = float4{ worldEye.x, worldEye.y, worldEye.z, 0.0f };
+			geometry.WorldEyePosition = float4{ worldEye[0].x, worldEye[0].y, worldEye[0].z, 0.0f };
 		}
 		if (globals::features::dx12Control.ExecutesLegacyShadows() && frame != UINT32_MAX && frame == publishedFrame && visibilityAttemptFrame != frame &&
 			geometryInventory && geometryInventory->revision == publishedInventoryRevision && worldGeometry && !geometry.FirstPerson) {
@@ -208,7 +211,7 @@ namespace NativeLLF
 		if (inWorld && !geometry.FirstPerson)
 			return;
 
-		const auto eye = inWorld ? worldEye : Util::GetEyePosition(0);
+		const auto eyeFor = [&](uint32_t eyeIndex) { return inWorld ? worldEye[eyeIndex] : Util::GetEyePosition(int(eyeIndex)); };
 		const auto capacity = ClusteredLighting::kStrictLightCapacity;
 		const auto count = std::min(uint32_t(pass->numLights - 1), capacity);
 		const bool interior = Util::IsInterior();
@@ -236,9 +239,9 @@ namespace NativeLLF
 						collected[collectedCount++] = index;
 						auto value = geometryInventory->raster[index];
 						// Strict geometry records keep the baseline camera-relative ABI.
-						for (int eyeIndex = 0; eyeIndex < int(Util::EyeCount()); ++eyeIndex) {
-							const auto camera = globals::game::frameBufferCached.GetCameraPosAdjust(eyeIndex);
-							value.positionWS[eyeIndex].data -= float3{ camera.x, camera.y, camera.z };
+						for (uint32_t eyeIndex = 0; eyeIndex < Util::EyeCount(); ++eyeIndex) {
+							const auto eye = eyeFor(eyeIndex);
+							value.positionWS[eyeIndex].data -= float3{ eye.x, eye.y, eye.z };
 						}
 						value.nativeShadow = shadowInventoryMatches ?
 						                         globals::features::dx12NativeScene().NativeShadowSlot(frame, index, geometryInventory.get()) :
@@ -249,8 +252,10 @@ namespace NativeLLF
 				}
 
 				auto value = Get().BuildGeometryLight(source, light, inWorld, interior);
-				const auto position = light->world.translate - eye;
-				value.positionWS[0].data = float3{ position.x, position.y, position.z };
+				for (uint32_t eyeIndex = 0; eyeIndex < Util::EyeCount(); ++eyeIndex) {
+					const auto position = light->world.translate - eyeFor(eyeIndex);
+					value.positionWS[eyeIndex].data = float3{ position.x, position.y, position.z };
+				}
 				geometry.StrictLights[geometry.NumStrictLights++] = value;
 			}
 		}
