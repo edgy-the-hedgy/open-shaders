@@ -197,9 +197,9 @@ namespace DX12
 
 		explicit TaskScheduler(unsigned workers, Clock clock,
 			int64_t frequency, WorkerHook workerHook = nullptr,
-			ErrorHook errorHook = nullptr, SampleHook sampleHook = nullptr) :
+			ErrorHook errorHook = nullptr, SampleHook sampleHook = nullptr, bool nativeFrameLane = false) :
 			capacity(std::max(1u, workers)), tick(clock), ticksPerSecond(frequency),
-			onWorker(workerHook), onError(errorHook), onSample(sampleHook),
+			onWorker(workerHook), onError(errorHook), onSample(sampleHook), serializeVisibility(nativeFrameLane),
 			background{ BackgroundTaskLimit(capacity, false, 0.0, false, false) },
 			pool(std::make_unique<BS::thread_pool<>>(capacity))
 		{}
@@ -385,7 +385,10 @@ namespace DX12
 		bool RunnableLocked(TaskLane lane) const
 		{
 			const auto i = static_cast<size_t>(lane);
-			return !pending[i].empty() && counters[i].active < TaskLaneLimit(lane, capacity) &&
+			// Full Native prefetch and final recording own the same slot pool.
+			// FIFO execution orders them without blocking either the game or a worker.
+			const unsigned limit = serializeVisibility && lane == TaskLane::SurfaceVisibility ? 1u : TaskLaneLimit(lane, capacity);
+			return !pending[i].empty() && counters[i].active < limit &&
 			       (!IsBackgroundTask(lane) || (backgroundActive < BackgroundLimitLocked() &&
 												   (!accepting || loading || capacity == 1u || active < capacity - 1u)));
 		}
@@ -422,7 +425,7 @@ namespace DX12
 			// Weighted round robin during loading; every eligible lane receives service.
 			constexpr std::array order{ L::SceneDecode, L::SceneModel, L::ScenePrepare, L::Acceleration,
 				L::SceneDecode, L::ScenePrepare, L::Grouping, L::Clusters, L::RuntimeGeometry, L::LightCollection,
-				L::SceneDecode, L::ScenePrepare, L::Acceleration, L::LightCollection, L::StaticGuide, L::SurfaceVisibility, L::AlphaBake, L::CharacterPrepare };
+				L::SceneDecode, L::ScenePrepare, L::Acceleration, L::LightCollection, L::StaticGuide, L::SurfaceVisibility, L::AlphaBake, L::CharacterPrepare, L::TextureMetadata };
 			for (size_t n = 0; n < order.size(); ++n) {
 				const auto lane = order[cursor++ % order.size()];
 				if (RunnableLocked(lane))
@@ -504,6 +507,7 @@ namespace DX12
 		const WorkerHook onWorker;
 		const ErrorHook onError;
 		const SampleHook onSample;
+		const bool serializeVisibility;
 		mutable std::mutex mutex;
 		std::mutex closeMutex;
 		std::array<std::deque<Entry>, kTaskLaneCount> pending;

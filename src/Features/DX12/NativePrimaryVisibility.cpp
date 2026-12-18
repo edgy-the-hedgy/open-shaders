@@ -993,13 +993,14 @@ namespace DX12Native
 				D3D12_SHADER_RESOURCE_VIEW_DESC colorView{};
 				colorView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				colorView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse || frame.linearTextures != dynamic.textures.linear) {
+				const bool sameTransfer = frame.linearTextures == dynamic.textures.linear;
+				if (!sameTextureSlots || !frame.diffuseReady || frame.diffuseTextures != diffuse || !sameTransfer) {
 					std::vector<uint32_t> ready(diffuseCount, 0u);
 					for (size_t i = 0; i < diffuseCount; ++i) {
 						handle.ptr += step;
 						auto texture = i < diffuse.size() ? diffuse[i] : nullptr;
 						const auto previous = i < frame.diffuseTextures.size() ? frame.diffuseTextures[i] : nullptr;
-						if (sameTextureSlots && texture == previous && frame.linearTextures == dynamic.textures.linear &&
+						if (sameTextureSlots && texture == previous && sameTransfer &&
 							i < std::max<size_t>(1, frame.diffuseTextures.size())) {
 							ready[i] = texture ? 1u : 0u;
 							continue;

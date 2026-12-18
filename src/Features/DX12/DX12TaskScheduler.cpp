@@ -75,7 +75,8 @@ namespace DX12
 			try {
 				const auto logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 				service.scheduler = std::make_shared<TaskScheduler>(TaskWorkerCount(logical, globals::features::dx12Control.GetExecutionPolicy().fullNative),
-					Util::GetQpcTicks, Util::GetQpcFrequency(), ConfigureWorker, ReportError, ReportSample);
+					Util::GetQpcTicks, Util::GetQpcFrequency(), ConfigureWorker, ReportError, ReportSample,
+					globals::features::dx12Control.GetExecutionPolicy().fullNative);
 				service.scheduler->SetPressure(0.0, false, (globals::features::dx12Control.ExecutesLegacyShadows() && globals::features::dx12NativeScene().RTShadowsOverdrive()));
 				logger::info("[DX12] Independent task pool initialized with {} workers", service.scheduler->Capacity());
 			} catch (const std::exception& error) {
