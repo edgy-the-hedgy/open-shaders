@@ -413,7 +413,7 @@ namespace DX12Native
 		{
 			NativeComposite::Extent extent;
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-			bool traversal = false;
+			bool traversal = false, particleLoads = false;
 			uint64_t allocationBytes = 0, readyValue = 0;
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
@@ -738,6 +738,12 @@ namespace DX12Native
 			frame->extent = extent;
 			frame->format = format;
 			frame->traversal = traversal;
+			frame->particleLoads = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+			for (auto guideFormat : { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM }) {
+				D3D12_FEATURE_DATA_FORMAT_SUPPORT guideSupport{ guideFormat };
+				frame->particleLoads &= SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &guideSupport, sizeof(guideSupport))) &&
+					(guideSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+			}
 			frame->allocationBytes = colorBytes + visibilityBytes + guideBytes;
 			D3D11_TEXTURE2D_DESC shared{};
 			shared.Width = extent.width;
@@ -982,7 +988,7 @@ namespace DX12Native
 						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
 				}
 				std::vector<std::array<uint32_t, 2>> particleTextures;
-				if (lighting.particles) {
+				if (frame->particleLoads && lighting.particles) {
 					dynamicBindings.textures.IndexExisting();
 					for (const auto& emitter : lighting.particles->emitters)
 						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0),
@@ -1031,6 +1037,7 @@ namespace DX12Native
 					}
 				}
 				if (!frame->exposure) exposureIdentity.reset();
+				const bool repeatExposure = frame->exposure && exposureIdentity && *exposureIdentity == camera.identity;
 				const bool exposureContinuous = frame->exposure && exposureIdentity && camera.historyValid &&
 					exposureIdentity->generation == camera.identity.generation && camera.identity.frame - exposureIdentity->frame == 1u;
 				if (traversal && mode == kPrimaryRendered) {
@@ -1168,13 +1175,13 @@ namespace DX12Native
 						lightInventoryPresent = bool(lighting.inventory);
 						++lightGridSerial;
 					}
-					if (frame->lightGridSerial != lightGridSerial || lighting.particles) {
+					if (frame->lightGridSerial != lightGridSerial || !particleTextures.empty()) {
 						std::vector<uint32_t> compositeWords;
-						if (lighting.particles) {
+						if (!particleTextures.empty()) {
 							compositeWords = lightGrid.words;
 							AppendParticles(compositeWords, constants, *lighting.particles, particleTextures);
 						}
-						const auto& words = lighting.particles ? compositeWords : lightGrid.words;
+						const auto& words = !particleTextures.empty() ? compositeWords : lightGrid.words;
 						const auto lightBytes = uint64_t(words.size()) * sizeof(uint32_t);
 						if (!frame->lightingGrid || frame->lightingGrid->GetDesc().Width < lightBytes)
 							frame->lightingGrid = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
@@ -1298,8 +1305,10 @@ namespace DX12Native
 					if (frame->exposure) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
-						pipeline->Dispatch(commands, 1, 1, PrimaryPass::MeterExposure);
-						commands->ResourceBarrier(1, &ordered);
+						if (!repeatExposure) {
+							pipeline->Dispatch(commands, 1, 1, PrimaryPass::MeterExposure);
+							commands->ResourceBarrier(1, &ordered);
+						}
 						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::ApplyExposure);
 					}
 #ifdef TRACY_ENABLE

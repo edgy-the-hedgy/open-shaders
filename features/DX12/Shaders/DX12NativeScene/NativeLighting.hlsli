@@ -460,6 +460,8 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
         return SkyRadiance(direction);
     const float3 q = ray.Origin + direction * hit.distance;
     const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, false);
+    if (m.kind == MaterialEffect || m.blendCode != 0u || m.sheetOpacity < 0.999f)
+        return SecondaryRadiance(p, geometric, direction, NativeSecondaryReach, false, distance);
     float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission);
     const float4 atmosphere = NativeAtmosphere(hit.distance);
     const float3 position = (q - AmdCacheOrigin.xyz) * AmdCacheOrigin.w + 0.5f;
@@ -580,7 +582,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         if (NativeSignalActive(pixel, signal)) result.sampleMask |= 1u << signal;
     if (m.kind == MaterialEffect)
     {
-        result.sampleMask = 15u;
+        // Effects have only current-frame emission and continuation.
+        // Never publish absent sparse samples into another pixel's slot.
+        result.sampleMask = 0u;
         result.emission = m.emission;
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;
@@ -608,7 +612,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (NativeSamples(1u) == 0u)
-        {
+    {
         result.indirectWeight = 0.0f;
         result.indirectSampled = 1u;
         result.sampleMask |= 4u;
