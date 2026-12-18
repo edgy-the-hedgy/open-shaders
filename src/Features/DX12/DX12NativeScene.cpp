@@ -218,6 +218,11 @@ namespace
 		{ "TemporalDepthTolerance", "Temporal relative depth tolerance", 0.05f, 0.005f, 0.2f },
 		{ "HistoryAge", "Maximum history frames", 8.f, 1.f, 32.f }
 	};
+	constexpr NativeTuningControl shadowControls[]{
+		{ "ShadowRelativeThreshold", "Minimum relative shadow contribution", 0.01f, 0.f, 1.f },
+		{ "ShadowCasterPreference", "Authored shadow caster priority boost", 0.5f, 0.f, 3.f },
+		{ "ShadowEmitterScale", "Shadow emitter radius scale", 1.f, 0.f, 3.f }
+	};
 	constexpr NativeTuningControl transportControls[]{
 		{ "RayOriginBias", "Ray origin bias", 0.2f, 0.005f, 2.f },
 		{ "TransparencyLayers", "Transparent continuation layers", 4.f, 1.f, 16.f },
@@ -286,6 +291,11 @@ void DX12NativeScene::DrawRaySettings()
 	for (size_t i = 0; i < 3; ++i)
 		DrawTuning(transportControls[i], transportTuning[i], i == 1);
 	DrawTransportSwitch(3, transportTuning[3]);
+	for (size_t i = 0; i < shadowPolicy.size(); ++i)
+		DrawTuning(shadowControls[i], shadowPolicy[i], false);
+	const auto gridStats = primaryVisibility.GetStatus();
+	ImGui::TextDisabled("Local lights %u | Saturated cells %u | Dropped memberships %u",
+		gridStats.value("clusteredLights", 0u), gridStats.value("overfullCells", 0u), gridStats.value("clusterOverflow", 0u));
 	ImGui::BeginDisabled(!reconstruction);
 	bool rr = experimentalRR.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox("Test FSR Ray Regeneration", &rr))
@@ -596,6 +606,11 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
 	nativeReconstruction.store(profile.value("NativeReconstruction", true), std::memory_order_relaxed);
+	for (size_t i = 0; i < shadowPolicy.size(); ++i) {
+		const auto& c = shadowControls[i];
+		const float v = profile.value(c.key, c.initial);
+		shadowPolicy[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	experimentalRR.store(profile.value("ExperimentalRayRegeneration", false), std::memory_order_relaxed);
 	for (size_t i = 0; i < std::size(transportControls); ++i) {
 		const auto& c = transportControls[i];
@@ -665,6 +680,8 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		output[prefix + "QuarterResolution"] = instance && instance->nativeQuarter[i].load(std::memory_order_relaxed);
 		output[NativeRays::SamplingPolicy::keys[i]] = instance ? instance->nativeSamples[i].load(std::memory_order_relaxed) : NativeRays::SamplingPolicy::defaults[i];
 	}
+	for (size_t i = 0; i < std::size(shadowControls); ++i)
+		output[shadowControls[i].key] = instance ? instance->shadowPolicy[i].load(std::memory_order_relaxed) : shadowControls[i].initial;
 	output["NativeEyeAdaptation"] = instance && instance->EyeAdaptationEnabled();
 	for (size_t i = 0; i < std::size(exposureControls); ++i)
 		output[exposureControls[i].key] = instance ? instance->exposureTuning[i].load(std::memory_order_relaxed) : exposureControls[i].initial;
@@ -893,6 +910,8 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
+	for (size_t i = 0; i < lighting.shadowPolicy.size(); ++i)
+		lighting.shadowPolicy[i] = shadowPolicy[i].load(std::memory_order_relaxed);
 	lighting.nativeReconstruction = nativeReconstruction.load(std::memory_order_relaxed);
 	lighting.amdRayRegeneration = lighting.nativeReconstruction && experimentalRR.load(std::memory_order_relaxed);
 	for (size_t i = 0; i < lighting.transportTuning.size(); ++i)

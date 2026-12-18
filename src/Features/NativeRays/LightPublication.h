@@ -26,7 +26,9 @@ namespace NativeRays
 					{ l.nativeSpot.x, l.nativeSpot.y, l.nativeSpot.z, l.nativeSpot.w },
 					{ source.attenuation.fadeZone, source.attenuation.sizeBias,
 						(l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::InverseSquare)) ? ISLMath::ScaledUnitsSq : 0.0f,
-						(l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::Particle)) ? 4.0f : std::max(l.falloffExponent, 1.0f) } });
+						(l.flags & PointLightFlags::ToMask(PointLightFlags::Flags::Particle)) ? 4.0f : std::max(l.falloffExponent, 1.0f) },
+					source.authoredShadowCaster ? 2u : (source.activeGridShadowCaster || source.proximityShadowCaster ? 1u : 0u),
+					l.emitterRadius });
 			}
 		}
 		return BuildLightGrid(std::move(lights));

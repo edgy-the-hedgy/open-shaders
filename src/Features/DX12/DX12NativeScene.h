@@ -143,6 +143,7 @@ private:
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
 	std::atomic<bool> nativeReconstruction{ true }, experimentalRR{ false };
+	std::array<std::atomic<float>, 3> shadowPolicy{ 0.01f, 0.5f, 1.f };
 	std::array<std::atomic<float>, 12> transportTuning{ 0.2f, 4.f, 0.002f, 1.f, 0.45f, 0.5f, 0.1f, 0.5f, 0.35f, 0.2f, 64.f, 1.f };
 	std::atomic<bool> eyeAdaptation{ false };
 	std::array<std::atomic<float>, 6> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f, 0.05f };

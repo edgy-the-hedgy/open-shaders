@@ -2,7 +2,6 @@
 #define NATIVE_RAYS_LIGHTING_HLSLI
 
 static const float NativePi = 3.14159265f;
-static const uint NativeLightsPerCell = 16u;
 static const uint NativeLocalShadowBudget = 8u;
 
 uint NativeSamples(uint signalIndex)
@@ -250,6 +249,28 @@ float NativeReliefVisibility(MaterialSample m, float3 light)
     return visibility;
 }
 
+// Integrate a finite emitter over its projected disc. Stable world-space
+// samples avoid turning unfiltered secondary visibility into temporal noise.
+float NativeEmitterVisibility(float3 p, float3 geometric, float4 ray, float radius, uint samples)
+{
+    if (samples <= 1u || radius <= NativeRayBias)
+        return VisibilityToLight(p, geometric, ray.xyz, ray.w);
+    const float3 axis = abs(ray.z) < 0.95f ? float3(0, 0, 1) : float3(0, 1, 0);
+    const float3 tangent = normalize(cross(axis, ray.xyz));
+    const float3 bitangent = cross(ray.xyz, tangent);
+    const float extent = min(radius, 0.5f * ray.w);
+    float visibility = 0.0f;
+    [loop] for (uint i = 0u; i < samples; ++i)
+    {
+        const float radial = extent * sqrt((float(i) + 0.5f) / float(samples));
+        const float angle = float(i) * 2.39996323f;
+        const float3 delta = ray.xyz * ray.w + radial * (cos(angle) * tangent + sin(angle) * bitangent);
+        const float distance = length(delta);
+        visibility += VisibilityToLight(p, geometric, delta / distance, distance);
+    }
+    return visibility / float(samples);
+}
+
 float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows, out float3 diffuseResult, uint activeLobes)
 {
     diffuseResult = 0.0f;
@@ -276,22 +297,27 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
     if (any(cellFloat < 0.0f) || any(cellFloat >= float3(dims)))
         return result;
     const uint3 cell = uint3(cellFloat);
-    const uint offset = LightGrid.Load(28u) + 4u * (NativeLightsPerCell + 1u) * (cell.x + dims.x * (cell.y + dims.y * cell.z));
-    const uint count = min(LightGrid.Load(offset), NativeLightsPerCell);
+    const uint stride = LightGrid.Load(44u);
+    const uint offset = LightGrid.Load(28u) + 4u * stride * (cell.x + dims.x * (cell.y + dims.y * cell.z));
+    const uint count = min(LightGrid.Load(offset), stride - 1u);
+    const float3 shadowPolicy = asfloat(LightGrid.Load3(48u));
+    float strongest = 0.0f;
     const uint shadowBudget = NativeSamples(0u);
     float4 shadowRays[NativeLocalShadowBudget];
     float3 shadowContributions[NativeLocalShadowBudget], shadowDiffuse[NativeLocalShadowBudget];
-    float shadowScores[NativeLocalShadowBudget];
+    float shadowScores[NativeLocalShadowBudget], shadowRadius[NativeLocalShadowBudget];
     [unroll] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
     {
         shadowRays[slot] = 0.0f;
         shadowContributions[slot] = 0.0f;
         shadowDiffuse[slot] = 0.0f;
         shadowScores[slot] = 0.0f;
+        shadowRadius[slot] = 0.0f;
     }
     [loop] for (uint i = 0; i < count; ++i)
     {
-        const uint light = LightGrid.Load(offset + 4u * (i + 1u));
+        const uint rankedLight = LightGrid.Load(offset + 4u * (i + 1u));
+        const uint light = rankedLight & 4095u;
         const uint address = 64u + light * 64u;
         const float4 pos = asfloat(LightGrid.Load4(address));
         const float4 color = asfloat(LightGrid.Load4(address + 16u));
@@ -315,10 +341,11 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
             const float c2 = cosine * cosine;
             falloff *= cosine > 0.0f ? saturate(1.0f - (1.0f - c2) * cone.w / max(c2, 1e-6f)) : 0.0f;
         }
+        if (falloff <= 0.0f) continue;
         float3 diffuse;
         const float3 total = EvaluateBRDF(m, view, l, diffuse);
         const float3 brdf = ((activeLobes & 1u) != 0u ? diffuse : 0.0f) + ((activeLobes & 2u) != 0u ? total - diffuse : 0.0f);
-        if (falloff <= 0.0f || !any(brdf > 0.0f))
+        if (!any(brdf > 0.0f))
             continue;
         const float3 contribution = brdf * color.rgb * color.w * falloff;
         result += contribution;
@@ -326,7 +353,12 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
         diffuseResult += diffuseContribution;
         if (shadows && shadowBudget > 0u)
         {
-            const float score = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
+            // Rank the complete BRDF so checkerboarding either lobe cannot
+            // rotate the shadow budget between two identical surface samples.
+            const float priority = float((rankedLight >> 12u) & 3u) * 0.5f;
+            const float score = dot(total * color.rgb, float3(0.2126f, 0.7152f, 0.0722f)) *
+                color.w * falloff * (1.0f + priority * shadowPolicy.y);
+            strongest = max(strongest, score);
             uint weakest = 0u;
             [loop] for (uint slot = 1u; slot < shadowBudget; ++slot)
                 if (shadowScores[slot] < shadowScores[weakest])
@@ -334,6 +366,7 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
             if (score > shadowScores[weakest])
             {
                 shadowScores[weakest] = score;
+                shadowRadius[weakest] = asfloat(rankedLight & 0xffff0000u) * shadowPolicy.z;
                 shadowRays[weakest] = float4(l, distance);
                 shadowContributions[weakest] = contribution;
                 shadowDiffuse[weakest] = diffuseContribution;
@@ -343,10 +376,27 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
     // Preserve all light contributions, but spend traversal on the strongest local lobes.
     if (shadows)
     {
+        // Reserve one ray per admitted light. Spend spare rays on the
+        // strongest angular emitter, never exceeding the user's budget.
+        uint used = 0u, areaSlot = NativeLocalShadowBudget;
+        float largest = 0.0f;
         [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
-            if (shadowScores[slot] > 0.0f)
-                {
-                const float occluded = 1.0f - VisibilityToLight(p, m.geometricNormal, shadowRays[slot].xyz, shadowRays[slot].w);
+        {
+            if (shadowScores[slot] <= 0.0f || shadowScores[slot] < strongest * shadowPolicy.x) continue;
+            ++used;
+            if (shadowRadius[slot] <= NativeRayBias) continue;
+            const float impact = shadowScores[slot] * saturate(shadowRadius[slot] / max(shadowRays[slot].w, 0.001f));
+            if (impact > largest)
+            {
+                largest = impact;
+                areaSlot = slot;
+            }
+        }
+        [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
+            if (shadowScores[slot] > 0.0f && shadowScores[slot] >= strongest * shadowPolicy.x)
+            {
+                const uint samples = 1u + (slot == areaSlot ? shadowBudget - used : 0u);
+                const float occluded = 1.0f - NativeEmitterVisibility(p, m.geometricNormal, shadowRays[slot], shadowRadius[slot], samples);
                 result -= shadowContributions[slot] * occluded;
                 diffuseResult -= shadowDiffuse[slot] * occluded;
             }

@@ -883,6 +883,8 @@ namespace DX12Native
 		std::weak_ptr<const NativeLLF::Frame> lightInventory;
 		NativeRays::LightGrid lightGrid;
 		uint64_t lightGridSerial = 0;
+		std::array<float, 3> gridShadowPolicy{};
+		std::atomic<uint32_t> clusteredLights{ 0 }, clusterOverflow{ 0 }, overfullCells{ 0 };
 		bool lightInventoryPresent = false;
 		std::atomic<bool> busy{ false };
 		bool warned = false, pipelineUnavailable = false, retrySlot = false;
@@ -1227,8 +1229,16 @@ namespace DX12Native
 					constants.winterAltTint = lighting.winter.altTint;
 					constants.winterOptions = lighting.winter.options;
 					constants.winterTextureIndices = winterIndices;
-					if (!lightGridSerial || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
+					if (!lightGridSerial || gridShadowPolicy != lighting.shadowPolicy || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
 						lightGrid = NativeRays::BuildLightPublication(lighting);
+						gridShadowPolicy = lighting.shadowPolicy;
+						lightGrid.words[12] = std::bit_cast<uint32_t>(gridShadowPolicy[0]);
+						lightGrid.words[13] = std::bit_cast<uint32_t>(gridShadowPolicy[1]);
+						lightGrid.words[14] = std::bit_cast<uint32_t>(gridShadowPolicy[2]);
+						clusteredLights.store(lightGrid.lights, std::memory_order_relaxed);
+						clusterOverflow.store(lightGrid.overflow, std::memory_order_relaxed);
+						overfullCells.store(lightGrid.overfullCells, std::memory_order_relaxed);
+						TracyPlot("NativeRays.ClusterReplacements", int64_t(lightGrid.replacements));
 						lightInventory = lighting.inventory;
 						lightInventoryPresent = bool(lighting.inventory);
 						++lightGridSerial;
@@ -1564,6 +1574,7 @@ namespace DX12Native
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
+			{ "clusteredLights", current->clusteredLights.load() }, { "clusterOverflow", current->clusterOverflow.load() }, { "overfullCells", current->overfullCells.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
 			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "samplingLayoutActive", current->activeSamplingLayout.load() }, { "amdRayRegenerationMask", current->amdRayRegenerationMask.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
 	}
