@@ -373,9 +373,16 @@ float3 NativeBlend(float3 src, float3 dst, float alpha, uint code)
            dst * NativeBlendFactor(modes >> 4u, src, dst, alpha);
 }
 
-float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, float startDistance, out float distance)
+// A straight continuation must keep the original pixel ray. A normal offset
+// shifts the background laterally at grazing angles, especially through hair.
+float NextLayerT(float t)
 {
-    RayDesc ray = SecondaryRay(p, normal, direction, reach);
+    return max(t + NativeRayBias, asfloat(asuint(t) + 1u));
+}
+
+float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float distance)
+{
+    const float3 direction = ray.Direction;
     // Only transparent hits need deferred evaluation. RGB blend factors
     // can depend on the resolved destination, so evaluate from back to front.
     uint4 layers[16];
@@ -393,7 +400,7 @@ float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, b
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
         const float3 local = m.kind == MaterialEffect ? m.emission : m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
             (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, q, -direction, shadows);
-        traveled += hit.distance;
+        traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
         if (NativeSamples(3u) == 0u || (code == 0x77u && opacity >= 0.999f))
@@ -406,9 +413,8 @@ float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, b
             f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code);
         if (code == 0x77u) remainingLight *= 1.0f - opacity;
         if (remainingLight <= TransportTuning.z) { background = 0.0f; break; }
-        const float remaining = ray.TMax - hit.distance - NativeRayBias;
-        if (remaining <= NativeRayBias) break;
-        ray = SecondaryRay(q, m.geometricNormal, direction, remaining);
+        ray.TMin = NextLayerT(hit.distance);
+        if (ray.TMin >= ray.TMax) break;
     }
     float4 farFog = NativeAtmosphere(traveled);
     [loop] while (count > 0u)
@@ -424,9 +430,17 @@ float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, b
     return (background * farFog.w + max(farFog.rgb - firstFog.rgb, 0.0f)) / max(firstFog.w, 1e-5f);
 }
 
+float3 ContinueCameraRay(RayDesc ray, float startDistance)
+{
+    ray.TMin = NextLayerT(startDistance);
+    if (ray.TMin >= ray.TMax) return SkyRadiance(ray.Direction);
+    float distance;
+    return LayeredRadiance(ray, true, startDistance, distance);
+}
+
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
 {
-    return LayeredRadiance(p, normal, direction, reach, shadows, 0.0f, distance);
+    return LayeredRadiance(SecondaryRay(p, normal, direction, reach), shadows, 0.0f, distance);
 }
 
 float2 PixelRandom(uint2 pixel, uint sampleIndex)
@@ -605,8 +619,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         result.blendOpacity = m.sheetOpacity;
         if (NativeSamples(3u) != 0u)
         {
-            float distance;
-            result.transmitted = LayeredRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, true, hit.distance, distance);
+            result.transmitted = ContinueCameraRay(ray, hit.distance);
             result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         }
         const float4 fog = NativeAtmosphere(hit.distance);
@@ -700,8 +713,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     // Continue the viewing ray once; retain directional opacity for the front layer.
     if (NativeSamples(3u) != 0u && (m.blendCode != 0u || m.sheetOpacity < 0.999f) && !optical)
     {
-        float distance;
-        result.transmitted = LayeredRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, true, hit.distance, distance);
+        result.transmitted = ContinueCameraRay(ray, hit.distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;
