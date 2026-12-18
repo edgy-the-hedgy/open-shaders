@@ -32,7 +32,7 @@ namespace NativeMaterials
 
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
-		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false)
+		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false, const RE::BSGeometry* geometry = nullptr)
 	{
 		NativeGeometry::MaterialSource result;
 		if (IsWaterProperty(property)) {
@@ -123,6 +123,10 @@ namespace NativeMaterials
 		if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend) {
 			const auto& landscape = *static_cast<const RE::BSLightingShaderMaterialLandscape*>(material);
 			result.kind = Kind::Landscape;
+			if (!PackedPbr(result.propertiesPath)) {
+				result.propertiesPath.clear();
+				result.heightPath.clear();
+			}
 			auto layers = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
 			for (size_t layer = 0; layer < layers->diffuse.size(); ++layer) {
 				const auto path = [&](const auto& texture) {
@@ -132,6 +136,20 @@ namespace NativeMaterials
 				layers->diffuse[layer] = path(landscape.landscapeDiffuseTexture[layer]);
 				layers->normal[layer] = path(landscape.landscapeNormalTexture[layer]);
 			}
+			if (const auto authored = NativeTextures::GetLandscapeSource(geometry, material)) {
+				if (!authored->diffuse[0].empty()) result.diffusePath = authored->diffuse[0];
+				if (!authored->normal[0].empty()) result.normalPath = authored->normal[0];
+				result.propertiesPath = authored->properties[0];
+				result.heightPath = authored->height[0];
+				result.pbr = authored->pbr[0];
+				for (size_t layer = 0; layer < layers->diffuse.size(); ++layer) {
+					if (!authored->diffuse[layer + 1].empty()) layers->diffuse[layer] = authored->diffuse[layer + 1];
+					if (!authored->normal[layer + 1].empty()) layers->normal[layer] = authored->normal[layer + 1];
+					layers->properties[layer] = authored->properties[layer + 1];
+					layers->height[layer] = authored->height[layer + 1];
+					layers->pbr[layer] = authored->pbr[layer + 1];
+				}
+			}
 			result.landscape = std::move(layers);
 		}
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
@@ -139,19 +157,31 @@ namespace NativeMaterials
 		if (result.kind != Kind::Landscape && property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[kPbrPropertiesSlot]))
 			result.kind = Kind::PBR;
 		if (result.kind == Kind::PBR) {
-			if (validSource(authoredPaths[kPbrPropertiesSlot])) result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
+			if (validSource(authoredPaths[kPbrPropertiesSlot]) && (PackedPbr(authoredPaths[kPbrPropertiesSlot]) || (property && property->flags.any(Flag::kMenuScreen)) || result.propertiesPath.empty()))
+				result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
 			if (validSource(authoredPaths[kPbrHeightSlot])) result.heightPath = authoredPaths[kPbrHeightSlot];
 			if (validSource(authoredPaths[kPbrEmissionSlot])) result.emissionPath = authoredPaths[kPbrEmissionSlot];
 			if (validSource(authoredPaths[kPbrFeature0Slot])) result.featurePath = authoredPaths[kPbrFeature0Slot];
 			if (validSource(authoredPaths[kPbrFeature1Slot])) result.feature2Path = authoredPaths[kPbrFeature1Slot];
 			if (property) {
-				if (property->flags.any(Flag::kMultiLayerParallax)) result.features |= kCoat;
+				if (property->flags.any(Flag::kMultiLayerParallax)) {
+					result.features |= kCoat;
+					if (property->flags.any(Flag::kBackLighting)) result.features |= kCoatNormal;
+					if (property->flags.any(Flag::kEffectLighting)) result.features |= kColoredCoat;
+					if (property->flags.any(Flag::kSoftLighting)) result.features |= kInterlayer;
+				}
 				else if (property->flags.any(Flag::kBackLighting)) result.features |= kHair;
 				else {
 					if (property->flags.any(Flag::kRimLighting)) result.features |= kSubsurface;
 					if (property->flags.any(Flag::kSoftLighting)) result.features |= kFuzz;
 					if (property->flags.any(Flag::kAnisotropicLighting, Flag::kEffectLighting)) result.features |= kThin;
+					if (property->flags.any(Flag::kEffectLighting)) result.features |= kPbrFoliage;
 				}
+			}
+			if (auto authored = NativeTextures::GetAuthoredPbr(lighting.textureSet.get())) {
+				result.pbr = authored->parameters;
+				if ((result.features & (kCoat | kHair)) == 0)
+					result.features |= authored->features;
 			}
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
@@ -229,7 +259,7 @@ namespace NativeMaterials
 		}
 		if (result.landscape)
 			for (size_t layer = 0; layer < result.landscape->diffuse.size(); ++layer)
-				for (const auto* path : { &result.landscape->diffuse[layer], &result.landscape->normal[layer] }) {
+				for (const auto* path : { &result.landscape->diffuse[layer], &result.landscape->normal[layer], &result.landscape->properties[layer], &result.landscape->height[layer] }) {
 					for (const unsigned char byte : *path)
 						add(byte);
 					add(0);
@@ -246,6 +276,11 @@ namespace NativeMaterials
 			hashFloat(value);
 		hashFloat(result.roughness);
 		hashFloat(result.specular);
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
+			for (float value : *values) hashFloat(value);
+		if (result.landscape)
+			for (const auto& layer : result.landscape->pbr)
+				for (float value : layer.scales) hashFloat(value);
 		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
 			const auto featureValue = uint32_t(feature);
 			for (uint32_t shift = 0; shift < 32; shift += 8)

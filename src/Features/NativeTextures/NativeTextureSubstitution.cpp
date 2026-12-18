@@ -12,6 +12,10 @@
 #include "RE/B/BSShaderTextureSet.h"
 #include "RE/B/BGSTextureSet.h"
 #include "RE/T/TESObjectLAND.h"
+#include "RE/T/TESLandTexture.h"
+#include "RE/B/BSGeometry.h"
+#include "TruePBR.h"
+#include "Util.h"
 #include "RE/N/NiSourceTexture.h"
 #include "RE/N/NiStream.h"
 #include "Utils/D3D.h"
@@ -19,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 
@@ -310,13 +315,76 @@ namespace NativeTextures
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
+		struct LandscapeRecord
+		{
+			const RE::BSShaderMaterial* material = nullptr;
+			std::shared_ptr<const LandscapeSource> source;
+		};
+		std::mutex landscapeMutex;
+		std::unordered_map<const RE::BSGeometry*, LandscapeRecord> landscapeSources;
+
+		// Copy authored texture paths before the shared 1x1 engine pointers can
+		// erase which of the six layers supplied a particular texture.
+		void RememberLandscape(RE::TESObjectLAND* land)
+		{
+			if (!land || !land->loadedData)
+				return;
+			for (uint32_t quad = 0; quad < 4; ++quad) {
+				auto mesh = land->loadedData->mesh[quad];
+				if (!mesh || mesh->GetChildren().empty() || mesh->GetChildren()[0] == nullptr)
+					continue;
+				auto* geometry = mesh->GetChildren()[0]->AsGeometry();
+				if (!geometry)
+					continue;
+				const auto& property = geometry->GetGeometryRuntimeData().shaderProperty;
+				if (!property || !property->material)
+					continue;
+				auto source = std::make_shared<LandscapeSource>();
+				for (uint32_t layer = 0; layer < 6; ++layer) {
+					auto* landTexture = layer == 0 ? land->loadedData->defQuadTextures[quad] : land->loadedData->quadTextures[quad][layer - 1];
+					if (!landTexture && layer == 0)
+						landTexture = RE::TESLandTexture::GetDefaultLandTexture();
+					if (!landTexture)
+						continue;
+					auto set = Util::GetSeasonalSwap(landTexture->textureSet);
+					if (!set)
+						continue;
+					const auto get = [&](uint32_t slot) {
+						const auto* path = set->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot));
+						auto normalized = path ? Util::NormalizeTexturePath(path) : std::string{};
+						return Util::IsValidTexturePath(normalized) && !normalized.starts_with(kDummyPrefix) ? normalized : std::string{};
+					};
+					source->diffuse[layer] = get(0);
+					source->normal[layer] = get(1);
+					const auto pbr = GetAuthoredPbr(set);
+					const auto properties = get(NativeMaterials::kPbrPropertiesSlot);
+					if (pbr || NativeMaterials::PackedPbr(properties)) {
+						source->properties[layer] = properties;
+						source->height[layer] = get(NativeMaterials::kPbrHeightSlot);
+						if (pbr)
+							source->pbr[layer] = pbr->parameters;
+					}
+				}
+				std::scoped_lock lock(landscapeMutex);
+				// Bounded by streamed terrain geometry, old material-pointer matches
+				// are overwritten on every engine landscape setup.
+				if (landscapeSources.size() >= 8192 && !landscapeSources.contains(geometry))
+					landscapeSources.erase(landscapeSources.begin());
+				landscapeSources.insert_or_assign(geometry, LandscapeRecord{ property->material, std::move(source) });
+			}
+		}
+
 		struct LandscapeLoad
 		{
 			static bool thunk(RE::TESObjectLAND* land)
 			{
 				struct Restore { bool previous; ~Restore() { landscapeLoad = previous; } } restore{ landscapeLoad };
 				landscapeLoad = true;
-				return func(land);
+				const bool result = func(land);
+				if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
+					try { RememberLandscape(land); } catch (...) { /* Preserve engine loading. */ }
+				}
+				return result;
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -349,6 +417,42 @@ namespace NativeTextures
 			return {};
 		const auto& alias = found->second[slot];
 		return alias.set == material.textureSet.get() && alias.dummy == texture ? alias.path : std::string{};
+	}
+
+	std::optional<AuthoredPbr> GetAuthoredPbr(RE::BSTextureSet* set)
+	{
+		auto* form = set ? skyrim_cast<RE::BGSTextureSet*>(set) : nullptr;
+		const auto* config = form ? globals::features::truePBR.GetPBRTextureSetData(form) : nullptr;
+		if (!config)
+			return std::nullopt;
+		AuthoredPbr result;
+		const auto sane = [](float x, float fallback, float low, float high) {
+			return std::isfinite(x) ? std::clamp(x, low, high) : fallback;
+		};
+		result.parameters.scales = { sane(config->roughnessScale, 1.f, 0.f, 8.f), sane(config->specularLevel, 0.04f, 0.f, 1.f),
+			sane(config->displacementScale, 1.f, 0.f, 8.f), sane(config->coatSpecularLevel, 0.04f, 0.f, 1.f) };
+		const auto color = [&](const RE::NiColor& c, float weight) {
+			return std::array<float, 4>{ sane(c.red, 1.f, 0.f, 1.f), sane(c.green, 1.f, 0.f, 1.f), sane(c.blue, 1.f, 0.f, 1.f), weight };
+		};
+		result.parameters.subsurface = color(config->subsurfaceColor, sane(config->subsurfaceOpacity, 0.f, 0.f, 1.f));
+		result.parameters.coat = color(config->coatColor, sane(config->coatStrength, 1.f, 0.f, 1.f));
+		result.parameters.fuzz = color(config->fuzzColor, sane(config->fuzzWeight, 0.f, 0.f, 1.f));
+		result.parameters.extra = { sane(config->coatRoughness, 1.f, 0.045f, 1.f), sane(config->fuzzRoughness, -1.f, -1.f, 1.f),
+			sane(config->subsurfaceBalance, 0.75f, 0.f, 1.f), 0.f };
+		if (config->thinSurface || config->foliage)
+			result.features |= NativeMaterials::kThin;
+		if (config->foliage)
+			result.features |= NativeMaterials::kPbrFoliage;
+		if (config->fuzzRoughnessTexture)
+			result.features |= NativeMaterials::kFuzzRoughnessMap;
+		return result;
+	}
+
+	std::shared_ptr<const LandscapeSource> GetLandscapeSource(const RE::BSGeometry* geometry, const RE::BSShaderMaterial* material)
+	{
+		std::scoped_lock lock(landscapeMutex);
+		const auto found = landscapeSources.find(geometry);
+		return found != landscapeSources.end() && found->second.material == material ? found->second.source : nullptr;
 	}
 
 	unsigned DummyCount()

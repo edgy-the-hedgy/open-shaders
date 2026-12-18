@@ -1,6 +1,9 @@
 #pragma once
 
+#include "../NativeMaterials/MaterialPolicy.h"
+
 #include <atomic>
+#include <optional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -14,7 +17,7 @@
 #include <winrt/base.h>
 #include <nlohmann/json.hpp>
 
-namespace RE { class BSShaderMaterial; class BSLightingShaderMaterialBase; class NiSourceTexture; }
+namespace RE { class BSShaderMaterial; class BSLightingShaderMaterialBase; class NiSourceTexture; class BSTextureSet; class BSGeometry; }
 
 namespace NativeTextures
 {
@@ -33,6 +36,18 @@ namespace NativeTextures
 	void InstallMaterialSubstitution();
 	/** @brief Recovers a substituted material override by the material and current dummy binding. */
 	std::string OriginalMaterialSource(const RE::BSLightingShaderMaterialBase& material, const RE::NiSourceTexture* texture, uint32_t slot);
+	struct AuthoredPbr
+	{
+		NativeMaterials::PbrParameters parameters;
+		uint32_t features = 0;
+	};
+	std::optional<AuthoredPbr> GetAuthoredPbr(RE::BSTextureSet* set);
+	struct LandscapeSource
+	{
+		std::array<std::string, 6> diffuse, normal, properties, height;
+		std::array<NativeMaterials::PbrParameters, 6> pbr;
+	};
+	std::shared_ptr<const LandscapeSource> GetLandscapeSource(const RE::BSGeometry* geometry, const RE::BSShaderMaterial* material);
 	unsigned DummyCount();
 	unsigned DummyLogicalBytes();
 	using DiffuseSnapshot = std::vector<std::shared_ptr<const ResidentTexture>>;

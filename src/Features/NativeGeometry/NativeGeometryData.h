@@ -77,9 +77,11 @@ namespace NativeGeometry
 		uint32_t features = 0;
 		std::array<float, 3> tint{ 1, 1, 1 };
 		float roughness = 0.72f, specular = 0.04f;
+		NativeMaterials::PbrParameters pbr;
 		struct LandscapeLayers
 		{
-			std::array<std::string, 5> diffuse, normal;
+			std::array<std::string, 5> diffuse, normal, properties, height;
+			std::array<NativeMaterials::PbrParameters, 5> pbr;
 		};
 		std::shared_ptr<const LandscapeLayers> landscape;
 		uint64_t Bytes() const {
@@ -87,7 +89,7 @@ namespace NativeGeometry
 			if (landscape) {
 				bytes += sizeof(LandscapeLayers);
 				for (size_t i = 0; i < landscape->diffuse.size(); ++i)
-					bytes += landscape->diffuse[i].size() + landscape->normal[i].size();
+					bytes += landscape->diffuse[i].size() + landscape->normal[i].size() + landscape->properties[i].size() + landscape->height[i].size();
 			}
 			return bytes;
 		}

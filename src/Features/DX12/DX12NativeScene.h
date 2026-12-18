@@ -9,6 +9,7 @@
 #include "NativeCamera.h"
 #include "NativePrimaryVisibility.h"
 #include "../NativeRays/SamplingPolicy.h"
+#include "../NativeRays/RadianceCachePolicy.h"
 
 #include <array>
 #include <atomic>
@@ -117,7 +118,7 @@ private:
 	void RetireNativeVisibility();
 	struct SettingsDefaults
 	{
-		static constexpr bool staticLightGuides = true, overdrive = false, softShadows = true, debugRTLights = false, radianceCache = true;
+		static constexpr bool staticLightGuides = true, overdrive = false, softShadows = true, debugRTLights = false;
 		static constexpr float shadowSoftness = 0.65f;
 		static constexpr uint32_t runtimeRadius = DX12Native::kDefaultRuntimeUnificationRadius;
 		static constexpr uint32_t preparedRadius = DX12Native::kDefaultPreparedExclusionRadius;
@@ -125,7 +126,7 @@ private:
 	std::atomic<bool> staticLightGuides{ SettingsDefaults::staticLightGuides };
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
-	std::atomic<bool> radianceCache{ SettingsDefaults::radianceCache };
+	std::atomic<NativeRays::RadianceCacheMode> radianceCache{ NativeRays::RadianceCacheMode::NativeSpatial };
 	std::array<std::atomic<int>, 4> nativeSamples{ NativeRays::SamplingPolicy::defaults[0], NativeRays::SamplingPolicy::defaults[1],
 		NativeRays::SamplingPolicy::defaults[2], NativeRays::SamplingPolicy::defaults[3] };
 	std::atomic<float> shadowSoftness{ SettingsDefaults::shadowSoftness };

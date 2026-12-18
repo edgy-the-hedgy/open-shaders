@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <string_view>
 
 namespace NativeMaterials
@@ -8,6 +9,17 @@ namespace NativeMaterials
 	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u, kFaceTint = 32u, kHairTint = 64u, kModelSpaceNormal = 128u;
 	inline constexpr uint32_t kHeightAlpha = 256u;
+	inline constexpr uint32_t kCoatNormal = 4096u, kColoredCoat = 8192u, kInterlayer = 16384u, kFuzzRoughnessMap = 32768u;
+	inline constexpr uint32_t kPbrFoliage = 65536u;
+
+	struct PbrParameters
+	{
+		std::array<float, 4> scales{ 1.f, 0.04f, 1.f, 0.04f }; // roughness, dielectric F0, displacement, coat F0
+		std::array<float, 4> subsurface{ 1.f, 1.f, 1.f, 0.f }; // color, thickness
+		std::array<float, 4> coat{ 1.f, 1.f, 1.f, 1.f }; // color, weight
+		std::array<float, 4> fuzz{ 1.f, 1.f, 1.f, 0.f }; // color, weight
+		std::array<float, 4> extra{ 1.f, -1.f, 0.75f, 0.f }; // coat roughness, fuzz roughness, SSS balance
+	};
 	inline constexpr uint32_t kAuthoredSnow = 512u, kSnowSurface = 1024u, kIceSurface = 2048u;
 	inline constexpr uint64_t kSnowNifFlag = 1ull << 60;
 

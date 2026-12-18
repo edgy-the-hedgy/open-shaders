@@ -40,8 +40,16 @@ namespace NativeMaterials
 			record.heightIndex = Add(material.heightPath, true);
 			record.emissionIndex = Add(material.emissionPath, false);
 			record.materialKind = uint32_t(material.kind);
-			record.featureIndex = Add(material.featurePath, true);
-			record.feature2Index = Add(material.feature2Path, true);
+			// Feature 0 contains color + linear alpha (coat/subsurface). Feature 1
+			// contains a linear coat normal/roughness or color + weight for fuzz.
+			const bool pbr = material.kind == Kind::PBR;
+			record.featureIndex = Add(material.featurePath, !pbr || !(material.features & (kSubsurface | kCoat)));
+			record.feature2Index = Add(material.feature2Path, !pbr || !(material.features & kFuzz));
+			record.pbrScales = material.pbr.scales;
+			record.pbrSubsurface = material.pbr.subsurface;
+			record.pbrCoat = material.pbr.coat;
+			record.pbrFuzz = material.pbr.fuzz;
+			record.pbrExtra = material.pbr.extra;
 			record.materialFeatures = material.features;
 			const auto unorm = [](float value, uint32_t scale) {
 				return uint32_t(std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f) * float(scale) + 0.5f);
@@ -55,6 +63,9 @@ namespace NativeMaterials
 				for (size_t layer = 0; layer < material.landscape->diffuse.size(); ++layer) {
 					record.landDiffuse[layer] = Add(material.landscape->diffuse[layer], false);
 					record.landNormal[layer] = Add(material.landscape->normal[layer], true);
+					record.landProperties[layer] = Add(material.landscape->properties[layer], true);
+					record.landHeight[layer] = Add(material.landscape->height[layer], true);
+					record.landPbrScales[layer] = material.landscape->pbr[layer].scales;
 				}
 		}
 

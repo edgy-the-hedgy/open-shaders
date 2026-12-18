@@ -1,5 +1,6 @@
 #include "Features/NativeRays/RadianceHistoryPolicy.h"
 #include "Features/NativeRays/SamplingPolicy.h"
+#include "Features/NativeRays/RadianceCachePolicy.h"
 #include "Features/NativeMaterials/MaterialBindings.h"
 #include "Features/NativeRays/LightGrid.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
@@ -1755,8 +1756,8 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	using namespace DX12Native;
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
-	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 272);
-	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 304);
+	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 472);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 504);
 	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
 	const NativeGeometry::DynamicPartRecord opaquePart;
 	CHECK(opaquePart.alphaTest == 0);
@@ -2155,4 +2156,55 @@ TEST_CASE("Native ray sample counts remain independent and bounded in the shader
 	CHECK(sampling.Pack() == 0x8888u);
 	sampling.counts = { 0, 3, 5, 7 };
 	CHECK(sampling.Pack() == 0x7530u);
+}
+
+TEST_CASE("Radiance providers keep unavailable AMD separate from native cache", "[dx12][rays]")
+{
+	using namespace NativeRays;
+	CHECK(SanitizeCacheMode(0) == RadianceCacheMode::Off);
+	CHECK(SanitizeCacheMode(1) == RadianceCacheMode::NativeSpatial);
+	CHECK(SanitizeCacheMode(2) == RadianceCacheMode::AmdFsr);
+	CHECK(SanitizeCacheMode(999) == RadianceCacheMode::NativeSpatial);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::AmdFsr, false) == RadianceCacheMode::Off);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::AmdFsr, true) == RadianceCacheMode::AmdFsr);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::NativeSpatial, false) == RadianceCacheMode::NativeSpatial);
+}
+
+TEST_CASE("Native PBR packed and specialized textures use their authored color spaces", "[dx12][materials]")
+{
+	using namespace NativeMaterials;
+	NativeGeometry::MaterialSource material;
+	material.kind = Kind::PBR;
+	material.features = kSubsurface | kFuzz;
+	material.propertiesPath = "textures\\mesh_rmaos.dds";
+	material.featurePath = "textures\\scatter.dds";
+	material.feature2Path = "textures\\fuzz.dds";
+	material.pbr.scales = { 0.8f, 0.04f, 1.5f, 0.06f };
+	TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(table.linear[record.propertiesIndex] == 1);
+	CHECK(table.linear[record.featureIndex] == 0);
+	CHECK(table.linear[record.feature2Index] == 0);
+	CHECK(record.pbrScales == material.pbr.scales);
+}
+
+TEST_CASE("Native terrain retains independent RMAOS and height bindings per layer", "[dx12][materials]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Landscape;
+	auto layers = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
+	layers->properties[0] = "textures\\dirt_rmaos.dds";
+	layers->height[0] = "textures\\dirt_p.dds";
+	layers->pbr[0].scales = { 0.5f, 0.03f, 2.0f, 0.04f };
+	material.landscape = layers;
+	NativeMaterials::TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.landProperties[0] != UINT32_MAX);
+	CHECK(record.landHeight[0] != UINT32_MAX);
+	CHECK(record.landProperties[1] == UINT32_MAX);
+	CHECK(record.landPbrScales[0] == layers->pbr[0].scales);
+	CHECK(table.linear[record.landProperties[0]] == 1);
+	CHECK(table.linear[record.landHeight[0]] == 1);
 }

@@ -4,6 +4,7 @@
 #include <string>
 #include <memory>
 #include "SamplingPolicy.h"
+#include "RadianceCachePolicy.h"
 
 namespace NativeLLF { struct Frame; }
 
@@ -33,7 +34,8 @@ namespace NativeRays
 		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
-		bool radianceCache = true;
+		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
+		bool UsesSpatialCache() const { return radianceCache == RadianceCacheMode::NativeSpatial; }
 		SamplingPolicy sampling;
 		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.
 	};

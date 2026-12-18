@@ -211,7 +211,7 @@ namespace DX12
 			if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
 				a_out.attributes = NativeGeometry::CaptureLayout(desc);
 				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
-					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property);
+					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, false, &a_geom);
 			}
 			return GeometryInspectResult::Accepted;
 		}

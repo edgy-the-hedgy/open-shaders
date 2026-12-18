@@ -25,8 +25,12 @@ namespace NativeGeometry
 		std::array<uint32_t, 5> landDiffuse{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
 		std::array<uint32_t, 5> landNormal{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
 		uint32_t materialTint = 0xffffffffu, materialGloss = 0x0a3db851u;
+		std::array<float, 4> pbrScales{ 1.f, 0.04f, 1.f, 0.04f }, pbrSubsurface{ 1.f, 1.f, 1.f, 0.f }, pbrCoat{ 1.f, 1.f, 1.f, 1.f }, pbrFuzz{ 1.f, 1.f, 1.f, 0.f }, pbrExtra{ 1.f, -1.f, 0.75f, 0.f };
+		std::array<uint32_t, 5> landProperties{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+		std::array<uint32_t, 5> landHeight{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+		std::array<std::array<float, 4>, 5> landPbrScales{};
 	};
-	static_assert(sizeof(SurfaceRecord) == 272 && offsetof(SurfaceRecord, transform) == 32);
+	static_assert(sizeof(SurfaceRecord) == 472 && offsetof(SurfaceRecord, transform) == 32);
 	// Sorted by TLAS instance then BLAS primitive range. A part's attributes
 	// are local to firstVertex; intersection indices still address the whole BLAS.
 	struct DynamicPartRecord
@@ -36,7 +40,7 @@ namespace NativeGeometry
 		uint32_t alphaTest = 0, vertexAlpha = 0;
 		float alphaThreshold = 0, materialAlpha = 1;
 	};
-	static_assert(sizeof(DynamicPartRecord) == 304 && offsetof(DynamicPartRecord, instance) == 272 && offsetof(DynamicPartRecord, alphaTest) == 288);
+	static_assert(sizeof(DynamicPartRecord) == 504 && offsetof(DynamicPartRecord, instance) == 472 && offsetof(DynamicPartRecord, alphaTest) == 488);
 	constexpr bool ValidDynamicRange(uint32_t first, uint32_t count, uint32_t total)
 	{
 		return count != 0 && first <= total && count <= total - first;
@@ -62,6 +66,10 @@ struct NativeGeometrySurface
 	uint landDiffuse[5];
 	uint landNormal[5];
 	uint materialTint, materialGloss;
+	float4 pbrScales, pbrSubsurface, pbrCoat, pbrFuzz, pbrExtra;
+	uint landProperties[5];
+	uint landHeight[5];
+	float4 landPbrScales[5];
 };
 struct NativeDynamicPart
 {

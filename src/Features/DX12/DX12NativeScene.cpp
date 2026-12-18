@@ -24,6 +24,7 @@
 #include "DX12ControlMode.h"
 #include "DX12Resources.h"
 #include "Globals.h"
+#include "TruePBR.h"
 #include "GpuPass.h"
 #include "RE/M/MainMenu.h"
 #include "RE/N/NiDirectionalLight.h"
@@ -183,9 +184,13 @@ void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
 	if (control.GetExecutionPolicy().fullNative) {
-		bool cache = radianceCache.load(std::memory_order_relaxed);
-		if (ImGui::Checkbox("Native spatial radiance cache (fallback)", &cache))
-			radianceCache.store(cache, std::memory_order_relaxed);
+		using namespace NativeRays;
+		int cache = int(radianceCache.load(std::memory_order_relaxed));
+		const char* modes[]{ "Off", "Native spatial cache", "AMD FSR (not integrated)" };
+		if (ImGui::Combo("Radiance cache provider", &cache, modes, int(std::size(modes))))
+			radianceCache.store(SanitizeCacheMode(uint32_t(cache)), std::memory_order_relaxed);
+		if (cache == int(RadianceCacheMode::AmdFsr) && !kAmdRadianceCacheImplemented)
+			ImGui::TextWrapped("AMD FSR Radiance Caching is not integrated in this build. Rendering without a cache.");
 		for (size_t i = 0; i < nativeSamples.size(); ++i) {
 			int count = nativeSamples[i].load(std::memory_order_relaxed);
 			if (ImGui::SliderInt(NativeRays::SamplingPolicy::labels[i], &count, NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
@@ -435,7 +440,8 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	const auto& profile = input;
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
-	radianceCache.store(profile.value("RadianceCache", SettingsDefaults::radianceCache), std::memory_order_relaxed);
+	const auto legacyCache = profile.value("RadianceCache", true) ? NativeRays::RadianceCacheMode::NativeSpatial : NativeRays::RadianceCacheMode::Off;
+	radianceCache.store(NativeRays::SanitizeCacheMode(profile.value("RadianceCacheMode", uint32_t(legacyCache))), std::memory_order_relaxed);
 	for (size_t i = 0; i < nativeSamples.size(); ++i)
 		nativeSamples[i].store(std::clamp(profile.value(NativeRays::SamplingPolicy::keys[i], NativeRays::SamplingPolicy::defaults[i]), NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum), std::memory_order_relaxed);
 	softShadows.store(profile.value("SoftShadows", SettingsDefaults::softShadows), std::memory_order_relaxed);
@@ -459,7 +465,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "RuntimeUnificationRadius", instance ? instance->runtimeUnificationRadius.load(std::memory_order_relaxed) : SettingsDefaults::runtimeRadius },
 		{ "PreparedExclusionRadius", instance ? instance->preparedExclusionRadius.load(std::memory_order_relaxed) : SettingsDefaults::preparedRadius },
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
-		{ "RadianceCache", instance ? instance->radianceCache.load(std::memory_order_relaxed) : SettingsDefaults::radianceCache },
+		{ "RadianceCacheMode", uint32_t(instance ? instance->radianceCache.load(std::memory_order_relaxed) : NativeRays::RadianceCacheMode::NativeSpatial) },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
 		{ "RTShadowsOverdrive", instance ? instance->RTShadowsOverdrive() : SettingsDefaults::overdrive } };
@@ -491,6 +497,9 @@ void DX12NativeScene::PostPostLoad()
 {
 	if (!globals::game::isVR && globals::features::dx12Control.UsesNativeLLF())
 		DX12Native::InstallWorldCameraHooks();
+	// Load authored TXST parameters without enabling any TruePBR raster hooks.
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+		globals::features::truePBR.SetupTextureSetData();
 }
 
 bool DX12NativeScene::CanPrepareNativeFrame() const
@@ -674,7 +683,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
-	lighting.radianceCache = radianceCache.load(std::memory_order_relaxed);
+	lighting.radianceCache = NativeRays::EffectiveCacheMode(radianceCache.load(std::memory_order_relaxed), NativeRays::kAmdRadianceCacheImplemented);
 	for (size_t i = 0; i < nativeSamples.size(); ++i)
 		lighting.sampling.counts[i] = nativeSamples[i].load(std::memory_order_relaxed);
 	if (mode == DX12Native::kPrimaryRendered) {
@@ -1402,6 +1411,12 @@ json DX12NativeScene::GetStatus() const
 		{ "legacyShadowRuntime", runtime->shadows.has_value() },
 		{ "nativeFrameReady", IsNativeFrameReady() },
 		{ "perLightVisibility", globals::features::dx12Control.ExecutesLegacyShadows() } };
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
+		const auto requested = radianceCache.load(std::memory_order_relaxed);
+		status["radianceCache"] = { { "requested", NativeRays::CacheName(requested) },
+			{ "effective", NativeRays::CacheName(NativeRays::EffectiveCacheMode(requested, NativeRays::kAmdRadianceCacheImplemented)) },
+			{ "amdImplemented", NativeRays::kAmdRadianceCacheImplemented } };
+	}
 	if (const auto scheduler = DX12::PeekTaskScheduler()) {
 		const auto pool = scheduler->Snapshot();
 		json lanes = json::object();

@@ -185,12 +185,12 @@ namespace DX12Native
 			std::optional<NativeComposite::FrameIdentity> identity;
 			uint32_t current = 0, scope = 0, samplingKey = 0;
 			uint64_t geometryRevision = 0;
-			bool cachePreviousValid = false, cacheInitialized = false;
+			bool cachePreviousValid = false, cacheInitialized = false, cacheRequested = false;
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
-		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked)
+		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, bool cacheRequested)
 		{
 			const auto pixels = uint64_t(extent.width) * extent.height;
 			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceRecordBytes,
@@ -202,6 +202,7 @@ namespace DX12Native
 			const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
 			auto result = std::make_shared<RadianceHistory>();
 			result->extent = extent;
+			result->cacheRequested = cacheRequested;
 			if (NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
@@ -218,7 +219,7 @@ namespace DX12Native
 			const auto cacheDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(kNativeCacheEntries) * kNativeCacheRecordBytes,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 			const auto cacheBytes = device->GetResourceAllocationInfo(0, 1, &cacheDesc).SizeInBytes;
-			if (NativeRays::AdmitRadianceCache(cacheBytes, tracked + result->bytes, allowance)) {
+			if (cacheRequested && NativeRays::AdmitRadianceCache(cacheBytes, tracked + result->bytes, allowance)) {
 				try {
 					for (auto& buffer : result->cache)
 						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, cacheDesc,
@@ -821,11 +822,11 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent) {
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.UsesSpatialCache()) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
-							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked);
+							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.UsesSpatialCache());
 						} catch (const std::exception&) {
 							// Raw native lighting remains available under memory pressure.
 						}
@@ -888,7 +889,7 @@ namespace DX12Native
 							if (frame->radiance->previousValid && camera.historyValid)
 								constants.guideFlags |= kNativeRadianceHistoryValid;
 						}
-						if (lighting.radianceCache && frame->radiance->cache[0] && frame->radiance->cache[1]) {
+						if (lighting.UsesSpatialCache() && frame->radiance->cache[0] && frame->radiance->cache[1]) {
 							constants.guideFlags |= kNativeCacheEnabled;
 							if (frame->radiance->cacheInitialized && frame->radiance->cachePreviousValid && camera.historyValid)
 								constants.guideFlags |= kNativeCachePreviousValid;
@@ -970,7 +971,7 @@ namespace DX12Native
 					if (frame->timestamps)
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-					if (lighting.radianceCache && history && history->cache[0] && !history->cacheInitialized) {
+					if (lighting.UsesSpatialCache() && history && history->cache[0] && !history->cacheInitialized) {
 						constexpr uint32_t clearWidth = 256u;
 						static_assert(kNativeCacheEntries % clearWidth == 0u);
 						pipeline->Dispatch(commands, clearWidth, kNativeCacheEntries / clearWidth, PrimaryPass::CacheClear);
@@ -1035,7 +1036,7 @@ namespace DX12Native
 				frame->readyValue = ready;
 				if (frame->radiance) {
 					frame->radiance->valid = true;
-					frame->radiance->cacheInitialized = lighting.radianceCache && bool(frame->radiance->cache[0]);
+					frame->radiance->cacheInitialized = lighting.UsesSpatialCache() && bool(frame->radiance->cache[0]);
 				}
 #ifdef TRACY_ENABLE
 				frame->timingPending = traversal && bool(frame->timestamps);

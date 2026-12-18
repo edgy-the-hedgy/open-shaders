@@ -85,17 +85,23 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
     const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), vh);
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
-    if (m.kind == MaterialHair && dot(m.tangent, m.tangent) > 0.5f)
+    if (m.hair && dot(m.tangent, m.tangent) > 0.5f)
         specular *= 0.5f + pow(saturate(1.0f - abs(dot(m.tangent, halfVector))), 8.0f);
     const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
-    const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * saturate(-dot(m.normal, light)) / NativePi : 0.0f;
+    const float scatteringCosine = lerp(nl, saturate(-dot(m.normal, light)), m.subsurfaceBalance);
+    const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * scatteringCosine / NativePi : 0.0f;
     const float coatA = m.coatRoughness * m.coatRoughness;
     const float coatA2 = coatA * coatA;
-    const float coatD = (1.0f - nh * nh) + nh * nh * coatA2;
-    const float3 coatF = Fresnel(float3(0.04f, 0.04f, 0.04f), vh) * m.coatColor * m.coat;
-    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * geometryTerm / max(4.0f * nv * nl, 1e-4f);
-    const float3 fuzzLobe = m.baseColor * m.fuzz * pow(1.0f - nv, 3.0f) / NativePi;
-    return ((diffuse + specular) * (1.0f - coatF) + coatLobe + fuzzLobe) * nl + back;
+    const float coatNh = saturate(dot(m.coatNormal, halfVector));
+    const float coatNv = max(dot(m.coatNormal, view), 1e-4f);
+    const float coatNl = saturate(dot(m.coatNormal, light));
+    const float coatD = (1.0f - coatNh * coatNh) + coatNh * coatNh * coatA2;
+    const float coatK = (m.coatRoughness + 1.0f) * (m.coatRoughness + 1.0f) * 0.125f;
+    const float coatGeometry = (coatNv / lerp(coatNv, 1.0f, coatK)) * (coatNl / max(lerp(coatNl, 1.0f, coatK), 1e-5f));
+    const float3 coatF = Fresnel(m.coatSpecular.xxx, vh) * m.coatColor * m.coat;
+    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * coatGeometry / max(4.0f * coatNv * coatNl, 1e-4f);
+    const float3 fuzzLobe = m.fuzzColor * m.fuzz * pow(1.0f - nv, lerp(6.0f, 1.0f, saturate(m.fuzzRoughness))) / NativePi;
+    return ((diffuse + specular) * (1.0f - coatF) + fuzzLobe) * nl + coatLobe * coatNl + back;
 }
 
 float3 EnvironmentIrradiance(float3 direction)
