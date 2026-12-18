@@ -60,13 +60,22 @@ namespace NativeMaterials
 			result.tint[1] *= emittance->green;
 			result.tint[2] *= emittance->blue;
 		}
-		result.pbr.scales[0] = std::isfinite(material->baseColorScale) ? std::max(material->baseColorScale, 0.f) : 1.f;
+		// The material ABI stores tint as UNORM; keep HDR emittance in the
+		// floating-point scale instead of clipping the hue or intensity.
+		for (auto& channel : result.tint)
+			channel = std::isfinite(channel) ? std::max(channel, 0.f) : 0.f;
+		const float tintScale = std::max({ 1.f, result.tint[0], result.tint[1], result.tint[2] });
+		for (auto& channel : result.tint)
+			channel /= tintScale;
+		result.pbr.scales[0] = tintScale * (std::isfinite(material->baseColorScale) ? std::max(material->baseColorScale, 0.f) : 1.f);
 		result.translucencyAlpha = uint32_t(std::clamp(std::isfinite(material->baseColor.alpha) ? material->baseColor.alpha : 1.f, 0.f, 1.f) * 255.f + 0.5f);
 		result.translucency = 4u;
 		if (geometry) {
 			const auto& runtime = geometry->GetGeometryRuntimeData();
-			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending() &&
-				runtime.alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
+			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
+				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
+			if (alphaProperty && alphaProperty->GetAlphaBlending() &&
+				alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
 				result.translucency = 5u;
 		}
 		uint64_t hash = 14695981039346656037ull;
