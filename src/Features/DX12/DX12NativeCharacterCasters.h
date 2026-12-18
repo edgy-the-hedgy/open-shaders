@@ -133,7 +133,7 @@ namespace DX12Native
 
 	struct CharacterSurface
 	{
-		enum class Kind : uint8_t { NPCGroup, PlayerGroup, RigidMover };
+		enum class Kind : uint8_t { NPCGroup, PlayerGroup, RigidMover, WorldBody };
 		Kind kind = Kind::NPCGroup;
 		uint32_t triangleCount = 0;
 		uintptr_t objectIdentity = 0; // Opaque session identity, never dereferenced by a consumer.
@@ -149,11 +149,17 @@ namespace DX12Native
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
-		bool validateSourceAge = false, nonOpaqueActor = false, viewModel = false;
+		bool validateSourceAge = false, nonOpaqueActor = false, viewModel = false, worldBody = false;
+		uint8_t VisibilityMask() const
+		{
+			if (viewModel)
+				return uint8_t(kDynamicViewModel);
+			return uint8_t((worldBody ? kDynamicWorldBody : kDynamicReceiver) | kDynamicCaster);
+		}
 		std::vector<uint32_t> topologyIndices;
 		std::vector<CharacterSurface> surfaces; // Exactly TLAS instance order, one BLAS geometry per record.
 		CasterBounds bounds;
-		std::shared_ptr<const CharacterCasterFrame> actorSource, playerSource;
+		std::shared_ptr<const CharacterCasterFrame> actorSource, playerSource, worldBodySource;
 		std::vector<winrt::com_ptr<ID3D12Resource>> rigidResources;
 		winrt::com_ptr<ID3D12Fence> readyFence;
 		winrt::com_ptr<ID3D12Resource> acceleration, bottom, positions, scratch, bind, palette, indices, instance;
@@ -168,7 +174,8 @@ namespace DX12Native
 			return CharacterPoseWithinAge(expectedFrame, frame, allowedAge) && scope == expectedScope && acceleration && readyFence &&
 			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX &&
 			       (!validateSourceAge || ((!actorSource || actorSource->Submitted(expectedFrame, expectedScope)) &&
-			                                  (!playerSource || playerSource->Submitted(expectedFrame, expectedScope))));
+			                                  (!playerSource || playerSource->Submitted(expectedFrame, expectedScope)) &&
+			                                  (!worldBodySource || worldBodySource->Submitted(expectedFrame, expectedScope))));
 		}
 	};
 
@@ -187,6 +194,9 @@ namespace DX12Native
 			UpdateTable(result.get(), values);
 			return result;
 		}
+		// The optional third group is an unprojected body for shadows and
+		// secondary rays while the primary camera sees first-person arms.
+		static constexpr uint32_t kWorldBodyGroup = 2, kActorGroupCount = 3;
 		static constexpr uint32_t kMaxActors = 24, kMaxParts = 128, kMaxVertices = 262144,
 								  kMaxIndices = 786432, kMaxBones = 8192, kMaxPartitions = 64;
 		struct Vertex
@@ -438,7 +448,7 @@ namespace DX12Native
 			NativeActorBackend backend;
 			std::weak_ptr<DX12::TaskScheduler> scheduler;
 			uint32_t frame = 0, scope = 0;
-			std::array<ActorInput, 2> inputs;
+			std::array<ActorInput, kActorGroupCount> inputs;
 			std::atomic<uint32_t> readyGroups{ 0 };
 			uint32_t harvestedGroups = 0;
 			std::atomic<bool> started{ false }, done{ false };
@@ -1424,6 +1434,7 @@ namespace DX12Native
 				if (slot && slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
 					slot->actorSource.reset();
 					slot->playerSource.reset();
+					slot->worldBodySource.reset();
 					slot->rigidResources.clear();
 				}
 			if (pendingActors)
@@ -1431,13 +1442,15 @@ namespace DX12Native
 			attemptedActorFrame = frame;
 			attemptedActorScope = scope;
 			rejectedParts = 0;
-			std::array<bool, 2> capture{};
+			std::array<bool, kActorGroupCount> capture{};
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
+				if (group == kWorldBodyGroup && (!renderingMetadata || !InViewModelCamera()))
+					continue;
 				const auto& actor = actorFrames[group];
 				capture[group] = !(actor && actor->Submitted(frame, scope) && frame - actor->frame < interval);
 			}
-			if (!capture[0] && !capture[1])
+			if (!capture[0] && !capture[1] && !capture[kWorldBodyGroup])
 				return;
 			std::shared_ptr<ActorWork> work;
 			try {
@@ -1459,7 +1472,7 @@ namespace DX12Native
 			}
 			pendingActors = work;
 			if (!admitted) {
-				work->readyGroups.store(3u, std::memory_order_release);
+				work->readyGroups.store((1u << kActorGroupCount) - 1u, std::memory_order_release);
 				work->done.store(true, std::memory_order_release);
 				HarvestActorWork(scope);
 				return;
@@ -1502,6 +1515,8 @@ namespace DX12Native
 			if (!renderingMetadata || (combined && !combined->Submitted(frame, scope)))
 				combined.reset();
 			TracyPlot("DX12.Characters.PendingPreparation", int64_t(pendingActors != nullptr));
+			if (renderingMetadata)
+				TracyPlot("DX12.Characters.WorldBodyPoseAge", PoseAge(kWorldBodyGroup, frame, scope));
 			TracyPlot("DX12.Characters.NPCPoseAge", PoseAge(0, frame, scope));
 			TracyPlot("DX12.Characters.PlayerPoseAge", PoseAge(1, frame, scope));
 			PublishMovers(backend, frame, scope);
@@ -1626,7 +1641,7 @@ namespace DX12Native
 				input.viewModel = group == 1u && renderingMetadata && InViewModelCamera();
 				if (input.viewModel)
 					input.projectionCorrection = ViewModelProjection();
-				Capture(group == 1u, actorInfluences[group], input, renderingMetadata);
+				Capture(group != 0u, actorInfluences[group], input, renderingMetadata);
 				input.rejected = input.snapshot.rejected;
 				if (input.pendingParts.empty() && (input.snapshot.vertices.empty() || input.snapshot.indices.empty())) {
 					actorInfluences[group].Trim(input.snapshot.parts);
@@ -1646,7 +1661,7 @@ namespace DX12Native
 			if (work->started.exchange(true, std::memory_order_acq_rel))
 				return;
 			// Publish the player before the larger NPC batch.
-			for (uint32_t group : { 1u, 0u }) {
+			for (uint32_t group : { 1u, 0u, kWorldBodyGroup }) {
 				auto& input = work->inputs[group];
 				if (input.admitted) {
 					try {
@@ -1660,7 +1675,7 @@ namespace DX12Native
 							if (group == 1u) {
 								TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.missingRemoved));
 								TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
-							} else {
+							} else if (group == 0u) {
 								TracyPlot("DX12.Characters.NPCDuplicatesRemoved", int64_t(status.removed));
 							}
 							// Hash connectivity relative to this mesh on the preparation
@@ -1708,6 +1723,11 @@ namespace DX12Native
 		// Each completed group transfers independently; the worker never touches a published input again.
 		void HarvestActorWork(uint32_t scope)
 		{
+			if (renderingMetadata && actorFrames[kWorldBodyGroup] && !InViewModelCamera()) {
+				actorFrames[kWorldBodyGroup].reset();
+				combined.reset();
+				++actorRevision;
+			}
 			if (renderingMetadata && actorFrames[1] && actorFrames[1]->viewModel != InViewModelCamera()) {
 				actorFrames[1].reset();
 				combined.reset();
@@ -1727,6 +1747,8 @@ namespace DX12Native
 						continue;
 					rejectedParts += input.rejected;
 					failure = std::move(input.failure);
+					if (group == kWorldBodyGroup && !InViewModelCamera())
+						continue;
 					if (renderingMetadata && group == 1u && input.viewModel != InViewModelCamera())
 						continue;
 					if (input.result || input.empty) {
@@ -1884,11 +1906,13 @@ namespace DX12Native
 				next->validateSourceAge = false;
 				next->nonOpaqueActor = nonOpaque;
 				next->viewModel = input.viewModel;
+				next->worldBody = group == kWorldBodyGroup;
 				next->parts = snapshot.parts;
 				next->vertices = uint32_t(snapshot.vertices.size());
 				next->triangles = uint32_t(snapshot.indices.size() / 3);
 				if (renderingMetadata) {
-					next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup : CharacterSurface::Kind::PlayerGroup,
+					next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup :
+						(group == kWorldBodyGroup ? CharacterSurface::Kind::WorldBody : CharacterSurface::Kind::PlayerGroup),
 						next->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } } };
 					next->surfaces.front().partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
 				}
@@ -1955,7 +1979,7 @@ namespace DX12Native
 				}
 				D3D12_RAYTRACING_INSTANCE_DESC instance{};
 				instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-				instance.InstanceMask = next->viewModel ? kDynamicViewModel : kDynamicReceiver | kDynamicCaster;
+				instance.InstanceMask = next->VisibilityMask();
 				instance.AccelerationStructure = next->bottom->GetGPUVirtualAddress();
 				if (reuse) {
 					UpdateTable(next->instance.get(), std::vector{ instance });
@@ -2046,14 +2070,17 @@ namespace DX12Native
 			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
 			const auto npc = actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? actorFrames[0] : nullptr;
 			const auto player = actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? actorFrames[1] : nullptr;
-			if (!hasMovers && !(npc && player)) {
-				if (renderingMetadata && combined && (combined->rigidInstances || (!npc && combined->actorSource) || (!player && combined->playerSource)))
+			const auto& secondary = actorFrames[kWorldBodyGroup];
+			const auto worldBody = secondary && secondary->Submitted(frame, scope) ? secondary : nullptr;
+			const bool multipleActors = (npc && player) || (worldBody && (npc || player));
+			if (!hasMovers && !multipleActors) {
+				if (renderingMetadata && combined && (combined->rigidInstances || (!npc && combined->actorSource) || (!player && combined->playerSource) || (!worldBody && combined->worldBodySource)))
 					combined.reset();
 				return;
 			}
 			// Actor-only TLAS is immutable while its source poses remain unchanged.
 			if (renderingMetadata && !hasMovers && combined && !combined->rigidInstances &&
-				combined->actorSource == npc && combined->playerSource == player && combined->Submitted(frame, scope))
+				combined->actorSource == npc && combined->playerSource == player && combined->worldBodySource == worldBody && combined->Submitted(frame, scope))
 				return;
 			std::shared_ptr<CharacterCasterFrame>* attempted = nullptr;
 			try {
@@ -2083,9 +2110,10 @@ namespace DX12Native
 				next->validateSourceAge = renderingMetadata;
 				next->actorSource = npc;
 				next->playerSource = player;
-				next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u);
-				next->vertices = (npc ? npc->vertices : 0u) + (player ? player->vertices : 0u);
-				next->triangles = (npc ? npc->triangles : 0u) + (player ? player->triangles : 0u);
+				next->worldBodySource = worldBody;
+				next->parts = (npc ? npc->parts : 0u) + (player ? player->parts : 0u) + (worldBody ? worldBody->parts : 0u);
+				next->vertices = (npc ? npc->vertices : 0u) + (player ? player->vertices : 0u) + (worldBody ? worldBody->vertices : 0u);
+				next->triangles = (npc ? npc->triangles : 0u) + (player ? player->triangles : 0u) + (worldBody ? worldBody->triangles : 0u);
 				next->rigidResources.clear();
 				next->surfaces.clear();
 				next->rigidInstances = 0;
@@ -2108,18 +2136,18 @@ namespace DX12Native
 				}
 				auto* cmd = next->commands.get();
 				std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
-				instances.reserve((hasMovers ? movers.size() : 0u) + 2u);
+				instances.reserve((hasMovers ? movers.size() : 0u) + kActorGroupCount);
 				// Effect draws can reach the mover queue before scene-owner classification.
 				// Only suppress objects actually present in a submitted actor BLAS.
 				std::unordered_set<uintptr_t> actorObjects;
 				uint32_t duplicateMovers = 0;
-				for (const auto& actor : { npc, player }) {
+				for (const auto& actor : { npc, player, worldBody }) {
 					if (!actor)
 						continue;
 					D3D12_RAYTRACING_INSTANCE_DESC instance{};
 					instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
 					instance.InstanceID = UINT(instances.size());
-					instance.InstanceMask = actor->viewModel ? kDynamicViewModel : kDynamicReceiver | kDynamicCaster;
+					instance.InstanceMask = actor->VisibilityMask();
 					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 					instances.push_back(instance);
 					if (renderingMetadata) {
@@ -2218,7 +2246,7 @@ namespace DX12Native
 				}
 				if (renderingMetadata)
 					TracyPlot("DX12.Characters.ActorMoverDuplicatesRemoved", int64_t(duplicateMovers));
-				if (!next->rigidInstances && !duplicateMovers && !(npc && player)) {
+				if (!next->rigidInstances && !duplicateMovers && !multipleActors) {
 					DX::ThrowIfFailed(cmd->Close());
 					return;
 				}
@@ -2226,7 +2254,7 @@ namespace DX12Native
 				top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
 				top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
 				top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-				top.NumDescs = MoverCapacity() + 2;
+				top.NumDescs = MoverCapacity() + kActorGroupCount;
 				if (!next->acceleration || !next->scratch || !next->instance) {
 					D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
 					device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
@@ -2234,7 +2262,7 @@ namespace DX12Native
 						throw std::runtime_error("Rigid TLAS unsupported");
 					next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
 					next->scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON);
-					next->instance = makeBuffer(uint64_t(MoverCapacity() + 2) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+					next->instance = makeBuffer(uint64_t(MoverCapacity() + kActorGroupCount) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
 				}
 				UpdateTable(next->instance.get(), instances);
 				top.NumDescs = UINT(instances.size());
@@ -2312,10 +2340,10 @@ namespace DX12Native
 		bool moverPlayerValid = false;
 		GraphicsBackend owner;
 		VideoMemoryBudget budget, moverBudget;
-		std::array<std::array<std::shared_ptr<CharacterCasterFrame>, 3>, 2> actorSlots;
-		std::array<std::shared_ptr<CharacterCasterFrame>, 2> actorFrames;
-		std::array<ActorBuildSizing, 2> actorSizing{};
-		std::array<InfluenceCache, 2> actorInfluences{};
+		std::array<std::array<std::shared_ptr<CharacterCasterFrame>, 3>, kActorGroupCount> actorSlots;
+		std::array<std::shared_ptr<CharacterCasterFrame>, kActorGroupCount> actorFrames;
+		std::array<ActorBuildSizing, kActorGroupCount> actorSizing{};
+		std::array<InfluenceCache, kActorGroupCount> actorInfluences{};
 		std::shared_ptr<ActorWork> pendingActors;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;

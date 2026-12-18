@@ -397,7 +397,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     const uint layerLimit = clamp(uint(TransportTuning.y), 1u, 16u);
     [loop] for (uint layer = 0u; layer <= layerLimit; ++layer)
     {
-        const uint receiverMask = kDynamicReceiver | (startDistance > 0.0f ? kDynamicViewModel : 0u);
+        const uint receiverMask = kDynamicReceiver | (startDistance > 0.0f ? kDynamicViewModel : kDynamicWorldBody);
         const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
         if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface) break;
@@ -497,7 +497,7 @@ void StoreAmdInput(RWByteAddressBuffer buffer, uint slot, float3 position, Mater
 float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel, uint sampleCount, out float distance)
 {
     const RayDesc ray = SecondaryRay(p, geometric, direction, NativeSecondaryReach);
-    const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+    const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicWorldBody, false);
     distance = hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
