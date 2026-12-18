@@ -415,6 +415,54 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
     m.specular = 0.0f;
 }
 
+// March shells on the camera side of the existing triangle. Coverage affects
+// reflectance only, so an actor has one intersection for all ray types.
+void ApplyActorFur(inout MaterialSample m, NativeGeometrySurface s, NativeUvTriangle tri,
+    float2 uv, float2 dx, float2 dy, float3 view, float rayDistance, bool primary)
+{
+    const uint index = s.landDiffuse[4];
+    if (!NativeTextureReady(index)) return;
+    const float4 shape = UnpackRGBA(s.landHeight[4]) * float4(6.0f, 2.0f, 1.0f, 1.0f);
+    const uint params = s.landWeightOffset;
+    const float start = float(params & 2047u) * (8000.0f / 2047.0f);
+    const float end = float((params >> 11u) & 2047u) * (8000.0f / 2047.0f);
+    const float minPixels = float(params >> 27u) * (16.0f / 31.0f);
+    const float pixels = shape.x * float(Size.y) * 0.5f * length(UnjitteredViewProjection[1].xyz) / max(rayDistance, 1.0f);
+    const float density = saturate((end - rayDistance) / max(end - start, 1.0f)) *
+        (minPixels > 0.0f ? saturate(pixels / minPixels) : 1.0f);
+    const float3 n = cross(tri.e1, tri.e2);
+    const float area2 = dot(n, n);
+    if (density <= 0.0f || !isfinite(area2) || area2 <= 1e-12f) return;
+    const float3 dual1 = cross(tri.e2, n) / area2;
+    const float3 dual2 = cross(n, tri.e1) / area2;
+    const float root = float((s.translucencyAlpha >> 17u) & 127u) / 127.0f;
+    const float color = float(s.translucencyAlpha >> 24u) / 255.0f;
+    const uint budget = min(((params >> 22u) & 31u) + 1u, primary ? 32u : 2u);
+    const float layers = clamp(pixels, 1.0f, float(budget));
+    const uint count = uint(ceil(layers));
+    const float mip = NativeMapMip(index, dx, dy);
+    const float invCos = rcp(max(dot(view, m.geometricNormal), 0.15f));
+    float3 accumulated = 0.0f;
+    float remaining = 1.0f;
+    [loop] for (uint i = 0u; i < count && remaining > 0.005f; ++i)
+    {
+        const float h = (float(count - i) - 0.5f) / float(count);
+        float3 lift = m.geometricNormal * (shape.x * h);
+        lift.z -= min(shape.y * h * h, shape.x * h);
+        const float3 shift = view * (dot(lift, m.geometricNormal) * invCos) - lift;
+        const float2 offset = dot(shift, dual1) * tri.uv1 + dot(shift, dual2) * tri.uv2;
+        float4 shell;
+        if (!all(isfinite(offset)) || !MaterialMapLevel(s, index, uv + offset, mip, shell)) return;
+        const float threshold = lerp(shape.z, shape.w, h);
+        const float alpha = smoothstep(threshold - 0.02f, threshold + 0.02f, shell.a) * saturate(shell.a * 255.0f);
+        const float coverage = alpha * (i == 0u ? layers - float(count - 1u) : 1.0f);
+        accumulated += remaining * coverage * lerp(m.baseColor, shell.rgb, color) * lerp(root, 1.0f, h);
+        remaining *= 1.0f - coverage;
+    }
+    m.baseColor = lerp(m.baseColor, accumulated + remaining * m.baseColor, density);
+    m.parallaxPixels = max(m.parallaxPixels, pixels * density * (1.0f - remaining));
+}
+
 void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 uv, float3 view)
 {
     const uint flags = s.landProperties[3];
@@ -936,6 +984,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         }
         m.sheetOpacity = saturate(lerp(alpha, modeled, strength));
     }
+    if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&
+        (s.flags & kGeometryHasLandWeights) == 0u)
+        ApplyActorFur(m, s, uvTriangle, originalUv, dx, dy, view, hit.distance, primary);
     ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
     if (m.kind != MaterialLandscape && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);

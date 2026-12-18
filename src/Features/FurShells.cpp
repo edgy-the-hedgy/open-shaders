@@ -1,4 +1,9 @@
 #include "FurShells.h"
+#include "NativeGeometry/NativeGeometryData.h"
+
+#include <mutex>
+#include <optional>
+#include <unordered_map>
 
 #include "Features/FurShells/AssetScan.h"
 #include "Features/FurShells/ShellLimits.h"
@@ -274,18 +279,54 @@ namespace
 		return a_shellPath.substr(0, a_shellPath.size() - 4) + ".json";
 	}
 
+	std::array<std::string, 2> ShellCandidates(const std::string& a_path)
+	{
+		const std::string stem = a_path.substr(0, a_path.size() - 4);
+		std::array<std::string, 2> candidates{ stem + "_shell.dds", std::string() };
+		if (const auto vanillaStem = Util::StripPbrTextureFolder(stem); vanillaStem != stem)
+			candidates[1] = vanillaStem + "_shell.dds";
+		return candidates;
+	}
+
+	std::optional<FurShells::ShellOverride> ReadShellOverride(const std::string& a_shellPath)
+	{
+		FurShells::ShellOverride values;
+		const std::string path = GetOverridePath(a_shellPath);
+		RE::BSResourceNiBinaryStream stream(path);
+		if (stream.good()) {
+			const uint32_t size = stream.stream->totalSize;
+			std::string text(std::min(size, MaxOverrideSize), '\0');
+			if (size != 0 && size <= MaxOverrideSize && stream.read(text.data(), size)) {
+				try {
+					values = json::parse(text, nullptr, true, true).get<FurShells::ShellOverride>();
+					FurShellLimits::ClampShellValues(values, MaxShells);
+					logger::info("[Fur Shells] {} uses override {}", a_shellPath, path);
+					return values;
+				} catch (const json::exception& e) {
+					logger::warn("[Fur Shells] Failed to parse {}: {}", path, e.what());
+				}
+			} else {
+				logger::warn("[Fur Shells] Failed to read {}", path);
+			}
+		}
+		return std::nullopt;
+	}
+
+	struct NativeShellAsset
+	{
+		std::string path;
+		std::optional<FurShells::ShellOverride> values;
+	};
+	std::mutex nativeShellMutex;
+	std::unordered_map<std::string, std::shared_ptr<const NativeShellAsset>> nativeShells;
+
 	RE::NiSourceTexturePtr LoadShell(const std::string& a_path, bool& a_exists, std::string& a_shellPath)
 	{
 		a_exists = false;
 		if (!a_path.ends_with(".dds"))
 			return nullptr;
 
-		const std::string stem = a_path.substr(0, a_path.size() - 4);
-		std::array<std::string, 2> candidates{ stem + "_shell.dds", std::string() };
-		if (const auto vanillaStem = Util::StripPbrTextureFolder(stem); vanillaStem != stem)
-			candidates[1] = vanillaStem + "_shell.dds";
-
-		for (const auto& candidate : candidates) {
+		for (const auto& candidate : ShellCandidates(a_path)) {
 			if (candidate.empty() || !RE::BSResourceNiBinaryStream(candidate).good())
 				continue;
 			a_exists = true;
@@ -300,6 +341,51 @@ namespace
 		}
 
 		return nullptr;
+	}
+}
+
+namespace NativeMaterials
+{
+	// Probe the VFS once per authored texture. The DX12 texture manager owns
+	// residency and decoding. Never instantiate a DX11 resource for this path.
+	std::shared_ptr<const NativeGeometry::MaterialSource::Fur> FindNativeFur(const std::string& diffuse, bool skin)
+	{
+		const auto& feature = globals::features::furShells;
+		if (!feature.settings.Enabled || !diffuse.ends_with(".dds") || !Util::IsValidTexturePath(diffuse))
+			return {};
+		std::shared_ptr<const NativeShellAsset> asset;
+		bool known = false;
+		{
+			std::scoped_lock lock(nativeShellMutex);
+			if (auto found = nativeShells.find(diffuse); found != nativeShells.end()) {
+				asset = found->second;
+				known = true;
+			}
+		}
+		if (!known) {
+			for (const auto& candidate : ShellCandidates(diffuse)) {
+				if (!candidate.empty() && RE::BSResourceNiBinaryStream(candidate).good()) {
+					asset = std::make_shared<NativeShellAsset>(NativeShellAsset{ candidate, ReadShellOverride(candidate) });
+					break;
+				}
+			}
+			std::scoped_lock lock(nativeShellMutex);
+			if (nativeShells.size() >= MaxMissingShells)
+				nativeShells.clear();
+			nativeShells.try_emplace(diffuse, asset);
+		}
+		if (!asset)
+			return {};
+		auto values = asset->values.value_or(feature.GetGlobalValues(skin));
+		if (!values.Enabled)
+			return {};
+		FurShellLimits::ClampShellValues(values, MaxShells);
+		auto fur = std::make_shared<NativeGeometry::MaterialSource::Fur>();
+		fur->path = asset->path;
+		fur->shape = { values.Length, values.Droop, values.RootThreshold, values.TipThreshold };
+		fur->color = { values.RootDarkening, values.ShellColor, feature.settings.MinFurPixels, float(values.ShellCount) };
+		fur->fade = { values.FadeStart, values.FadeEnd, 0.f, 0.f };
+		return fur;
 	}
 }
 
@@ -524,26 +610,10 @@ FurShells::ShellOverride FurShells::GetGlobalValues(bool a_skin) const
 
 void FurShells::LoadOverride(const std::string& a_shellPath, ShellData& a_data)
 {
-	a_data.overridden = false;
-
-	const std::string path = GetOverridePath(a_shellPath);
-	RE::BSResourceNiBinaryStream stream(path);
-	if (stream.good()) {
-		const uint32_t size = stream.stream->totalSize;
-		std::string text(std::min(size, MaxOverrideSize), '\0');
-		if (size != 0 && size <= MaxOverrideSize && stream.read(text.data(), size)) {
-			try {
-				a_data.values = json::parse(text, nullptr, true, true).get<ShellOverride>();
-				FurShellLimits::ClampShellValues(a_data.values, MaxShells);
-				a_data.overridden = true;
-				logger::info("[Fur Shells] {} uses override {}", a_shellPath, path);
-			} catch (const json::exception& e) {
-				logger::warn("[Fur Shells] Failed to parse {}: {}", path, e.what());
-			}
-		} else {
-			logger::warn("[Fur Shells] Failed to read {}", path);
-		}
-	}
+	const auto values = ReadShellOverride(a_shellPath);
+	a_data.overridden = values.has_value();
+	if (values)
+		a_data.values = *values;
 
 	UpdateOverrideFadeEnd();
 }
@@ -568,6 +638,10 @@ bool FurShells::SaveOverride(const std::string& a_shellPath, const ShellOverride
 		return false;
 	}
 
+	{
+		std::scoped_lock lock(nativeShellMutex);
+		nativeShells.clear();
+	}
 	logger::info("[Fur Shells] Wrote override {}", a_outputPath);
 	return true;
 }

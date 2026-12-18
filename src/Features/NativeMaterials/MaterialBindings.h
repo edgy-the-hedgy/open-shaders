@@ -90,6 +90,16 @@ namespace NativeMaterials
 					record.landDiffuse[1] = Add(material.tintPath, true);
 					record.landDiffuse[2] = Add(material.detailPath, true);
 					record.landDiffuse[3] = Add(material.innerLayerPath, false);
+					// Actors have no terrain weights. Keep the four membrane UV and fill
+					// components, opacity, blend code and ignore-vertex bit intact.
+					if (const auto& fur = material.fur; fur && !(record.flags & NativeGeometry::kGeometryHasLandWeights)) {
+						record.landDiffuse[4] = Add(fur->path, false);
+						record.landHeight[4] = unorm(fur->shape[0] / 6.f, 255u) | (unorm(fur->shape[1] / 2.f, 255u) << 8u) |
+							(unorm(fur->shape[2], 255u) << 16u) | (unorm(fur->shape[3], 255u) << 24u);
+						record.landWeightOffset = unorm(fur->fade[0] / 8000.f, 2047u) | (unorm(fur->fade[1] / 8000.f, 2047u) << 11u) |
+							((std::clamp(uint32_t(fur->color[3]), 1u, 32u) - 1u) << 22u) | (unorm(fur->color[2] / 16.f, 31u) << 27u);
+						record.translucencyAlpha |= (unorm(fur->color[0], 127u) << 17u) | (unorm(fur->color[1], 255u) << 24u);
+					}
 				}
 			}
 			else if (material.landscape) {

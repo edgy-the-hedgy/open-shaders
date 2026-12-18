@@ -35,6 +35,8 @@
 
 namespace NativeMaterials
 {
+	std::shared_ptr<const NativeGeometry::MaterialSource::Fur> FindNativeFur(const std::string& diffuse, bool skin);
+
 	// Water uses a separate shader property, not BSLightingShaderMaterialBase.
 	// Keep the RTTI check explicit instead of casting an unrelated material layout.
 	inline bool IsWaterProperty(const RE::BSShaderProperty* property)
@@ -588,6 +590,9 @@ namespace NativeMaterials
 				feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint);
 		else if (result.kind == Kind::Hair)
 			CaptureHair(result);
+		if (actorMaterial && !result.diffusePath.empty() && result.kind != Kind::Eye &&
+			result.kind != Kind::Landscape && result.kind != Kind::Water && result.kind != Kind::Effect)
+			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
 		result.features |= WinterMaterialFeatures(result.diffusePath,
 			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
 		// Include the effective path even when it came from a live texture binding.
@@ -658,6 +663,11 @@ namespace NativeMaterials
 			for (uint32_t shift = 0; shift < 32; shift += 8)
 				add(uint8_t(bits >> shift));
 		};
+		if (const auto& fur = result.fur) {
+			for (const unsigned char byte : fur->path) add(byte);
+			for (const auto* values : { &fur->shape, &fur->color, &fur->fade })
+				for (float value : *values) hashFloat(value);
+		}
 		for (float value : result.tint)
 			hashFloat(value);
 		for (float value : result.emissive) hashFloat(value);

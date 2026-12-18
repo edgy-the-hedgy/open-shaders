@@ -65,6 +65,8 @@ struct FurShells : Feature
 		float FadeEnd = 2500.0f;
 	};
 
+	ShellOverride GetGlobalValues(bool a_skin) const;
+
 	virtual bool SupportsVR() override { return true; }
 
 	virtual void DrawSettings() override;
@@ -210,7 +212,6 @@ private:
 	void BeginOverlayPass(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, const FrameBody& a_body);
 	void BindPass(const PerPass& a_perPass, ID3D11ShaderResourceView* a_shellView, ID3D11ShaderResourceView* a_normalView);
 	const DepthStates* GetDepthStates(ID3D11DepthStencilState* a_source);
-	ShellOverride GetGlobalValues(bool a_skin) const;
 	void LoadOverride(const std::string& a_shellPath, ShellData& a_data);
 	bool SaveOverride(const std::string& a_shellPath, const ShellOverride& a_values, std::string& a_outputPath);
 	void UpdateOverrideFadeEnd();
