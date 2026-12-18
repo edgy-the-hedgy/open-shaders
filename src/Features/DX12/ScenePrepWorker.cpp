@@ -158,6 +158,9 @@ namespace DX12
 			a_out.primaryReceiver = participation.receiver;
 			a_out.shadowCaster = participation.caster;
 			const auto* property = runtime.shaderProperty.get();
+			const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+			if (fullNative && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending())
+				return GeometryInspectResult::SkippedNonShadow; // Live blended coverage belongs to the dynamic TLAS.
 			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
 				if (!property->material ||
 					property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
@@ -165,7 +168,7 @@ namespace DX12
 					return GeometryInspectResult::Rejected;
 				}
 				a_out.alpha = CaptureAlphaBakeMaterial(*runtime.alphaProperty,
-					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc);
+					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc, fullNative);
 				if (!a_out.alpha) {
 					a_outReason = "unsupported alpha material";
 					return GeometryInspectResult::Rejected;

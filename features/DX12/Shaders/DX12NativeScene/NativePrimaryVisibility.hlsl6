@@ -276,6 +276,17 @@ float4 NativeEffectColor(float4 texel, float4 tint, uint palette, uint flags)
     return value;
 }
 
+bool NativeAlphaPass(float a, float threshold, uint comparison)
+{
+    if (comparison == 0u) return true;
+    if (comparison == 1u) return a < threshold;
+    if (comparison == 2u) return a == threshold;
+    if (comparison == 3u) return a <= threshold;
+    if (comparison == 4u) return a > threshold;
+    if (comparison == 5u) return a != threshold;
+    return comparison == 6u && a >= threshold;
+}
+
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
@@ -307,7 +318,7 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
     float coverage = texel.a * vertexAlpha * part.materialAlpha;
     if (surface.materialKind == 11u && (surface.materialFeatures & 2u) != 0u)
         coverage = NativeEffectColor(texel, float4(1, 1, 1, vertexAlpha * part.materialAlpha), surface.featureIndex, surface.materialFeatures).a;
-    if (coverage < part.alphaThreshold)
+    if (!NativeAlphaPass(coverage, part.alphaThreshold, part.alphaTest >> 1u))
         IgnoreHit();
 }
 

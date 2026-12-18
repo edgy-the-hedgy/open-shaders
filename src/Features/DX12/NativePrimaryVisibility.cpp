@@ -575,7 +575,7 @@ namespace DX12Native
 						}
 						result.textures.Bind(record, part.material);
 						if (record.materialIndex != UINT32_MAX && part.alphaTest && (record.flags & kGeometryHasUV)) {
-							entry.alphaTest = 1;
+							entry.alphaTest = 1u | (part.alphaComparison << 1u);
 							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
 							entry.alphaThreshold = part.alphaThreshold;
 							entry.materialAlpha = part.materialAlpha;

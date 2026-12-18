@@ -68,6 +68,7 @@ namespace DX12Native
 		NativeGeometry::MaterialSource material;
 		bool bindPose = false; // UV/color are valid; normals still require pose transformation.
 		bool alphaTest = false, vertexAlpha = false;
+		uint32_t alphaComparison = 6u;
 		float alphaThreshold = 0, materialAlpha = 1;
 		uint64_t Bytes() const { return sizeof(CharacterPart) + (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
 	};
@@ -484,6 +485,7 @@ namespace DX12Native
 			if (part.material.kind == NativeMaterials::Kind::Effect) {
 				if (alpha && alpha->GetAlphaTesting() && part.attributes && (part.attributes->flags & NativeGeometry::kGeometryHasUV)) {
 					part.alphaTest = true;
+					part.alphaComparison = (uint32_t(alpha->alphaFlags) >> 10u) & 7u;
 					part.alphaThreshold = float(alpha->alphaThreshold) / 255.f;
 					part.vertexAlpha = (part.attributes->flags & NativeGeometry::kGeometryHasColor) != 0;
 					part.materialAlpha = float(part.material.translucencyAlpha) / 255.f;
@@ -493,7 +495,7 @@ namespace DX12Native
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 				return;
 			const auto coverage = DX12::CaptureAlphaBakeMaterial(*alpha,
-				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc);
+				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true);
 			if (!coverage || !part.attributes || !(part.attributes->flags & NativeGeometry::kGeometryHasUV))
 				return;
 			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property, skinTextures, actorMaterial, skinGeometry, geometry);
@@ -502,6 +504,7 @@ namespace DX12Native
 			part.alphaTest = true;
 			part.vertexAlpha = coverage->vertexAlpha && (part.attributes->flags & NativeGeometry::kGeometryHasColor);
 			part.alphaThreshold = coverage->threshold;
+			part.alphaComparison = coverage->comparison;
 			part.materialAlpha = coverage->materialAlpha;
 		}
 
