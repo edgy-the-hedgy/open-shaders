@@ -215,12 +215,12 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
         return uv;
     const float3 tangentView = float3(dot(view, tangent), dot(view, bitangent), facing);
     const float bend = saturate(1.0f - dot(smoothNormal, geometricNormal));
-    const float flatten = NativeParallax::Flatten(facing, bend);
+    const float flatten = (MaterialOptions.w & 4u) != 0u ? NativeParallax::Flatten(facing, bend) : 0.0f;
     const bool alpha = (surface.materialFeatures & MaterialHeightAlpha) != 0u;
     NativeGeometrySurface heightSurface = surface;
     heightSurface.materialIndex = surface.heightIndex;
     float4 coarse;
-    if (!SampleSourceDiffuseLevel(heightSurface, float2(0.5f, 0.5f), float(levels - 1u), coarse) || !all(isfinite(coarse)))
+    if (!SampleSourceDiffuseLevel(heightSurface, uv, float(levels - 1u), coarse) || !all(isfinite(coarse)))
         return uv;
     if (alpha)
     {
@@ -328,7 +328,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
             m.parallaxPixels = max(m.parallaxPixels, offsetPixels);
         }
         float4 heightTexel;
-        if (MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel))
+        if ((MaterialOptions.w & 1u) != 0u && MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel))
             weight *= exp2(clamp((heightTexel.r - 0.5f) * scales.z * 2.0f, -2.0f, 2.0f));
         // A snow tile owns its authored weight even when its DDS is absent.
         // Evaluate the shared snow material only once, after normalizing the paint.
@@ -356,7 +356,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         if (MaterialMapLevel(s, normalIndex, layerUv, NativeMapMip(normalIndex, layerDx, layerDy), normalTexel))
         {
             normal += NativeTangentNormal(normalTexel.xyz) * weight;
-            layerRoughness = clamp(1.0f - normalTexel.a, 0.5f, 0.95f);
+            layerRoughness = saturate(1.0f - normalTexel.a);
             normalTotal += weight;
         }
         float4 packed;
@@ -371,7 +371,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         {
             roughness += layerRoughness * weight;
             ao += weight;
-            specular += 0.04f * weight;
+            if (s.pbrExtra.y < 0.0f) specular += 0.04f * weight;
         }
     }
     if (total + snowWeight <= 0.001f)
@@ -382,7 +382,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     if (glintWeight > 0.001f)
         PrepareNativeGlints(glints / glintWeight, uv, layerDx, layerDy, glintWeight / total, m);
     m.baseColor = diffuse / total;
-    m.roughness = roughness / total;
+    m.roughness = clamp(roughness / total, 0.045f, 1.0f);
     m.metallic = metallic / total;
     m.ao = ao / total;
     m.specular = specular / total;
@@ -650,12 +650,14 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     const float2 originalUv = uv;
     const bool parallax = allowParallax && s.heightIndex != 0xffffffffu &&
-        (m.kind == MaterialParallax || m.kind == MaterialComplex || m.kind == MaterialPBR);
+        (m.kind == MaterialComplex ? MaterialOptions.x != 0u :
+            (MaterialOptions.y != 0u && (m.kind == MaterialParallax || m.kind == MaterialPBR)));
     const bool missingFrame = dot(tangent, tangent) < 0.5f &&
         (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape || m.kind == MaterialHair || m.kind == MaterialSkin);
     float materialMip = 0.0f;
     NativeUvTriangle uvTriangle = (NativeUvTriangle)0;
-    const bool terrainRelief = allowParallax && m.kind == MaterialLandscape;
+    const bool terrainRelief = allowParallax && m.kind == MaterialLandscape &&
+        (s.pbrExtra.y >= 0.0f ? MaterialOptions.y != 0u : MaterialOptions.z != 0u);
     uvTriangle.e1 = edge1;
     uvTriangle.e2 = edge2;
     uvTriangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * s.uvTransform.xy;
@@ -679,11 +681,21 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 if (MaterialMapLevel(s, s.featureIndex, originalUv, NativeMapMip(s.featureIndex, coatDx, coatDy), coatMask))
                     strength *= coatMask.a;
                 const float eta = lerp(1.0f, (1.0f - f) / (1.0f + f), saturate(strength));
-                reliefView = SafeNormal(-refract(-view, m.normal, eta), view);
+                // The outer surface is sampled before the inner UV is displaced.
+                const uint entryMap = (s.materialFeatures & 4096u) != 0u ? s.feature2Index : s.normalIndex;
+                float3 entryNormal = m.normal;
+                float4 entry;
+                if (dot(tangent, tangent) > 0.5f &&
+                    MaterialMapLevel(s, entryMap, originalUv, NativeMapMip(entryMap, coatDx, coatDy), entry))
+                {
+                    const float3 tn = NativeTangentNormal(entry.xyz);
+                    entryNormal = SafeNormal(tangent * tn.x + bitangent * tn.y + m.normal * tn.z, m.normal);
+                }
+                reliefView = SafeNormal(-refract(-view, entryNormal, eta), view);
             }
             float2 contact;
             uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, worldPosition, primary, hit.distance, materialMip, m.parallaxPixels, contact);
-            if (contact.y > 0.0f && DeriveUvFrame(uvTriangle, m.geometricNormal, m.reliefTangent, m.reliefBitangent))
+            if ((MaterialOptions.w & 2u) != 0u && contact.y > 0.0f && DeriveUvFrame(uvTriangle, m.geometricNormal, m.reliefTangent, m.reliefBitangent))
             {
                 m.reliefUv = uv;
                 m.reliefHeight = contact.x;
@@ -739,7 +751,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     {
         if (primary && m.kind == MaterialPBR && s.landPbrScales[3].y > 1.1f)
             PrepareNativeGlints(s.landPbrScales[3], originalUv, dx, dy, 1.0f, m);
-        const float3 linearVertex = NativeDecodeColor(vertexColor);
+        const float3 linearVertex = pow(abs(vertexColor), 2.2f);
         const float vertexAO = max(linearVertex.r, max(linearVertex.g, linearVertex.b));
         const float3 vertexTint = vertexAO > 0.0f ? linearVertex / max(vertexAO, 1e-6f) : 1.0f;
         pbrTint = vertexTint * lerp(1.0f, vertexAO, saturate(m.kind == MaterialLandscape ? s.pbrExtra.y : s.landPbrScales[2].w));
@@ -791,35 +803,55 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         if (dot(mapped, m.geometricNormal) > 0.0f)
             m.normal = mapped;
     }
+    const bool useFresnel = FresnelBase.x > 0.0f;
     if (m.kind != MaterialPBR && m.kind != MaterialLandscape)
     {
-        m.specular *= hasSpecular ? nativeSpecularMask : 0.0f;
+        const float gloss = hasSpecular ? saturate(nativeSpecularMask) : 0.0f;
+        const float4 spec = s.landPbrScales[1];
+        m.specularTint = spec.w > 0.0f ? saturate(spec.rgb) : 1.0f;
         if (!hasSpecular) m.roughness = 1.0f;
-    }
-    if (!landscape && m.kind != MaterialSkin && MaterialMapLevel(s, s.propertiesIndex, uv, NativeMapMip(s.propertiesIndex, dx, dy), texel))
-    {
-        if (m.kind == MaterialPBR)
+        if (useFresnel)
         {
-            m.roughness = clamp(texel.r * s.pbrScales.x, 0.045f, 1.0f);
-            m.metallic = saturate(texel.g);
-            m.ao = saturate(texel.b);
-            m.specular = saturate(texel.a * s.pbrScales.y);
+            const float3 f0 = max(FresnelBase.y, saturate(gloss * spec.rgb * spec.w / 3.14159265f) * FresnelBase.z);
+            m.specular = saturate(max(f0.r, max(f0.g, f0.b)));
+            m.specularTint = saturate(f0 / max(m.specular, 1e-6f));
+            if (hasSpecular)
+                m.roughness = lerp(m.roughness, (1.0f - gloss) * (1.0f - gloss), saturate(FresnelBase.w * (1.0f - gloss)));
         }
-        else if (m.kind == MaterialEye)
-            nativeSpecularMask = saturate(texel.r);
-        else if (m.kind == MaterialComplex)
+        else
+            m.specular *= gloss;
+    }
+    if (!landscape && (m.kind == MaterialPBR || m.kind == MaterialLandscape) &&
+        MaterialMapLevel(s, s.propertiesIndex, uv, NativeMapMip(s.propertiesIndex, dx, dy), texel))
+    {
+        m.roughness = clamp(texel.r * s.pbrScales.x, 0.045f, 1.0f);
+        m.metallic = saturate(texel.g);
+        m.ao = saturate(texel.b);
+        m.specular = saturate(texel.a * s.pbrScales.y);
+    }
+    else if (m.kind == MaterialEye || m.kind == MaterialComplex)
+    {
+        // With no authored mask, Lighting.hlsl modulates the environment by gloss.
+        const bool maskReady = MaterialMapLevel(s, s.propertiesIndex, uv, NativeMapMip(s.propertiesIndex, dx, dy), texel);
+        const float mask = maskReady ? texel.r : nativeSpecularMask;
+        if (m.kind == MaterialEye)
+            nativeSpecularMask = saturate(mask);
+        else
         {
-            // Red is reflection strength. Green and blue are meaningful only
-            // on a verified complex material, not on ordinary grayscale masks.
-            m.specular = lerp(m.specular, 0.45f, saturate(texel.r * s.pbrExtra.x));
+            const float strength = saturate(mask * s.pbrExtra.x);
             float4 coarse;
-            if (MaterialMapLevel(s, s.propertiesIndex, uv, 15.0f, coarse) &&
-                IsNativeComplexMask(coarse) && texel.g > NativeHeightMaskEpsilon)
+            const bool complexMask = MaterialOptions.x != 0u && maskReady && texel.g > NativeHeightMaskEpsilon &&
+                MaterialMapLevel(s, s.propertiesIndex, uv, 15.0f, coarse) && IsNativeComplexMask(coarse);
+            float environmentF0 = useFresnel ? FresnelEnvironment.y : 1.0f;
+            if (complexMask)
             {
-                const float shininess = max(0.0f, 2.0f / max(m.roughness * m.roughness, 1e-4f) - 2.0f);
-                m.roughness = clamp(sqrt(2.0f / (2.0f + shininess * saturate(texel.g))), 0.045f, 1.0f);
+                m.roughness = 1.0f - saturate(texel.g);
                 m.metallic = saturate(texel.b);
+                environmentF0 = useFresnel ? FresnelEnvironment.z : 1.0f;
             }
+            const float3 f0 = lerp(m.specular * m.specularTint, saturate(environmentF0.xxx), strength);
+            m.specular = max(f0.r, max(f0.g, f0.b));
+            m.specularTint = f0 / max(m.specular, 1e-6f);
         }
     }
     if ((s.materialFeatures & 1048576u) != 0u && dot(tangent, tangent) > 0.5f)
@@ -838,8 +870,6 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.baseColor = lerp(m.baseColor, layer.rgb, saturate(dot(view, m.normal)) * (1.0f - textureAlpha));
         }
     }
-    if (m.kind != MaterialPBR && m.kind != MaterialLandscape && s.landPbrScales[1].w > 0.0f)
-        m.specularTint = saturate(s.landPbrScales[1].rgb);
     const bool authoredEmission = m.kind != MaterialLandscape && s.landPbrScales[0].w > 0.0f;
     if (MaterialMapLevel(s, s.emissionIndex, uv, NativeMapMip(s.emissionIndex, dx, dy), texel))
         m.emission = max(texel.rgb, 0.0f) * (authoredEmission ? s.landPbrScales[0].rgb : 1.0f) *
@@ -979,12 +1009,15 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             }
         }
         m.roughness = 0.1f;
-        m.specular = saturate(0.08f * s.pbrScales.x * nativeSpecularMask);
+        m.specular = useFresnel && FresnelEnvironment.w > 0.0f ? 0.027f : saturate(0.08f * s.pbrScales.x * nativeSpecularMask);
+        m.specularTint = 1.0f;
     }
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
     else if ((m.kind == MaterialLandscape && !landscape) || m.kind == MaterialDistant)
         m.roughness = max(m.roughness, 0.5f);
+    if (!m.skinProfile && !m.hair && m.kind != MaterialLandscape && m.kind != MaterialPBR)
+        m.roughness = clamp(m.roughness * (useFresnel ? FresnelEnvironment.x : 1.0f), 0.04f, 1.0f);
     const float vertexAlpha = (s.flags & kGeometryHasColor) != 0u ?
         dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
     m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;

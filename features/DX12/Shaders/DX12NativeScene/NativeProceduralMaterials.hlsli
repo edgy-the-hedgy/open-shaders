@@ -88,10 +88,13 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     const float3 perturbed = NativeProceduralNormal(m.normal, -gradient);
     if (dot(perturbed, m.geometricNormal) > 0.0f)
         m.normal = SafeNormal(lerp(m.normal, perturbed, coverage), m.normal);
-    m.baseColor = lerp(m.baseColor, color * tint.rgb, coverage);
+    m.baseColor = lerp(m.baseColor, color * pow(max(tint.rgb, 0.0f), 2.2f), coverage);
     m.roughness = lerp(m.roughness, tint.w, coverage);
     m.specular = lerp(m.specular, axisSpec.w, coverage);
     m.metallic *= 1.0f - coverage;
+    m.coat *= 1.0f - coverage;
+    m.fuzz *= 1.0f - coverage;
+    m.transmission *= 1.0f - coverage;
     m.glintWeight *= 1.0f - coverage;
     if (primary)
     {

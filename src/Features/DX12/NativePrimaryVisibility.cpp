@@ -3,6 +3,8 @@
 #include "DX12NativeScene.h"
 #include "DX12Control.h"
 #include "../Upscaling.h"
+#include "../ExtendedMaterials.h"
+#include "../VanillaFresnel.h"
 #include "../Upscaling/DX12SwapChain.h"
 #include "NativeProjectionPolicy.h"
 #include "../NativeRays/LightPublication.h"
@@ -91,10 +93,12 @@ namespace DX12Native
 			std::array<float, 4> amdCacheOrigin{}, rayTuning{}, cacheTuning{}, exposureSettings{}, exposureTemporal{};
 			std::array<float, 12> transportTuning{};
 			EnvironmentConstants environment{};
+			std::array<float, 4> fresnelBase{}, fresnelEnvironment{};
+			std::array<uint32_t, 4> materialOptions{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 896 + sizeof(EnvironmentConstants));
+		static_assert(sizeof(Constants) == 944 + sizeof(EnvironmentConstants));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -1932,6 +1936,13 @@ namespace DX12Native
 					constants.fogParameters = lighting.fogParameters;
 					constants.surfaceEnvironment = lighting.surfaceEnvironment;
 					constants.environment = environment;
+					const auto& vf = globals::features::vanillaFresnel.settings;
+					const auto& em = globals::features::extendedMaterials.settings;
+					constants.fresnelBase = { float(vf.Enable), vf.MinF0, vf.BaseF0Multiplier, vf.SpecularRoughnessBlend };
+					constants.fresnelEnvironment = { vf.RoughnessMultiplier, vf.CubemapToF0Multiplier,
+						vf.ComplexMaterialF0Multiplier, float(vf.EnableEyeSpecialHandling) };
+					constants.materialOptions = { em.EnableComplexMaterial, em.EnableParallax, em.EnableTerrain,
+						(em.EnableHeightBlending ? 1u : 0u) | (em.EnableShadows ? 2u : 0u) | (em.EnableParallaxWarpingFix ? 4u : 0u) };
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;

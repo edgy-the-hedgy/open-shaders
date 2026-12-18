@@ -47,6 +47,8 @@
 #include "Features/HairSpecular.h"
 #include "Features/FurShells.h"
 #include "Features/ExtendedTranslucency.h"
+#include "Features/ExtendedMaterials.h"
+#include "Features/VanillaFresnel.h"
 #include "Features/LODBlending.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
@@ -985,12 +987,19 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
 						using namespace globals::features;
 						if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
-							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending) {
+							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
+							feature == &vanillaFresnel || feature == &extendedMaterials) {
 							auto values = settings.value(feature->GetName(), json::object());
 							feature->LoadSettings(values);
 							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
 								if (feature == &skin) skin.settings.EnableSkin = false;
 								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;
+								if (feature == &vanillaFresnel) vanillaFresnel.settings.Enable = false;
+								if (feature == &extendedMaterials) {
+									auto& params = extendedMaterials.settings;
+									params.EnableComplexMaterial = params.EnableParallax = params.EnableTerrain = 0;
+									params.EnableHeightBlending = params.EnableShadows = 0;
+								}
 							}
 						}
 					}

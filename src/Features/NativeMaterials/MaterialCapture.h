@@ -543,7 +543,7 @@ namespace NativeMaterials
 			}
 			if (property && property->flags.any(Flag::kGlowMap) && validSource(authoredPaths[kLegacyGlowSlot]))
 				result.emissionPath = authoredPaths[kLegacyGlowSlot];
-			if (!environmentMask.empty()) {
+			if (feature == Feature::kEnvironmentMap || feature == Feature::kMultilayerParallax) {
 				result.propertiesPath = std::move(environmentMask);
 				result.kind = Kind::Complex;
 				if (feature == Feature::kEnvironmentMap) {
@@ -601,7 +601,7 @@ namespace NativeMaterials
 			const auto& color = lighting.specularColor;
 			const float level = std::max({ color.red, color.green, color.blue });
 			if (std::isfinite(level) && level > 0.f && std::isfinite(color.red) && std::isfinite(color.green) && std::isfinite(color.blue))
-				result.specularTint = { std::max(color.red, 0.f) / level, std::max(color.green, 0.f) / level, std::max(color.blue, 0.f) / level, 1.f };
+				result.specularTint = { std::max(color.red, 0.f) / level, std::max(color.green, 0.f) / level, std::max(color.blue, 0.f) / level, std::min(level * lighting.specularColorScale, 65504.f) };
 			if (std::isfinite(level))
 				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
 		}
