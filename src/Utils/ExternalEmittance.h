@@ -21,6 +21,9 @@ namespace ExternalEmittance
 	 */
 	bool ShouldSuppress(const RE::BSRenderPass* a_pass);
 
+	/** Per-geometry form for native captures without a retained render pass. */
+	bool ShouldSuppress(const RE::BSShaderProperty* a_shaderProperty, const RE::BSGeometry* a_geometry);
+
 	/**
 	 * @brief Update the extra shader descriptor bitmask for external emittance suppression.
 	 *

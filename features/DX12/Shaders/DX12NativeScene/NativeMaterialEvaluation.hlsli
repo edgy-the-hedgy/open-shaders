@@ -46,7 +46,7 @@ struct MaterialSample
     float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
     // Until the destination is known, a soft sheet stores the pre-fade
     // BaseColor alpha in sheetOpacity and defers the property and palette.
-    float effectProperty;
+    float effectProperty, effectLighting;
     uint effectPaletteKey, effectAlphaTest;
     bool effectDiscard;
     float snowCoverage, skyExposure;
@@ -441,6 +441,13 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
     const float4 shaded = NativeEffectColor(texel, tint, s.featureIndex, s.materialFeatures & 1u);
     m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
     if (m.blendCode == 1u) m.emission *= falloff;
+    if (Ambient.w < 0.5f && s.pbrFuzz.x > 0.0f)
+    {
+        if (s.pbrFuzz.y > 0.5f)
+            m.effectLighting = s.pbrFuzz.x;
+        else if (s.pbrFuzz.z > 0.5f)
+            m.emission *= lerp(1.0f.xxx, max(Ambient.rgb, 0.0f), s.pbrFuzz.x);
+    }
     m.sheetOpacity = saturate(tint.a);
     m.effectSoftDepth = s.pbrScales.z;
     if (m.effectSoftDepth > 0.0f)

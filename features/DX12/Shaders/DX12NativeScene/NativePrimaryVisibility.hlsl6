@@ -374,11 +374,15 @@ float NativeEffectPaletteAlpha(uint palette, float u, float opacity)
     return SampleSourceDiffuse(lookup, float2(u, opacity), value) ? saturate(value.a) : 0.0f;
 }
 
-// Multiplicative falloff effects use neutral RGB at their edges.
+bool NativeMultiplyBlend(uint blend)
+{
+    // DEST_COLOR/ZERO, ZERO/SRC_COLOR and DEST_COLOR/SRC_COLOR.
+    return blend == 0x15u || blend == 0x22u || blend == 0x25u;
+}
+
 bool NativeSoftDiscardEnabled(NativeGeometrySurface s, uint blend)
 {
-    const bool multiply = blend == 0x15u || blend == 0x22u || blend == 0x25u;
-    return s.pbrScales.z > 0.0f && !(s.pbrExtra.x > 0.5f && multiply);
+    return s.pbrScales.z > 0.0f && !(s.pbrExtra.x > 0.5f && NativeMultiplyBlend(blend));
 }
 
 #ifndef NATIVE_LIGHTING_COMPUTE

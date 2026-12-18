@@ -358,6 +358,13 @@ float3 EvaluateDryBRDF(MaterialSample m, float3 view, float3 light, out float3 d
 
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
+    // Effect.hlsl uses half the incident local light, independent of the
+    // orientation of the plane used to draw the volume.
+    if (m.kind == MaterialEffect)
+    {
+        diffuseLobe = 0.5f;
+        return diffuseLobe;
+    }
     const float3 dry = EvaluateDryBRDF(m, view, light, diffuseLobe);
     if ((m.film.roughness >= 1.0f && m.dropWeight <= 0.0f) || dot(view + light, view + light) < 1e-8f)
         return dry;
@@ -803,6 +810,13 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
 }
 
+float3 LitInteriorEffect(MaterialSample m, float3 direct)
+{
+    const float3 illumination = max(Ambient.rgb + direct, 0.0f);
+    const float authored = NativeMultiplyBlend(m.blendCode) ? 1.0f : saturate(dot(illumination, float3(0.2126f, 0.7152f, 0.0722f)));
+    return m.emission * lerp(authored.xxx, illumination, m.effectLighting);
+}
+
 // A straight continuation must keep the original pixel ray. A normal offset
 // shifts the background laterally at grazing angles, especially through hair.
 float NextLayerT(float t)
@@ -976,15 +990,19 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         const float3 q = ray.Origin + direction * hit.distance;
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows, pixel, path);
         float3 local = m.emission;
-        if (m.kind != MaterialEffect)
+        const bool meshEffect = m.kind == MaterialEffect;
+        if (!meshEffect || m.effectLighting > 0.0f)
         {
-            const float3 ambientNormal = m.treeWeight > 0.0f && MaterialLighting.w > 0.0f && dot(m.normal, -direction) < 0.0f ?
-                -m.normal : m.normal;
-            local += NativeDiffuseAlbedo(m) * EnvironmentIrradiance(ambientNormal);
+            if (!meshEffect)
+            {
+                const float3 ambientNormal = m.treeWeight > 0.0f && MaterialLighting.w > 0.0f && dot(m.normal, -direction) < 0.0f ?
+                    -m.normal : m.normal;
+                local += NativeDiffuseAlbedo(m) * EnvironmentIrradiance(ambientNormal);
+            }
             // Transparent first hits continue on this same ray. No repeat TLAS
             // lookup or repeated material decode when the cache is ineligible.
             bool query = false;
-            if (cacheGather && layer == 0u && m.blendCode == 0u && m.sheetOpacity >= 1.0f)
+            if (!meshEffect && cacheGather && layer == 0u && m.blendCode == 0u && m.sheetOpacity >= 1.0f)
                 query = QueueAmdSample(hit, m, q, direction, pixel, local, training);
             if (!query)
             {
@@ -996,7 +1014,7 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
                     training.light = m.emission + direct;
                     return 0.0f;
                 }
-                local += direct;
+                local = meshEffect ? LitInteriorEffect(m, direct) : local + direct;
             }
         }
         traveled = hit.distance;
@@ -1164,17 +1182,24 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 f = totalInternalReflection ? 1.0f : specularFresnel;
     const bool destination = !optical && NeedsDestination(m);
     if (emissionOnly)
-    {
-        // Only emission and the authored destination belong to this pixel.
         result.sampleMask = 0u;
-    }
-    else
+    // Keep effect lighting in the blended foreground, outside opaque
+    // reconstruction. Reuse the same cluster walk and shadow budget.
+    const uint directLobes = m.effectLighting > 0.0f ? 1u : (result.sampleMask & 3u);
+    if (directLobes != 0u)
     {
-        if ((result.sampleMask & 3u) != 0u)
+        float3 diffuse;
+        const float3 total = DirectLightingLobes(m, p, view, true, diffuse, directLobes);
+        if (emissionOnly)
+            result.emission = LitInteriorEffect(m, total);
+        else
         {
-            const float3 total = DirectLightingLobes(m, p, view, true, result.direct, result.sampleMask & 3u);
-            result.directSpecular = max(total - result.direct, 0.0f);
+            result.direct = diffuse;
+            result.directSpecular = max(total - diffuse, 0.0f);
         }
+    }
+    if (!emissionOnly)
+    {
         result.indirectWeight = NativeDiffuseAlbedo(m) * (1.0f - f);
         // The raster SSS albedo includes vertex tint, AO and diffuse lobe
         // weighting. Capture it even when indirect ray sampling is disabled.

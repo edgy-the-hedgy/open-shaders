@@ -2,6 +2,7 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "CharacterMaterialCapture.h"
+#include "Utils/ExternalEmittance.h"
 #include "Terrain.h"
 #include "../SnowCover.h"
 #include "../Skylighting.h"
@@ -176,7 +177,15 @@ namespace NativeMaterials
 		if (!std::ranges::all_of(result.uvTransform, [](float x) { return std::isfinite(x); }))
 			result.uvTransform = { 1.f, 1.f, 0.f, 0.f };
 		result.tint = { material->baseColor.red, material->baseColor.green, material->baseColor.blue };
-		if (auto emittance = effect->emittanceColor) {
+		// Mirror the raster pass rule while the placement is still available.
+		// An explicit ExtraEmittanceSource keeps its own color.
+		const bool suppressWeather = geometry && ExternalEmittance::ShouldSuppress(property, geometry);
+		const bool sceneLit = property->flags.any(EffectFlag::kEffectLighting) &&
+			(!property->flags.any(EffectFlag::kExternalEmittance) || suppressWeather);
+		// Same lighting influence byte as NativeParticleImport. Effects have
+		// no fuzz lobe, so these lanes remain local to the effect material.
+		result.pbr.fuzz = { float(material->unk81) / 255.f, sceneLit ? 1.f : 0.f, suppressWeather ? 1.f : 0.f, 0.f };
+		if (auto emittance = effect->emittanceColor; emittance && !suppressWeather) {
 			result.tint[0] *= emittance->red;
 			result.tint[1] *= emittance->green;
 			result.tint[2] *= emittance->blue;
@@ -211,7 +220,7 @@ namespace NativeMaterials
 		add(result.features);
 		for (float tint : result.tint) add(std::bit_cast<uint32_t>(tint));
 		add(result.clampMode);
-		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.extra })
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
 			for (float value : *values) add(std::bit_cast<uint32_t>(value));
 		add(result.translucency);
 		add(result.translucencyAlpha);
