@@ -858,12 +858,10 @@ namespace DX12Native
 		std::mutex mutex;
 		std::optional<NativeComposite::Output> mailbox;
 		uint32_t mailboxMode = 0;
-		std::weak_ptr<const TopLevel> offeredScene;
-		std::weak_ptr<const CharacterCasterFrame> offeredCharacters;
+		std::optional<NativeComposite::FrameIdentity> submittedIdentity;
+		std::atomic<uint64_t> duplicateOffers{ 0 };
 		std::shared_ptr<const CharacterCasterFrame> temporalCurrent, temporalPrevious;
 		std::optional<NativeComposite::FrameIdentity> temporalIdentity;
-		uint64_t offeredSceneValue = 0, offeredCharacterValue = 0, offeredLightRevision = 0;
-		NativeRays::LightingInputs offeredLighting;
 		std::weak_ptr<const NativeLLF::Frame> lightInventory;
 		NativeRays::LightGrid lightGrid;
 		uint64_t lightGridSerial = 0;
@@ -918,10 +916,6 @@ namespace DX12Native
 			std::shared_ptr<Frame>* attempted = nullptr;
 			try {
 				const bool requestedTraversal = mode != kPrimaryDiagnosticClear;
-				const std::weak_ptr<const TopLevel> sceneInput = scene;
-				const std::weak_ptr<const CharacterCasterFrame> characterInput = characters;
-				const auto sceneValue = scene ? scene->producerValue : 0;
-				const auto characterValue = characters ? characters->readyValue : 0;
 				// Keep the previous submitted image until consumption or replacement.
 				auto* device = backend.d3d12Device.get();
 				if (FAILED(device->GetDeviceRemovedReason()))
@@ -1456,13 +1450,7 @@ namespace DX12Native
 				temporalCurrent = frame->characters;
 				mailbox = std::move(output);
 				mailboxMode = mode;
-				offeredScene = sceneInput;
-				offeredCharacters = characterInput;
-				offeredSceneValue = sceneValue;
-				offeredCharacterValue = characterValue;
-				offeredLightRevision = lighting.inventory ? lighting.inventory->revision : 0;
-				offeredLighting = lighting;
-				offeredLighting.inventory.reset();
+				submittedIdentity = camera.identity;
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -1481,99 +1469,45 @@ namespace DX12Native
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
-		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, bool required, NativeRays::LightingInputs lighting)
+		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, NativeRays::LightingInputs lighting)
 	{
 		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticLayers || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
-			return;
-		if (!required && mode != kPrimaryDiagnosticClear && !scene && !characters)
 			return;
 		auto current = state.load(std::memory_order_acquire);
 		if (!current) {
 			current = std::make_shared<State>(backend);
 			state.store(current, std::memory_order_release);
 		}
-		// Early offers overlap engine rendering. The final offer is mandatory and waits only
-		// for CPU submission; NC supplies the GPU-side producer fence dependency.
-		const auto matches = [&] {
-			return current->mailbox && current->mailboxMode == mode &&
-				NativeComposite::MatchesDiagnostic(current->mailbox->identity, current->mailbox->cameraRevision,
-					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
-				current->mailbox->format == format &&
-				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
-				current->offeredLighting.particles == lighting.particles &&
-				current->offeredLighting.amdRayRegeneration == lighting.amdRayRegeneration &&
-				current->offeredLighting.transportTuning == lighting.transportTuning &&
-				current->offeredLighting.nativeReconstruction == lighting.nativeReconstruction &&
-				current->offeredLighting.sampling.Pack() == lighting.sampling.Pack() &&
-				current->offeredLighting.sampling.PackLayout() == lighting.sampling.PackLayout() &&
-				current->offeredLighting.radianceCache == lighting.radianceCache &&
-				current->offeredLighting.rayTuning == lighting.rayTuning &&
-				current->offeredLighting.cacheTuning == lighting.cacheTuning &&
-				current->offeredLighting.eyeAdaptation == lighting.eyeAdaptation &&
-				current->offeredLighting.exposureTuning == lighting.exposureTuning &&
-				current->offeredLighting.ambient == lighting.ambient &&
-				current->offeredLighting.ambientX == lighting.ambientX &&
-				current->offeredLighting.ambientY == lighting.ambientY &&
-				current->offeredLighting.ambientZ == lighting.ambientZ &&
-				current->offeredLighting.sunDirection == lighting.sunDirection &&
-				current->offeredLighting.sunColor == lighting.sunColor &&
-				current->offeredLighting.skySunColor == lighting.skySunColor &&
-				current->offeredLighting.skyUpper == lighting.skyUpper &&
-				current->offeredLighting.skyLower == lighting.skyLower &&
-				current->offeredLighting.skyHorizon == lighting.skyHorizon &&
-				current->offeredLighting.fogNearColor == lighting.fogNearColor &&
-				current->offeredLighting.fogFarColor == lighting.fogFarColor &&
-				current->offeredLighting.fogParameters == lighting.fogParameters &&
-				(mode == kPrimaryDiagnosticClear ||
-					((!scene || (current->offeredScene.lock() == scene && current->offeredSceneValue == scene->producerValue)) &&
-						(!characters || (current->offeredCharacters.lock() == characters && current->offeredCharacterValue == characters->readyValue))));
-		};
-		for (;;) {
-			if (required)
-				current->busy.wait(true, std::memory_order_acquire);
+		// The pre-upscale owner freezes a single immutable scene per frame.
+		// Once published, even Take() cannot reopen the frame for training.
+		constexpr unsigned maxSlotRetries = 2;
+		for (unsigned attempt = 0;;) {
+			current->busy.wait(true, std::memory_order_acquire);
 			if (globals::game::quitGame || GpuDeviceRemoved(backend.d3d12Device.get()) || state.load(std::memory_order_acquire) != current)
 				return;
 			{
 				std::scoped_lock lock(current->mutex);
-				if (matches())
+				if (current->submittedIdentity == camera->identity) {
+					++current->duplicateOffers;
 					return;
-				// A superseded image cannot be consumed and must not occupy an output slot.
-				if (required && !current->busy.load(std::memory_order_acquire))
-					current->mailbox.reset();
+				}
+				if (current->busy.exchange(true, std::memory_order_acq_rel))
+					continue;
+				current->mailbox.reset();
 			}
-			if (current->busy.exchange(true, std::memory_order_acq_rel)) {
-				if (!required)
-					return;
-				continue;
-			}
-			const auto scheduler = DX12::GetTaskScheduler();
 			auto task = [current, camera, scene, characters, format, mode, diffuse, lighting] {
 				current->Run(*camera, scene, characters, format, mode, diffuse, lighting);
 			};
+			const auto scheduler = DX12::GetTaskScheduler();
 			if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, task)) {
 				++current->rejected;
-				if (required) {
-					// No queued task owns this recording. Finish on the render owner rather than dropping the frame.
-					task();
-				} else {
-					current->busy.store(false, std::memory_order_release);
-					current->busy.notify_all();
-					return;
-				}
+				task();
 			}
-			if (!required)
-				return;
 			current->busy.wait(true, std::memory_order_acquire);
-			{
-				std::scoped_lock lock(current->mutex);
-				if (matches())
-					return;
-			}
-			if (!current->retrySlot)
-				return; // Terminal recording/allocation failure: NC displays unavailable color.
-			// Keep the existing two slots. Let submitted native presentation or compatibility consumption retire before retrying.
-			// Never hold the mailbox mutex or a worker slot while waiting for retirement.
+			// A slot miss is detected before recording. Never retry a dispatch.
+			if (!current->retrySlot || attempt++ >= maxSlotRetries)
+				return;
 			if (backend.d3d11Context)
 				backend.d3d11Context->Flush();
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1603,7 +1537,7 @@ namespace DX12Native
 		const auto current = state.load(std::memory_order_acquire);
 		if (!current)
 			return { { "active", false } };
-		return { { "active", true }, { "busy", current->busy.load() }, { "dispatches", current->dispatched.load() },
+		return { { "active", true }, { "busy", current->busy.load() }, { "dispatches", current->dispatched.load() }, { "duplicateOffers", current->duplicateOffers.load() },
 			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
 			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },

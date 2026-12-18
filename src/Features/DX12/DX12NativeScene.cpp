@@ -879,6 +879,10 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	// Harvest completed preparation only; never capture unfinished animation at camera publication.
 	if (scope && characterCasters)
 		characterCasters->HarvestForRendering(*backend, camera->identity.frame, scope, required);
+	// Early camera publications can harvest animation and upload textures, but
+	// only the final boundary owns the lighting, training and exposure clocks.
+	if (!required)
+		return;
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
@@ -914,7 +918,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (lighting.sampling.counts[1] == 0)
 		lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
 	if (mode == DX12Native::kPrimaryRendered) {
-		if (required) {
+		{
 			std::scoped_lock lock(particleMutex);
 			if (particleFrame.frame == camera->identity.frame && particleFrame.scope == scope && particleFrame.count)
 				lighting.particles = std::make_shared<const NativeRays::ParticleFrame>(particleFrame);
@@ -1009,7 +1013,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			}
 		}
 	}
-	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, mode, std::move(diffuse), required, std::move(lighting));
+	primaryVisibility.Offer(*backend, camera, std::move(scene), std::move(characters), format, mode, std::move(diffuse), std::move(lighting));
 }
 
 void DX12NativeScene::PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite)
