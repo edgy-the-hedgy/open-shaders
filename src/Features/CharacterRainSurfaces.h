@@ -2,6 +2,9 @@
 
 namespace CharacterRainSurfaces
 {
+	/** @brief Shared raster and native eligibility for a character water coat. */
+	bool IsCompatible(const RE::BSShaderProperty* property, const RE::NiAlphaProperty* alpha);
+
 	/** @brief Installs character and held-weapon render-pass classification. */
 	void Install();
 	/** @brief Registers actor-load and equipment-change event listeners. */

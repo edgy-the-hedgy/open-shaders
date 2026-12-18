@@ -75,6 +75,8 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_source_dir}/NativeProceduralMaterials.hlsli"
                 "${_native_source_dir}/NativeWetSurfaces.hlsli"
                 "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/WetnessEffects.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/CharacterRainSpots.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/CharacterRainLighting.hlsli"
                 "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/PuddleFill.hlsli"
                 "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/optimized-ggx.hlsli"
                 "${_native_common_dir}/Game.hlsli"

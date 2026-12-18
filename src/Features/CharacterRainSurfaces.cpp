@@ -78,25 +78,6 @@ namespace CharacterRainSurfaces
 			pendingPasses = std::max(pendingPasses, a_refreshPasses);
 		}
 
-		bool IsCharacterRainSurfaceCompatible(const RE::BSRenderPass* a_pass)
-		{
-			if (!a_pass || !a_pass->geometry || !a_pass->shaderProperty)
-				return false;
-
-			const auto* lightingProperty = a_pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() ?
-			                                   static_cast<const RE::BSLightingShaderProperty*>(a_pass->shaderProperty) :
-			                                   nullptr;
-			if (!lightingProperty || !lightingProperty->material || lightingProperty->alpha < kFullyOpaqueAlphaThreshold ||
-				lightingProperty->material->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint ||
-				lightingProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kHairTint) ||
-				lightingProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kRefraction,
-					RE::BSShaderProperty::EShaderPropertyFlag::kTempRefraction))
-				return false;
-
-			const auto& alphaProperty = a_pass->geometry->GetGeometryRuntimeData().alphaProperty;
-			return !alphaProperty || !alphaProperty->GetAlphaBlending();
-		}
-
 		void UpdatePermutation(RE::BSRenderPass* a_pass)
 		{
 			auto& descriptor = globals::state->permutationData.ExtraShaderDescriptor;
@@ -118,7 +99,7 @@ namespace CharacterRainSurfaces
 				SetSurfaceFlags(a_pass->geometry, surfaceFlags);
 				QueueActor(owner->GetFormID(), kGeometryRefreshPasses);
 			}
-			if (!IsCharacterRainSurfaceCompatible(a_pass))
+			if (!a_pass->geometry || !IsCompatible(a_pass->shaderProperty, a_pass->geometry->GetGeometryRuntimeData().alphaProperty.get()))
 				return;
 
 			descriptor |= CharacterSurfaceDescriptor;
@@ -159,6 +140,22 @@ namespace CharacterRainSurfaces
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+	}
+
+	bool IsCompatible(const RE::BSShaderProperty* property, const RE::NiAlphaProperty* alpha)
+	{
+		if (!property || (alpha && alpha->GetAlphaBlending()))
+			return false;
+		if (property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get())
+			return false;
+		const auto* lightingProperty = static_cast<const RE::BSLightingShaderProperty*>(property);
+		if (!lightingProperty->material || lightingProperty->alpha < kFullyOpaqueAlphaThreshold ||
+			lightingProperty->material->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint ||
+			lightingProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kHairTint) ||
+			lightingProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kRefraction,
+				RE::BSShaderProperty::EShaderPropertyFlag::kTempRefraction))
+			return false;
+		return true;
 	}
 
 	void Install()

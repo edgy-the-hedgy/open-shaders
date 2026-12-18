@@ -1066,6 +1066,9 @@ namespace DX12Native
 					uint64_t(source.triangleCount) * 12u > source.renderIndices->GetDesc().Width)
 					continue;
 				const auto positionBuffer = bufferIndex(source.renderPositions.get());
+				const auto bindBuffer = source.bindVertices &&
+					uint64_t(source.vertexCount) * kCharacterBindStride <= source.bindVertices->GetDesc().Width ?
+					bufferIndex(source.bindVertices.get()) : UINT32_MAX;
 				const auto indexBuffer = bufferIndex(source.renderIndices.get());
 				const CharacterSurface* previousSurface = nullptr;
 				const CharacterSurface* previousMover = nullptr;
@@ -1148,6 +1151,12 @@ namespace DX12Native
 							(source.kind == CharacterSurface::Kind::RigidMover || posed ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
 						if (posed) {
 							record.flags |= kGeometryPosedAttributes;
+							if (part.rainSurface && (!part.shellIndex || part.shellIndex == part.shellCount) && bindBuffer != UINT32_MAX) {
+								record.flags |= kGeometryCharacterRain;
+								if (part.heldWeapon)
+									record.flags |= kGeometryHeldWeapon;
+								entry.bindBuffer = bindBuffer;
+							}
 							if (part.material.kind == NativeMaterials::Kind::Eye && (record.flags & kGeometryHasEye))
 								record.flags |= kGeometryHasNormal;
 							else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&

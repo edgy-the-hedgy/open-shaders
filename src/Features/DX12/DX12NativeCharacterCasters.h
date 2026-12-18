@@ -35,6 +35,7 @@
 #include "RE/T/TESNPC.h"
 #include "RE/T/TESObjectREFR.h"
 #include "RE/T/TESWorldSpace.h"
+#include "../CharacterRainSurfaces.h"
 #include "Utils/ActorUtils.h"
 #include "Utils/D3D.h"
 #include "Utils/FileSystem.h"
@@ -72,7 +73,7 @@ namespace DX12Native
 		uint64_t localTopology = 0;
 		uint32_t shellIndex = 0, shellCount = 0;
 		std::shared_ptr<const NativeGeometry::FurMotion> furMotion;
-		bool activeEquipment = false;
+		bool activeEquipment = false, rainSurface = false, heldWeapon = false;
 		uint32_t firstPrimitive = 0, primitiveCount = 0, firstVertex = 0, vertexCount = 0;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		NativeGeometry::MaterialSource material;
@@ -151,6 +152,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
 		std::shared_ptr<const CharacterAttributes> renderAttributes;
 		uint32_t vertexCount = 0;
+		winrt::com_ptr<ID3D12Resource> bindVertices;
 	};
 	struct CharacterCasterFrame
 	{
@@ -219,7 +221,7 @@ namespace DX12Native
 			std::array<float, 4> weights;
 		};
 		using Bone = std::array<float, 12>;
-		static_assert(sizeof(Vertex) == 44 && sizeof(Bone) == 48);
+		static_assert(sizeof(Vertex) == NativeGeometry::kCharacterBindStride && sizeof(Bone) == 48);
 
 		struct CachedInfluence
 		{
@@ -566,6 +568,7 @@ namespace DX12Native
 			const auto coverage = alpha && material && (flags & NativeGeometry::kGeometryHasUV) &&
 				material->GetType() == RE::BSShaderMaterial::Type::kLighting ?
 				DX12::CaptureAlphaBakeMaterial(*alpha, *static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true, property) : std::nullopt;
+			part.rainSurface = actorMaterial && CharacterRainSurfaces::IsCompatible(property, alpha);
 			part.material = NativeGeometry::CaptureMaterial(material, coverage ? std::string_view(coverage->path) : std::string_view{},
 				property, skinTextures, actorMaterial, geometry);
 			if (part.material.kind == NativeMaterials::Kind::Water || NativeMaterials::IsTerrain(property))
@@ -1035,6 +1038,7 @@ namespace DX12Native
 			std::unordered_map<const RE::NiAVObject*, RE::BSTextureSet*> equipped;
 			std::unordered_set<const RE::NiAVObject*> buffered;
 			std::unordered_map<const RE::NiAVObject*, uint32_t> slots;
+			std::array<bool, RE::BIPED_OBJECTS::kCrossbow + 1> weapons{};
 
 			explicit ActorCloneOwnership(RE::Actor& actor, const RE::NiAVObject* root, bool rendering, bool viewModel)
 			{
@@ -1050,6 +1054,9 @@ namespace DX12Native
 					const auto index = slot++;
 					if (part.item && part.partClone && part.partClone.get() != root) {
 						slots.try_emplace(part.partClone.get(), index);
+						// Same equipped slot domain as Util::ForEachHeldWeaponGeometry.
+						if (index >= RE::BIPED_OBJECTS::kOneHandSword && index <= RE::BIPED_OBJECTS::kCrossbow)
+							weapons[index] = part.item->IsWeapon();
 						auto* skin = part.skinTexture;
 						if (!skin && part.addon && sex < std::size(part.addon->skinTextures))
 							skin = part.addon->skinTextures[sex];
@@ -1201,6 +1208,7 @@ namespace DX12Native
 						metadata->activeEquipment = activeClone;
 						metadata->equipmentSlot = equipmentSlot;
 						metadata->actorIdentity = actor->GetFormID();
+						metadata->heldWeapon = equipmentSlot < ownership.weapons.size() && ownership.weapons[equipmentSlot];
 					}
 					// Resolve engine state before handing the immutable snapshot to the worker.
 					if (part.valid && metadata && metadata->material.fur && !metadata->material.translucency &&
@@ -2262,6 +2270,7 @@ namespace DX12Native
 				if (renderingMetadata) {
 					auto& surface = next->surfaces.front();
 					surface.renderPositions = next->positions;
+					surface.bindVertices = next->bind;
 					surface.renderIndices = next->indices;
 					surface.vertexCount = next->vertices;
 					// Match the exact global BLAS vertex order, including holes for parts with no attributes.

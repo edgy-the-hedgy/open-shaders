@@ -10,6 +10,8 @@
 #undef NATIVE_GLINT_TABLE
 #define NATIVE_WET_SURFACES
 #include "WetnessEffects/WetnessEffects.hlsli"
+#include "WetnessEffects/CharacterRainSpots.hlsli"
+#include "WetnessEffects/CharacterRainLighting.hlsli"
 #undef NATIVE_WET_SURFACES
 
 // Matches NativeMaterials::Kind. The underlying authored maps remain immutable.
@@ -43,6 +45,8 @@ struct MaterialSample
     float2 surfaceHeight;
     WetnessEffects::SurfaceWetnessState film;
     float skinWetness, skinResponse, environmentMask;
+    float3 dropNormal;
+    float dropWeight, dropRoughness;
     uint reliefIndex, reliefClamp, reliefAlpha;
     Glints::GlintCachedVars glintCache;
     float4 glintProfile;

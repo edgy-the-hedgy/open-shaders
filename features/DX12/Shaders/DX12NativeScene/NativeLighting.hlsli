@@ -113,6 +113,12 @@ float NativeReflectionRoughness(MaterialSample m)
     return m.skinProfile ? lerp(m.roughness, m.skinSecondaryRoughness, m.skinSecondaryWeight) : m.roughness;
 }
 
+float3 NativeReflectionNormal(MaterialSample m)
+{
+    const float3 normal = m.film.roughness < 1.0f ? m.film.normal : m.normal;
+    return SafeNormal(lerp(normal, m.dropNormal, m.dropWeight), normal);
+}
+
 // The environment lobe integrates roughness over the reflected hemisphere.
 // A single Schlick sample at N.V makes rough snow mirror the sky at grazing angles.
 float3 NativeIndirectSpecular(MaterialSample m, float3 view)
@@ -145,6 +151,8 @@ float3 NativeIndirectSpecular(MaterialSample m, float3 view)
     // The path throughput already uses (1 - reflected) for diffuse.
     float3 unused = 0.0f;
     const float3 wet = WetnessEffects::ApplySurfaceWetnessIndirectLobeWeights(unused, reflected, m.film, view);
+    if (m.dropWeight > 0.0f)
+        reflected += m.dropWeight * PBR::GetWetnessIndirectSpecularLobeWeight(m.dropNormal, view, m.dropRoughness);
     return saturate(reflected + wet);
 }
 
@@ -363,11 +371,15 @@ float3 EvaluateDryBRDF(MaterialSample m, float3 view, float3 light, out float3 d
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     const float3 dry = EvaluateDryBRDF(m, view, light, diffuseLobe);
-    if (m.film.roughness >= 1.0f || dot(view + light, view + light) < 1e-8f) return dry;
+    if ((m.film.roughness >= 1.0f && m.dropWeight <= 0.0f) || dot(view + light, view + light) < 1e-8f)
+        return dry;
     float3 specular = max(dry - diffuseLobe, 0.0f);
     float3 wet = 0.0f;
     WetnessEffects::ApplySurfaceWetnessDirectLighting(m.film, view, light, 1.0f.xxx, 1.0f,
         diffuseLobe, specular, wet);
+    // The local bead highlight is independent of the substrate's specular mask.
+    if (m.dropWeight > 0.0f)
+        wet += m.dropWeight * PBR::GetWetnessDirectLightSpecularInput(m.dropNormal, view, light, 1.0f.xxx, m.dropRoughness);
     return diffuseLobe + specular + wet;
 }
 
@@ -1092,9 +1104,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 view = -ray.Direction;
     const MaterialSample m = EvaluateMaterial(hit, view, p, true, true, pixel);
     result.emission = m.emission;
-    result.normal = m.normal;
-    result.roughness = NativeReflectionRoughness(m);
-    WetnessEffects::ApplySurfaceWetnessOutput(m.film, result.normal, result.roughness);
+    result.normal = NativeReflectionNormal(m);
+    const float rough = m.film.roughness < 1.0f ? m.film.roughness : NativeReflectionRoughness(m);
+    result.roughness = lerp(rough, m.dropRoughness, m.dropWeight);
     result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
     const float3 specularFresnel = NativeIndirectSpecular(m, view);
     result.rrSpecularAlbedo = saturate(specularFresnel);

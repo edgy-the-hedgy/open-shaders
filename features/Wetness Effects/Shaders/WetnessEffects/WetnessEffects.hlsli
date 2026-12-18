@@ -14,6 +14,7 @@
 namespace SharedData
 {
 	static const WetnessEffectsSettings wetnessEffectsSettings = NativeWetness;
+	static const float Timer = NativeWetness.Time;
 }
 #endif
 #include "WetnessEffects/PuddleFill.hlsli"
