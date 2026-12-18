@@ -12,7 +12,7 @@ namespace NativeRays
 		// Primary visibility, emission and atmosphere are deterministic full-resolution inputs.
 		// Direct samples are local shadow rays; the sun is always evaluated separately.
 		static constexpr std::array<int, 4> defaults{ 4, 1, 1, 1 };
-		static constexpr std::array<int, 4> minimum{ 0, 1, 1, 1 };
+		static constexpr std::array<int, 4> minimum{ 0, 0, 0, 0 };
 		static constexpr int maximum = 8;
 		static constexpr std::array<const char*, 4> keys{
 			"DirectShadowSamples", "IndirectSamples", "ReflectionSamples", "TransmissionSamples"

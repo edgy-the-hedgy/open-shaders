@@ -2151,7 +2151,9 @@ TEST_CASE("Native ray sample counts remain independent and bounded in the shader
 	SamplingPolicy sampling;
 	CHECK(sampling.Pack() == 0x1114u);
 	sampling.counts = { -9, 0, 9, 2 };
-	CHECK(sampling.Pack() == 0x2810u);
+	CHECK(sampling.Pack() == 0x2800u);
+	sampling.counts = { 0, 0, 0, 0 };
+	CHECK(sampling.Pack() == 0u);
 	sampling.counts = { 8, 8, 8, 8 };
 	CHECK(sampling.Pack() == 0x8888u);
 	sampling.counts = { 0, 3, 5, 7 };

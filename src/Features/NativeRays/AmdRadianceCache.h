@@ -50,7 +50,7 @@ namespace NativeRays
 			if (loader) FreeLibrary(loader);
 		}
 
-		bool Initialize(ID3D12Device* device, uint32_t pixels)
+		bool Initialize(ID3D12Device* device, uint32_t pixels, uint32_t trainingPeriod = kAmdTrainingPeriod)
 		{
 			const auto directory = std::filesystem::absolute(L"Data\\Shaders\\Upscaling\\FidelityFX");
 			constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
@@ -69,13 +69,12 @@ namespace NativeRays
 			create.version = FFX_RADIANCECACHE_VERSION;
 			create.flags = FFX_RADIANCE_CACHE_CONTEXT_TRY_FORCE_WMMA;
 			create.maxInferenceSampleCount = pixels;
-			create.maxTrainingSampleCount = AmdTrainingCapacity(pixels);
+			create.maxTrainingSampleCount = AmdTrainingCapacity(pixels, trainingPeriod);
 			return api.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_OK && context;
 		}
 
-		void SetOrigin(float x, float y, float z, uint32_t newScope, uint64_t newGeneration, bool discontinuity)
+		void SetOrigin(float x, float y, float z, uint32_t newScope, uint64_t newGeneration, bool discontinuity, float halfExtent = 32768.f)
 		{
-			constexpr float halfExtent = 32768.f;
 			if (discontinuity || scope != newScope || generation != newGeneration || frames == 0 || std::abs(x-origin[0]) > halfExtent * 0.5f ||
 				std::abs(y-origin[1]) > halfExtent * 0.5f || std::abs(z-origin[2]) > halfExtent * 0.5f) {
 				origin = { x, y, z, 1.f / (halfExtent * 2.f) };

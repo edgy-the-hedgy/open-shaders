@@ -184,48 +184,6 @@ uint32_t DX12NativeScene::NativeLLFObservationInterval() const
 void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
-	if (control.GetExecutionPolicy().fullNative) {
-		using namespace NativeRays;
-		int cache = int(radianceCache.load(std::memory_order_relaxed));
-		const char* modes[]{ "Off", "Native spatial cache", "AMD FSR (preview)" };
-		if (ImGui::Combo("Radiance cache provider", &cache, modes, int(std::size(modes))))
-			radianceCache.store(SanitizeCacheMode(uint32_t(cache)), std::memory_order_relaxed);
-		if (cache == int(RadianceCacheMode::AmdFsr)) {
-			const auto info = primaryVisibility.GetStatus();
-			if (info.value("amdCacheActive", false))
-				ImGui::Text("AMD model epochs: %u", info.value("amdCacheFrames", 0u));
-			else
-				ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
-		}
-		int regeneration = amdRayRegeneration.load(std::memory_order_relaxed) ? 1 : 0;
-		const char* regenerationModes[]{ "Native reconstruction", "AMD FSR Ray Regeneration" };
-		if (ImGui::Combo("Ray regeneration provider", &regeneration, regenerationModes, int(std::size(regenerationModes))))
-			amdRayRegeneration.store(regeneration == 1, std::memory_order_relaxed);
-		if (regeneration == 1) {
-			const auto info = primaryVisibility.GetStatus();
-			ImGui::Text("AMD active signals: 0x%X / 0xF", info.value("amdRayRegenerationMask", 0u));
-			ImGui::TextWrapped("Unavailable signals fall back to native reconstruction.");
-			if (cache == int(RadianceCacheMode::NativeSpatial))
-				ImGui::TextWrapped("AMD indirect diffuse requires traced hit distances; the native spatial cache is bypassed for that signal.");
-		}
-		ImGui::TextWrapped("Sparse tracing requires sufficient history memory.");
-		for (size_t i = 0; i < nativeSamples.size(); ++i) {
-			ImGui::PushID(int(i));
-			ImGui::SeparatorText(SamplingPolicy::signalLabels[i]);
-			bool checker = nativeCheckerboard[i].load(std::memory_order_relaxed);
-			if (ImGui::Checkbox("Checkerboarding", &checker))
-				nativeCheckerboard[i].store(checker, std::memory_order_relaxed);
-			bool quarter = nativeQuarter[i].load(std::memory_order_relaxed);
-			if (ImGui::Checkbox("Quarter resolution (experimental)", &quarter))
-				nativeQuarter[i].store(quarter, std::memory_order_relaxed);
-			ImGui::PopID();
-		}
-		for (size_t i = 0; i < nativeSamples.size(); ++i) {
-			int count = nativeSamples[i].load(std::memory_order_relaxed);
-			if (ImGui::SliderInt(NativeRays::SamplingPolicy::labels[i], &count, NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
-				nativeSamples[i].store(count, std::memory_order_relaxed);
-		}
-	}
 	if (control.ExecutesLegacyShadows()) {
 		bool overdrive = RTShadowsOverdrive();
 		if (ImGui::Checkbox(T("menu.dx12.overdrive.rt_shadows", "RT Shadows Overdrive"), &overdrive))
@@ -238,6 +196,85 @@ void DX12NativeScene::DrawSettings()
 		if (ImGui::SliderFloat(T("menu.dx12.scene.shadow_softness", "Softness"), &softness, 0.0f, 1.0f, "%.2f"))
 			shadowSoftness.store(softness, std::memory_order_relaxed);
 		ImGui::EndDisabled();
+	}
+}
+
+namespace
+{
+	struct NativeTuningControl { const char* key; const char* label; float initial, low, high; };
+	constexpr NativeTuningControl rayControls[]{
+		{ "SecondaryReach", "Secondary ray reach", 8192.f, 256.f, 65536.f },
+		{ "SpatialDepthTolerance", "Spatial relative depth tolerance", 0.025f, 0.005f, 0.2f },
+		{ "TemporalDepthTolerance", "Temporal relative depth tolerance", 0.05f, 0.005f, 0.2f },
+		{ "HistoryAge", "Maximum history frames", 8.f, 1.f, 32.f }
+	};
+	constexpr NativeTuningControl cacheControls[]{
+		{ "CacheCellSize", "World cell size", 16.f, 2.f, 128.f },
+		{ "CacheAge", "Maximum sample age", 7.f, 0.f, 32.f },
+		{ "CacheRefreshPeriod", "Refresh period", 8.f, 1.f, 32.f },
+		{ "AmdTrainingPeriod", "Training sample period", 32.f, 8.f, 128.f },
+		{ "AmdWarmupFrames", "Warm-up frames", 16.f, 0.f, 120.f },
+		{ "AmdHalfExtent", "Cache volume half extent", 32768.f, 4096.f, 131072.f }
+	};
+	void DrawTuning(const NativeTuningControl& c, std::atomic<float>& value, bool integer)
+	{
+		float v = value.load(std::memory_order_relaxed);
+		if (integer) {
+			int i = int(v);
+			if (ImGui::SliderInt(c.label, &i, int(c.low), int(c.high), "%d", ImGuiSliderFlags_AlwaysClamp))
+				value.store(float(i), std::memory_order_relaxed);
+		} else if (ImGui::SliderFloat(c.label, &v, c.low, c.high, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+			value.store(v, std::memory_order_relaxed);
+	}
+}
+
+void DX12NativeScene::DrawRaySettings()
+{
+	using namespace NativeRays;
+	bool reconstruction = nativeReconstruction.load(std::memory_order_relaxed);
+	if (ImGui::Checkbox("Native reconstruction", &reconstruction))
+		nativeReconstruction.store(reconstruction, std::memory_order_relaxed);
+	for (size_t i = 0; i < nativeSamples.size(); ++i) {
+		int count = nativeSamples[i].load(std::memory_order_relaxed);
+		if (ImGui::SliderInt(SamplingPolicy::labels[i], &count, SamplingPolicy::minimum[i], SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
+			nativeSamples[i].store(count, std::memory_order_relaxed);
+	}
+	DrawTuning(rayControls[0], rayTuning[0], true);
+	ImGui::BeginDisabled(!reconstruction);
+	for (size_t i = 1; i < std::size(rayControls); ++i)
+		DrawTuning(rayControls[i], rayTuning[i], i == 3);
+	for (size_t i = 0; i < nativeSamples.size(); ++i) {
+		ImGui::PushID(int(i));
+		ImGui::SeparatorText(SamplingPolicy::signalLabels[i]);
+		bool checker = nativeCheckerboard[i].load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("Checkerboarding", &checker))
+			nativeCheckerboard[i].store(checker, std::memory_order_relaxed);
+		bool quarter = nativeQuarter[i].load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("Quarter resolution", &quarter))
+			nativeQuarter[i].store(quarter, std::memory_order_relaxed);
+		ImGui::PopID();
+	}
+	ImGui::EndDisabled();
+}
+
+void DX12NativeScene::DrawRadianceCacheSettings()
+{
+	using namespace NativeRays;
+	int cache = int(radianceCache.load(std::memory_order_relaxed));
+	const char* modes[]{ "Off", "Native spatial cache", "AMD FSR" };
+	if (ImGui::Combo("Radiance cache provider", &cache, modes, int(std::size(modes))))
+		radianceCache.store(SanitizeCacheMode(uint32_t(cache)), std::memory_order_relaxed);
+	if (cache == int(RadianceCacheMode::NativeSpatial)) {
+		for (size_t i = 0; i < 3; ++i)
+			DrawTuning(cacheControls[i], cacheTuning[i], i != 0);
+		ImGui::TextDisabled("Cache entries: 65536");
+	} else if (cache == int(RadianceCacheMode::AmdFsr)) {
+		for (size_t i = 3; i < std::size(cacheControls); ++i)
+			DrawTuning(cacheControls[i], cacheTuning[i], true);
+		const auto info = primaryVisibility.GetStatus();
+		ImGui::Text("AMD model epochs: %u", info.value("amdCacheFrames", 0u));
+		if (!info.value("amdCacheActive", false))
+			ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
 	}
 }
 
@@ -499,7 +536,17 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	const auto& profile = input;
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
-	amdRayRegeneration.store(profile.value("AmdRayRegeneration", false), std::memory_order_relaxed);
+	nativeReconstruction.store(profile.value("NativeReconstruction", true), std::memory_order_relaxed);
+	for (size_t i = 0; i < std::size(rayControls); ++i) {
+		const auto& c = rayControls[i];
+		const float v = profile.value(c.key, c.initial);
+		rayTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
+	for (size_t i = 0; i < std::size(cacheControls); ++i) {
+		const auto& c = cacheControls[i];
+		const float v = profile.value(c.key, c.initial);
+		cacheTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	const auto legacyCache = profile.value("RadianceCache", true) ? NativeRays::RadianceCacheMode::NativeSpatial : NativeRays::RadianceCacheMode::Off;
 	radianceCache.store(NativeRays::SanitizeCacheMode(profile.value("RadianceCacheMode", uint32_t(legacyCache))), std::memory_order_relaxed);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
@@ -535,7 +582,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "RuntimeUnificationRadius", instance ? instance->runtimeUnificationRadius.load(std::memory_order_relaxed) : SettingsDefaults::runtimeRadius },
 		{ "PreparedExclusionRadius", instance ? instance->preparedExclusionRadius.load(std::memory_order_relaxed) : SettingsDefaults::preparedRadius },
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
-		{ "AmdRayRegeneration", instance && instance->amdRayRegeneration.load(std::memory_order_relaxed) },
+		{ "NativeReconstruction", !instance || instance->nativeReconstruction.load(std::memory_order_relaxed) },
 		{ "RadianceCacheMode", uint32_t(instance ? instance->radianceCache.load(std::memory_order_relaxed) : NativeRays::RadianceCacheMode::NativeSpatial) },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
@@ -546,6 +593,10 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		output[prefix + "QuarterResolution"] = instance && instance->nativeQuarter[i].load(std::memory_order_relaxed);
 		output[NativeRays::SamplingPolicy::keys[i]] = instance ? instance->nativeSamples[i].load(std::memory_order_relaxed) : NativeRays::SamplingPolicy::defaults[i];
 	}
+	for (size_t i = 0; i < std::size(rayControls); ++i)
+		output[rayControls[i].key] = instance ? instance->rayTuning[i].load(std::memory_order_relaxed) : rayControls[i].initial;
+	for (size_t i = 0; i < std::size(cacheControls); ++i)
+		output[cacheControls[i].key] = instance ? instance->cacheTuning[i].load(std::memory_order_relaxed) : cacheControls[i].initial;
 	output["SnowOverride"] = instance && instance->snowOverride.load(std::memory_order_relaxed);
 	for (size_t i = 0; i < std::size(snowControls); ++i)
 		output[std::string("Snow") + snowControls[i].key] = instance ? instance->snowValues[i].load(std::memory_order_relaxed) : snowControls[i].initial;
@@ -761,13 +812,26 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
-	lighting.amdRayRegeneration = amdRayRegeneration.load(std::memory_order_relaxed);
+	lighting.amdRayRegeneration = false; // Experimental provider retained, but deferred.
+	lighting.nativeReconstruction = nativeReconstruction.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < lighting.rayTuning.size(); ++i)
+		lighting.rayTuning[i] = rayTuning[i].load(std::memory_order_relaxed);
+	for (size_t i = 0; i < lighting.cacheTuning.size(); ++i)
+		lighting.cacheTuning[i] = cacheTuning[i].load(std::memory_order_relaxed);
 	lighting.radianceCache = NativeRays::EffectiveCacheMode(radianceCache.load(std::memory_order_relaxed), NativeRays::kAmdRadianceCacheImplemented);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
 		lighting.sampling.counts[i] = nativeSamples[i].load(std::memory_order_relaxed);
-		lighting.sampling.checkerboard[i] = nativeCheckerboard[i].load(std::memory_order_relaxed);
-		lighting.sampling.quarter[i] = nativeQuarter[i].load(std::memory_order_relaxed);
+		lighting.sampling.checkerboard[i] = lighting.nativeReconstruction && nativeCheckerboard[i].load(std::memory_order_relaxed);
+		lighting.sampling.quarter[i] = lighting.nativeReconstruction && nativeQuarter[i].load(std::memory_order_relaxed);
 	}
+	for (size_t signal = 2; signal < 4; ++signal) {
+		if (lighting.sampling.counts[signal - 1] == 0) {
+			lighting.sampling.checkerboard[signal] = false;
+			lighting.sampling.quarter[signal] = false;
+		}
+	}
+	if (lighting.sampling.counts[1] == 0)
+		lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
 	if (mode == DX12Native::kPrimaryRendered) {
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)

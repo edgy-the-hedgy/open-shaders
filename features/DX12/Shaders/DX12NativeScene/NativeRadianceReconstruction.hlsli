@@ -10,6 +10,7 @@ struct NativeRadianceSample
     float distance;
     float2 motion;
     uint age;
+    bool temporalEligible;
 };
 
 uint PackHalf2(float2 v)
@@ -68,7 +69,7 @@ void SetNativeSignal(inout NativeRadiance r, uint signal, float3 value)
 
 uint NativeSampleState(NativeRadianceSample s)
 {
-    return (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.sampleMask << 8u) | s.age;
+    return (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.sampleMask << 8u) | (s.temporalEligible ? 4096u : 0u) | s.age;
 }
 
 void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide, uint state)
@@ -78,6 +79,7 @@ void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide, uint state)
     s.identity = guide.yz;
     s.distance = asfloat(guide.w);
     s.age = state & 255u;
+    s.temporalEligible = (state & 4096u) != 0u;
     s.lighting.sampleMask = (state >> 8u) & 15u;
     s.lighting.reflectionDistance = f16tof32(state >> 16u);
 }
@@ -162,13 +164,14 @@ void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radi
     s.motion = guides.xy;
     NativeGeometrySurface surface;
     uint primitive, firstVertex, indexBuffer;
-    if (guides.z < 0.5f && hit.distance >= 0.0f &&
+    if (hit.distance >= 0.0f &&
         ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer) &&
         any(uint2(surface.stableIdentityLow, surface.stableIdentityHigh) != 0u))
     {
         s.identity = uint2(surface.stableIdentityLow, surface.stableIdentityHigh) ^
             (uint2(surface.materialIdentityLow, surface.materialIdentityHigh) * 0x9e3779b9u);
         s.age = 1u;
+        s.temporalEligible = guides.z < 0.5f;
     }
     const uint address = NativeRadianceAddress(pixel);
     RawRadiance.Store4(address, uint4(PackNativeGuide(radiance.normal, radiance.roughness), s.identity, asuint(s.distance)));
@@ -329,7 +332,7 @@ bool ReadRayRegeneration(uint2 pixel, NativeRadianceSample center, uint signal, 
             if (any(q < 0) || any(q >= int2(Size >> 1u))) continue;
             const uint2 representative = uint2(q) * 2u + RRPhase();
             const NativeRadianceSample n = LoadNativeRaw(representative);
-            if (!CompatibleNativeSamples(center, n, 0.025f)) continue;
+            if (!CompatibleNativeSamples(center, n, RayTuning.y)) continue;
             const float3 candidate = RROutput[signal][uint2(q)].rgb;
             if (!all(isfinite(candidate)) || any(candidate < 0.0f)) continue;
             const float weight = saturate(dot(center.lighting.normal, n.lighting.normal)) /
@@ -350,20 +353,25 @@ void ReconstructRayGen()
     if (any(pixel >= Size))
         return;
     NativeRadianceSample center = LoadNativeRaw(pixel);
+    if ((GuideFlags & kNativeFilterEnabled) == 0u)
+    {
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
+        return;
+    }
     float3 rrResults[4];
     uint rrResolved = 0u;
     if (center.age != 0u)
     {
         NativeRadianceSample history = (NativeRadianceSample)0;
         bool historyValid = false;
-        if ((GuideFlags & kNativeRadianceHistoryValid) != 0u && all(isfinite(center.motion)))
+        if (center.temporalEligible && (GuideFlags & kNativeRadianceHistoryValid) != 0u && all(isfinite(center.motion)))
         {
             const float2 previousPixel = float2(pixel) + center.motion * float2(Size);
             if (all(previousPixel >= 0.0f) && all(previousPixel < float2(Size)))
             {
                 history = LoadNativeHistory(PreviousRadiance, NativeHistoryAddress(min(uint2(previousPixel + 0.5f), Size - 1u)));
-                historyValid = CompatibleNativeSamples(center, history, 0.05f);
-                if (historyValid) center.age = min(history.age + 1u, 8u);
+                historyValid = history.temporalEligible && CompatibleNativeSamples(center, history, RayTuning.z);
+                if (historyValid) center.age = min(history.age + 1u, uint(RayTuning.w));
             }
         }
         [loop] for (uint signal = 0u; signal < 4u; ++signal)
@@ -396,7 +404,7 @@ void ReconstructRayGen()
                 const int2 pos = int2(pixel) + int2(x, y);
                 if (any(pos < 0) || any(pos >= int2(Size))) continue;
                 const NativeRadianceSample n = LoadNativeRaw(uint2(pos));
-                if ((n.lighting.sampleMask & bit) == 0u || !CompatibleNativeSamples(center, n, 0.025f)) continue;
+                if ((n.lighting.sampleMask & bit) == 0u || !CompatibleNativeSamples(center, n, RayTuning.y)) continue;
                 if (signal == 3u && total > 0.0f && !CompatibleReflection(center, n)) continue;
                 if (signal == 3u && total == 0.0f) center.lighting.reflectionDistance = n.lighting.reflectionDistance;
                 const float3 v = GetNativeSignal(n.lighting, signal);

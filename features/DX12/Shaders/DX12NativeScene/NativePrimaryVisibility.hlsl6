@@ -66,6 +66,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 WinterAngles, WinterClimate, WinterMap, WinterMainTint, WinterAltTint, WinterOptions;
     uint4 WinterMainIndices, WinterAltIndices;
     float4 AmdCacheOrigin;
+    float4 RayTuning, CacheTuning;
 };
 
 struct PrimaryPayload

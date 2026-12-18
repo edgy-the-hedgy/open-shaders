@@ -182,8 +182,10 @@ void DX12Control::DrawSimpleSettings()
 		if (changed)
 			DX12::WorkloadBudget().Configure(settings.Budget);
 	}
-	ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
-	Scene().DrawSettings();
+	if (GetExecutionPolicy().legacyShadows) {
+		ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
+		Scene().DrawSettings();
+	}
 }
 
 void DX12Control::DrawSettings()
@@ -204,6 +206,14 @@ void DX12Control::DrawSettings()
 	}
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.settings", "Settings"))) {
 		DrawSimpleSettings();
+		Util::EndPillTabItem();
+	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.ray_tracing", "Ray Tracing"))) {
+		Scene().DrawRaySettings();
+		Util::EndPillTabItem();
+	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.radiance_cache", "Radiance Cache"))) {
+		Scene().DrawRadianceCacheSettings();
 		Util::EndPillTabItem();
 	}
 	if (IsActive() && developerMode && Util::BeginPillTabItem(T("menu.dx12.tab.dev", "Dev"))) {

@@ -8,7 +8,7 @@ static const uint NativeLocalShadowBudget = 8u;
 uint NativeSamples(uint signalIndex)
 {
     const uint count = min((GuidePadding.y >> (4u * signalIndex)) & 15u, 8u);
-    if (signalIndex == 1u && (GuidePadding.z & 32u) != 0u) return 1u;
+    if (count != 0u && signalIndex == 1u && (GuidePadding.z & 32u) != 0u) return 1u;
     return count;
 }
 uint NativeSignalLayout(uint signal)
@@ -30,7 +30,7 @@ bool NativeSignalActive(uint2 pixel, uint signal)
 }
 
 static const float NativeRayBias = 0.2f;
-static const float NativeSecondaryReach = 8192.0f;
+#define NativeSecondaryReach (max(RayTuning.x, 1.0f))
 
 PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
 {
@@ -422,7 +422,7 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
     {
         const uint pixelIndex = pixel.x + pixel.y * Size.x;
         uint slot;
-        if (((pixelIndex + GuidePadding.x) & 31u) == 0u)
+        if (((pixelIndex + GuidePadding.x) % max(uint(CacheTuning.w), 1u)) == 0u)
         {
             // Sparse two-bounce training: use real shadowed lighting and a
             // further diffuse gather instead of the ambient approximation.
@@ -457,7 +457,8 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
 float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDistance, bool allowAmd = true)
 {
     hitDistance = -1.0f;
-    const uint count = max(NativeSamples(1u), 1u);
+    const uint count = NativeSamples(1u);
+    if (count == 0u) return 0.0f;
     float3 sum = 0.0f;
     [loop] for (uint i = 0u; i < count; ++i)
     {
@@ -539,7 +540,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
-    if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
+    if (NativeSamples(1u) == 0u)
+        result.indirectSampled = 1u;
+    else if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
             result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
@@ -554,7 +557,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
     result.reflectedWeight = f;
-    if ((result.sampleMask & 8u) != 0u && any(f > 0.0f))
+    if (NativeSamples(2u) != 0u && (result.sampleMask & 8u) != 0u && any(f > 0.0f))
     {
         const uint count = NativeSignalLayout(3u) & 2u ? 1u : max(NativeSamples(2u), 1u);
         [loop] for (uint i = 0u; i < count; ++i)
@@ -574,7 +577,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Thin subsurface materials use the direct backlight lobe; only optical
     // interfaces trace refracted scene visibility, avoiding transparent skin.
-    if (optical && !totalInternalReflection)
+    if (NativeSamples(3u) != 0u && optical && !totalInternalReflection)
     {
         result.transmittedWeight = m.scatterColor * m.transmission * (1.0f - f);
         if (any(result.transmittedWeight > 0.0f) && dot(transmitted, transmitted) > 1e-6f &&
@@ -604,7 +607,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Alpha blended fabric is a thin sheet, not a refractive dielectric.
     // Continue the viewing ray once; retain directional opacity for the front layer.
-    if (m.sheetOpacity < 0.999f && !optical)
+    if (NativeSamples(3u) != 0u && m.sheetOpacity < 0.999f && !optical)
     {
         float distance;
         result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);

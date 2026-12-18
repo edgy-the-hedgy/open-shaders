@@ -19,7 +19,7 @@ namespace NativeRays
 	}
 	inline constexpr bool kAmdRadianceCacheImplemented = true;
 	inline constexpr uint32_t kAmdTrainingPeriod = 32;
-	constexpr uint32_t AmdTrainingCapacity(uint32_t pixels) { return pixels / kAmdTrainingPeriod + uint32_t(pixels % kAmdTrainingPeriod != 0); }
+	constexpr uint32_t AmdTrainingCapacity(uint32_t pixels, uint32_t period = kAmdTrainingPeriod) { period = period ? period : 1; return pixels / period + uint32_t(pixels % period != 0); }
 	inline constexpr const char* CacheName(RadianceCacheMode mode)
 	{
 		switch (mode) {

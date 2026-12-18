@@ -26,6 +26,8 @@ struct DX12NativeScene final
 {
 	void DrawSettings();
 	void DrawMaterialSettings();
+	void DrawRaySettings();
+	void DrawRadianceCacheSettings();
 	void DrawDevSettings();
 	bool RTShadowsOverdrive() const { return rtShadowsOverdrive.load(std::memory_order_relaxed); }
 	DX12Native::NativeLightSettings NativeLLFSpatialSettings() const { return { runtimeUnificationRadius.load(), preparedExclusionRadius.load() }; }
@@ -132,7 +134,9 @@ private:
 	std::atomic<bool> staticLightGuides{ SettingsDefaults::staticLightGuides };
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
-	std::atomic<bool> amdRayRegeneration{ false };
+	std::atomic<bool> nativeReconstruction{ true };
+	std::array<std::atomic<float>, 4> rayTuning{ 8192.f, 0.025f, 0.05f, 8.f };
+	std::array<std::atomic<float>, 6> cacheTuning{ 16.f, 7.f, 8.f, 32.f, 16.f, 32768.f };
 	std::atomic<NativeRays::RadianceCacheMode> radianceCache{ NativeRays::RadianceCacheMode::NativeSpatial };
 	std::array<std::atomic<bool>, 4> nativeCheckerboard{}, nativeQuarter{};
 	std::atomic<bool> snowOverride{ false };

@@ -34,7 +34,7 @@ bool NativeCacheKey(PrimaryPayload hit, MaterialSample m, float3 p, out uint2 ke
         return false;
     // Small world cells plus surface, material and quantized shading normal
     // prevent unrelated surfaces from sharing an irradiance estimate.
-    const uint3 cell = asuint(int3(floor(p / 16.0f)));
+    const uint3 cell = asuint(int3(floor(p / max(CacheTuning.x, 1.0f))));
     const uint3 n = uint3(round(saturate(m.normal * 0.5f + 0.5f) * 15.0f));
     const uint normal = n.x | (n.y << 4u) | (n.z << 8u);
     key.x = NativeCacheHash(cell.x ^ NativeCacheHash(cell.y) ^ s.stableIdentityLow ^ s.materialIdentityHigh);
@@ -50,7 +50,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     sampled = 1u;
     // Rotate one of four 2x2 phases. Without reconstruction trace every pixel
     // that cannot reuse a cache value, preserving raw-mode lighting.
-    const bool trace = (GuideFlags & kNativeReconstruct) == 0u ||
+    const bool trace = (GuideFlags & kNativeFilterEnabled) == 0u || (GuideFlags & kNativeCacheEnabled) == 0u ||
         ((pixel.x & 1u) | ((pixel.y & 1u) << 1u)) == (GuidePadding.x & 3u);
     if (!NativeCacheKey(hit, m, p, key, address))
     {
@@ -71,8 +71,8 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     const bool match = previous.x == stamp - 1u && stamp > 1u && all(previous.yz == key) && previousSamples > 0u;
     const float3 estimate = match ? asfloat(PreviousSpatialCache.Load3(address + 16u)) : 0.0f;
     const bool usable = match && all(isfinite(estimate));
-    const bool reuse = usable && previousAge < 7u &&
-        (!trace || (NativeCacheHash(pixel.x ^ NativeCacheHash(pixel.y) ^ stamp) & 7u) != 0u);
+    const bool reuse = usable && previousAge < uint(CacheTuning.y) &&
+        (!trace || (NativeCacheHash(pixel.x ^ NativeCacheHash(pixel.y) ^ stamp) % max(uint(CacheTuning.z), 1u)) != 0u);
     uint samples = 1u;
     if (reuse)
     {
@@ -88,7 +88,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
             return EnvironmentIrradiance(m.normal);
         }
         value = SampleDiffuse(m, p, pixel);
-        if (usable && previousAge < 7u)
+        if (usable && previousAge < uint(CacheTuning.y))
         {
             value = lerp(value, estimate, 0.5f);
             samples = min(previousSamples + 1u, 4u);

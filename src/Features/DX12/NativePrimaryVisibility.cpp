@@ -57,11 +57,11 @@ namespace DX12Native
 			std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{}, fogNearColor{}, fogFarColor{}, fogParameters{}, surfaceEnvironment{};
 			std::array<float, 4> winterAngles{}, winterClimate{}, winterMap{}, winterMainTint{}, winterAltTint{}, winterOptions{};
 			std::array<uint32_t, 8> winterTextureIndices{};
-			std::array<float, 4> amdCacheOrigin{};
+			std::array<float, 4> amdCacheOrigin{}, rayTuning{}, cacheTuning{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 784);
+		static_assert(sizeof(Constants) == 816);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -201,12 +201,15 @@ namespace DX12Native
 			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
 			std::unique_ptr<NativeRays::AmdRadianceCache> amdCache;
 			std::unique_ptr<RayRegeneration> regeneration;
-			bool regenerationRequested = false;
+			bool regenerationRequested = false, filterEnabled = true;
+			std::array<float, 4> rayTuning{};
+			std::array<float, 6> cacheTuning{};
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
-		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling, bool regenerationRequested)
+		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling, bool regenerationRequested, bool filterEnabled,
+			const std::array<float, 4>& rayTuning, const std::array<float, 6>& cacheTuning)
 		{
 			const auto pixels = uint64_t(extent.width) * extent.height;
 			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(sampling.RawBytes(extent.width, extent.height),
@@ -221,7 +224,11 @@ namespace DX12Native
 			result->cacheRequested = cacheRequested;
 			result->layoutKey = sampling.PackLayout();
 			result->regenerationRequested = regenerationRequested;
-			if (NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
+			result->filterEnabled = filterEnabled;
+			result->rayTuning = rayTuning;
+			result->cacheTuning = cacheTuning;
+			if ((filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr) &&
+				NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
 						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RawRadiance");
@@ -287,7 +294,7 @@ namespace DX12Native
 			if (cacheRequested == NativeRays::RadianceCacheMode::AmdFsr && result->scratch && pixels <= UINT32_MAX / 44u) {
 				try {
 					using Cache = NativeRays::AmdRadianceCache;
-					const auto training = NativeRays::AmdTrainingCapacity(uint32_t(pixels));
+					const auto training = NativeRays::AmdTrainingCapacity(uint32_t(pixels), uint32_t(cacheTuning[3]));
 					const std::array<uint64_t, Cache::Count> sizes{
 						pixels * sizeof(NativeRays::AmdCacheInput), pixels * sizeof(NativeRays::AmdCacheOutput),
 						uint64_t(training) * sizeof(NativeRays::AmdCacheInput), uint64_t(training) * sizeof(NativeRays::AmdCacheOutput),
@@ -301,7 +308,7 @@ namespace DX12Native
 					}
 					if (tracked + result->bytes <= allowance && bytes <= allowance - tracked - result->bytes) {
 						auto amd = std::make_unique<Cache>();
-						if (amd->Initialize(device, uint32_t(pixels))) {
+						if (amd->Initialize(device, uint32_t(pixels), uint32_t(cacheTuning[3]))) {
 							for (size_t i = 0; i < descs.size(); ++i)
 								amd->buffers[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, descs[i],
 									D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::AMDCache");
@@ -912,11 +919,11 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration) {
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration || radiance->filterEnabled != lighting.nativeReconstruction || radiance->rayTuning != lighting.rayTuning || radiance->cacheTuning != lighting.cacheTuning) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
-							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache, lighting.sampling, lighting.amdRayRegeneration);
+							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache, lighting.sampling, lighting.amdRayRegeneration, lighting.nativeReconstruction, lighting.rayTuning, lighting.cacheTuning);
 						} catch (const std::exception&) {
 							// Raw native lighting remains available under memory pressure.
 						}
@@ -987,10 +994,14 @@ namespace DX12Native
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
 					constants.guidePadding[0] = camera.identity.frame;
 					constants.guidePadding[1] = lighting.sampling.Pack();
+					constants.rayTuning = lighting.rayTuning;
+					std::copy_n(lighting.cacheTuning.begin(), 4, constants.cacheTuning.begin());
 					activeSamplingLayout.store(0, std::memory_order_relaxed);
 					if (frame->radiance) {
 						if (frame->radiance->scratch) {
 							constants.guideFlags |= kNativeReconstruct;
+							if (lighting.nativeReconstruction)
+								constants.guideFlags |= kNativeFilterEnabled;
 							constants.guidePadding[2] = lighting.sampling.PackLayout();
 							activeSamplingLayout.store(constants.guidePadding[2], std::memory_order_relaxed);
 							if (frame->radiance->previousValid && camera.historyValid)
@@ -998,10 +1009,10 @@ namespace DX12Native
 						}
 						if (auto* amd = frame->radiance->amdCache.get(); amd && !amd->failed) {
 							amd->SetOrigin(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z,
-								frame->radiance->scope, camera.identity.generation, !camera.historyValid);
+								frame->radiance->scope, camera.identity.generation, !camera.historyValid, lighting.cacheTuning[5]);
 							constants.amdCacheOrigin = amd->origin;
 							constants.guideFlags |= kNativeAmdCacheEnabled;
-							if (amd->frames >= NativeRays::kAmdWarmupFrames)
+							if (amd->frames >= uint32_t(lighting.cacheTuning[4]))
 								constants.guideFlags |= kNativeAmdCachePredict;
 						}
 						if (lighting.UsesSpatialCache() && frame->radiance->cache[0] && frame->radiance->cache[1]) {
