@@ -1121,6 +1121,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
     const bool totalInternalReflection = optical && dot(transmitted, transmitted) < 1e-6f;
     const float3 f = totalInternalReflection ? 1.0f : specularFresnel;
+    const bool destination = !optical && NeedsDestination(m);
     if (emissionOnly)
     {
         // Only emission and the authored destination belong to this pixel.
@@ -1134,6 +1135,13 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             result.directSpecular = max(total - result.direct, 0.0f);
         }
         result.indirectWeight = NativeDiffuseAlbedo(m) * (1.0f - f);
+        // The raster SSS albedo includes vertex tint, AO and diffuse lobe
+        // weighting. Capture it even when indirect ray sampling is disabled.
+        if (m.skinMask != 0u && !destination && !optical && (GuideFlags & kNativeCompositeLighting) != 0u)
+        {
+            const uint3 rgb = uint3(round(saturate(result.indirectWeight) * 255.0f));
+            result.skinGuide = m.skinMask | rgb.x | (rgb.y << 8u) | (rgb.z << 16u);
+        }
         if (NativeSamples(1u) == 0u)
         {
             result.indirectWeight = 0.0f;
@@ -1154,9 +1162,6 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
 
     const bool reflectSurface = (result.sampleMask & 8u) != 0u && any(result.reflectedWeight > 0.0f);
     const uint reflectCount = reflectSurface ? ((NativeSignalLayout(3u) & 2u) != 0u ? 1u : NativeSamples(2u)) : 0u;
-    const bool destination = !optical && NeedsDestination(m);
-    if (!destination && !optical && (GuideFlags & kNativeCompositeLighting) != 0u)
-        result.skinGuide = m.skinGuide;
     const uint samples = NativeSamples(3u);
     const bool refractSheet = destination && !emissionOnly && m.sheetRefraction > 0.0f && samples != 0u && !m.additiveEffect;
     const bool straight = destination && !refractSheet;

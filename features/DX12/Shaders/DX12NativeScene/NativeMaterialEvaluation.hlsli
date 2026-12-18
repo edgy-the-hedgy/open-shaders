@@ -59,7 +59,7 @@ struct MaterialSample
     bool hair, additiveEffect, skinProfile;
     float hairTransmission;
     float2 hairIndirect;
-    uint blendCode, skinGuide;
+    uint blendCode, skinMask;
 };
 
 bool MaterialMapLevel(NativeGeometrySurface surface, uint index, float2 uv, float mip, out float4 texel)
@@ -1123,8 +1123,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         const uint amount = uint(round(saturate(textureAlpha * (m.skinProfile ? s.pbrFuzz.w : 1.0f)) * 127.0f));
         if (amount != 0u)
         {
-            const uint3 rgb = uint3(round(saturate(m.baseColor) * 255.0f));
-            m.skinGuide = rgb.x | (rgb.y << 8u) | (rgb.z << 16u) | (amount << 24u) |
+            m.skinMask = (amount << 24u) |
                 ((s.materialFeatures & (1u << 22u)) != 0u ? 0x80000000u : 0u);
         }
     }
