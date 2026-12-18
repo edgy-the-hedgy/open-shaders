@@ -127,13 +127,14 @@ namespace NativeMaterials
 		if (!Util::IsValidTexturePath(result.diffusePath))
 			result.diffusePath.clear();
 		using EffectFlag = RE::BSShaderProperty::EShaderPropertyFlag;
-		if (!material->greyscaleTexturePath.empty()) {
-			auto palette = Util::NormalizeTexturePath(material->greyscaleTexturePath.c_str());
-			if (Util::IsValidTexturePath(palette)) {
-				if (property->flags.any(EffectFlag::kGrayscaleToPaletteColor)) result.features |= 1u;
-				if (property->flags.any(EffectFlag::kGrayscaleToPaletteAlpha)) result.features |= 2u;
-				if (result.features) result.featurePath = std::move(palette);
-			}
+		if (property->flags.any(EffectFlag::kGrayscaleToPaletteColor)) result.features |= 1u;
+		if (property->flags.any(EffectFlag::kGrayscaleToPaletteAlpha)) result.features |= 2u;
+		if (result.features) {
+			auto palette = material->greyscaleTexturePath.empty() ? std::string{} : Util::NormalizeTexturePath(material->greyscaleTexturePath.c_str());
+			if (!Util::IsValidTexturePath(palette) && material->greyscaleTexture && material->greyscaleTexture->name.c_str())
+				palette = Util::NormalizeTexturePath(material->greyscaleTexture->name.c_str());
+			if (Util::IsValidTexturePath(palette) && !palette.starts_with(NativeTextures::kDummyPrefix))
+				result.featurePath = std::move(palette);
 		}
 		// The palette bits remain isolated in features so ordinary effects retain
 		// their color sampling mode. The effect-only PBR lanes carry falloff,
@@ -187,6 +188,9 @@ namespace NativeMaterials
 			channel /= tintScale;
 		result.pbr.scales[0] = tintScale * (std::isfinite(material->baseColorScale) ? std::max(material->baseColorScale, 0.f) : 1.f);
 		result.translucencyAlpha = uint32_t(std::clamp(std::isfinite(material->baseColor.alpha) ? material->baseColor.alpha : 1.f, 0.f, 1.f) * 255.f + 0.5f);
+		// Effect.hlsl applies PropertyColor.w after the soft discard and before
+		// the alpha palette. Keep it separate from BaseColor.a in the effect ABI.
+		result.pbr.scales[3] = std::isfinite(property->alpha) ? std::clamp(property->alpha, 0.f, 1.f) : 1.f;
 		result.translucency = 4u;
 		if (geometry) {
 			const auto& runtime = geometry->GetGeometryRuntimeData();

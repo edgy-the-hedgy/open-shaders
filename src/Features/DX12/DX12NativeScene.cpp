@@ -2105,7 +2105,7 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 					color = { point.pointColor.red, point.pointColor.green, point.pointColor.blue, point.pointColor.alpha };
 				for (size_t channel = 0; channel < 3; ++channel)
 					color[channel] *= material.tint[channel] * material.pbr.scales[0];
-				color[3] *= float(material.translucencyAlpha) / 255.f;
+				color[3] *= float(material.translucencyAlpha) / 255.f * material.pbr.scales[3];
 				if (!std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
 					break;
 				auto& knot = trail.points.emplace_back(NativeRays::ParticleStripPoint{
@@ -2149,7 +2149,7 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 			color = { raw.color[i].red, raw.color[i].green, raw.color[i].blue, raw.color[i].alpha };
 		for (size_t j = 0; j < 3; ++j)
 			color[j] *= material.tint[j] * material.pbr.scales[0];
-		color[3] *= float(material.translucencyAlpha) / 255.f;
+		color[3] *= float(material.translucencyAlpha) / 255.f * material.pbr.scales[3];
 		if (color[3] > 0.f && std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
 			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color,
 				raw.rotationAngles && std::isfinite(raw.rotationAngles[i]) ? raw.rotationAngles[i] : 0.f,

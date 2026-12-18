@@ -579,7 +579,7 @@ namespace DX12Native
 					part.alphaComparison = (uint32_t(alpha->alphaFlags) >> 10u) & 7u;
 					part.alphaThreshold = float(alpha->alphaThreshold) / 255.f;
 					part.vertexAlpha = (flags & NativeGeometry::kGeometryHasColor) != 0;
-					part.materialAlpha = float(part.material.translucencyAlpha) / 255.f;
+					part.materialAlpha = float(part.material.translucencyAlpha) / 255.f * part.material.pbr.scales[3];
 				}
 				return;
 			}

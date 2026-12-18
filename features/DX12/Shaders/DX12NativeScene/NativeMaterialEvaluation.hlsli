@@ -401,23 +401,16 @@ bool EvaluateLandscapeLayers(uint3 indices, float3 bary, NativeGeometrySurface s
 
 #include "NativeProceduralMaterials.hlsli"
 
-// The per-draw projected UV basis only exists in the engine's vertex constants.
-// Use the live mesh bound as a projector and keep wrapping in material space.
-float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
-{
-    if (!planar)
-    {
-        float angle = dot(relative.xy, relative.xy) > 1e-10f ? atan2(relative.x, relative.y) : 0.0f;
-        return float2(abs(angle) * 0.318309886f, 0.5f + relative.z);
-    }
-    const float3 n = abs(normal);
-    return 0.5f + (n.z >= max(n.x, n.y) ? relative.xy : (n.y > n.x ? relative.xz : relative.yz));
-}
-
-void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float3 view,
+void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float falloff,
     float2 uv, float4 vertex, float2 dx, float2 dy)
 {
-    m.effectSoftDepth = s.pbrScales.z;
+    if ((s.materialFeatures & 3u) != 0u && !NativeTextureReady(s.featureIndex))
+    {
+        m.emission = 0.0f;
+        m.sheetOpacity = 0.0f;
+        m.blendCode = 0u;
+        return;
+    }
     if (s.pbrExtra.y > 0.5f)
     {
         const float3 relative = (position - s.pbrCoat.xyz) * s.pbrCoat.w;
@@ -438,23 +431,15 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
         }
     }
     if (s.pbrExtra.z < 0.5f) vertex.rgb = 1.0f;
-    if (s.pbrExtra.w < 0.5f) vertex.a = 1.0f;
-    float falloff = 1.0f;
-    if (s.pbrExtra.x > 0.5f)
-    {
-        const float cosine = saturate(abs(dot(view, m.normal)));
-        const float4 curve = s.pbrSubsurface;
-        const float width = curve.y - curve.x;
-        const float phase = abs(width) > 1e-5f ? saturate((cosine - curve.x) / width) : step(curve.x, cosine);
-        falloff = saturate(lerp(curve.z, curve.w, phase * phase * (3.0f - 2.0f * phase)));
-    }
-    const float4 effectTint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb,
-        falloff * vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
-    const float4 shaded = NativeEffectColor(texel, effectTint, s.featureIndex, s.materialFeatures);
+    const float base = NativeEffectBaseAlpha(s, texel.a, vertex.a, falloff);
+    const float4 tint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb, base * s.pbrScales.w);
+    const float4 shaded = NativeEffectColor(texel, tint, s.featureIndex, s.materialFeatures & 1u);
     m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
-    // ONE + ONE bypasses source alpha. Apply the angular mask here exactly once.
     if (m.blendCode == 1u) m.emission *= falloff;
-    m.sheetOpacity = saturate(shaded.a);
+    m.sheetOpacity = saturate(tint.a);
+    m.effectSoftDepth = s.pbrScales.z;
+    if ((s.materialFeatures & 2u) != 0u)
+        m.sheetOpacity = NativeEffectPaletteAlpha(s.featureIndex, texel.a, m.sheetOpacity);
     m.additiveEffect = (s.translucency & 255u) == 5u;
     m.baseColor = 0.0f;
     m.specular = 0.0f;
@@ -596,7 +581,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float3 w;
     float4 chart;
     bool hasAttributes = false;
-    if (indexed && (s.flags & kGeometryHasUV) != 0u)
+    const bool generatedUV = s.materialKind == MaterialEffect && (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f);
+    if (indexed && ((s.flags & kGeometryHasUV) != 0u || generatedUV))
         hasAttributes = LoadAttributes(hit, s, indices, firstVertex, a, b, c, w, chart);
     if (!hasAttributes)
     {
@@ -613,7 +599,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             {
                 m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
                 if (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f)
-                    EvaluateNativeEffect(m, s, worldPosition, view, float2(0, 0), float4(1, 1, 1, 1), 0.0f, 0.0f);
+                {
+                    const float mask = s.pbrExtra.x > 0.5f ?
+                        NativeEffectAngularMask(s.pbrSubsurface, worldPosition - PositionAdjust.xyz, m.normal) : 1.0f;
+                    EvaluateNativeEffect(m, s, worldPosition, mask, float2(0, 0), float4(1, 1, 1, 1), 0.0f, 0.0f);
+                }
                 else
                 {
                     m.blendCode = 0u;
@@ -680,7 +670,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     {
         const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
             UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
-        EvaluateNativeEffect(m, s, worldPosition, view, uv, vertex, meshDx * s.uvTransform.xy, meshDy * s.uvTransform.xy);
+        const float mask = NativeEffectMask(s, a, b, c, w, worldPosition, m.geometricNormal, edge1, edge2);
+        EvaluateNativeEffect(m, s, worldPosition, mask, uv, vertex, meshDx * s.uvTransform.xy, meshDy * s.uvTransform.xy);
         return m;
     }
     const bool tangentValid = !posedModel && (s.flags & (kGeometryHasTangent | kGeometryHasHandedness)) == (kGeometryHasTangent | kGeometryHasHandedness) &&
