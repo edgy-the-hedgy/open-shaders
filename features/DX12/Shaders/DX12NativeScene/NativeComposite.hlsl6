@@ -41,19 +41,23 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
         const uint4 info = EffectTiles.Load4(address + 16u);
         const float depth = asfloat(info.x);
         if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
-        NativeGeometrySurface surface = (NativeGeometrySurface)0;
-        surface.materialIndex = info.z;
-        float4 texel;
-        const float4 transform = asfloat(EffectTiles.Load4(address + 48u));
-        if (!NativeTextureReady(surface.materialIndex)) continue;
-        uint width, height;
-        DiffuseTextures[NonUniformResourceIndex(info.z)].GetDimensions(width, height);
-        const float2 footprint = float2(width, height) * abs(transform.xy) / max(2.0f * rect.zw, 1.0f);
-        const float mip = log2(max(1.0f, max(footprint.x, footprint.y)));
-        if (!SampleSourceDiffuseLevel(surface, uv * transform.xy + transform.zw, mip, texel)) continue;
-        const float4 tint = asfloat(EffectTiles.Load4(address + 32u));
         const uint2 palette = EffectTiles.Load2(address + 64u);
-        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y);
+        float4 texel = 1.0f;
+        if ((palette.y & 16u) == 0u)
+        {
+            NativeGeometrySurface surface = (NativeGeometrySurface)0;
+            surface.materialIndex = info.z;
+            surface.clampMode = (palette.y >> 2u) & 3u;
+            const float4 transform = asfloat(EffectTiles.Load4(address + 48u));
+            if (!NativeTextureReady(surface.materialIndex)) continue;
+            uint width, height;
+            DiffuseTextures[NonUniformResourceIndex(info.z)].GetDimensions(width, height);
+            const float2 footprint = float2(width, height) * abs(transform.xy) / max(2.0f * rect.zw, 1.0f);
+            const float mip = log2(max(1.0f, max(footprint.x, footprint.y)));
+            if (!SampleSourceDiffuseLevel(surface, uv * transform.xy + transform.zw, mip, texel)) continue;
+        }
+        const float4 tint = asfloat(EffectTiles.Load4(address + 32u));
+        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y & 3u);
         if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
         const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;
         const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
@@ -61,7 +65,25 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
         const float fade = abs(scene.w) < 1e-6f ? 1.0f :
             saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
         const float alpha = saturate(shaded.a) * fade;
-        const float4 fog = NativeAtmosphere(z, 0.0f);
+        if ((palette.y & 32u) != 0u)
+        {
+            // Displace a stable pre-effect image, with the original depth test
+            // repeated at the displaced pixel to prevent foreground smearing.
+            const float2 gradient = texel.rg * 2.0f - 1.0f;
+            const float2 displacement = float2(dot(gradient, float2(rotation.x, -rotation.y)), dot(gradient, rotation.yx));
+            const int2 offset = int2(round(displacement * min(12.0f, min(rect.z, rect.w) * 0.1f)));
+            const int2 sampleAt = clamp(int2(pixel) + offset, int2(0, 0), int2(Size) - 1);
+            const float displacedDepth = UpscaleDepth[sampleAt];
+            if ((GuideFlags & 2u) != 0u ? depth < displacedDepth : depth > displacedDepth) continue;
+            const uint sceneIndex = max(DiffuseCount, 1u);
+            const float3 displaced = DiffuseTextures[sceneIndex].Load(int3(sampleAt, 0)).rgb;
+            color.rgb = lerp(color.rgb, displaced, alpha);
+            coverage += (1.0f - coverage) * alpha;
+            continue;
+        }
+        const float3 toParticle = mul((float3x3)InverseView, particleView.xyz / max(abs(particleView.w), 1e-6f));
+        const float radialDistance = length(toParticle);
+        const float4 fog = NativeAtmosphere(radialDistance, toParticle.z / max(radialDistance, 1e-6f));
         const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
         const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
         const float3 source = additive ? rgb : rgb + fog.rgb;

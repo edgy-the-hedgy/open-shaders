@@ -28,6 +28,7 @@ namespace NativeRays
 	{
 		std::array<float, 4> positionRadius{}, color{};
 		float angle = 0.f;
+		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 	};
 	struct ParticleEmitter
 	{
@@ -35,7 +36,8 @@ namespace NativeRays
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		float aspect = 1.f, softDepth = 0.f;
 		uint32_t alphaTest = 0;
-		uint32_t paletteFlags = 0;
+		uint32_t paletteFlags = 0, clampMode = 0;
+		bool textureless = false, distortion = false;
 		uint32_t blendCode = 0;
 		std::vector<Particle> particles;
 	};

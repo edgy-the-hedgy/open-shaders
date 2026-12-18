@@ -1517,6 +1517,38 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 #endif
 }
 
+namespace
+{
+	// IndexedTexCoord in Effect.hlsl stores (uOffset,uScale,vOffset,vScale).
+	// A subtexture table alone cannot tell us the current animated frame.
+	template <class Data>
+	std::array<float, 4> ParticleUV(const Data& stream, uint32_t i, const std::array<float, 4>& materialUV)
+	{
+		if (!stream.subtextureOffsets || !stream.subTextureOffsetsCount || stream.subTextureOffsetsCount > 256u)
+			return materialUV;
+		uint32_t frame = 0;
+		if (stream.subTextureOffsetsCount > 1u) {
+			if constexpr (requires { stream.subTextureIndices[i]; }) {
+				if (!stream.subTextureIndices) return materialUV;
+				frame = uint32_t(stream.subTextureIndices[i]);
+			} else if constexpr (requires { stream.subtextureIndices[i]; }) {
+				if (!stream.subtextureIndices) return materialUV;
+				frame = uint32_t(stream.subtextureIndices[i]);
+			} else {
+				return materialUV;
+			}
+			if (frame >= stream.subTextureOffsetsCount) return materialUV;
+		}
+		const auto& offset = stream.subtextureOffsets[frame];
+		if (!std::isfinite(offset.red) || !std::isfinite(offset.green) ||
+			!std::isfinite(offset.blue) || !std::isfinite(offset.alpha) ||
+			offset.green <= 0.f || offset.alpha <= 0.f)
+			return materialUV;
+		return { offset.green * materialUV[0], offset.alpha * materialUV[1],
+			offset.red * materialUV[0] + materialUV[2], offset.blue * materialUV[1] + materialUV[3] };
+	}
+}
+
 void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 {
 	const auto scope = nativeSceneScope.load(std::memory_order_acquire);
@@ -1547,7 +1579,8 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		return;
 	const auto& geometryRuntime = geometry.GetGeometryRuntimeData();
 	const auto material = NativeMaterials::CaptureEffectMaterial(geometryRuntime.shaderProperty.get(), &geometry);
-	if (material.diffusePath.empty())
+	const bool textureless = material.translucency != 0u && material.pbr.scales[1] > 0.5f;
+	if (material.diffusePath.empty() && !textureless)
 		return;
 	const auto origin = system.GetParticleSystemRuntimeData().isWorldspace ? RE::NiPoint3{} :
 		(geometry.GetModelData().modelBound.radius * geometry.world.scale != geometry.worldBound.radius ?
@@ -1560,6 +1593,10 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		emitter.softDepth = effectMaterial->softFalloffDepth;
 	if (std::isfinite(raw.aspectRatio) && raw.aspectRatio > 0.f)
 		emitter.aspect = raw.aspectRatio;
+	using ParticleFlag = RE::BSShaderProperty::EShaderPropertyFlag;
+	emitter.distortion = !textureless && geometryRuntime.shaderProperty->flags.any(ParticleFlag::kRefraction, ParticleFlag::kTempRefraction);
+	emitter.textureless = textureless;
+	emitter.clampMode = material.clampMode;
 	emitter.texture = material.diffusePath;
 	emitter.palette = material.featurePath;
 	emitter.paletteFlags = material.features;
@@ -1579,7 +1616,8 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		color[3] *= float(material.translucencyAlpha) / 255.f;
 		if (color[3] > 0.f && std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
 			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color,
-				raw.rotationAngles && std::isfinite(raw.rotationAngles[i]) ? raw.rotationAngles[i] : 0.f });
+				raw.rotationAngles && std::isfinite(raw.rotationAngles[i]) ? raw.rotationAngles[i] : 0.f,
+				ParticleUV(raw, i, emitter.uvTransform) });
 	}
 	if (!emitter.particles.empty()) {
 		particleFrame.count += uint32_t(emitter.particles.size());

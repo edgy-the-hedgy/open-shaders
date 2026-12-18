@@ -90,8 +90,8 @@ namespace DX12Native
 
 		// Per-tile lists have a separate frame-owned upload from the light inventory. Offsets
 		// are absolute bytes. A tile retains its nearest layers on overflow.
-		void AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
-			const std::vector<std::array<uint32_t, 2>>& textures)
+		bool AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
+			const std::vector<std::array<uint32_t, 2>>& textures, bool distortionReady)
 		{
 			constexpr uint32_t tileSize = 32, maxLayers = 64;
 			struct Sprite {
@@ -116,7 +116,9 @@ namespace DX12Native
 			sprites.reserve(frame.count);
 			for (size_t i = 0; i < frame.emitters.size(); ++i) {
 				const auto& emitter = frame.emitters[i];
-				if (textures[i][0] >= c.diffuseCount) continue;
+				if (!emitter.textureless && textures[i][0] >= c.diffuseCount) continue;
+				const uint32_t flags = (emitter.paletteFlags & 3u) | ((emitter.clampMode & 3u) << 2u) |
+					(emitter.textureless ? 16u : 0u) | (emitter.distortion && distortionReady ? 32u : 0u);
 				for (const auto& particle : emitter.particles) {
 					const auto& pos = particle.positionRadius;
 					const float x = pos[0] - c.positionAdjust.x, y = pos[1] - c.positionAdjust.y, z = pos[2] - c.positionAdjust.z;
@@ -129,14 +131,14 @@ namespace DX12Native
 					const float depth = clip(2) / w;
 					if (!(depth >= 0.f && depth <= 1.f)) continue;
 					const Sprite sprite{ px, py, rx, ry, depth, pos[3], textures[i][0], emitter.blendCode, particle.color,
-						emitter.uvTransform, textures[i][1], emitter.paletteFlags, std::cos(particle.angle), std::sin(particle.angle),
+						particle.uvTransform, textures[i][1], flags, std::cos(particle.angle), std::sin(particle.angle),
 						emitter.softDepth, emitter.alphaTest };
 					const float hx = sprite.HalfWidth(), hy = sprite.HalfHeight();
 					if (px + hx >= 0 && px - hx < c.width && py + hy >= 0 && py - hy < c.height)
 						sprites.push_back(sprite);
 				}
 			}
-			if (sprites.empty()) return;
+			if (sprites.empty()) return false;
 			const bool reverse = (c.guideFlags & 2u) != 0;
 			std::stable_sort(sprites.begin(), sprites.end(), [reverse](const Sprite& a, const Sprite& b) {
 				return reverse ? a.depth > b.depth : a.depth < b.depth;
@@ -166,6 +168,7 @@ namespace DX12Native
 				words[table + i*2 + 1] = uint32_t(list.size());
 				words.insert(words.end(), list.rbegin(), list.rend());
 			}
+			return distortionReady && std::ranges::any_of(sprites, [](const auto& sprite) { return (sprite.flags & 32u) != 0u; });
 		}
 
 		struct Pipeline
@@ -458,7 +461,7 @@ namespace DX12Native
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure, distortionSource;
 			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -688,10 +691,10 @@ namespace DX12Native
 			const size_t bufferCount = staticCount + dynamic.buffers.size();
 			const size_t geometryCount = std::max<size_t>(1, bufferCount);
 			const size_t diffuseCount = std::max<size_t>(1, diffuse.size());
-			if (geometryCount + diffuseCount + kImageUavCount > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+			if (geometryCount + diffuseCount + kImageUavCount + 1 > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
 				throw std::runtime_error("NativeGeometry descriptor heap capacity exceeded");
 			D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				frame.traversal ? uint32_t(kImageUavCount + geometryCount + diffuseCount) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+				frame.traversal ? uint32_t(kImageUavCount + geometryCount + diffuseCount + 1) : 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 			// A new actor pose must not rewrite the unchanged static world descriptors.
 			const bool reuseHeap = frame.descriptors && frame.descriptors->GetDesc().NumDescriptors >= heap.NumDescriptors;
 			const bool sameStatic = frame.descriptorGeometry == geometry;
@@ -1093,7 +1096,7 @@ namespace DX12Native
 				if (pipeline && pipeline->composite.HasParticles() && frame->particleLoads && lighting.particles) {
 					dynamicBindings.textures.IndexExisting();
 					for (const auto& emitter : lighting.particles->emitters)
-						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0),
+						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0 || emitter.distortion),
 							dynamicBindings.textures.Add(emitter.palette, false) });
 				}
 				EnvironmentConstants environment;
@@ -1358,9 +1361,39 @@ namespace DX12Native
 						lightInventoryPresent = bool(lighting.inventory);
 						++lightGridSerial;
 					}
+					bool copyDistortion = false;
 					if (!particleTextures.empty()) {
 						std::vector<uint32_t> effectWords;
-						AppendParticles(effectWords, constants, *lighting.particles, particleTextures);
+						const bool distortion = !lighting.cacheOverlay && std::ranges::any_of(lighting.particles->emitters,
+							[](const auto& emitter) { return emitter.distortion; });
+						if (distortion && !frame->distortionSource) {
+							const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, constants.width, constants.height, 1, 1);
+							const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+							const auto tracked = TrackedBytes();
+							const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
+							D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
+							if (bytes && tracked < allowance && bytes <= allowance - tracked &&
+								SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+								(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) {
+								try {
+									frame->distortionSource = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc,
+										D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"NativeComposite::DistortionSource");
+									if (frame->distortionSource) frame->allocationBytes += bytes;
+								} catch (const std::exception&) {
+									// Retain the emitter's authored blend when a scene copy cannot fit.
+								}
+							}
+						}
+						if (distortion && frame->distortionSource) {
+							// One descriptor after all material SRVs. It is not a material and
+							// must never be addressed through the diffuse readiness buffer.
+							const size_t index = kImageUavCount + std::max<size_t>(1, constants.geometryBufferCount) +
+								std::max<size_t>(1, constants.diffuseCount);
+							auto handle = frame->descriptors->GetCPUDescriptorHandleForHeapStart();
+							handle.ptr += index * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+							device->CreateShaderResourceView(frame->distortionSource.get(), nullptr, handle);
+						}
+						copyDistortion = AppendParticles(effectWords, constants, *lighting.particles, particleTextures, distortion && bool(frame->distortionSource));
 						const auto bytes = effectWords.size() * sizeof(uint32_t);
 						if (bytes) {
 							if (!frame->effectTiles || frame->effectTiles->GetDesc().Width < bytes)
@@ -1511,8 +1544,22 @@ namespace DX12Native
 					}
 					// Lighting and reconstruction are complete. Reuse the root signature
 					// and replace only the grid SRV for screen-space effects.
-					if (constants.padding[2])
+					if (constants.padding[2]) {
 						commands->SetComputeRootShaderResourceView(10, frame->effectTiles->GetGPUVirtualAddress());
+						if (copyDistortion) {
+							// Never read neighboring pixels from the UAV being composited.
+							auto* source = frame->color->resource.get();
+							auto* copy = frame->distortionSource.get();
+							D3D12_RESOURCE_BARRIER transitions[]{
+								CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+								CD3DX12_RESOURCE_BARRIER::Transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+							};
+							commands->ResourceBarrier(2, transitions);
+							commands->CopyResource(copy, source);
+							for (auto& barrier : transitions) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+							commands->ResourceBarrier(2, transitions);
+						}
+					}
 					if (!(constants.guideFlags & kNativeCacheOverlay))
 						pipeline->composite.Record(commands, constants.width, constants.height,
 							constants.padding[2] != 0, bool(frame->exposure), repeatExposure);
