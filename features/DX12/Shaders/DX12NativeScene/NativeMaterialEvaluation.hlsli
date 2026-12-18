@@ -20,7 +20,8 @@ struct MaterialSample
     float roughness, metallic, ao, specular, transmission, sheetOpacity;
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
-    float coatSpecular, fuzzRoughness, subsurfaceBalance;
+    float coatSpecular, fuzzRoughness, subsurfaceBalance, subsurfaceShare, treeWeight;
+    bool thinSurface, pbrSurface;
     float skinSecondaryRoughness, skinSecondaryWeight;
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
@@ -717,6 +718,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     m.tangent = (m.kind == MaterialHair || (m.kind == MaterialPBR && (s.materialFeatures & 16u) != 0u)) ? bitangent : tangent;
     float4 texel;
+    m.treeWeight = (s.materialFeatures & 2097152u) != 0u ? 1.0f : 0.0f;
+    m.pbrSurface = m.kind == MaterialPBR || (m.kind == MaterialLandscape && s.pbrExtra.y >= 0.0f);
     const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
     if (!landscape && m.kind == MaterialLandscape)
         m.paintedSnow = float(uint(s.pbrExtra.x) & 1u);
@@ -747,7 +750,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float3 pbrTint = NativeDecodeColor(vertexColor);
     if (m.kind == MaterialLandscape && s.pbrExtra.y < 0.0f)
         pbrTint /= max(max(pbrTint.r, max(pbrTint.g, pbrTint.b)), 1e-6f);
-    if (m.kind == MaterialPBR || (m.kind == MaterialLandscape && s.pbrExtra.y >= 0.0f))
+    if (m.pbrSurface)
     {
         if (primary && m.kind == MaterialPBR && s.landPbrScales[3].y > 1.1f)
             PrepareNativeGlints(s.landPbrScales[3], originalUv, dx, dy, 1.0f, m);
@@ -884,7 +887,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     if (m.kind == MaterialPBR)
     {
         const uint flags = s.materialFeatures;
-        if ((flags & 8u) != 0u)
+        m.thinSurface = (flags & (8u | 65536u)) != 0u || (m.treeWeight > 0.0f && (flags & 1u) != 0u);
+        if (m.thinSurface)
         {
             const float4 thin = s.landPbrScales[2];
             const bool backFace = validTriangle && dot(geometric, view) < 0.0f;
@@ -900,9 +904,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.scatterColor *= texel.rgb * pbrTint;
                 thickness *= texel.a;
             }
-            else if ((flags & 8u) != 0u)
-                m.scatterColor *= m.baseColor;
-            m.transmission = 0.35f * (1.0f - saturate(thickness));
+            else if (m.thinSurface)
+                m.scatterColor *= m.baseColor * (1.0f - m.metallic);
+            m.subsurfaceShare = 1.0f - saturate(thickness);
             m.subsurfaceBalance = saturate(s.pbrExtra.z);
         }
         if ((flags & 2u) != 0u)
@@ -945,19 +949,13 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if ((flags & 32768u) != 0u && MaterialMapLevel(s, s.heightIndex, uv, NativeMapMip(s.heightIndex, dx, dy), texel))
                 m.fuzzRoughness = saturate(texel.g);
         }
-        if ((flags & 65536u) != 0u && (flags & 1u) == 0u)
-        {
-            m.transmission = 0.35f;
-            m.scatterColor = m.baseColor;
-        }
-        // TruePBR thin surfaces are sheets, not dielectric volumes. Keep
-        // their scattering in the direct/indirect diffuse lobes, not refraction.
+        // Thin scattering is a lighting term. Visibility stays with alpha coverage.
         m.hair = (flags & 16u) != 0u;
         if (m.hair)
         {
-            m.hairGloss = max(2.0f, 2.0f / max(m.roughness * m.roughness, 0.01f) - 2.0f);
+            m.hairGloss = max(2.0f, 2.0f / max(pow(m.roughness, 4.0f), 1e-5f) - 2.0f);
             m.hairMode = m.hairSpecular = m.hairDiffuse = 1.0f;
-            m.hairTransmission = m.transmission;
+            m.hairTransmission = 1.0f;
             m.hairAbsorption = -log(clamp(m.baseColor, 0.02f, 0.999f));
         }
     }
@@ -971,7 +969,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.hairMode = s.pbrScales.w;
         m.hairIndirect = s.pbrCoat.zy;
         m.hairTransmission = s.pbrExtra.w;
-        m.roughness = m.hairMode > 0.5f ? 1.0f : sqrt(2.0f / (2.0f + m.hairGloss * 0.75f));
+        m.roughness = m.hairMode > 0.5f ? 1.0f : pow(2.0f / (2.0f + m.hairGloss * 0.75f), 0.25f);
         m.specular = 0.0465f;
         m.specularTint = 1.0f;
         const float luminance = dot(m.baseColor, float3(0.2126f, 0.7152f, 0.0722f));
@@ -1012,8 +1010,6 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.specular = useFresnel && FresnelEnvironment.w > 0.0f ? 0.027f : saturate(0.08f * s.pbrScales.x * nativeSpecularMask);
         m.specularTint = 1.0f;
     }
-    else if (m.kind == MaterialFoliage)
-        m.transmission = 0.35f;
     else if ((m.kind == MaterialLandscape && !landscape) || m.kind == MaterialDistant)
         m.roughness = max(m.roughness, 0.5f);
     if (!m.skinProfile && !m.hair && m.kind != MaterialLandscape && m.kind != MaterialPBR)
@@ -1057,7 +1053,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         // character through the underlying skin or an adjacent strand.
         m.sheetOpacity = 1.0f;
         m.sheetRefraction = 0.0f;
-        m.transmission = 0.0f;
+        m.transmission = m.subsurfaceShare = m.treeWeight = 0.0f;
         m.blendCode = 0u;
     }
     else if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&

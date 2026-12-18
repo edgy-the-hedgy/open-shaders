@@ -237,6 +237,48 @@ float NativeGlintDistribution(MaterialSample m, float3 halfVector, float ggx, fl
     return ggx * lerp(1.0f, lerp(rows.x, rows.y, f.y) / probability, m.glintWeight);
 }
 
+float3 NativeDiffuseAlbedo(MaterialSample m)
+{
+    float3 albedo = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission);
+    if (m.thinSurface)
+        albedo = lerp(albedo, m.scatterColor, m.subsurfaceShare);
+    else
+        albedo += m.scatterColor * (m.subsurfaceShare / NativePi);
+    return (albedo + m.baseColor * (m.treeWeight * MaterialLighting.z)) * m.hairIndirect.x * m.ao;
+}
+
+float3 NativeMaterialScattering(MaterialSample m, float3 view, float3 light, float3 f)
+{
+    const float cosine = dot(m.normal, light);
+    const float forward = saturate(-dot(view, light));
+    float3 scatter = 0.0f;
+    if (m.subsurfaceShare > 0.0f)
+    {
+        if (m.thinSurface)
+        {
+            // PBRMath splits the incident energy into reflection, front
+            // scattering and light exiting the back of the sheet.
+            const float3 front = m.scatterColor * ((1.0f - m.subsurfaceBalance) * m.subsurfaceShare);
+            const float3 back = saturate((m.baseColor * (1.0f - m.metallic) + m.scatterColor * m.subsurfaceBalance) * m.subsurfaceShare);
+            const float visibility = 1.0f - saturate(4.0f * dot(m.geometricNormal, light));
+            scatter = front * saturate(cosine) + back * (visibility * saturate(-cosine));
+        }
+        else
+        {
+            const float back = saturate(saturate(cosine) * (1.0f - m.subsurfaceShare) + m.subsurfaceShare) * 0.5f;
+            scatter = m.scatterColor * lerp(back, 1.0f, exp2((forward - 1.0f) * 12.234f)) * m.subsurfaceShare;
+        }
+    }
+    if (m.treeWeight > 0.0f && MaterialLighting.y > 0.0f)
+    {
+        const float d = 1.0f + forward * forward * (0.36f - 1.0f);
+        const float wrapped = saturate(0.5f - cosine) / 2.25f;
+        const float lobe = saturate(-cosine) + wrapped * 0.36f / (d * d);
+        scatter += m.baseColor * (lobe * m.treeWeight);
+    }
+    return scatter * (1.0f - f) / NativePi;
+}
+
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     if (m.skinProfile)
@@ -258,9 +300,9 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
     const float3 f = NativeMaterialFresnel(m, vh);
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
-    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
-    const float scatteringCosine = lerp(nl, saturate(-dot(m.normal, light)), m.subsurfaceBalance);
-    const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * scatteringCosine / NativePi : 0.0f;
+    const float reflectedShare = m.thinSurface ? 1.0f - m.subsurfaceShare : 1.0f;
+    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * reflectedShare * m.baseColor / NativePi;
+    const float3 back = NativeMaterialScattering(m, view, light, f);
     const float coatA = m.coatRoughness * m.coatRoughness;
     const float coatA2 = coatA * coatA;
     const float coatNh = saturate(dot(m.coatNormal, halfVector));
@@ -272,8 +314,10 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
     const float3 coatF = Fresnel(m.coatSpecular.xxx, vh) * m.coatColor * m.coat;
     const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * coatGeometry / max(4.0f * coatNv * coatNl, 1e-4f);
     const float3 fuzzLobe = m.fuzzColor * m.fuzz * pow(1.0f - nv, lerp(6.0f, 1.0f, saturate(m.fuzzRoughness))) / NativePi;
-    diffuseLobe = (diffuse * (1.0f - coatF) + fuzzLobe) * nl + back;
-    return diffuseLobe + specular * (1.0f - coatF) * nl + coatLobe * coatNl;
+    const float microShadow = m.pbrSurface ?
+        lerp(1.0f, saturate((nl + 0.1f) * rsqrt(1.0000001f - saturate(m.ao))), MaterialLighting.x) : 1.0f;
+    diffuseLobe = (diffuse * (1.0f - coatF) + fuzzLobe) * (nl * microShadow) + back;
+    return diffuseLobe + (specular * (1.0f - coatF) * nl + coatLobe * coatNl) * microShadow;
 }
 
 float3 EnvironmentIrradiance(float3 direction)
@@ -793,7 +837,7 @@ bool QueueAmdSample(PrimaryPayload hit, MaterialSample m, float3 q, float3 direc
         training.normal = m.normal;
         training.geometric = m.geometricNormal;
         training.fog = NativeAtmosphere(hit.distance, direction.z);
-        training.throughput = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao *
+        training.throughput = NativeDiffuseAlbedo(m) *
             (1.0f - NativeMaterialFresnel(m, saturate(dot(m.normal, -direction))));
         training.pending = true;
         return false;
@@ -855,7 +899,9 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
         float3 local = m.emission;
         if (m.kind != MaterialEffect)
         {
-            local += m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission);
+            const float3 ambientNormal = m.treeWeight > 0.0f && MaterialLighting.w > 0.0f && dot(m.normal, -direction) < 0.0f ?
+                -m.normal : m.normal;
+            local += NativeDiffuseAlbedo(m) * EnvironmentIrradiance(ambientNormal);
             // Transparent first hits continue on this same ray. No repeat TLAS
             // lookup or repeated material decode when the cache is ineligible.
             bool query = false;
@@ -1023,8 +1069,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             const float3 total = DirectLightingLobes(m, p, view, true, result.direct, result.sampleMask & 3u);
             result.directSpecular = max(total - result.direct, 0.0f);
         }
-        result.indirectWeight = m.baseColor * m.hairIndirect.x * (1.0f - f) *
-            (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
+        result.indirectWeight = NativeDiffuseAlbedo(m) * (1.0f - f);
         if (NativeSamples(1u) == 0u)
         {
             result.indirectWeight = 0.0f;

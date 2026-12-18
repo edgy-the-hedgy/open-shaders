@@ -45,4 +45,5 @@ cbuffer PrimaryInputs : register(b0)
     float4 FresnelBase; // enabled, minimum F0, base multiplier, specular roughness blend
     float4 FresnelEnvironment; // roughness, cubemap and complex multipliers, eye response
     uint4 MaterialOptions; // complex, mesh relief, legacy terrain relief, height blend/shadows/warp fix
+    float4 MaterialLighting; // PBR microshadow strength, tree scatter, ambient boost, ambient flip
 };

@@ -418,8 +418,10 @@ namespace NativeMaterials
 		if (validSource(alphaSource) && result.diffusePath.empty())
 			result.diffusePath = alphaSource;
 		// Start with the NIF technique. Only that technique can assign specialized slots.
-		if (feature == Feature::kTreeAnim)
+		if (feature == Feature::kTreeAnim) {
 			result.kind = Kind::Foliage;
+			result.features |= kTreeAnimation;
+		}
 		// Full Native leaves TruePBR's material replacement inactive, so this is
 		// the original six-layer landscape layout (base plus five additional tiles).
 		if (IsLayeredTerrain(feature)) {
@@ -595,8 +597,8 @@ namespace NativeMaterials
 		if ((result.features & kModelSpaceNormal) && result.kind != Kind::PBR && result.kind != Kind::Landscape &&
 			result.kind != Kind::Distant)
 			result.glossPath = authoredOrLive(7u, lighting.specularBackLightingTexture);
-		if (std::isfinite(lighting.specularPower) && lighting.specularPower > 0.0f)
-			result.roughness = std::clamp(std::sqrt(2.0f / (lighting.specularPower + 2.0f)), 0.045f, 1.0f);
+		if (std::isfinite(lighting.specularPower) && lighting.specularPower >= 0.0f)
+			result.roughness = std::clamp(std::pow(2.0f / (lighting.specularPower + 2.0f), 0.25f), 0.045f, 1.0f);
 		if (std::isfinite(lighting.specularColorScale) && lighting.specularColorScale >= 0.0f) {
 			const auto& color = lighting.specularColor;
 			const float level = std::max({ color.red, color.green, color.blue });

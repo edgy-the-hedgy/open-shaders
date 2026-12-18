@@ -12,7 +12,7 @@ namespace NativeMaterials
 	inline constexpr uint32_t kWaterProfile = 1u, kWaterFlow = 2u, kWaterBlendNormals = 4u, kWaterVertexUV = 8u;
 	inline constexpr uint32_t kHeightAlpha = 256u;
 	inline constexpr uint32_t kVertexColor = 1024u, kHasSpecular = 2048u;
-	inline constexpr uint32_t kFaceMaps = 1u << 19, kLegacyInnerLayer = 1u << 20;
+	inline constexpr uint32_t kFaceMaps = 1u << 19, kLegacyInnerLayer = 1u << 20, kTreeAnimation = 1u << 21;
 	inline constexpr uint32_t kCoatNormal = 4096u, kColoredCoat = 8192u, kInterlayer = 16384u, kFuzzRoughnessMap = 32768u;
 	inline constexpr uint32_t kPbrFoliage = 65536u;
 	inline constexpr uint32_t kSkinProfile = 131072u, kHairProfile = 262144u;

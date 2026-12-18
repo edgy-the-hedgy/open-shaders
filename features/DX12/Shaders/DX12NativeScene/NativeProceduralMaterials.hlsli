@@ -95,6 +95,8 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     m.coat *= 1.0f - coverage;
     m.fuzz *= 1.0f - coverage;
     m.transmission *= 1.0f - coverage;
+    m.subsurfaceShare *= 1.0f - coverage;
+    m.treeWeight *= 1.0f - coverage;
     m.glintWeight *= 1.0f - coverage;
     if (primary)
     {
@@ -212,6 +214,8 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     m.fuzz *= 1.0f - coverage;
     m.glintWeight *= 1.0f - coverage;
     m.transmission *= 1.0f - coverage;
+    m.subsurfaceShare *= 1.0f - coverage;
+    m.treeWeight *= 1.0f - coverage;
     m.emission *= 1.0f - coverage;
     m.sheetOpacity = lerp(m.sheetOpacity, 1.0f, coverage);
     m.sheetRefraction *= 1.0f - coverage;

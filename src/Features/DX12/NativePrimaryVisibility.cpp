@@ -5,6 +5,8 @@
 #include "../Upscaling.h"
 #include "../ExtendedMaterials.h"
 #include "../VanillaFresnel.h"
+#include "../FoliageLighting.h"
+#include "TruePBR.h"
 #include "../Upscaling/DX12SwapChain.h"
 #include "NativeProjectionPolicy.h"
 #include "../NativeRays/LightPublication.h"
@@ -95,10 +97,11 @@ namespace DX12Native
 			EnvironmentConstants environment{};
 			std::array<float, 4> fresnelBase{}, fresnelEnvironment{};
 			std::array<uint32_t, 4> materialOptions{};
+			std::array<float, 4> materialLighting{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 944 + sizeof(EnvironmentConstants));
+		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -1153,18 +1156,6 @@ namespace DX12Native
 								(unorm(part.furMotion->Wetness()) << 16u);
 							result.alphaPaths.push_back(record.landDiffuse[4]);
 						}
-						if (part.material.kind == NativeMaterials::Kind::Eye && source.kind != CharacterSurface::Kind::RigidMover) {
-							// Posed vertex positions are already in world space.
-							const auto toWorld = [&](std::array<float, 4>& center) {
-								const auto local = center;
-								for (uint32_t row = 0; row < 3; ++row) {
-									const auto* r = part.sourcePose.data() + row * 4;
-									center[row] = r[0]*local[0] + r[1]*local[1] + r[2]*local[2] + r[3];
-								}
-							};
-							toWorld(record.pbrSubsurface);
-							toWorld(record.pbrCoat);
-						}
 						if (record.materialIndex != UINT32_MAX && part.alphaTest && (record.flags & kGeometryHasUV)) {
 							entry.alphaTest = 1u | (part.alphaComparison << 1u);
 							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
@@ -1943,6 +1934,11 @@ namespace DX12Native
 						vf.ComplexMaterialF0Multiplier, float(vf.EnableEyeSpecialHandling) };
 					constants.materialOptions = { em.EnableComplexMaterial, em.EnableParallax, em.EnableTerrain,
 						(em.EnableHeightBlending ? 1u : 0u) | (em.EnableShadows ? 2u : 0u) | (em.EnableParallaxWarpingFix ? 4u : 0u) };
+					const auto& pbr = globals::features::truePBR.settings;
+					const auto foliage = globals::features::foliageLighting.GetCommonBufferData();
+					constants.materialLighting = { pbr.EnableMicroShadows ? std::clamp(pbr.MicroShadowStrength, 0.f, 1.f) : 0.f,
+						float(foliage.EnableFoliageScattering), foliage.EnableFoliageAmbientBoost ? foliage.FoliageAmbientAmount : 0.f,
+						float(foliage.EnableFoliageAmbientFlip) };
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;

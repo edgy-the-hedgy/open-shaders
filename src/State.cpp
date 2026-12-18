@@ -49,6 +49,7 @@
 #include "Features/ExtendedTranslucency.h"
 #include "Features/ExtendedMaterials.h"
 #include "Features/VanillaFresnel.h"
+#include "Features/FoliageLighting.h"
 #include "Features/LODBlending.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
@@ -988,13 +989,14 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 						using namespace globals::features;
 						if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
 							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
-							feature == &vanillaFresnel || feature == &extendedMaterials) {
+							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {
 							auto values = settings.value(feature->GetName(), json::object());
 							feature->LoadSettings(values);
 							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
 								if (feature == &skin) skin.settings.EnableSkin = false;
 								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;
 								if (feature == &vanillaFresnel) vanillaFresnel.settings.Enable = false;
+								if (feature == &foliageLighting) foliageLighting.settings.Enable = false;
 								if (feature == &extendedMaterials) {
 									auto& params = extendedMaterials.settings;
 									params.EnableComplexMaterial = params.EnableParallax = params.EnableTerrain = 0;
