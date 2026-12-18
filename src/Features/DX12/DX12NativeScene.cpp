@@ -1323,17 +1323,17 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		count = std::min(count, uint32_t(raw.numVertices));
 	if (!count)
 		return;
-	const auto material = NativeMaterials::CaptureEffectMaterial(geometry.GetGeometryRuntimeData().shaderProperty.get(), &geometry);
+	const auto& geometryRuntime = geometry.GetGeometryRuntimeData();
+	const auto material = NativeMaterials::CaptureEffectMaterial(geometryRuntime.shaderProperty.get(), &geometry);
 	if (material.diffusePath.empty())
 		return;
 	const auto origin = system.GetParticleSystemRuntimeData().isWorldspace ? RE::NiPoint3{} :
 		(geometry.GetModelData().modelBound.radius * geometry.world.scale != geometry.worldBound.radius ?
 			geometry.worldBound.center : geometry.world.translate);
 	NativeRays::ParticleEmitter emitter;
-	const auto& runtime = geometry.GetGeometryRuntimeData();
-	if (const auto* alpha = runtime.alphaProperty.get(); alpha && alpha->GetAlphaTesting())
+	if (const auto* alpha = geometryRuntime.alphaProperty.get(); alpha && alpha->GetAlphaTesting())
 		emitter.alphaTest = uint32_t(alpha->alphaThreshold) | (((uint32_t(alpha->alphaFlags) >> 10u) & 7u) << 8u);
-	if (const auto effectMaterial = static_cast<RE::BSEffectShaderProperty*>(runtime.shaderProperty.get())->GetMaterial();
+	if (const auto effectMaterial = static_cast<RE::BSEffectShaderProperty*>(geometryRuntime.shaderProperty.get())->GetMaterial();
 		effectMaterial && std::isfinite(effectMaterial->softFalloffDepth) && effectMaterial->softFalloffDepth > 0.f)
 		emitter.softDepth = effectMaterial->softFalloffDepth;
 	if (std::isfinite(raw.aspectRatio) && raw.aspectRatio > 0.f)
