@@ -55,6 +55,8 @@ if(NATIVE_SHADOW_DXC)
             set(_entry)
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
+                "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_source_dir}/NativeCompositionShared.hlsli"
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
                 "${_native_source_dir}/NativeLighting.hlsli"
                 "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
@@ -65,6 +67,15 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeGeometryABI.hlsli"
                 "${_native_common_dir}/NativeMeshParallaxMarch.hlsli"
                 "${_native_common_dir}/NativeParallaxStability.hlsli"
+            )
+        elseif(_name MATCHES "^(CompositeNativeParticles|MeterNativeExposure|ApplyNativeExposure)$")
+            set(_source_name "NativeComposite")
+            set(_entry -E ${_name})
+            set(_contracts
+                "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_source_dir}/NativeCompositionShared.hlsli"
+                "${_native_source_dir}/NativeCompositeExposure.hlsli"
+                "${_native_common_dir}/NativeGeometryABI.hlsli"
             )
         elseif(_name STREQUAL "NativeUIVS")
             set(_source_name "NativeUI")

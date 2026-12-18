@@ -14,6 +14,7 @@
 #include "NativeResourceUpload.h"
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
+#include "../NativeComposite/ComputePasses.h"
 
 #include <algorithm>
 #include <DirectXTex.h>
@@ -68,9 +69,9 @@ namespace DX12Native
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8, MeterExposure = 9, ApplyExposure = 10, Particles = 11 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8 };
 
-		// Compact per-tile lists share the frame-owned raw light upload. Offsets
+		// Per-tile lists have a separate frame-owned upload from the light inventory. Offsets
 		// are absolute bytes. A tile retains its nearest layers on overflow.
 		void AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
 			const std::vector<std::array<uint32_t, 2>>& textures)
@@ -156,6 +157,8 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12StateObject> state;
 			winrt::com_ptr<ID3D12Resource> table;
 
+			NativeComposite::ComputePasses composite;
+
 			explicit Pipeline(ID3D12Device5* device)
 			{
 				D3D12_DESCRIPTOR_RANGE ranges[]{
@@ -222,10 +225,7 @@ namespace DX12Native
 					{ L"ClearAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"ApplyAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"MeterNativeExposureRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ApplyNativeExposureRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"CompositeNativeParticles", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -247,7 +247,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen", L"MeterNativeExposureRayGen", L"ApplyNativeExposureRayGen", L"CompositeNativeParticles" };
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < std::size(names); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -258,6 +258,7 @@ namespace DX12Native
 				table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
 					CD3DX12_RESOURCE_DESC::Buffer(records.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
 				Util::WriteNativeUpload(table.get(), records.data(), records.size());
+				composite.Initialize(device, root.get(), kMaxBytecodeBytes);
 			}
 
 			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, PrimaryPass pass = PrimaryPass::Visibility) const
@@ -425,7 +426,7 @@ namespace DX12Native
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, exposure;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure;
 			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -1037,7 +1038,7 @@ namespace DX12Native
 						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
 				}
 				std::vector<std::array<uint32_t, 2>> particleTextures;
-				if (frame->particleLoads && lighting.particles) {
+				if (pipeline && pipeline->composite.HasParticles() && frame->particleLoads && lighting.particles) {
 					dynamicBindings.textures.IndexExisting();
 					for (const auto& emitter : lighting.particles->emitters)
 						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0),
@@ -1067,7 +1068,7 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				frame->exposure = nullptr;
-				const bool requestedExposure = traversal && mode == kPrimaryRendered && lighting.eyeAdaptation;
+				const bool requestedExposure = traversal && mode == kPrimaryRendered && lighting.eyeAdaptation && pipeline->composite.HasExposure();
 				if (requestedExposure) {
 					D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
 					if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
@@ -1170,7 +1171,7 @@ namespace DX12Native
 					constants.transportTuning = lighting.transportTuning;
 					std::copy_n(lighting.exposureTuning.begin(), 4, constants.exposureSettings.begin());
 					constants.exposureTemporal = { lighting.exposureTuning[4], std::clamp(camera.temporal.frameTimeMs * 0.001f, 0.f, 0.25f),
-						exposureContinuous ? 1.f : 0.f, 0.f };
+						exposureContinuous ? 1.f : 0.f, lighting.exposureTuning[5] };
 					std::copy_n(lighting.cacheTuning.begin(), 4, constants.cacheTuning.begin());
 					activeSamplingLayout.store(0, std::memory_order_relaxed);
 					if (frame->radiance) {
@@ -1224,13 +1225,20 @@ namespace DX12Native
 						lightInventoryPresent = bool(lighting.inventory);
 						++lightGridSerial;
 					}
-					if (frame->lightGridSerial != lightGridSerial || !particleTextures.empty()) {
-						std::vector<uint32_t> compositeWords;
-						if (!particleTextures.empty()) {
-							compositeWords = lightGrid.words;
-							AppendParticles(compositeWords, constants, *lighting.particles, particleTextures);
+					if (!particleTextures.empty()) {
+						std::vector<uint32_t> effectWords;
+						AppendParticles(effectWords, constants, *lighting.particles, particleTextures);
+						const auto bytes = effectWords.size() * sizeof(uint32_t);
+						if (bytes) {
+							if (!frame->effectTiles || frame->effectTiles->GetDesc().Width < bytes)
+								frame->effectTiles = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+									CD3DX12_RESOURCE_DESC::Buffer(bytes), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeComposite::EffectTiles");
+							Util::WriteNativeUpload(frame->effectTiles.get(), effectWords.data(), bytes);
 						}
-						const auto& words = !particleTextures.empty() ? compositeWords : lightGrid.words;
+						TracyPlot("NativeComposite.EffectUploadBytes", int64_t(bytes));
+					}
+					if (frame->lightGridSerial != lightGridSerial) {
+						const auto& words = lightGrid.words;
 						const auto lightBytes = uint64_t(words.size()) * sizeof(uint32_t);
 						if (!frame->lightingGrid || frame->lightingGrid->GetDesc().Width < lightBytes)
 							frame->lightingGrid = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
@@ -1346,20 +1354,12 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
 					}
-					if (constants.padding[2]) {
-						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
-						commands->ResourceBarrier(1, &ordered);
-						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Particles);
-					}
-					if (frame->exposure) {
-						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
-						commands->ResourceBarrier(1, &ordered);
-						if (!repeatExposure) {
-							pipeline->Dispatch(commands, 1, 1, PrimaryPass::MeterExposure);
-							commands->ResourceBarrier(1, &ordered);
-						}
-						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::ApplyExposure);
-					}
+					// Lighting and reconstruction are complete. Reuse the root signature
+					// and replace only the grid SRV for screen-space effects.
+					if (constants.padding[2])
+						commands->SetComputeRootShaderResourceView(10, frame->effectTiles->GetGPUVirtualAddress());
+					pipeline->composite.Record(commands, constants.width, constants.height,
+						constants.padding[2] != 0, bool(frame->exposure), repeatExposure);
 #ifdef TRACY_ENABLE
 					if (frame->timestamps) {
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);

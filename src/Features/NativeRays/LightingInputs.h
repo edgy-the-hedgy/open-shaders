@@ -65,7 +65,7 @@ namespace NativeRays
 		bool amdRayRegeneration = false;
 		std::array<float, 12> transportTuning{};
 		bool nativeReconstruction = true, eyeAdaptation = false;
-		std::array<float, 5> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f };
+		std::array<float, 6> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f, 0.05f };
 		std::array<float, 4> rayTuning{ 8192.f, 0.025f, 0.05f, 8.f };
 		std::array<float, 6> cacheTuning{ 16.f, 7.f, 8.f, 32.f, 16.f, 32768.f };
 		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.

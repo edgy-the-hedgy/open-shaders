@@ -209,7 +209,8 @@ namespace
 		{ "MinimumExposure", "Minimum exposure", 0.125f, 0.03125f, 4.f },
 		{ "MaximumExposure", "Maximum exposure", 8.f, 0.25f, 32.f },
 		{ "DarkAdaptationSpeed", "Dark adaptation speed", 1.5f, 0.1f, 12.f },
-		{ "LightAdaptationSpeed", "Light adaptation speed", 3.f, 0.1f, 12.f }
+		{ "LightAdaptationSpeed", "Light adaptation speed", 3.f, 0.1f, 12.f },
+		{ "ExposureTrim", "Metering trim per tail", 0.05f, 0.f, 0.4f }
 	};
 	constexpr NativeTuningControl rayControls[]{
 		{ "SecondaryReach", "Secondary ray reach", 8192.f, 256.f, 65536.f },

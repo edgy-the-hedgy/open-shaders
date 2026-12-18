@@ -42,35 +42,7 @@ RWTexture2D<float4> RROutput[4] : register(u31);
 RWByteAddressBuffer NativeExposure : register(u35);
 cbuffer RRDispatch : register(b1) { uint RRSignalMask; };
 
-cbuffer PrimaryInputs : register(b0)
-{
-    row_major float4x4 InverseProjection;
-    row_major float4x4 InverseView;
-    float4 PositionAdjust;
-    uint2 Size;
-    uint ProjectionMode;
-    uint DiagnosticMode;
-    row_major float4x4 ViewProjection;
-    uint SceneDomains;
-    uint SurfaceCount;
-    uint DiffuseCount;
-    uint GeometryBufferCount;
-    uint DynamicPartCount;
-    uint3 Padding;
-    row_major float4x4 UnjitteredViewProjection;
-    row_major float4x4 PreviousViewProjection;
-    float4 PreviousPositionAdjust;
-    uint GuideFlags;
-    uint3 GuidePadding;
-    float4 SunDirection, SunColor, Ambient, AmbientX, AmbientY, AmbientZ, SkySunColor;
-    float4 SkyUpper, SkyLower, SkyHorizon, FogNearColor, FogFarColor, FogParameters, SurfaceEnvironment;
-    float4 WinterAngles, WinterClimate, WinterMap, WinterMainTint, WinterAltTint, WinterOptions;
-    uint4 WinterMainIndices, WinterAltIndices;
-    float4 AmdCacheOrigin;
-    float4 RayTuning, CacheTuning;
-    float4 ExposureSettings, ExposureTemporal;
-    float4 TransportTuning, SpatialTuning, AmdTuning;
-};
+#include "NativeFrameInputs.hlsli"
 
 struct PrimaryPayload
 {
@@ -244,61 +216,7 @@ float2 UnpackUV(uint value)
     return float2(f16tof32(value & 65535u), f16tof32(value >> 16u));
 }
 
-bool NativeTextureReady(uint index)
-{
-    if (index >= DiffuseCount)
-        return false;
-    return DiffuseReady.Load(index * 4u) != 0u;
-}
-
-// The same authored UV transform and clamp convention applies to color and cutout coverage.
-bool SampleSourceDiffuseLevel(NativeGeometrySurface surface, float2 uv, float mip, out float4 sampleColor)
-{
-    sampleColor = 0.0f;
-    if (!all(isfinite(uv)) || !NativeTextureReady(surface.materialIndex))
-        return false;
-    const uint material = NonUniformResourceIndex(surface.materialIndex);
-    uint width, height;
-    DiffuseTextures[material].GetDimensions(width, height);
-    if (width == 0u || height == 0u)
-        return false;
-    if ((surface.clampMode & 2u) == 0u) uv.x = clamp(uv.x, 0.5f / width, 1.0f - 0.5f / width);
-    if ((surface.clampMode & 1u) == 0u) uv.y = clamp(uv.y, 0.5f / height, 1.0f - 0.5f / height);
-    sampleColor = DiffuseTextures[material].SampleLevel(DiffuseSampler, uv, mip);
-    return true;
-}
-
-bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sampleColor)
-{
-    return SampleSourceDiffuseLevel(surface, uv, 0.0f, sampleColor);
-}
-
-// Effect palette coordinates follow Effect.hlsl. A pending palette keeps
-// the original texture visible until both native descriptors are resident.
-float4 NativeEffectColor(float4 texel, float4 tint, uint palette, uint flags)
-{
-    float4 value = texel * tint;
-    if (flags == 0u || palette >= DiffuseCount) return value;
-    NativeGeometrySurface lookup = (NativeGeometrySurface)0;
-    lookup.materialIndex = palette;
-    float4 sampleValue;
-    if ((flags & 1u) != 0u && SampleSourceDiffuse(lookup, float2(texel.g, tint.r), sampleValue))
-        value.rgb = sampleValue.rgb;
-    if ((flags & 2u) != 0u && SampleSourceDiffuse(lookup, float2(texel.a, tint.a), sampleValue))
-        value.a = sampleValue.a;
-    return value;
-}
-
-bool NativeAlphaPass(float a, float threshold, uint comparison)
-{
-    if (comparison == 0u) return true;
-    if (comparison == 1u) return a < threshold;
-    if (comparison == 2u) return a == threshold;
-    if (comparison == 3u) return a <= threshold;
-    if (comparison == 4u) return a > threshold;
-    if (comparison == 5u) return a != threshold;
-    return comparison == 6u && a >= threshold;
-}
+#include "NativeCompositionShared.hlsli"
 
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
@@ -679,63 +597,3 @@ void PrimaryRayGen()
     float2 unusedRRDepth;
     WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }
-
-// Particles have no persistent triangle identity. Composite them after native
-// reconstruction and publish coverage to the upscaler before exposure metering.
-[shader("raygeneration")]
-void CompositeNativeParticles()
-{
-    const uint2 pixel = DispatchRaysIndex().xy;
-    if (any(pixel >= Size) || Padding.z == 0u) return;
-    const uint2 tile = pixel / Padding.z;
-    const uint2 list = LightGrid.Load2(Padding.x + (tile.y * Padding.y + tile.x) * 8u);
-    if (list.y == 0u) return;
-    float4 color = Diagnostic[pixel];
-    const float sceneDepth = UpscaleDepth[pixel];
-    const float2 ndc = ((float2(pixel) + 0.5f) / float2(Size)) * float2(2, -2) + float2(-1, 1);
-    const float4 scene = mul(InverseProjection, float4(ndc, sceneDepth, 1.0f));
-    float coverage = 0.0f;
-    [loop] for (uint i = 0u; i < list.y; ++i)
-    {
-        const uint address = LightGrid.Load(list.x + 4u * i);
-        const float4 rect = asfloat(LightGrid.Load4(address));
-        const uint4 params = LightGrid.Load4(address + 72u);
-        const float2 rotation = asfloat(params.xy);
-        const float2 delta = float2(pixel) + 0.5f - rect.xy;
-        const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
-        const float2 uv = (local / rect.zw) * 0.5f + 0.5f;
-        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
-        const uint4 info = LightGrid.Load4(address + 16u);
-        const float depth = asfloat(info.x);
-        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
-        NativeGeometrySurface surface = (NativeGeometrySurface)0;
-        surface.materialIndex = info.z;
-        float4 texel;
-        const float4 transform = asfloat(LightGrid.Load4(address + 48u));
-        if (!SampleSourceDiffuse(surface, uv * transform.xy + transform.zw, texel)) continue;
-        const float4 tint = asfloat(LightGrid.Load4(address + 32u));
-        const uint2 palette = LightGrid.Load2(address + 64u);
-        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y);
-        if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
-        const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;
-        const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
-        const float z = abs(particleView.z) / max(abs(particleView.w), 1e-6f);
-        const float fade = abs(scene.w) < 1e-6f ? 1.0f :
-            saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
-        const float alpha = saturate(shaded.a) * fade;
-        const float4 fog = NativeAtmosphere(z);
-        const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
-        const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
-        const float3 source = additive ? rgb : rgb + fog.rgb;
-        color.rgb = info.w == 1u ? color.rgb + source * fade : NativeBlend(source, color.rgb, alpha, info.w);
-        coverage += (1.0f - coverage) * alpha;
-    }
-    if (coverage > 0.0f)
-    {
-        Diagnostic[pixel] = float4(FiniteRadiance(color.rgb), color.a);
-        UpscaleReactive[pixel] = max(UpscaleReactive[pixel], coverage);
-        UpscaleComposition[pixel] = max(UpscaleComposition[pixel], coverage);
-    }
-}
-
-#include "NativeCompositeExposure.hlsli"

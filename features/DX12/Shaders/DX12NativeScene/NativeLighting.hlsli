@@ -227,18 +227,6 @@ float3 SkyRadiance(float3 direction)
     return max(sky, 0.0f);
 }
 
-// Beer-style segment transmittance fitted to the engine's weather fog range.
-float4 NativeAtmosphere(float distance)
-{
-    if (FogFarColor.w <= 0.0f || !all(isfinite(FogParameters)) ||
-        FogParameters.y <= FogParameters.x || distance <= 0.0f)
-        return float4(0, 0, 0, 1);
-    const float t = saturate((distance - FogParameters.x) / (FogParameters.y - FogParameters.x));
-    const float opacity = pow(t, clamp(FogParameters.z, 0.1f, 8.0f)) * saturate(FogParameters.w);
-    const float3 fog = max(lerp(FogNearColor.rgb, FogFarColor.rgb, t), 0.0f);
-    return float4(fog * opacity, 1.0f - opacity);
-}
-
 float NativeReliefVisibility(MaterialSample m, float3 light)
 {
     if (m.reliefIndex == 0xffffffffu || m.reliefScale <= 0.0f || m.reliefHeight >= 0.999f)
@@ -371,28 +359,6 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
 {
     float3 diffuse;
     return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
-}
-
-// RGB composite targets have opaque destination alpha. Factor ordering
-// follows NiAlphaProperty::AlphaFunction, including premultiplied blends.
-float3 NativeBlendFactor(uint mode, float3 src, float3 dst, float alpha)
-{
-    if (mode == 0u || mode == 8u) return 1.0f;
-    if (mode == 2u) return saturate(src);
-    if (mode == 3u) return 1.0f - saturate(src);
-    if (mode == 4u) return saturate(dst);
-    if (mode == 5u) return 1.0f - saturate(dst);
-    if (mode == 6u) return alpha;
-    if (mode == 7u) return 1.0f - alpha;
-    return 0.0f;
-}
-
-float3 NativeBlend(float3 src, float3 dst, float alpha, uint code)
-{
-    if (code == 0u || code == 0x77u) return lerp(dst, src, alpha);
-    const uint modes = code - 1u;
-    return src * NativeBlendFactor(modes & 15u, src, dst, alpha) +
-           dst * NativeBlendFactor(modes >> 4u, src, dst, alpha);
 }
 
 // A straight continuation must keep the original pixel ray. A normal offset
@@ -610,11 +576,6 @@ struct NativeRadiance
     uint indirectSampled, sampleMask, rrMaterial, blendCode;
     float blendOpacity;
 };
-
-float3 FiniteRadiance(float3 value)
-{
-    return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
-}
 
 NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel)
 {

@@ -1,0 +1,79 @@
+#include "Common/NativeGeometryABI.hlsli"
+#include "NativeFrameInputs.hlsli"
+
+Texture2D<float4> DiffuseTextures[] : register(t0, space1);
+SamplerState DiffuseSampler : register(s0);
+ByteAddressBuffer DiffuseReady : register(t0, space2);
+ByteAddressBuffer EffectTiles : register(t0, space4);
+RWTexture2D<float4> Diagnostic : register(u1);
+RWTexture2D<float> UpscaleDepth : register(u2);
+RWTexture2D<float> UpscaleReactive : register(u4);
+RWTexture2D<float> UpscaleComposition : register(u5);
+RWByteAddressBuffer NativeExposure : register(u35);
+
+#include "NativeCompositionShared.hlsli"
+
+// Particles have no persistent triangle identity. Composite them after native
+// reconstruction and publish coverage to the upscaler before exposure metering.
+[numthreads(8, 8, 1)]
+void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
+{
+    const uint2 pixel = threadID.xy;
+    if (any(pixel >= Size) || Padding.z == 0u) return;
+    const uint2 tile = pixel / Padding.z;
+    const uint2 list = EffectTiles.Load2(Padding.x + (tile.y * Padding.y + tile.x) * 8u);
+    if (list.y == 0u) return;
+    float4 color = Diagnostic[pixel];
+    const float sceneDepth = UpscaleDepth[pixel];
+    const float2 ndc = ((float2(pixel) + 0.5f) / float2(Size)) * float2(2, -2) + float2(-1, 1);
+    const float4 scene = mul(InverseProjection, float4(ndc, sceneDepth, 1.0f));
+    float coverage = 0.0f;
+    [loop] for (uint i = 0u; i < list.y; ++i)
+    {
+        const uint address = EffectTiles.Load(list.x + 4u * i);
+        const float4 rect = asfloat(EffectTiles.Load4(address));
+        const uint4 params = EffectTiles.Load4(address + 72u);
+        const float2 rotation = asfloat(params.xy);
+        const float2 delta = float2(pixel) + 0.5f - rect.xy;
+        const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
+        const float2 uv = (local / rect.zw) * 0.5f + 0.5f;
+        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        const uint4 info = EffectTiles.Load4(address + 16u);
+        const float depth = asfloat(info.x);
+        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
+        NativeGeometrySurface surface = (NativeGeometrySurface)0;
+        surface.materialIndex = info.z;
+        float4 texel;
+        const float4 transform = asfloat(EffectTiles.Load4(address + 48u));
+        if (!NativeTextureReady(surface.materialIndex)) continue;
+        uint width, height;
+        DiffuseTextures[NonUniformResourceIndex(info.z)].GetDimensions(width, height);
+        const float2 footprint = float2(width, height) * abs(transform.xy) / max(2.0f * rect.zw, 1.0f);
+        const float mip = log2(max(1.0f, max(footprint.x, footprint.y)));
+        if (!SampleSourceDiffuseLevel(surface, uv * transform.xy + transform.zw, mip, texel)) continue;
+        const float4 tint = asfloat(EffectTiles.Load4(address + 32u));
+        const uint2 palette = EffectTiles.Load2(address + 64u);
+        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y);
+        if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
+        const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;
+        const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
+        const float z = abs(particleView.z) / max(abs(particleView.w), 1e-6f);
+        const float fade = abs(scene.w) < 1e-6f ? 1.0f :
+            saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
+        const float alpha = saturate(shaded.a) * fade;
+        const float4 fog = NativeAtmosphere(z);
+        const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
+        const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
+        const float3 source = additive ? rgb : rgb + fog.rgb;
+        color.rgb = info.w == 1u ? color.rgb + source * fade : NativeBlend(source, color.rgb, alpha, info.w);
+        coverage += (1.0f - coverage) * (info.w == 1u ? fade : alpha);
+    }
+    if (coverage > 0.0f)
+    {
+        Diagnostic[pixel] = float4(FiniteRadiance(color.rgb), color.a);
+        UpscaleReactive[pixel] = max(UpscaleReactive[pixel], coverage);
+        UpscaleComposition[pixel] = max(UpscaleComposition[pixel], coverage);
+    }
+}
+
+#include "NativeCompositeExposure.hlsli"
