@@ -13,6 +13,7 @@ namespace NativeMaterials
 	{
 		std::vector<std::string> paths;
 		std::vector<uint8_t> linear;
+		bool usesWaterFlow = false;
 		std::unordered_map<std::string, uint32_t> indices;
 
 		void IndexExisting()
@@ -52,6 +53,7 @@ namespace NativeMaterials
 			record.pbrFuzz = material.pbr.fuzz;
 			record.pbrExtra = material.pbr.extra;
 			record.materialFeatures = material.features;
+			usesWaterFlow |= material.kind == Kind::Water && (material.features & kWaterFlow) != 0u;
 			record.translucency = material.translucency;
 			record.translucencyAlpha = (material.translucencyAlpha & 255u) | (material.blendCode << 8u) |
 				(material.ignoreVertexOpacity ? 0x10000u : 0u);

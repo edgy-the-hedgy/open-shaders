@@ -946,6 +946,40 @@ namespace
 		return std::isfinite(value) ? std::max(value, 0.f) : fallback;
 	}
 
+	// Keep the filenames for one five-cell neighborhood. Only the texture
+	// catalog does file I/O, and only if a published mesh requests flow.
+	void CaptureFlowGrid(NativeRays::EnvironmentInputs& environment, const RE::TESWorldSpace* world,
+		std::shared_ptr<const NativeRays::WaterFlowGrid>& cached)
+	{
+		using Grid = NativeRays::WaterFlowGrid;
+		for (unsigned level = 0; level < 8 && world && world->parentWorld &&
+			world->parentUseFlags.any(RE::TESWorldSpace::ParentUseFlag::kUseWaterData); ++level)
+			world = world->parentWorld;
+		if (!world || !globals::game::shadowState)
+			return;
+		const auto eye = Util::GetEyePosition(0);
+		if (!std::isfinite(eye.x) || !std::isfinite(eye.y) || std::abs(eye.x) > 134217728.f || std::abs(eye.y) > 134217728.f)
+			return;
+		int32_t x, y;
+		Util::WorldToCell(eye, x, y);
+		const auto left = x - Grid::Side / 2, bottom = y - Grid::Side / 2;
+		if (!cached || cached->world != world->GetFormID() || cached->left != left || cached->bottom != bottom) {
+			const auto* file = world->GetFile(0);
+			if (!file || file->GetFilename().empty())
+				return;
+			auto grid = std::make_shared<Grid>();
+			grid->world = world->GetFormID();
+			grid->left = left;
+			grid->bottom = bottom;
+			for (int32_t row = 0; row < Grid::Side; ++row)
+				for (int32_t col = 0; col < Grid::Side; ++col)
+					grid->paths[row * Grid::Side + col] = Util::NormalizeTexturePath(
+						std::format(R"(textures\water\{}\flow.{}.{}.dds)", file->GetFilename(), left + col, bottom + row));
+			cached = std::move(grid);
+		}
+		environment.flow = cached;
+	}
+
 	void CaptureWaterEnvironment(NativeRays::EnvironmentInputs& environment)
 	{
 		const auto* player = globals::game::player;
@@ -979,6 +1013,11 @@ namespace
 			environment.waterMotion[i] = { std::fmod(scroll.red, 1.f), std::fmod(scroll.green, 1.f),
 				water->flags.any(RE::TESWaterForm::Flag::kEnableFlowmap) ? 1.f : 0.f,
 				EnvironmentValue(water->data.flowmapScale, 0.f) };
+		}
+		if (const auto* name = water->noiseTextures[3].textureName.c_str(); name && *name) {
+			auto path = Util::NormalizeTexturePath(name);
+			if (Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix))
+				environment.flowNormal = std::move(path);
 		}
 		if (player->loadedData->underwaterCount <= 0)
 			return;
@@ -1141,6 +1180,9 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		const auto* manager = globals::game::smState;
 		const bool exterior = !Util::IsInterior();
 		CaptureWaterEnvironment(lighting.environment);
+		if (exterior && location && scope)
+			CaptureFlowGrid(lighting.environment, location->worldspace, nativeFlow);
+		lighting.environment.waterTime = globals::state ? EnvironmentValue(globals::state->timer, 0.f) : 0.f;
 		const auto now = std::chrono::steady_clock::now().time_since_epoch();
 		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
 		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;

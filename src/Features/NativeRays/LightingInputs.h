@@ -50,6 +50,14 @@ namespace NativeRays
 
 	// Immutable assets and values from the render thread. No sky scene objects
 	// are retained by the asynchronous DXR worker.
+	struct WaterFlowGrid
+	{
+		static constexpr int32_t Side = 5;
+		uint32_t world = 0;
+		int32_t left = 0, bottom = 0;
+		std::array<std::string, Side * Side> paths;
+	};
+
 	struct EnvironmentInputs
 	{
 		struct Cloud
@@ -65,6 +73,9 @@ namespace NativeRays
 		std::array<float, 4> submergedColor{}, submergedRange{};
 		std::array<std::string, 3> waterNormals;
 		std::array<std::array<float, 4>, 3> waterMotion{};
+		std::shared_ptr<const WaterFlowGrid> flow;
+		std::string flowNormal;
+		float waterTime = 0.f;
 	};
 
 	struct LightingInputs

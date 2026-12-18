@@ -527,7 +527,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if (m.kind != MaterialLandscape && s.emissionIndex == 0xffffffffu && s.landPbrScales[0].w > 0.0f)
                 m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
-                ApplyWaterMaterial(m, s, worldPosition, hit.distance);
+                ApplyWaterMaterial(m, s, worldPosition, hit.distance, 0.0f, 0.0f, 0.0f);
             else if (m.kind == MaterialEffect)
             {
                 m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
@@ -549,7 +549,18 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
     if (m.kind == MaterialWater)
     {
-        ApplyWaterMaterial(m, s, worldPosition, hit.distance);
+        const float2 uv0 = UnpackUV(a.x), uv1 = UnpackUV(b.x), uv2 = UnpackUV(c.x);
+        float3 waterT = 0.0f, waterB = 0.0f;
+        if (validTriangle && (s.materialFeatures & 8u) != 0u && (s.flags & kGeometryAlphaBaked) == 0u)
+        {
+            NativeUvTriangle tri;
+            tri.e1 = edge1;
+            tri.e2 = edge2;
+            tri.uv1 = uv1 - uv0;
+            tri.uv2 = uv2 - uv0;
+            if (!DeriveUvFrame(tri, m.geometricNormal, waterT, waterB)) waterT = waterB = 0.0f;
+        }
+        ApplyWaterMaterial(m, s, worldPosition, hit.distance, uv0 * w.x + uv1 * w.y + uv2 * w.z, waterT, waterB);
         return m;
     }
     if (m.kind == MaterialPBR)

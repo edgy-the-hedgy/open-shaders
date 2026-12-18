@@ -25,6 +25,7 @@
 #include "RE/B/BSEffectShaderData.h"
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSWaterShaderMaterial.h"
+#include "RE/B/BSWaterShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
 #include "RE/N/NiRTTI.h"
@@ -223,7 +224,7 @@ namespace NativeMaterials
 			result.pbr.coat = { nonnegative(deep.red, 0.f), nonnegative(deep.green, 0.f),
 				nonnegative(deep.blue, 0.f), nonnegative(water.reflectionAmount, 1.f) };
 			result.pbr.scales = { nonnegative(water.specularPower, 256.f), nonnegative(water.refractionMagnitude, 1.f), 0.f, 1.f };
-			result.features |= 1u;
+			result.features |= kWaterProfile;
 		}
 		if constexpr (requires { water.normalTexture1; water.normalTexture2; water.normalTexture3; }) {
 			const auto source = [](const auto& texture) {
@@ -234,6 +235,12 @@ namespace NativeMaterials
 			result.normalPath = source(water.normalTexture1);
 			result.propertiesPath = source(water.normalTexture2);
 			result.featurePath = source(water.normalTexture3);
+			if (result.features & kWaterFlow) {
+				if constexpr (requires { water.normalTexture4; })
+					result.feature2Path = source(water.normalTexture4);
+				if constexpr (requires { water.flowmapScale; })
+					result.pbr.scales[2] = nonnegative(water.flowmapScale, 1.f);
+			}
 			for (size_t i = 0; i < 3; ++i) {
 				if constexpr (requires { water.uvScaleA[i]; water.amplitudeA[i]; }) {
 					result.pbr.fuzz[i] = nonnegative(water.uvScaleA[i], 1.f);
@@ -244,7 +251,7 @@ namespace NativeMaterials
 				}
 			}
 		}
-		for (const auto* path : { &result.normalPath, &result.propertiesPath, &result.featurePath })
+		for (const auto* path : { &result.normalPath, &result.propertiesPath, &result.featurePath, &result.feature2Path })
 			for (unsigned char ch : *path)
 				result.identity = (result.identity ^ ch) * 1099511628211ull;
 		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
@@ -324,7 +331,12 @@ namespace NativeMaterials
 			result.kind = Kind::Water;
 			// Optical defaults are independent of texture residency. The water property
 			// is not layout-compatible with a lighting material or texture set.
-			result.identity = 0x5741544552ull;
+			using WaterFlag = RE::BSWaterShaderProperty::WaterFlag;
+			const auto& flags = static_cast<const RE::BSWaterShaderProperty*>(property)->waterFlags;
+			if (flags.any(WaterFlag::kEnableFlowmap)) result.features |= kWaterFlow;
+			if (flags.any(WaterFlag::kBlendNormals)) result.features |= kWaterBlendNormals;
+			if (flags.any(WaterFlag::kVertexUV)) result.features |= kWaterVertexUV;
+			result.identity = 0x5741544552ull ^ result.features;
 			if (material)
 				CaptureWaterProfile(result, *static_cast<const RE::BSWaterShaderMaterial*>(material));
 			return result;

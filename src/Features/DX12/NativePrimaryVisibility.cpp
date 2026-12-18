@@ -58,8 +58,10 @@ namespace DX12Native
 			std::array<float, 4> sky{}, waterMultiplier{}, submergedColor{}, submergedRange{};
 			std::array<uint32_t, 4> waterNormals{};
 			std::array<std::array<float, 4>, 3> waterMotion{};
+			std::array<float, 4> flowGrid{};
+			std::array<std::array<uint32_t, 4>, 7> flowCells{};
 		};
-		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 15) * 16);
+		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 15 + 8) * 16);
 
 		struct Constants
 		{
@@ -527,6 +529,7 @@ namespace DX12Native
 			if (geometry) {
 				result.textures.paths = geometry->diffusePaths;
 				result.textures.linear = geometry->linearTextures;
+				result.textures.usesWaterFlow = geometry->usesWaterFlow;
 			}
 			if (!characters)
 				return result;
@@ -1113,6 +1116,14 @@ namespace DX12Native
 					environment.submergedColor = source.submergedColor;
 					environment.submergedRange = source.submergedRange;
 					environment.waterMotion = source.waterMotion;
+					environment.flowGrid[3] = source.waterTime;
+					if (const auto& grid = source.flow; grid && textures.usesWaterFlow) {
+						static_assert(NativeRays::WaterFlowGrid::Side == 5);
+						environment.flowGrid = { float(grid->left), float(grid->bottom), float(grid->Side), source.waterTime };
+						environment.waterNormals[3] = textures.Add(source.flowNormal, true);
+						for (size_t i = 0; i < grid->paths.size(); ++i)
+							environment.flowCells[i / 4][i % 4] = textures.Add(grid->paths[i], true);
+					}
 					for (size_t i = 0; i < source.waterNormals.size(); ++i)
 						environment.waterNormals[i] = textures.Add(source.waterNormals[i], true);
 					for (size_t i = 0; i < source.textures.size(); ++i)

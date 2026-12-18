@@ -25,6 +25,7 @@ namespace NativeGeometry
 		uint32_t surfaces = 0, supportedSurfaces = 0, alphaSurfaces = 0, attributeSurfaces = 0;
 		std::vector<std::string> diffusePaths;
 		std::vector<uint8_t> linearTextures;
+		bool usesWaterFlow = false;
 		uint64_t geometryBytes = 0, tableBytes = 0, attributeBytes = 0;
 	};
 

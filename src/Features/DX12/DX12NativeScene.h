@@ -101,6 +101,7 @@ private:
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
 	NativeRays::WinterInputs nativeWinter;
+	std::shared_ptr<const NativeRays::WaterFlowGrid> nativeFlow;
 	std::mutex particleMutex;
 	NativeRays::ParticleFrame particleFrame;
 	std::unordered_set<uintptr_t> capturedEmitters;

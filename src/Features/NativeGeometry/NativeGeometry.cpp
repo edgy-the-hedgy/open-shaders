@@ -131,6 +131,7 @@ namespace NativeGeometry
 			}
 			result->diffusePaths = std::move(materialTextures.paths);
 			result->linearTextures = std::move(materialTextures.linear);
+			result->usesWaterFlow = materialTextures.usesWaterFlow;
 			Util::WriteNativeUpload(result->table.get(), records.data(), size_t(bytes));
 			result->surfaces = uint32_t(records.size());
 			result->supportedSurfaces = supported;

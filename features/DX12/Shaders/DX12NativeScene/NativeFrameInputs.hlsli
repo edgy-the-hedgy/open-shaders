@@ -37,4 +37,6 @@ cbuffer PrimaryInputs : register(b0)
     float4 SkyLayers, WaterMultiplier, SubmergedColor, SubmergedRange;
     uint4 WaterNormalMaps;
     float4 WaterMotion[3];
+    float4 FlowGrid; // minimum cell xy, grid width (zero disables), simulation seconds
+    uint4 FlowCells[7];
 };

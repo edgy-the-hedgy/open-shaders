@@ -165,9 +165,73 @@ float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplit
     return direction * (amplitude * frequency * cos(dot(p, direction) * frequency + phase));
 }
 
-void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 p, float distance)
+// A cell contains 64x64 flow vectors. Decode each vector before filtering
+// so opposing currents cannot cancel or make the UV footprint collapse.
+// World Y grows north while DDS rows grow south.
+bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, out float2 slope, out float strength)
 {
-    const float t = SurfaceEnvironment.x;
+    slope = 0.0f;
+    strength = 0.0f;
+    if (FlowGrid.z == 0.0f || (s.materialFeatures & 2u) == 0u || !all(isfinite(position)))
+        return false;
+    const uint normalMap = NativeTextureReady(s.feature2Index) ? s.feature2Index :
+        (s.normalIndex < DiffuseCount && s.normalIndex == WaterNormalMaps.x ? WaterNormalMaps.w : 0xffffffffu);
+    if (!NativeTextureReady(normalMap)) return false;
+    const float2 cell = position / 4096.0f;
+    const float2 grid = (cell - FlowGrid.xy) * 64.0f - 0.5f;
+    if (any(grid < -1.0f) || any(grid >= FlowGrid.z * 64.0f)) return false;
+    const int2 first = int2(floor(grid));
+    const float2 fraction = frac(grid);
+    const float4 rate = float4(8.0f, 8.48f, 10.64f, 9.92f);
+    const float4 shift = float4(0.0f, 0.62f, 0.27f, 0.0f);
+    const float2 scrollPosition = float2(cell.x, -cell.y) * 64.0f;
+    const float footprint = max(1e-6f, distance / (32.0f * max(1.0f, float(Size.y))));
+    const float mip = NativeMapMip(normalMap, float2(footprint, 0), float2(0, footprint));
+    float total = 0.0f, energy = 0.0f;
+    [unroll] for (uint tap = 0u; tap < 4u; ++tap)
+    {
+        const int2 neighbor = int2(tap & 1u, tap >> 1u);
+        const int2 pointXY = first + neighbor;
+        if (any(pointXY < 0) || any(pointXY >= int(FlowGrid.z) * 64)) continue;
+        const uint2 tile = uint2(pointXY) >> 6u;
+        const uint offset = tile.y * uint(FlowGrid.z) + tile.x;
+        const uint index = FlowCells[offset >> 2u][offset & 3u];
+        if (!NativeTextureReady(index)) continue;
+        const uint descriptor = NonUniformResourceIndex(index);
+        uint width, height;
+        DiffuseTextures[descriptor].GetDimensions(width, height);
+        if (width != 64u || height != 64u) continue;
+        const int2 pixel = int2(pointXY.x & 63, 63 - (pointXY.y & 63));
+        const float4 flow = saturate(DiffuseTextures[descriptor].Load(int3(pixel, 0)));
+        const float2 rotation = flow.xy * 2.0f - 1.0f;
+        if (dot(rotation, rotation) < 1e-4f || !any(flow > 0.0f)) continue;
+        const float frequency = sqrt(1.01f - flow.b);
+        const float2 rotated = float2(dot(scrollPosition, float2(rotation.x, -rotation.y)),
+            dot(scrollPosition, rotation.yx)) * frequency;
+        // Anchor the phase to the texel, independent of which quad owns the hit.
+        const uint phase = (uint(pixel.y & 1) << 1u) | uint(pixel.x & 1);
+        const float2 uv = rotated + shift[phase] - float2(frac(rate[phase] * FlowGrid.w * flow.a), 0);
+        const float2 blend = lerp(1.0f - fraction, fraction, float2(neighbor));
+        const float weight = blend.x * blend.y;
+        float4 texel;
+        if (!MaterialMapLevel(s, normalMap, uv, max(0.0f, mip + log2(frequency)), texel)) continue;
+        slope += weight * (0.5f - texel.xy);
+        strength += weight * flow.b;
+        total += weight;
+        energy += weight * weight;
+    }
+    if (total < 1e-4f) return false;
+    slope /= max(sqrt(energy), 1e-4f);
+    strength = saturate(strength / total);
+    return true;
+}
+
+void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 p, float distance,
+    float2 meshUV, float3 tangent, float3 bitangent)
+{
+    const float t = FlowGrid.w;
+    const bool objectUV = (s.materialFeatures & 8u) != 0u && (s.materialFeatures & 2u) == 0u &&
+        dot(tangent, tangent) > 0.5f && all(isfinite(meshUV));
     const float fade = 1.0f - smoothstep(1000.0f, 9000.0f, distance);
     float2 slope = NativeWaveSlope(p.xy, float2(0.8944f, 0.4472f), 0.018f, 1.35f, t) +
         NativeWaveSlope(p.xy, float2(-0.3162f, 0.9487f), 0.043f, 0.65f, -2.0f * t);
@@ -185,7 +249,7 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         const float scale = clamp(s.pbrFuzz[layer], 0.01f, 256.0f);
         const float2 velocity = layer == 0u ? float2(1, 0) : (layer == 1u ? float2(-1, 1) : float2(0, -2));
         const float2 offset = maps[layer] == WaterNormalMaps[layer] ? WaterMotion[layer].xy : velocity * (t / 6.2831853f);
-        const float2 uv = p.xy * scale / 4096.0f + offset;
+        const float2 uv = (objectUV ? meshUV * (1000.0f / 4096.0f) : p.xy / 4096.0f) * scale + offset;
         float4 texel;
         if (!MaterialMapLevel(s, maps[layer], uv, max(0.0f, log2(max(distance * scale, 1.0f) / 2048.0f)), texel))
             continue;
@@ -193,14 +257,19 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         textured = true;
     }
     if (textured) slope = slope * 0.25f + clamp(detail, -0.5f, 0.5f) * lerp(0.25f, 1.0f, fade);
-    // Keep foam local to an animated, matching river surface. Its final
-    // coverage depends on the optical path to actual submerged geometry.
-    if (textured && maps.x < DiffuseCount && maps.x == WaterNormalMaps.x && WaterMotion[0].z > 0.5f)
+    float2 river;
+    float current;
+    if (fade > 0.0f && NativeRiverSlope(s, p.xy, distance, river, current))
     {
-        const float agitation = length(detail) * clamp(WaterMotion[0].w, 0.5f, 2.0f);
-        m.waterFoam = fade * smoothstep(0.08f, 0.32f, agitation);
+        const float blend = (s.materialFeatures & 4u) != 0u ? current : 1.0f;
+        slope = lerp(slope, river, fade * blend);
+        m.waterFoam = fade * smoothstep(0.08f, 0.32f, length(river) * (1.0f + current) *
+            clamp(s.pbrScales.z, 0.5f, 2.0f));
     }
-    m.normal = NativeProceduralNormal(m.geometricNormal, float3(slope, 0.0f));
+    else if ((s.materialFeatures & 2u) != 0u && textured && maps.x == WaterNormalMaps.x && WaterMotion[0].z > 0.5f)
+        m.waterFoam = fade * smoothstep(0.08f, 0.32f, length(detail) * clamp(WaterMotion[0].w, 0.5f, 2.0f));
+    const float3 gradient = objectUV ? tangent * slope.x + bitangent * slope.y : float3(slope, 0.0f);
+    m.normal = NativeProceduralNormal(m.geometricNormal, gradient);
     m.ior = 1.333f;
     m.specular = 0.0204f;
     m.baseColor = float3(0.012f, 0.035f, 0.048f);
