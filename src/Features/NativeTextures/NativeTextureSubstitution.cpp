@@ -441,6 +441,9 @@ namespace NativeTextures
 		result.parameters.fuzz = color(config->fuzzColor, sane(config->fuzzWeight, 0.f, 0.f, 1.f));
 		result.parameters.extra = { sane(config->coatRoughness, 1.f, 0.045f, 1.f), sane(config->fuzzRoughness, -1.f, -1.f, 1.f),
 			sane(config->subsurfaceBalance, 0.75f, 0.f, 1.f), sane(config->innerLayerDisplacementOffset, 0.f, -1.f, 1.f) };
+		result.parameters.thin = { sane(config->thinSurfaceSpecularWeight, 0.5f, 0.f, 1.f),
+			sane(config->thinSurfaceBackSpecularWeight, 0.5f, 0.f, 1.f),
+			sane(config->thinSurfaceBackRoughnessScale, 1.f, 0.f, 3.f), 1.f };
 		if (config->thinSurface || config->foliage)
 			result.features |= NativeMaterials::kThin;
 		if (config->foliage)
@@ -471,6 +474,9 @@ namespace NativeTextures
 	{
 		static std::once_flag once;
 		std::call_once(once, [] {
+			// Full Native skips the raster TruePBR feature. Populate the read-only
+			// TXST table before installing any consumers, including landscape workers.
+			globals::features::truePBR.SetupTextureSetData();
 			stl::detour_thunk<TextureRequest>(REL::RelocationID(98986, 105640));
 			// These are the same engine boundaries used by the existing TruePBR feature,
 			// which is suppressed in Full Native sessions.

@@ -1938,6 +1938,16 @@ namespace DX12Native
 							!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, next->vertices))
 							continue;
 						std::copy(part.attributes->vertices.begin(), part.attributes->vertices.end(), attributes.begin() + part.firstVertex);
+						// Model-space maps need the skinning transform itself at the hit.
+						// Pose a canonical +Z normal and +X tangent through the same
+						// weighted bone palette without adding a separate vertex stream.
+						if ((part.material.features & NativeMaterials::kModelSpaceNormal) && part.material.kind != NativeMaterials::Kind::Effect) {
+							for (uint32_t j = 0; j < part.vertexCount; ++j) {
+								auto& vertex = attributes[part.firstVertex + j];
+								vertex.normal = 0xffff8080u;
+								vertex.tangent = 0xff8080ffu;
+							}
+						}
 						publication->offsets[i] = uint32_t(uint64_t(part.firstVertex) * sizeof(NativeGeometry::VertexAttributes));
 					}
 					UpdateTable(next->bindAttributes.get(), attributes);

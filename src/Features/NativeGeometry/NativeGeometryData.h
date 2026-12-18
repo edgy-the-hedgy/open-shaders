@@ -73,6 +73,8 @@ namespace NativeGeometry
 	{
 		uint64_t identity = 0;
 		std::string diffusePath, normalPath, propertiesPath, heightPath, emissionPath, featurePath, feature2Path;
+		// Non-terrain slots for model-space gloss, FaceGen tint/detail and multilayer color.
+		std::string glossPath, tintPath, detailPath, innerLayerPath;
 		NativeMaterials::Kind kind = NativeMaterials::Kind::Legacy;
 		uint32_t features = 0;
 		uint32_t translucency = 0, translucencyAlpha = 255, blendCode = 0;
@@ -89,6 +91,7 @@ namespace NativeGeometry
 		std::shared_ptr<const LandscapeLayers> landscape;
 		uint64_t Bytes() const {
 			uint64_t bytes = diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size();
+			bytes += glossPath.size() + tintPath.size() + detailPath.size() + innerLayerPath.size();
 			if (landscape) {
 				bytes += sizeof(LandscapeLayers);
 				for (size_t i = 0; i < landscape->diffuse.size(); ++i)

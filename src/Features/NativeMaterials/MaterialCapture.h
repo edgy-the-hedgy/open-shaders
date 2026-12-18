@@ -6,6 +6,8 @@
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSEffectShaderProperty.h"
 #include "RE/B/BSEffectShaderMaterial.h"
+#include "TruePBR.h"
+#include "RE/N/NiFloatsExtraData.h"
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiIntegerExtraData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
@@ -18,6 +20,7 @@
 #include "RE/B/BSLightingShaderMaterialMultiLayerParallax.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSLightingShaderMaterialFacegenTint.h"
+#include "RE/B/BSLightingShaderMaterialFacegen.h"
 #include "RE/B/BSLightingShaderMaterialHairTint.h"
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
@@ -115,6 +118,63 @@ namespace NativeMaterials
 		add(result.blendCode);
 		result.identity = hash;
 		return result;
+	}
+
+	// Full Native reads the packed NIF parameters directly, without installing
+	// the TruePBR material subclass or changing the engine shader property.
+	inline void CapturePbrOverrides(NativeGeometry::MaterialSource& result, const RE::BSLightingShaderMaterialBase& lighting,
+		const RE::BSShaderProperty* property, bool hasDefinition)
+	{
+		auto& p = result.pbr;
+		using Feature = RE::BSShaderMaterial::Feature;
+		const auto finite = [](float v, float fallback, float high = 1.f) {
+			return std::isfinite(v) ? std::clamp(v, 0.f, high) : fallback;
+		};
+		if (!hasDefinition && property && property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMenuScreen)) {
+			p.scales[0] = finite(lighting.specularColorScale, 1.f, 8.f);
+			p.scales[1] = finite(lighting.specularPower, 0.04f);
+			p.scales[2] = finite(lighting.rimLightPower, 1.f, 8.f);
+			const auto& c = lighting.specularColor;
+			const std::array<float, 4> layer{ finite(c.red, 1.f), finite(c.green, 1.f),
+				finite(c.blue, 1.f), finite(lighting.subSurfaceLightRolloff, 0.f) };
+			if (result.features & kSubsurface)
+				p.subsurface = layer;
+			if (result.features & kCoat)
+				p.coat = layer;
+			if (lighting.GetFeature() == Feature::kMultilayerParallax) {
+				const auto& multi = static_cast<const RE::BSLightingShaderMaterialMultiLayerParallax&>(lighting);
+				if (result.features & kCoat) {
+					p.extra[0] = finite(multi.parallaxLayerThickness, 1.f);
+					p.scales[3] = finite(multi.parallaxRefractionScale, 0.04f);
+				} else if (result.features & kFuzz) {
+					p.fuzz = { finite(multi.parallaxLayerThickness, 1.f), finite(multi.parallaxRefractionScale, 1.f),
+						finite(multi.parallaxInnerLayerUScale, 1.f), finite(multi.parallaxInnerLayerVScale, 0.f) };
+					p.extra[1] = multi.envmapScale < 1.f ? finite(multi.envmapScale, 0.f) : -1.f;
+				}
+			}
+		}
+		p.thin[3] = finite(globals::features::truePBR.settings.VertexAOStrength, 1.f);
+		if (!property || (result.features & (kCoat | kHair)) || lighting.GetFeature() != Feature::kDefault)
+			return;
+		const auto parameters = [&](const char* name, uint32_t count) -> const float* {
+			const auto* extra = const_cast<RE::BSShaderProperty*>(property)->GetExtraData(name);
+			const auto* data = extra ? netimmerse_cast<const RE::NiFloatsExtraData*>(extra) : nullptr;
+			if (!data || data->size != count || !data->value)
+				return nullptr;
+			for (uint32_t i = 0; i < count; ++i)
+				if (!std::isfinite(data->value[i])) return nullptr;
+			return data->value;
+		};
+		if (const auto* v = parameters("PBRThinSurface", 4)) {
+			p.extra[2] = finite(v[0], 0.75f);
+			p.thin[0] = finite(v[1], 0.5f);
+			p.thin[1] = finite(v[2], 0.5f);
+			p.thin[2] = finite(v[3], 1.f, 3.f);
+		}
+		if (const auto* v = parameters("PBRFuzz", 2); v && (v[1] == 0.f || v[1] == 1.f)) {
+			p.extra[1] = v[0] < 0.f ? -1.f : std::min(v[0], 1.f);
+			result.features = (result.features & ~kFuzzRoughnessMap) | (v[1] == 1.f ? kFuzzRoughnessMap : 0u);
+		}
 	}
 
 	// Capture authored material inputs while the engine owns the shader property.
@@ -273,13 +333,14 @@ namespace NativeMaterials
 				if ((result.features & (kCoat | kHair)) == 0)
 					result.features |= authoredPbr->features;
 			}
+			CapturePbrOverrides(result, lighting, property, bool(authoredPbr));
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
 		const auto authoredOrLive = [&](uint32_t slot, const auto& texture) {
 			auto live = boundPath(texture);
 			if (validSource(live))
 				return live;
-			if (slot == kLegacyHeightSlot && texture) {
+			if (texture) {
 				auto original = NativeTextures::OriginalMaterialSource(lighting, texture.get(), slot);
 				if (validSource(original))
 					return original;
@@ -300,6 +361,20 @@ namespace NativeMaterials
 				environmentMask = authoredOrLive(kLegacyEnvironmentMaskSlot, static_cast<const RE::BSLightingShaderMaterialEnvmap*>(material)->envMaskTexture);
 			else if (feature == Feature::kMultilayerParallax)
 				environmentMask = authoredOrLive(kLegacyEnvironmentMaskSlot, static_cast<const RE::BSLightingShaderMaterialMultiLayerParallax*>(material)->envMaskTexture);
+			if (feature == Feature::kMultilayerParallax) {
+				const auto& multi = *static_cast<const RE::BSLightingShaderMaterialMultiLayerParallax*>(material);
+				result.innerLayerPath = authoredOrLive(6u, multi.layerTexture);
+				if (std::isfinite(multi.envmapScale)) result.pbr.extra[0] = std::max(multi.envmapScale, 0.f);
+				if (!result.innerLayerPath.empty() && std::isfinite(multi.parallaxLayerThickness) &&
+					std::isfinite(multi.parallaxRefractionScale) && std::isfinite(multi.parallaxInnerLayerUScale) &&
+					std::isfinite(multi.parallaxInnerLayerVScale)) {
+					result.features |= kLegacyInnerLayer;
+					result.pbr.coat = { multi.parallaxLayerThickness, multi.parallaxRefractionScale,
+						multi.parallaxInnerLayerUScale, multi.parallaxInnerLayerVScale };
+				}
+			}
+			if (property && property->flags.any(Flag::kGlowMap) && validSource(authoredPaths[kLegacyGlowSlot]))
+				result.emissionPath = authoredPaths[kLegacyGlowSlot];
 			if (!environmentMask.empty()) {
 				result.propertiesPath = std::move(environmentMask);
 				result.kind = Kind::Complex;
@@ -321,12 +396,20 @@ namespace NativeMaterials
 			else if (feature == Feature::kEye) {
 				result.kind = Kind::Eye;
 				const auto& eye = *static_cast<const RE::BSLightingShaderMaterialEye*>(material);
+				result.propertiesPath = authoredOrLive(kLegacyEnvironmentMaskSlot, eye.envMaskTexture);
 				const auto& left = eye.eyeCenter[0];
 				const auto& right = eye.eyeCenter[1];
 				result.pbr.subsurface = { left.x, left.y, left.z, 1.f };
 				result.pbr.coat = { right.x, right.y, right.z, 1.f };
 				result.pbr.scales[0] = std::isfinite(eye.envMapScale) ? std::max(eye.envMapScale, 0.f) : 1.f;
 			}
+		}
+		if (feature == Feature::kFaceGen && result.kind == Kind::Skin) {
+			const auto& face = *static_cast<const RE::BSLightingShaderMaterialFacegen*>(material);
+			result.tintPath = authoredOrLive(kLegacyEnvironmentMaskSlot, face.tintTexture);
+			result.detailPath = authoredOrLive(kLegacyGlowSlot, face.detailTexture);
+			if (!result.tintPath.empty() || !result.detailPath.empty())
+				result.features |= kFaceMaps;
 		}
 		if (feature == Feature::kFaceGenRGBTint) {
 			const auto& color = static_cast<const RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
@@ -341,6 +424,9 @@ namespace NativeMaterials
 			value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f;
 		if (result.normalPath.ends_with("_msn.dds") || (property && property->flags.any(Flag::kModelSpaceNormals)))
 			result.features |= kModelSpaceNormal;
+		if ((result.features & kModelSpaceNormal) && result.kind != Kind::PBR && result.kind != Kind::Landscape &&
+			result.kind != Kind::Distant)
+			result.glossPath = authoredOrLive(7u, lighting.specularBackLightingTexture);
 		if (std::isfinite(lighting.specularPower) && lighting.specularPower > 0.0f)
 			result.roughness = std::clamp(std::sqrt(2.0f / (lighting.specularPower + 2.0f)), 0.045f, 1.0f);
 		if (std::isfinite(lighting.specularColorScale) && lighting.specularColorScale >= 0.0f) {
@@ -370,7 +456,8 @@ namespace NativeMaterials
 			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
 		// Include the effective path even when it came from a live texture binding.
 		add(0xff);
-		for (const auto* path : { &result.diffusePath, &result.normalPath, &result.propertiesPath, &result.heightPath, &result.emissionPath, &result.featurePath, &result.feature2Path }) {
+		for (const auto* path : { &result.diffusePath, &result.normalPath, &result.propertiesPath, &result.heightPath, &result.emissionPath, &result.featurePath, &result.feature2Path,
+			&result.glossPath, &result.tintPath, &result.detailPath, &result.innerLayerPath }) {
 			for (const unsigned char byte : *path)
 				add(byte);
 			add(0);
@@ -441,7 +528,7 @@ namespace NativeMaterials
 		for (float value : result.specularTint) hashFloat(value);
 		hashFloat(result.roughness);
 		hashFloat(result.specular);
-		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra, &result.pbr.thin })
 			for (float value : *values) hashFloat(value);
 		if (result.landscape)
 			for (const auto& layer : result.landscape->pbr)

@@ -67,6 +67,13 @@ namespace NativeMaterials
 			if (material.kind != Kind::Landscape) {
 				record.landPbrScales[0] = material.emissive;
 				record.landPbrScales[1] = material.specularTint;
+				if (material.kind != Kind::Water && material.kind != Kind::Effect) {
+					record.landPbrScales[2] = material.pbr.thin;
+					record.landDiffuse[0] = Add(material.glossPath, true);
+					record.landDiffuse[1] = Add(material.tintPath, true);
+					record.landDiffuse[2] = Add(material.detailPath, true);
+					record.landDiffuse[3] = Add(material.innerLayerPath, false);
+				}
 			}
 			else if (material.landscape)
 				for (size_t layer = 0; layer < material.landscape->diffuse.size(); ++layer) {
