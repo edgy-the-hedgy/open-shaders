@@ -1828,6 +1828,28 @@ void DX12NativeScene::PrepareNativeFrame()
 	preparedNativeFrame = frame;
 	preparedNativeScope = scope;
 	runtime->geometryCapture.Flush();
+#ifdef TRACY_ENABLE
+	// These are CPU inputs before deduplication and GPU publication. The
+	// DX12.Geometry plots in NativePrimaryVisibility describe submitted instances.
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
+		int64_t eligible = 0, rejected = 0, prepared = 0, pendingAlpha = 0;
+		for (const auto& tile : grid->resident) {
+			if (!tile)
+				continue;
+			eligible += tile->eligibleShapes;
+			rejected += int64_t(tile->failedShapes) + tile->unlocalizedRejections;
+			prepared += int64_t(tile->shapes.size());
+			if (tile->alphaInputs)
+				pendingAlpha += int64_t(tile->alphaInputs->size()) - int64_t(tile->alphaCursor);
+		}
+		TracyPlot("DX12.SceneCapture.WholeCell", int64_t(grid->wholeCell));
+		TracyPlot("DX12.SceneCapture.Eligible", eligible);
+		TracyPlot("DX12.SceneCapture.Rejections", rejected);
+		TracyPlot("DX12.SceneCapture.Prepared", prepared);
+		TracyPlot("DX12.SceneCapture.PendingAlpha", pendingAlpha);
+		TracyPlot("DX12.SceneCapture.Observed", int64_t(grid->runtimeShapes.size()));
+	}
+#endif
 	// Only a revision-coalesced mailbox handoff on this thread. All BLAS/TLAS allocations and command recording run as bounded native-pool tasks.
 	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context, globals::features::dx12Control.GetExecutionPolicy().fullNative))
 		runtime->acceleration.Request(std::move(grid));

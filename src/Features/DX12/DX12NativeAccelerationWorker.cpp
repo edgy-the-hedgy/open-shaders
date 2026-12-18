@@ -235,10 +235,14 @@ namespace DX12Native
 					deferredRevision = a_state->inputs->geometryRevision;
 				completed = acceleration.GetScene();
 				failure = acceleration.Failure();
-				needsAdvance = (a_state->inputs && (!completed ||
+				// BuildTop cannot produce a TLAS for a lights-only revision. Keep
+				// retiring submitted work, then sleep until RequestImpl sees a
+				// different geometry revision (including completed alpha bakes).
+				const bool hasGeometry = a_state->inputs && !a_state->inputs->geometry.empty();
+				needsAdvance = acceleration.HasPendingBuilds() || (hasGeometry && (!completed ||
 					completed->geometryRevision != a_state->inputs->geometryRevision ||
-					completed->scope != a_state->inputs->residency->requested.front().scope)) ||
-					acceleration.HasPendingBuilds() || (a_state->renderingGeometry && acceleration.topStale);
+					completed->scope != a_state->inputs->residency->requested.front().scope ||
+					(a_state->renderingGeometry && acceleration.topStale)));
 				for (const auto& build : acceleration.builds) {
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;

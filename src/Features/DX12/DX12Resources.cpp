@@ -1547,9 +1547,11 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	inFlightSize = neighborhood->size;
 	const auto activeMissing = [&] {
 		const auto current = target.Snapshot();
-		return std::ranges::any_of(current->resident, [](const auto& tile) {
+		const auto missing = [](const auto& tile) {
 			return !tile || tile->state == DX12::Tile::State::Requested || tile->memoryDeferred;
-		});
+		};
+		// Consolidation deliberately clears every slot except the center.
+		return current->wholeCell ? missing(current->resident.front()) : std::ranges::any_of(current->resident, missing);
 	};
 	const bool needActive = activeMissing();
 	std::erase_if(inFlight, [&](const auto& key) {
@@ -2066,7 +2068,17 @@ void DX12Resources::PreShadowMaps()
 	if (loadingGrid) {
 		CancelPreparationWork();
 		if (loadingGridSerial == loadingSerial.load(std::memory_order_acquire)) {
-			grid->MergePrepared(*loadingGrid->Snapshot());
+			const auto prepared = loadingGrid->Snapshot();
+			const auto& center = prepared->resident.front();
+			// Loading can enumerate lights before any attached static subtree
+			// is drawable. A whole-cell merge would suppress all live requests
+			// until the next cell change. Give that interior one live capture.
+			const bool recapture = globals::features::dx12Control.GetExecutionPolicy().fullNative &&
+				prepared->wholeCell && center && center->shapes.empty() && !center->alphaInputs &&
+				prepared->runtimeShapes.empty();
+			if (!recapture)
+				grid->MergePrepared(*prepared);
+			TracyPlot("DX12.SceneCapture.EmptyLoadingRecapture", int64_t(recapture));
 			if (grid->Snapshot()->wholeCell)
 				consolidationAttemptScope = scope;
 		}
