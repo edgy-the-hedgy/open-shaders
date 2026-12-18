@@ -2,8 +2,7 @@
 #define NATIVE_PROCEDURAL_MATERIALS_HLSLI
 
 static const uint MaterialAuthoredSnow = 512u;
-static const uint MaterialSnowSurface = 1024u;
-static const uint MaterialIceSurface = 2048u;
+#include "NativeSnowMaterial.hlsli"
 
 float NativeMaterialNoise(float3 p)
 {
@@ -112,79 +111,112 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     if (projected)
         ApplyNativeProjection(m, s, p, vertexAlpha, hit.distance, primary, vertexNormal, edge1, edge2);
     const bool authored = !projected && (s.materialFeatures & MaterialAuthoredSnow) != 0u;
-    const bool snow = (s.materialFeatures & MaterialSnowSurface) != 0u;
-    const bool ice = (s.materialFeatures & MaterialIceSurface) != 0u;
-    const bool exteriorStatic = SurfaceEnvironment.w > 0.5f && (hit.surface & kPrimaryDynamicSurfaceBit) == 0u;
-    const bool weather = exteriorStatic && WinterOptions.w > 0.0f && SurfaceEnvironment.y > 0.0f;
+    const bool terrain = m.kind == MaterialLandscape || m.kind == MaterialDistant;
+    if (terrain || authored)
+    {
+        m.sheetOpacity = 1.0f;
+        m.sheetRefraction = 0.0f;
+        m.additiveEffect = false;
+        m.blendCode = 0u;
+        m.transmission = 0.0f;
+    }
+    const bool exteriorStatic = SurfaceEnvironment.w > 0.5f && (terrain || (hit.surface & kPrimaryDynamicSurfaceBit) == 0u);
+    if (!terrain && !authored && (m.sheetOpacity < 1.0f || m.sheetRefraction > 0.0f || m.blendCode != 0u))
+        return;
+    const bool weather = exteriorStatic && WinterOptions.w > 0.0f && SurfaceEnvironment.y != 0.0f;
     const bool seasonal = exteriorStatic && WinterOptions.z > 0.0f;
-    if (!authored && !snow && !ice && !weather && !seasonal)
+    if (!authored && m.paintedSnow <= 0.0f && !weather && !seasonal)
         return;
 
-    // Original Snow Cover's weather accumulation, slope response and main/alt
-    // material selection, evaluated on the DXR surface rather than raster derivatives.
-    const float slope = saturate(m.geometricNormal.z);
-    const float noise = NativeMaterialNoise(p * 0.018f);
-    const float weatherRange = 1.0f - smoothstep(60000.0f, 150000.0f, hit.distance);
+    const float slope = saturate(m.normal.z);
+    const float wobble = 1000.0f * sin(p.z * 0.001f + cos(p.x * p.y * 0.001f));
+    const float weatherRange = 1.0f - smoothstep(60000.0f, 150000.0f + wobble, hit.distance);
     const float amount = SurfaceEnvironment.y;
-    const float accumulation = weather ? saturate(amount * amount * amount *
-        max(500.0f, SurfaceEnvironment.z) / 500.0f * weatherRange * slope) : 0.0f;
+    const float accumulation = weather ? clamp(amount * amount * amount *
+        max(500.0f, SurfaceEnvironment.z) / 500.0f * weatherRange * max(WinterAngles.x, slope), -1.0f, 1.0f) : 0.0f;
     float environment = 0.0f;
     if (seasonal)
     {
         float4 map;
         const bool mapReady = SampleWinterTexture(s, WinterAltIndices.z, p.xy * WinterMap.xy + WinterMap.zw, true, map);
-        if (mapReady || WinterAltIndices.z == 0xffffffffu)
-            environment = saturate((p.z + WinterClimate.x + ((mapReady ? map.r : 0.5f) - 0.5f) * WinterClimate.z) /
-                max(WinterClimate.y, 1.0f));
+        environment = saturate((p.z + WinterClimate.x + ((mapReady ? map.r : 0.5f) - 0.5f) * WinterClimate.z) /
+            max(WinterClimate.y, 1.0f));
     }
-    const float authoredCoverage = authored ? smoothstep(0.0f, 1.0f, 5.0f * (0.1f + slope * vertexAlpha - 0.35f - 0.2f * noise)) : 0.0f;
-    float climateCoverage = max(environment, accumulation) * smoothstep(WinterAngles.x, WinterAngles.y, slope);
-    if (primary && climateCoverage > authoredCoverage && !snow && !ice)
-        climateCoverage *= NativeWinterExposure(p, m.geometricNormal);
-    float coverage = max(authoredCoverage, climateCoverage);
-    if (snow || ice)
-        coverage = 1.0f;
+    const float projection = authored ? smoothstep(-0.1f, 0.1f, slope * vertexAlpha - 0.35f - 0.2f * NativeMaterialNoise(p * 0.018f)) : 0.0f;
+    const float painted = max(m.paintedSnow, projection);
+    float climate = max(environment, accumulation) * smoothstep(WinterAngles.x, WinterAngles.y, slope);
+    if (primary && climate > 0.0f && painted < 1.0f)
+        climate *= NativeWinterExposure(p, m.geometricNormal);
+    // Seasonal accumulation covers only the exposed portion of the receiver.
+    // The alternate world texture is a second snow recipe, never an ice switch.
+    const float coverage = painted + (1.0f - painted) * saturate(climate);
     if (coverage <= 0.0f)
         return;
 
-    const float materialNoise = sin(p.z * 0.01f + cos(p.x * p.y * 0.01f) * 0.025f) * 0.05f;
-    const bool alternate = ice || (!snow && (1.0f - abs(slope - WinterAngles.w) + materialNoise > 1.0f - abs(slope - WinterAngles.z)));
-    const float fine = NativeMaterialNoise(p * 0.21f);
-    const float detailFade = 1.0f - smoothstep(1200.0f, 6000.0f, hit.distance);
-    const float3 gradient = float3(cos(p.x * 0.21f + noise), cos(p.y * 0.19f - noise), sin(p.z * 0.17f));
-    float3 winterNormal = NativeProceduralNormal(m.normal, gradient * detailFade * (alternate ? 0.035f : 0.12f));
-    float3 color = alternate ? lerp(float3(0.38f, 0.56f, 0.68f), float3(0.74f, 0.83f, 0.89f), noise) :
-        lerp(float3(0.62f, 0.70f, 0.77f), float3(0.92f, 0.95f, 0.98f), 0.6f * noise + 0.4f * fine);
-    float roughness = alternate ? lerp(0.055f, 0.23f, noise) : lerp(0.6f, 0.85f, fine);
-    float specular = alternate ? 0.035f : 0.02f;
-    float ao = 1.0f, metallic = 0.0f;
-    const uint3 indices = alternate ? uint3(WinterMainIndices.w, WinterAltIndices.xy) : WinterMainIndices.xyz;
-    const float2 uv = frac(WinterClimate.w * p.xy / 100.0f);
-    float4 texel;
-    if (SampleWinterTexture(s, indices.x, uv, false, texel))
-        color = texel.rgb;
-    if (SampleWinterTexture(s, indices.y, uv, false, texel))
-        winterNormal = NativeProceduralNormal(m.normal, float3(-texel.xy * 2.0f + 1.0f, 0.0f) * detailFade);
-    if (SampleWinterTexture(s, indices.z, uv, false, texel))
+    NativeUvTriangle basis;
+    basis.e1 = edge1;
+    basis.e2 = edge2;
+    basis.uv1 = float2(1, 0);
+    basis.uv2 = float2(0, 1);
+    float2 bx, by;
+    NativeUvFootprint(basis, p, primary, hit.distance, bx, by);
+    const float3 dx = edge1 * bx.x + edge2 * bx.y;
+    const float3 dy = edge1 * by.x + edge2 * by.y;
+    NativeSnowSurface snow;
+    if (!NativeEvaluateSnowSurface(coverage, p, vertexNormal, NativeProceduralFootprint(dx, dy), primary, snow))
+        return;
+
+    float3 color = snow.diffuseReflectance;
+    float3 normal = snow.normal;
+    float roughness = snow.roughness;
+    float specular = snow.dielectricF0;
+    float ao = 1.0f;
+    if (climate > 0.0f && painted < 1.0f)
     {
-        roughness = clamp(texel.r, 0.045f, 1.0f);
-        metallic = saturate(texel.g);
-        ao = saturate(texel.b);
-        specular = saturate(texel.a * (alternate ? WinterOptions.y : WinterOptions.x));
+        const float noise = sin(p.z * 0.01f + cos(p.x * p.y * 0.01f) * 0.025f) * 0.05f;
+        const bool alternate = 1.0f - abs(slope - WinterAngles.w) + noise >
+            1.0f - abs(slope - WinterAngles.z) + min(0.0f, accumulation) * WinterAngles.x;
+        const uint3 indices = alternate ? uint3(WinterMainIndices.w, WinterAltIndices.xy) : WinterMainIndices.xyz;
+        const float4 tint = alternate ? WinterAltTint : WinterMainTint;
+        const float scale = WinterClimate.w / 100.0f;
+        const float2 uv = p.xy * scale;
+        const float2 du = dx.xy * scale, dv = dy.xy * scale;
+        const float fraction = saturate((coverage - painted) / coverage);
+        s.clampMode = 3u;
+        float4 texel;
+        if (MaterialMapLevel(s, indices.x, uv, NativeMapMip(indices.x, du, dv), texel))
+            color = lerp(color, texel.rgb * tint.rgb, fraction * tint.a);
+        if (MaterialMapLevel(s, indices.y, uv, NativeMapMip(indices.y, du, dv), texel))
+            normal = NativeProceduralNormal(normal, float3(1.0f - texel.xy * 2.0f, 0.0f) * fraction);
+        if (MaterialMapLevel(s, indices.z, uv, NativeMapMip(indices.z, du, dv), texel))
+        {
+            // Preserve authored variation without replacing the broad grain lobe with polished ice.
+            roughness = lerp(roughness, max(snow.roughness, saturate(texel.r)), fraction);
+            ao = lerp(1.0f, saturate(texel.b), 0.5f * fraction);
+            specular = lerp(specular, saturate(texel.a * (alternate ? WinterOptions.y : WinterOptions.x)), fraction);
+        }
     }
-    const float4 tint = alternate ? WinterAltTint : WinterMainTint;
-    const float3 winterColor = snow || ice ? lerp(m.baseColor, color * tint.rgb, 0.35f) : color * tint.rgb;
-    m.baseColor = lerp(m.baseColor, winterColor, coverage * tint.a);
-    m.normal = SafeNormal(lerp(m.normal, winterNormal, coverage), m.normal);
+    m.baseColor = lerp(m.baseColor, color, coverage);
+    m.normal = SafeNormal(lerp(m.normal, normal, coverage), m.normal);
     if (dot(m.normal, m.geometricNormal) <= 0.0f)
         m.normal = m.geometricNormal;
     m.roughness = lerp(m.roughness, roughness, coverage);
     m.specular = lerp(m.specular, specular, coverage);
-    m.metallic = lerp(m.metallic, metallic, coverage);
-    m.ao = lerp(m.ao, ao, 0.5f * coverage);
+    m.specularTint = lerp(m.specularTint, 1.0f, coverage);
+    m.ao = lerp(m.ao, ao, coverage);
+    m.metallic *= 1.0f - coverage;
     m.coat *= 1.0f - coverage;
+    m.fuzz *= 1.0f - coverage;
+    m.glintWeight *= 1.0f - coverage;
     m.transmission *= 1.0f - coverage;
     m.emission *= 1.0f - coverage;
+    m.sheetOpacity = lerp(m.sheetOpacity, 1.0f, coverage);
+    m.sheetRefraction *= 1.0f - coverage;
+    if (coverage >= 1.0f)
+    {
+        m.blendCode = 0u;
+        m.additiveEffect = false;
+    }
 }
 
 float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplitude, float phase)

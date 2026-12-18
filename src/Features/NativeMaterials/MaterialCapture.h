@@ -458,6 +458,17 @@ namespace NativeMaterials
 					layers->pbr[layer] = authored->pbr[layer + 1];
 				}
 			}
+			// The first tile is the base pair. The other five use the extra texture slots.
+			// This lane is unused by landscape and survives the common PBR scale packing.
+			uint32_t snowMask = 0;
+			if (landscape && landscape->numLandscapeTextures <= 6u) {
+				for (uint32_t layer = 0; layer < 6u; ++layer) {
+					const float snow = landscape->textureIsSnow[layer];
+					if (std::isfinite(snow) && snow > 0.f)
+						snowMask |= 1u << layer;
+				}
+			}
+			result.pbr.extra[0] = float(snowMask);
 			result.landscape = std::move(layers);
 		} else if (IsTerrain(property)) {
 			result.kind = Kind::Distant;
@@ -618,12 +629,12 @@ namespace NativeMaterials
 		if (actorMaterial && !result.diffusePath.empty() && result.kind != Kind::Eye &&
 			result.kind != Kind::Landscape && result.kind != Kind::Water && result.kind != Kind::Effect)
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
-		result.features |= WinterMaterialFeatures(result.diffusePath,
-			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
+		if (property && !IsTerrain(property))
+			result.features |= WinterMaterialFeatures(uint64_t(property->flags.underlying()), property->flags.any(Flag::kProjectedUV), actorMaterial);
 		// Keep an explicit optical response separate from alpha coverage. Only
 		// world lighting materials can supply this byte. Skin, worn gear and
 		// animated effects must never gain refraction from their alpha channel.
-		const bool refractive = property && !actorMaterial && !skinMaterial &&
+		const bool refractive = property && !actorMaterial && !skinMaterial && !(result.features & kAuthoredSnow) &&
 			property->flags.any(Flag::kRefraction, Flag::kTempRefraction) &&
 			(result.kind == Kind::Legacy || result.kind == Kind::Complex || result.kind == Kind::Parallax || result.kind == Kind::PBR) &&
 			!(result.features & (kHair | kPbrFoliage | kSkinProfile | kHairProfile));
@@ -649,7 +660,7 @@ namespace NativeMaterials
 			add(uint8_t(result.features >> shift));
 		// Match the baseline admission rule: alpha blended geometry with an explicit
 		// model override or the configured default. Do not treat cutout hair as glass.
-		if (geometry && property && !IsTerrain(property) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+		if (geometry && property && !IsTerrain(property) && !(result.features & kAuthoredSnow) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 			const auto& runtime = geometry->GetGeometryRuntimeData();
 			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;

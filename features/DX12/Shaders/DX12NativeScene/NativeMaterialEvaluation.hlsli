@@ -25,7 +25,7 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     float3 waterShallow;
-    float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth;
+    float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
     uint reliefIndex, reliefClamp, reliefAlpha;
     uint glintSeed;
     float glintCount, glintRoughness, glintWeight;
@@ -272,6 +272,8 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     float3 diffuse = 0.0f, normal = 0.0f;
     float4 glints = 0.0f;
     float glintWeight = 0.0f;
+    const uint snowMask = uint(s.pbrExtra.x) & 63u;
+    float snowWeight = 0.0f;
     float roughness = 0.0f, metallic = 0.0f, ao = 0.0f, specular = 0.0f, total = 0.0f, normalTotal = 0.0f;
     // Relief tracing and the full material stack are shared by every
     // active terrain layer. Keep the loop rolled across secondary hits.
@@ -301,6 +303,13 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         float4 heightTexel;
         if (MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel))
             weight *= exp2(clamp((heightTexel.r - 0.5f) * scales.z * 2.0f, -2.0f, 2.0f));
+        // A snow tile owns its authored weight even when its DDS is absent.
+        // Evaluate the shared snow material only once, after normalizing the paint.
+        if ((snowMask & (1u << layer)) != 0u)
+        {
+            snowWeight += weight;
+            continue;
+        }
         float4 color;
         if (!MaterialMapLevel(s, diffuseIndex, layerUv, NativeMapMip(diffuseIndex, layerDx, layerDy), color))
             continue;
@@ -339,8 +348,11 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
             specular += 0.04f * weight;
         }
     }
-    if (total <= 0.001f)
+    if (total + snowWeight <= 0.001f)
         return false;
+    m.paintedSnow = saturate(snowWeight / (total + snowWeight));
+    if (total <= 0.001f)
+        return true;
     if (glintWeight > 0.001f)
         PrepareNativeGlints(glints / glintWeight, uv, layerDx, layerDy, glintWeight / total, m);
     m.baseColor = diffuse / total;
@@ -526,6 +538,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         if (ResolveSurface(hit, s, primitive, firstVertex, indexBuffer))
         {
             m.kind = s.materialKind;
+            if (m.kind == MaterialLandscape)
+                m.paintedSnow = float(uint(s.pbrExtra.x) & 1u);
             if (m.kind != MaterialLandscape && s.emissionIndex == 0xffffffffu && s.landPbrScales[0].w > 0.0f)
                 m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
@@ -664,6 +678,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.tangent = tangent;
     float4 texel;
     const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
+    if (!landscape && m.kind == MaterialLandscape)
+        m.paintedSnow = float(uint(s.pbrExtra.x) & 1u);
     float textureAlpha = 1.0f;
     if (!landscape && SampleSourceDiffuseLevel(s, uv, materialMip, texel))
     {

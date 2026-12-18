@@ -1603,10 +1603,16 @@ namespace DX12Native
 				auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
 				std::array<uint32_t, 8> winterIndices;
 				winterIndices.fill(UINT32_MAX);
+				std::array<uint32_t, 3> winterDefaults;
+				winterDefaults.fill(UINT32_MAX);
 				if (traversal && mode == kPrimaryRendered && lighting.winter.options[2] > 0.0f) {
 					dynamicBindings.textures.IndexExisting();
 					for (size_t i = 0; i < lighting.winter.textures.size(); ++i)
 						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
+					constexpr std::array names{ "shaders\\snowcover\\default\\main.dds", "shaders\\snowcover\\default\\main_n.dds",
+						"shaders\\snowcover\\default\\main_rmaos.dds" };
+					for (size_t i = 0; i < names.size(); ++i)
+						winterDefaults[i] = dynamicBindings.textures.Add(names[i], i != 0);
 				}
 				std::vector<std::array<uint32_t, 2>> particleTextures;
 				if (pipeline && pipeline->composite.HasParticles() && frame->particleLoads && lighting.particles) {
@@ -1676,6 +1682,17 @@ namespace DX12Native
 				}
 				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse || frame->linearTextures != dynamicBindings.textures.linear)
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
+				// Resolve each channel after residency is known, like SnowCover::LoadTextures.
+				// Keep requesting the configured paths even while a fallback is visible.
+				const auto winterReady = [&](uint32_t index) {
+					return index < frame->diffuseTextures.size() && frame->diffuseTextures[index];
+				};
+				for (size_t i = 0; i < winterDefaults.size(); ++i) {
+					if (!winterReady(winterIndices[i]))
+						winterIndices[i] = winterDefaults[i];
+					if (!winterReady(winterIndices[i + 3]))
+						winterIndices[i + 3] = winterIndices[i];
+				}
 				// Native SRVs decode sRGB but never premultiply. Carry the DDS
 				// authoring convention alongside each independent NiAlpha mode.
 				const auto alphaMode = [&](uint32_t index) {

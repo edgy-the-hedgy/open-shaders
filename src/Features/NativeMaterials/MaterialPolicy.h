@@ -26,22 +26,14 @@ namespace NativeMaterials
 		std::array<float, 4> thin{ 0.5f, 0.5f, 1.f, 1.f }; // front/back specular weights, back roughness scale, vertex AO strength
 		std::array<float, 4> extra{ 1.f, -1.f, 0.75f, 0.f }; // coat roughness, fuzz roughness, SSS balance
 	};
-	inline constexpr uint32_t kAuthoredSnow = 512u, kSnowSurface = 1024u, kIceSurface = 2048u;
+	inline constexpr uint32_t kAuthoredSnow = 512u;
 	inline constexpr uint64_t kSnowNifFlag = 1ull << 60;
 
-	constexpr uint32_t WinterMaterialFeatures(std::string_view path, uint64_t flags, bool actor)
+	constexpr uint32_t WinterMaterialFeatures(uint64_t flags, bool projected, bool actor)
 	{
-		if (actor)
-			return 0;
-		const auto slash = path.find_last_of('\\');
-		const auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
-		if (name.starts_with("ice") || name.starts_with("glacier") ||
-			path.find("\\ice\\") != std::string_view::npos || path.find("\\glaciers\\") != std::string_view::npos)
-			return kIceSurface;
-		if (name.starts_with("snow") || path.find("\\snow\\") != std::string_view::npos)
-			return kSnowSurface;
-		return (flags & kSnowNifFlag) != 0 ? kAuthoredSnow : 0u;
+		return projected && !actor && (flags & kSnowNifFlag) != 0 ? kAuthoredSnow : 0u;
 	}
+
 	// NIF/TXST slots differ from shader register numbers and from TruePBR's repurposed layout.
 	inline constexpr uint32_t kLegacyEnvironmentMaskSlot = 2, kLegacyGlowSlot = 3, kLegacyHeightSlot = 4;
 	inline constexpr uint32_t kPbrEmissionSlot = 2, kPbrHeightSlot = 3, kPbrPropertiesSlot = 5;

@@ -2,6 +2,7 @@
 #include "AlphaBakeCapture.h"
 #include "../Upscaling.h"
 #include "../SnowCoverMath.h"
+#include "../SnowCover.h"
 #include "../FurShells.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
@@ -443,16 +444,16 @@ namespace
 		{ "MinAngle", "Minimum slope", 0.3f, 0.0f, 0.99f },
 		{ "MaxAngle", "Maximum slope", 0.9f, 0.01f, 1.0f },
 		{ "PeakMainAngle", "Snow slope preference", 0.45f, 0.0f, 1.0f },
-		{ "PeakAltAngle", "Ice slope preference", 0.9f, 0.0f, 1.0f },
+		{ "PeakAltAngle", "Alternate snow slope preference", 0.9f, 0.0f, 1.0f },
 		{ "UVScale", "Texture scale", 0.5f, 0.001f, 10.0f },
 		{ "MainSpec", "Snow specularity", 0.02f, 0.0f, 1.0f },
-		{ "AltSpec", "Ice specularity", 0.02f, 0.0f, 1.0f },
+		{ "AltSpec", "Alternate snow specularity", 0.02f, 0.0f, 1.0f },
 		{ "WeatherStrength", "Weather accumulation strength", 1.0f, 0.0f, 2.0f }
 	};
 }
 void DX12NativeScene::DrawMaterialSettings()
 {
-	ImGui::SeparatorText("Procedural snow and ice");
+	ImGui::SeparatorText("Snow cover");
 	bool enabled = snowOverride.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox("Override world snow properties", &enabled))
 		snowOverride.store(enabled, std::memory_order_relaxed);
@@ -1541,8 +1542,10 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				nativeSnowHours = hours;
 			}
 			lighting.winter.climate[0] = SnowCoverMath::SeasonalAltitude(Util::GetFractionalGameMonth(*globals::game::calendar),
-				nativeWinter.summerMonth, nativeWinter.winterMonth, nativeWinter.summerHeight, nativeWinter.winterHeight);
-			lighting.surfaceEnvironment[1] = std::clamp(nativeWeatherSnow * (overrideSnow ? snowValues[7].load(std::memory_order_relaxed) : 1.0f), 0.0f, 1.0f);
+				nativeWinter.summerMonth, nativeWinter.winterMonth, nativeWinter.summerHeight, nativeWinter.winterHeight) -
+				globals::features::snowCover.settings.SnowHeightOffset;
+			lighting.surfaceEnvironment[1] = std::clamp(nativeWeatherSnow * (overrideSnow ? snowValues[7].load(std::memory_order_relaxed) : 1.0f),
+				-SnowCoverMath::MaxWeatherAccumulation, SnowCoverMath::MaxWeatherAccumulation);
 			lighting.surfaceEnvironment[2] = weather ? Util::GetPrecipitationIntensity(weather) : 0.0f;
 		}
 		if (manager) {

@@ -2082,12 +2082,23 @@ TEST_CASE("Native spatial radiance cache memory is independent of render extent"
 TEST_CASE("Native winter materials preserve authored classification", "[dx12][geometry]")
 {
 	using namespace NativeMaterials;
-	CHECK(WinterMaterialFeatures("textures\\landscape\\snow01.dds", 0, false) == kSnowSurface);
-	CHECK(WinterMaterialFeatures("textures\\landscape\\ice\\glacier01.dds", 0, false) == kIceSurface);
-	CHECK(WinterMaterialFeatures("textures\\architecture\\roof.dds", kSnowNifFlag, false) == kAuthoredSnow);
-	CHECK(WinterMaterialFeatures("textures\\architecture\\ice01.dds", kSnowNifFlag, true) == 0u);
-	CHECK(WinterMaterialFeatures("textures\\clutter\\spice.dds", 0, false) == 0u);
-	CHECK(WinterMaterialFeatures("textures\\architecture\\roof.dds", 1ull << 23, false) == 0u);
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, true, false) == kAuthoredSnow);
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, false, false) == 0u);
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, true, true) == 0u);
+	CHECK(WinterMaterialFeatures(0u, true, false) == 0u);
+
+	NativeGeometry::MaterialSource land;
+	land.kind = Kind::Landscape;
+	land.landscape = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
+	land.pbr.extra[0] = 33.f;
+	land.translucency = 4;
+	land.translucencyAlpha = 0;
+	land.blendCode = 0x77;
+	NativeGeometry::SurfaceRecord record;
+	TextureBindings{}.Bind(record, land);
+	CHECK(record.translucency == 0u);
+	CHECK(record.translucencyAlpha == 255u);
+	CHECK(record.pbrExtra[0] == 33.f);
 }
 
 TEST_CASE("Active actor clones win without dropping distinct armor surfaces", "[dx12][geometry]")
