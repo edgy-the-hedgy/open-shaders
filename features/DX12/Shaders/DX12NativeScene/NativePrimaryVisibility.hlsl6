@@ -144,12 +144,9 @@ bool ResolveSurface(PrimaryPayload hit, out NativeGeometrySurface surface, out u
     return true;
 }
 
-bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices, out uint firstVertex)
+bool LoadTriangleIndices(NativeGeometrySurface surface, uint primitive, uint indexBuffer, uint required, out uint3 indices)
 {
     indices = 0u;
-    uint primitive, indexBuffer;
-    if (!ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer))
-        return false;
     const uint flags = required | kGeometryHasTriangles;
     if ((surface.flags & flags) != flags || primitive >= surface.triangleCount ||
         surface.bufferIndex >= GeometryBufferCount || indexBuffer >= GeometryBufferCount)
@@ -158,14 +155,18 @@ bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface s
     return all(indices < surface.vertexCount);
 }
 
-bool GeometricFrame(PrimaryPayload hit, out float3 normal, out float3 edge1, out float3 edge2)
+bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices, out uint firstVertex)
 {
-    normal = edge1 = edge2 = 0.0f;
-    NativeGeometrySurface surface;
-    uint3 indices;
-    uint firstVertex;
-    if (!ReadTriangle(hit, 0u, surface, indices, firstVertex))
+    indices = 0u;
+    uint primitive, indexBuffer;
+    if (!ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer))
         return false;
+    return LoadTriangleIndices(surface, primitive, indexBuffer, required, indices);
+}
+
+bool GeometricFrame(NativeGeometrySurface surface, uint3 indices, out float3 normal, out float3 edge1, out float3 edge2)
+{
+    normal = 0.0f;
     const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
     const float3 a = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u));
     const float3 b = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u));
@@ -183,7 +184,13 @@ bool GeometricFrame(PrimaryPayload hit, out float3 normal, out float3 edge1, out
 bool GeometricNormal(PrimaryPayload hit, out float3 normal)
 {
     float3 e1, e2;
-    return GeometricFrame(hit, normal, e1, e2);
+    NativeGeometrySurface surface;
+    uint3 indices;
+    uint firstVertex;
+    normal = 0.0f;
+    if (!ReadTriangle(hit, 0u, surface, indices, firstVertex))
+        return false;
+    return GeometricFrame(surface, indices, normal, e1, e2);
 }
 
 float3 DecodeBarycentrics(uint packed)
@@ -193,15 +200,13 @@ float3 DecodeBarycentrics(uint packed)
     return weights / max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
 }
 
-bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
+bool LoadAttributes(PrimaryPayload hit, NativeGeometrySurface surface, uint3 indices, uint firstVertex,
     out uint4 a, out uint4 b, out uint4 c, out float3 weights, out float4 chart)
 {
     chart = float4(1, 0, 0, 1);
     a = b = c = 0u;
     weights = 0.0f;
-    uint3 indices;
-    uint firstVertex;
-    if (!ReadTriangle(hit, required, surface, indices, firstVertex) || surface.attributeBuffer >= GeometryBufferCount)
+    if (surface.attributeBuffer >= GeometryBufferCount)
         return false;
     const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
     weights = DecodeBarycentrics(hit.barycentrics);
@@ -234,7 +239,13 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
     out uint4 a, out uint4 b, out uint4 c, out float3 weights)
 {
     float4 chart;
-    return ReadAttributes(hit, required, surface, a, b, c, weights, chart);
+    uint3 indices;
+    uint firstVertex;
+    a = b = c = 0u;
+    weights = 0.0f;
+    if (!ReadTriangle(hit, required, surface, indices, firstVertex))
+        return false;
+    return LoadAttributes(hit, surface, indices, firstVertex, a, b, c, weights, chart);
 }
 
 float4 UnpackRGBA(uint value)
@@ -307,10 +318,16 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
     if (part.alphaTest == 0u && !fur && !effectCard) return;
     const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
-    NativeGeometrySurface surface;
+    // The part was already found for the coverage and terminal-ray rules.
+    const NativeGeometrySurface surface = part.surface;
+    uint3 indices;
     uint4 a, b, c;
     float3 weights;
-    if (!ReadAttributes(candidate, kGeometryHasUV, surface, a, b, c, weights))
+    float4 chart;
+    bool readable = LoadTriangleIndices(surface, candidate.primitive - part.firstPrimitive, part.indexBuffer, kGeometryHasUV, indices);
+    if (readable)
+        readable = LoadAttributes(candidate, surface, indices, part.firstVertex, a, b, c, weights, chart);
+    if (!readable)
     {
         if (fur) IgnoreHit();
         return;
@@ -416,7 +433,9 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
             NativeGeometrySurface surface;
             uint3 indices;
             uint firstVertex;
-            if (ReadTriangle(hit, kGeometryHasPreviousTransform | kGeometryRigidMover, surface, indices, firstVertex))
+            const bool readable = ReadTriangle(hit, 0u, surface, indices, firstVertex);
+            const uint rigidHistory = kGeometryHasPreviousTransform | kGeometryRigidMover;
+            if (readable && (surface.flags & rigidHistory) == rigidHistory)
             {
                 const uint positions = (surface.flags & kGeometryHasPreviousPositions) != 0u &&
                     surface.previousPositionBuffer < GeometryBufferCount ? surface.previousPositionBuffer : surface.bufferIndex;
@@ -428,7 +447,7 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
                 const float4 p = float4(local, 1.0f);
                 previousWorld = float3(dot(surface.previousRow0, p), dot(surface.previousRow1, p), dot(surface.previousRow2, p));
             }
-            else if (ReadTriangle(hit, kGeometryHasPreviousPositions, surface, indices, firstVertex) &&
+            else if (readable && (surface.flags & kGeometryHasPreviousPositions) != 0u &&
                 surface.previousPositionBuffer < GeometryBufferCount &&
                 (surface.flags & (kGeometryRigidMover | kGeometryAlphaBaked)) == 0u &&
                 all(indices >= firstVertex))

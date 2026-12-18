@@ -264,26 +264,17 @@ void PrepareNativeGlints(uint2 pixel, float2 uv, float2 dx, float2 dy, float3 bi
     m.glintBitangent = bitangent;
 }
 
-bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
+bool EvaluateLandscapeLayers(uint3 indices, float3 bary, NativeGeometrySurface s, float2 uv,
     float3 tangent, float3 bitangent, NativeUvTriangle layerTriangle, bool relief, float3 view, inout MaterialSample m)
 {
     if ((s.flags & (kGeometryHasLandWeights | kGeometryAlphaBaked)) != kGeometryHasLandWeights ||
         s.landWeightOffset == 0xffffffffu)
         return false;
-    NativeGeometrySurface surface;
-    uint3 indices;
-    uint firstVertex;
-    if (!ReadTriangle(hit, kGeometryHasLandWeights, surface, indices, firstVertex) ||
-        any(indices < firstVertex) || s.attributeBuffer >= GeometryBufferCount)
-        return false;
-    indices -= firstVertex;
-    if (any(indices >= s.attributeVertexCount))
-        return false;
+    // LoadAttributes already checked this unbaked triangle's local indices.
     const uint buffer = NonUniformResourceIndex(s.attributeBuffer);
     const uint2 a = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.x * 8u);
     const uint2 b = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.y * 8u);
     const uint2 c = GeometryBuffers[buffer].Load2(s.landWeightOffset + indices.z * 8u);
-    const float3 bary = DecodeBarycentrics(hit.barycentrics);
     const float4 first = UnpackRGBA(a.x) * bary.x + UnpackRGBA(b.x) * bary.y + UnpackRGBA(c.x) * bary.z;
     const float2 last = UnpackRGBA(a.y).xy * bary.x + UnpackRGBA(b.y).xy * bary.y + UnpackRGBA(c.y).xy * bary.z;
     const float weights[6] = { first.x, first.y, first.z, first.w, last.x, last.y };
@@ -582,22 +573,34 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.subsurfaceBalance = 1.0f;
     m.coatColor = 1.0f;
     m.scatterColor = 0.5f;
-    float3 geometric, edge1, edge2;
-    const bool validTriangle = GeometricFrame(hit, geometric, edge1, edge2);
+    // Position, attributes and terrain weights refer to the same hit. Resolve
+    // the part and its index triplet once, even when no UVs are available.
+    NativeGeometrySurface s;
+    uint primitive, firstVertex, indexBuffer;
+    uint3 indices = 0u;
+    const bool resolved = ResolveSurface(hit, s, primitive, firstVertex, indexBuffer);
+    bool indexed = false;
+    if (resolved)
+        indexed = LoadTriangleIndices(s, primitive, indexBuffer, 0u, indices);
+    float3 geometric = 0.0f, edge1 = 0.0f, edge2 = 0.0f;
+    bool validTriangle = false;
+    if (indexed)
+        validTriangle = GeometricFrame(s, indices, geometric, edge1, edge2);
     if (validTriangle)
         m.footprint = NativeHitFootprint(worldPosition, -view, hit.distance, edge1, edge2, rayPath);
     m.geometricNormal = validTriangle ? geometric : view;
     if (dot(m.geometricNormal, view) < 0.0f)
         m.geometricNormal = -m.geometricNormal;
     m.normal = m.geometricNormal;
-    NativeGeometrySurface s;
     uint4 a, b, c;
     float3 w;
     float4 chart;
-    if (!ReadAttributes(hit, kGeometryHasUV, s, a, b, c, w, chart))
+    bool hasAttributes = false;
+    if (indexed && (s.flags & kGeometryHasUV) != 0u)
+        hasAttributes = LoadAttributes(hit, s, indices, firstVertex, a, b, c, w, chart);
+    if (!hasAttributes)
     {
-        uint primitive, firstVertex, indexBuffer;
-        if (ResolveSurface(hit, s, primitive, firstVertex, indexBuffer))
+        if (resolved)
         {
             m.kind = s.materialKind;
             if (m.kind == MaterialLandscape)
@@ -665,8 +668,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     if (!posedModel && (s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
     {
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
-        m.footprint.normalX = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.bx), smoothNormal, m.normal);
-        m.footprint.normalY = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.by), smoothNormal, m.normal);
+        if (m.kind != MaterialEffect)
+        {
+            m.footprint.normalX = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.bx), smoothNormal, m.normal);
+            m.footprint.normalY = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.by), smoothNormal, m.normal);
+        }
     }
     const float3 projectionNormal = m.normal;
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
@@ -760,7 +766,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float4 texel;
     m.treeWeight = (s.materialFeatures & 2097152u) != 0u ? 1.0f : 0.0f;
     m.pbrSurface = m.kind == MaterialPBR || (m.kind == MaterialLandscape && s.pbrExtra.y >= 0.0f);
-    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && canDisplace, view, m);
+    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(indices - firstVertex, w, s, uv, tangent, bitangent, uvTriangle, terrainRelief && canDisplace, view, m);
     if (!landscape && m.kind == MaterialLandscape)
         m.paintedSnow = float(uint(s.pbrExtra.x) & 1u);
     float textureAlpha = 1.0f;
