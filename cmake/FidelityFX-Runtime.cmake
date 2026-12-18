@@ -61,6 +61,11 @@ download_ffx_runtime(
     AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE
 )
 
+download_ffx_runtime(
+    amd_fidelityfx_radiancecache_dx12.dll
+    C87394EBF928E681CD66BEA3A3A90E9CE43D0B8682FC8A404BA4512B38D88F50
+)
+
 split_runtime_payload(FFX_RUNTIME)
 
 register_feature_payload(

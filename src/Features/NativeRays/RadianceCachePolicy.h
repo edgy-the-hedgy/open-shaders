@@ -17,7 +17,9 @@ namespace NativeRays
 	{
 		return requested == RadianceCacheMode::AmdFsr && !amdAvailable ? RadianceCacheMode::Off : requested;
 	}
-	inline constexpr bool kAmdRadianceCacheImplemented = false;
+	inline constexpr bool kAmdRadianceCacheImplemented = true;
+	inline constexpr uint32_t kAmdTrainingPeriod = 32;
+	constexpr uint32_t AmdTrainingCapacity(uint32_t pixels) { return pixels / kAmdTrainingPeriod + uint32_t(pixels % kAmdTrainingPeriod != 0); }
 	inline constexpr const char* CacheName(RadianceCacheMode mode)
 	{
 		switch (mode) {

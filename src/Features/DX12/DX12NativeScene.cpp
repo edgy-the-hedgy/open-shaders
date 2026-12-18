@@ -186,11 +186,16 @@ void DX12NativeScene::DrawSettings()
 	if (control.GetExecutionPolicy().fullNative) {
 		using namespace NativeRays;
 		int cache = int(radianceCache.load(std::memory_order_relaxed));
-		const char* modes[]{ "Off", "Native spatial cache", "AMD FSR (not integrated)" };
+		const char* modes[]{ "Off", "Native spatial cache", "AMD FSR (preview)" };
 		if (ImGui::Combo("Radiance cache provider", &cache, modes, int(std::size(modes))))
 			radianceCache.store(SanitizeCacheMode(uint32_t(cache)), std::memory_order_relaxed);
-		if (cache == int(RadianceCacheMode::AmdFsr) && !kAmdRadianceCacheImplemented)
-			ImGui::TextWrapped("AMD FSR Radiance Caching is not integrated in this build. Rendering without a cache.");
+		if (cache == int(RadianceCacheMode::AmdFsr)) {
+			const auto info = primaryVisibility.GetStatus();
+			if (info.value("amdCacheActive", false))
+				ImGui::Text("AMD model epochs: %u", info.value("amdCacheFrames", 0u));
+			else
+				ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
+		}
 		for (size_t i = 0; i < nativeSamples.size(); ++i) {
 			int count = nativeSamples[i].load(std::memory_order_relaxed);
 			if (ImGui::SliderInt(NativeRays::SamplingPolicy::labels[i], &count, NativeRays::SamplingPolicy::minimum[i], NativeRays::SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
@@ -1414,7 +1419,7 @@ json DX12NativeScene::GetStatus() const
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
 		const auto requested = radianceCache.load(std::memory_order_relaxed);
 		status["radianceCache"] = { { "requested", NativeRays::CacheName(requested) },
-			{ "effective", NativeRays::CacheName(NativeRays::EffectiveCacheMode(requested, NativeRays::kAmdRadianceCacheImplemented)) },
+			{ "effective", NativeRays::CacheName(NativeRays::EffectiveCacheMode(requested, primaryVisibility.GetStatus().value("amdCacheActive", false))) },
 			{ "amdImplemented", NativeRays::kAmdRadianceCacheImplemented } };
 	}
 	if (const auto scheduler = DX12::PeekTaskScheduler()) {

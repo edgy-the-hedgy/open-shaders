@@ -2,6 +2,7 @@
 #include "NativeProjectionPolicy.h"
 #include "../NativeRays/LightPublication.h"
 #include "../NativeRays/RadianceHistoryPolicy.h"
+#include "../NativeRays/AmdRadianceCache.h"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
@@ -53,14 +54,15 @@ namespace DX12Native
 			std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{}, fogNearColor{}, fogFarColor{}, fogParameters{}, surfaceEnvironment{};
 			std::array<float, 4> winterAngles{}, winterClimate{}, winterMap{}, winterMainTint{}, winterAltTint{}, winterOptions{};
 			std::array<uint32_t, 8> winterTextureIndices{};
+			std::array<float, 4> amdCacheOrigin{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 768);
+		static_assert(sizeof(Constants) == 784);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7 };
 
 		struct Pipeline
 		{
@@ -79,7 +81,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[16]{};
+				D3D12_ROOT_PARAMETER params[22]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -99,7 +101,7 @@ namespace DX12Native
 				params[9].Descriptor.RegisterSpace = 3;
 				params[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[10].Descriptor.RegisterSpace = 4;
-				for (uint32_t i = 0; i < 5; ++i) {
+				for (uint32_t i = 0; i < 11; ++i) {
 					params[11 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 					params[11 + i].Descriptor.ShaderRegister = 6 + i;
 				}
@@ -125,7 +127,10 @@ namespace DX12Native
 					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"ReconstructRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ClearSpatialCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"ClearSpatialCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"ClearAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"ApplyAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -147,7 +152,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen" };
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < std::size(names); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -185,12 +190,14 @@ namespace DX12Native
 			std::optional<NativeComposite::FrameIdentity> identity;
 			uint32_t current = 0, scope = 0, samplingKey = 0;
 			uint64_t geometryRevision = 0;
-			bool cachePreviousValid = false, cacheInitialized = false, cacheRequested = false;
+			bool cachePreviousValid = false, cacheInitialized = false;
+			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
+			std::unique_ptr<NativeRays::AmdRadianceCache> amdCache;
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
-		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, bool cacheRequested)
+		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested)
 		{
 			const auto pixels = uint64_t(extent.width) * extent.height;
 			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(pixels * kNativeRadianceRecordBytes,
@@ -219,7 +226,7 @@ namespace DX12Native
 			const auto cacheDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(kNativeCacheEntries) * kNativeCacheRecordBytes,
 				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 			const auto cacheBytes = device->GetResourceAllocationInfo(0, 1, &cacheDesc).SizeInBytes;
-			if (cacheRequested && NativeRays::AdmitRadianceCache(cacheBytes, tracked + result->bytes, allowance)) {
+			if (cacheRequested == NativeRays::RadianceCacheMode::NativeSpatial && NativeRays::AdmitRadianceCache(cacheBytes, tracked + result->bytes, allowance)) {
 				try {
 					for (auto& buffer : result->cache)
 						buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, cacheDesc,
@@ -228,6 +235,39 @@ namespace DX12Native
 					result->bytes += result->cacheBytes;
 				} catch (const std::exception&) {
 					result->cache = {};
+				}
+			}
+			if (cacheRequested == NativeRays::RadianceCacheMode::AmdFsr && result->scratch && pixels <= UINT32_MAX / 44u) {
+				try {
+					using Cache = NativeRays::AmdRadianceCache;
+					const auto training = NativeRays::AmdTrainingCapacity(uint32_t(pixels));
+					const std::array<uint64_t, Cache::Count> sizes{
+						pixels * sizeof(NativeRays::AmdCacheInput), pixels * sizeof(NativeRays::AmdCacheOutput),
+						uint64_t(training) * sizeof(NativeRays::AmdCacheInput), uint64_t(training) * sizeof(NativeRays::AmdCacheOutput),
+						2 * sizeof(uint32_t), pixels * NativeRays::kAmdMappingStride };
+					std::array<D3D12_RESOURCE_DESC, Cache::Count> descs{};
+					// Conservative reserve for the SDK's private model allocations.
+					uint64_t bytes = 128ull * VideoMemoryBudget::kMiB;
+					for (size_t i = 0; i < descs.size(); ++i) {
+						descs[i] = CD3DX12_RESOURCE_DESC::Buffer(sizes[i], D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+						bytes += device->GetResourceAllocationInfo(0, 1, &descs[i]).SizeInBytes;
+					}
+					if (tracked + result->bytes <= allowance && bytes <= allowance - tracked - result->bytes) {
+						auto amd = std::make_unique<Cache>();
+						if (amd->Initialize(device, uint32_t(pixels))) {
+							for (size_t i = 0; i < descs.size(); ++i)
+								amd->buffers[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, descs[i],
+									D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::AMDCache");
+							amd->bytes = bytes;
+							result->cacheBytes = bytes;
+							result->bytes += bytes;
+							result->amdCache = std::move(amd);
+						} else {
+							logger::warn("[NativeRays] AMD radiance cache context unavailable");
+						}
+					}
+				} catch (const std::exception& e) {
+					logger::warn("[NativeRays] AMD radiance cache unavailable: {}", e.what());
 				}
 			}
 			return result->bytes ? result : nullptr;
@@ -644,7 +684,8 @@ namespace DX12Native
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
 		std::atomic<double> lastGpuMs{ 0.0 };
-		std::atomic<bool> timingValid{ false };
+		std::atomic<bool> timingValid{ false }, amdCacheActive{ false };
+		std::atomic<uint32_t> amdCacheFrames{ 0 };
 
 		explicit State(const GraphicsBackend& value) : backend(value) {}
 		~State()
@@ -822,11 +863,11 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.UsesSpatialCache()) {
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
-							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.UsesSpatialCache());
+							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache);
 						} catch (const std::exception&) {
 							// Raw native lighting remains available under memory pressure.
 						}
@@ -889,6 +930,14 @@ namespace DX12Native
 							if (frame->radiance->previousValid && camera.historyValid)
 								constants.guideFlags |= kNativeRadianceHistoryValid;
 						}
+						if (auto* amd = frame->radiance->amdCache.get(); amd && !amd->failed) {
+							amd->SetOrigin(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z,
+								frame->radiance->scope, camera.identity.generation, !camera.historyValid);
+							constants.amdCacheOrigin = amd->origin;
+							constants.guideFlags |= kNativeAmdCacheEnabled;
+							if (amd->frames >= NativeRays::kAmdWarmupFrames)
+								constants.guideFlags |= kNativeAmdCachePredict;
+						}
 						if (lighting.UsesSpatialCache() && frame->radiance->cache[0] && frame->radiance->cache[1]) {
 							constants.guideFlags |= kNativeCacheEnabled;
 							if (frame->radiance->cacheInitialized && frame->radiance->cachePreviousValid && camera.historyValid)
@@ -933,35 +982,44 @@ namespace DX12Native
 						TracyPlot("NativeRays.ClusterOverflow", int64_t(lightGrid.overflow));
 					}
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
-					commands->SetComputeRootSignature(pipeline->root.get());
-					commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
-					const auto staticAddress = frame->scene ? frame->scene->acceleration->GetGPUVirtualAddress() : 0;
-					const auto dynamicAddress = frame->characters ? frame->characters->acceleration->GetGPUVirtualAddress() : 0;
-					// Bind a valid TLAS in each slot; the domain flags forbid traversing an absent one.
-					commands->SetComputeRootShaderResourceView(1, staticAddress ? staticAddress : dynamicAddress);
-					commands->SetComputeRootShaderResourceView(4, dynamicAddress ? dynamicAddress : staticAddress);
-					commands->SetComputeRootShaderResourceView(5, geometry ? geometry->table->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
-					auto geometryHandle = gpu;
-					geometryHandle.ptr += kImageUavCount * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-					commands->SetComputeRootDescriptorTable(6, geometryHandle);
-					auto diffuseHandle = geometryHandle;
-					diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
-						std::max<size_t>(1, frame->geometryBufferCount);
-					commands->SetComputeRootDescriptorTable(7, diffuseHandle);
-					commands->SetComputeRootShaderResourceView(8, frame->diffuseReady->GetGPUVirtualAddress());
-					commands->SetComputeRootShaderResourceView(9, frame->dynamicPartCount ? frame->dynamicPartTable->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
-					commands->SetComputeRootShaderResourceView(10, frame->lightingGrid->GetGPUVirtualAddress());
-					commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
-					commands->SetComputeRootDescriptorTable(3, gpu);
-					const auto fallback = frame->visibility->GetGPUVirtualAddress();
 					const auto history = frame->radiance;
-					commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(12, history && history->scratch ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(13, history && history->scratch ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(14, history && history->cache[0] ?
-						history->cache[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
-					commands->SetComputeRootUnorderedAccessView(15, history && history->cache[0] ?
-						history->cache[history->current]->GetGPUVirtualAddress() : fallback);
+					auto* amd = history && history->amdCache && !history->amdCache->failed ? history->amdCache.get() : nullptr;
+					const auto bindRays = [&] {
+						commands->SetDescriptorHeaps(1, heaps);
+						commands->SetComputeRootSignature(pipeline->root.get());
+						commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
+						const auto staticAddress = frame->scene ? frame->scene->acceleration->GetGPUVirtualAddress() : 0;
+						const auto dynamicAddress = frame->characters ? frame->characters->acceleration->GetGPUVirtualAddress() : 0;
+						// Bind a valid TLAS in each slot; the domain flags forbid traversing an absent one.
+						commands->SetComputeRootShaderResourceView(1, staticAddress ? staticAddress : dynamicAddress);
+						commands->SetComputeRootShaderResourceView(4, dynamicAddress ? dynamicAddress : staticAddress);
+						commands->SetComputeRootShaderResourceView(5, geometry ? geometry->table->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
+						auto geometryHandle = gpu;
+						geometryHandle.ptr += kImageUavCount * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+						commands->SetComputeRootDescriptorTable(6, geometryHandle);
+						auto diffuseHandle = geometryHandle;
+						diffuseHandle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) *
+							std::max<size_t>(1, frame->geometryBufferCount);
+						commands->SetComputeRootDescriptorTable(7, diffuseHandle);
+						commands->SetComputeRootShaderResourceView(8, frame->diffuseReady->GetGPUVirtualAddress());
+						commands->SetComputeRootShaderResourceView(9, frame->dynamicPartCount ? frame->dynamicPartTable->GetGPUVirtualAddress() : frame->constants->GetGPUVirtualAddress());
+						commands->SetComputeRootShaderResourceView(10, frame->lightingGrid->GetGPUVirtualAddress());
+						commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
+						commands->SetComputeRootDescriptorTable(3, gpu);
+						const auto fallback = frame->visibility->GetGPUVirtualAddress();
+						commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(12, history && history->scratch ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(13, history && history->scratch ? history->history[history->current]->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(14, history && history->cache[0] ?
+							history->cache[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
+						commands->SetComputeRootUnorderedAccessView(15, history && history->cache[0] ?
+							history->cache[history->current]->GetGPUVirtualAddress() : fallback);
+						for (uint32_t i = 0; i < NativeRays::AmdRadianceCache::Count; ++i)
+							commands->SetComputeRootUnorderedAccessView(16 + i, amd ? amd->buffers[i]->GetGPUVirtualAddress() : fallback);
+					};
+					bindRays();
+					amdCacheActive.store(false, std::memory_order_relaxed);
+					amdCacheFrames.store(amd ? amd->frames : 0u, std::memory_order_relaxed);
 					if (history) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
@@ -978,7 +1036,28 @@ namespace DX12Native
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
 					}
+					if (amd) {
+						pipeline->Dispatch(commands, 1, 1, PrimaryPass::AmdCacheClear);
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+						commands->ResourceBarrier(1, &ordered);
+					}
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
+					if (amd) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+						commands->ResourceBarrier(1, &ordered);
+						const bool dispatchedCache = amd->Dispatch(commands);
+						if (!dispatchedCache)
+							logger::warn("[NativeRays] AMD radiance cache dispatch failed; recovering native samples");
+						commands->ResourceBarrier(1, &ordered);
+						bindRays(); // FidelityFX owns command-list state during dispatch.
+						amdCacheActive.store(dispatchedCache, std::memory_order_relaxed);
+						amdCacheFrames.store(amd->frames, std::memory_order_relaxed);
+						if ((constants.guideFlags & kNativeAmdCachePredict) != 0u) {
+							pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height,
+								dispatchedCache ? PrimaryPass::AmdCacheApply : PrimaryPass::AmdCacheRecover);
+							commands->ResourceBarrier(1, &ordered);
+						}
+					}
 					if (history && history->scratch) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
@@ -1226,6 +1305,6 @@ namespace DX12Native
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
-			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
+			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
 	}
 }

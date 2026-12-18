@@ -144,6 +144,52 @@ bool CompatibleReflection(NativeRadianceSample a, NativeRadianceSample b)
 }
 
 [shader("raygeneration")]
+void ClearAmdCacheRayGen()
+{
+    AmdSampleCounters.Store2(0u, uint2(0, 0));
+}
+
+void RecoverAmdPixel(uint2 pixel)
+{
+    if (any(pixel >= Size) || AmdPixelMapping.Load((pixel.x + pixel.y * Size.x) * 20u) == 0xffffffffu)
+        return;
+    const uint4 visibility = Visibility[pixel.x + pixel.y * Size.x];
+    PrimaryPayload hit = { visibility.x, visibility.y, visibility.z, asfloat(visibility.w) };
+    RayDesc ray;
+    float3 origin;
+    if (hit.distance < 0.0f || !BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin)) return;
+    const float3 p = ray.Origin + ray.Direction * hit.distance;
+    const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, true);
+    RawRadiance.Store(NativeRadianceAddress(pixel), PackRadiance(SampleDiffuse(m, p, pixel, false)));
+}
+
+[shader("raygeneration")]
+void ApplyAmdCacheRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    const uint address = (pixel.x + pixel.y * Size.x) * 20u;
+    const uint4 mapping = AmdPixelMapping.Load4(address);
+    if (mapping.x == 0xffffffffu || mapping.x >= Size.x * Size.y) return;
+    const float3 estimate = asfloat(AmdPredictionOutput.Load3(mapping.x * 12u));
+    const float3 original = asfloat(mapping.yzw);
+    const float weight = asfloat(AmdPixelMapping.Load(address + 16u));
+    if (!all(isfinite(estimate)) || any(estimate < 0.0f) || !isfinite(weight)) { RecoverAmdPixel(pixel); return; }
+    const uint raw = NativeRadianceAddress(pixel);
+    const float3 current = UnpackRadiance(RawRadiance.Load(raw));
+    // Replace just the queried secondary sample and keep its existing path throughput.
+    const float3 delta = (min(estimate, 64.0f) - original) * weight;
+    RawRadiance.Store(raw, PackRadiance(max(current + delta, 0.0f)));
+}
+
+[shader("raygeneration")]
+void RecoverAmdCacheRayGen()
+{
+    RecoverAmdPixel(DispatchRaysIndex().xy);
+}
+
+[shader("raygeneration")]
 void ReconstructRayGen()
 {
     const uint2 pixel = DispatchRaysIndex().xy;

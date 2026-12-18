@@ -2243,3 +2243,20 @@ TEST_CASE("Native hair tangent shift is a linear data texture", "[dx12][material
 	CHECK(record.materialFeatures == NativeMaterials::kHairProfile);
 	CHECK(table.linear[record.featureIndex] == 1);
 }
+
+TEST_CASE("AMD radiance cache training capacity covers each rotating sparse phase", "[dx12][radiance]")
+{
+	using namespace NativeRays;
+	CHECK(AmdTrainingCapacity(0) == 0);
+	CHECK(AmdTrainingCapacity(1) == 1);
+	CHECK(AmdTrainingCapacity(32) == 1);
+	CHECK(AmdTrainingCapacity(33) == 2);
+	CHECK(AmdTrainingCapacity(1920u * 1080u) == 64800u);
+	for (uint32_t count : { 1u, 31u, 32u, 33u, 1025u })
+		for (uint32_t phase = 0; phase < kAmdTrainingPeriod; ++phase) {
+			uint32_t selected = 0;
+			for (uint32_t pixel = 0; pixel < count; ++pixel)
+				selected += uint32_t((pixel + phase) % kAmdTrainingPeriod == 0);
+			CHECK(selected <= AmdTrainingCapacity(count));
+		}
+}

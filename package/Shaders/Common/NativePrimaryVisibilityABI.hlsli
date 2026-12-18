@@ -40,6 +40,8 @@ namespace DX12Native
 	NATIVE_VISIBILITY_CONST kNativeRadianceHistoryValid = 8u;
 	NATIVE_VISIBILITY_CONST kNativeCacheEnabled = 16u;
 	NATIVE_VISIBILITY_CONST kNativeCachePreviousValid = 32u;
+	NATIVE_VISIBILITY_CONST kNativeAmdCacheEnabled = 64u;
+	NATIVE_VISIBILITY_CONST kNativeAmdCachePredict = 128u;
 	NATIVE_VISIBILITY_CONST kNativeCacheEntries = 65536u;
 	NATIVE_VISIBILITY_CONST kNativeCacheRecordBytes = 32u;
 

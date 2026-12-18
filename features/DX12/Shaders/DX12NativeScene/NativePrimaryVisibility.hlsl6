@@ -26,6 +26,12 @@ RWByteAddressBuffer PreviousRadiance : register(u7);
 RWByteAddressBuffer CurrentRadiance : register(u8);
 RWByteAddressBuffer PreviousSpatialCache : register(u9);
 RWByteAddressBuffer CurrentSpatialCache : register(u10);
+RWByteAddressBuffer AmdPredictionInput : register(u11);
+RWByteAddressBuffer AmdPredictionOutput : register(u12);
+RWByteAddressBuffer AmdTrainInput : register(u13);
+RWByteAddressBuffer AmdTrainTarget : register(u14);
+RWByteAddressBuffer AmdSampleCounters : register(u15);
+RWByteAddressBuffer AmdPixelMapping : register(u16);
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -51,6 +57,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 SkyUpper, SkyLower, SkyHorizon, FogNearColor, FogFarColor, FogParameters, SurfaceEnvironment;
     float4 WinterAngles, WinterClimate, WinterMap, WinterMainTint, WinterAltTint, WinterOptions;
     uint4 WinterMainIndices, WinterAltIndices;
+    float4 AmdCacheOrigin;
 };
 
 struct PrimaryPayload
@@ -401,6 +408,8 @@ void PrimaryRayGen()
     float3 color = 0.0f;
     if (DiagnosticMode == kPrimaryRendered)
     {
+        if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
+            AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
         float3 guides = WriteUpscaleGuides(pixel, payload, ray);
         if (radiance.opticalTransmission > 0.0f)

@@ -336,7 +336,78 @@ float3 Hemisphere(float3 n, float2 u)
     return SafeNormal(tangent * (radius * cos(angle)) + cross(n, tangent) * (radius * sin(angle)) + n * sqrt(1.0f - u.x), n);
 }
 
-float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel)
+// The pinned AMD SDK uses normalized spherical directions with an elevation
+// remapping, and 44-byte structured records. Bounds remain fixed over model epochs.
+float2 AmdCacheDirection(float3 d)
+{
+    d = SafeNormal(d, float3(0, 0, 1));
+    float theta = acos(clamp(d.z, -1.0f, 1.0f)) / (NativePi * 0.5f);
+    theta = theta < 1.0f ? sqrt(theta) : 2.0f - sqrt(max(2.0f - theta, 0.0f));
+    return float2(theta * 0.5f, atan2(d.y, d.x) / (2.0f * NativePi) + 0.5f);
+}
+
+void StoreAmdInput(RWByteAddressBuffer buffer, uint slot, float3 position, MaterialSample m, float3 view)
+{
+    const uint address = slot * 44u;
+    buffer.Store3(address, asuint(position));
+    buffer.Store2(address + 12u, asuint(AmdCacheDirection(m.normal)));
+    buffer.Store2(address + 20u, asuint(AmdCacheDirection(view)));
+    buffer.Store3(address + 28u, asuint(saturate(m.baseColor)));
+    buffer.Store(address + 40u, asuint(saturate(m.roughness)));
+}
+
+float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel, uint sampleCount)
+{
+    const RayDesc ray = SecondaryRay(p, geometric, direction, NativeSecondaryReach);
+    const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+    if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
+        return SkyRadiance(direction);
+    const float3 q = ray.Origin + direction * hit.distance;
+    const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, false);
+    float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission);
+    const float4 atmosphere = NativeAtmosphere(hit.distance);
+    const float3 position = (q - AmdCacheOrigin.xyz) * AmdCacheOrigin.w + 0.5f;
+    // Keep fine specular transport, emissive geometry, and out-of-volume samples analytic.
+    bool query = false;
+    if (all(position >= 0.0f) && all(position <= 1.0f) && m.roughness >= 0.35f &&
+        m.metallic < 0.2f && m.ior <= 1.0f && !m.hair && !any(m.emission > 0.0f) &&
+        all(isfinite(local)))
+    {
+        const uint pixelIndex = pixel.x + pixel.y * Size.x;
+        uint slot;
+        if (((pixelIndex + GuidePadding.x) & 31u) == 0u)
+        {
+            // Sparse two-bounce training: use real shadowed lighting and a
+            // further diffuse gather instead of the ambient approximation.
+            const float3 next = Hemisphere(m.normal, PixelRandom(pixel, 113u));
+            float nextDistance;
+            const float3 incoming = dot(next, m.geometricNormal) > 0.0f ?
+                SecondaryRadiance(q, m.geometricNormal, next, NativeSecondaryReach, true, nextDistance) : 0.0f;
+            const float3 throughput = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao *
+                (1.0f - Fresnel(m.specular.xxx, saturate(dot(m.normal, -direction))));
+            local = m.emission + DirectLighting(m, q, -direction, true) + incoming * throughput;
+            AmdSampleCounters.InterlockedAdd(4u, 1u, slot);
+            StoreAmdInput(AmdTrainInput, slot, position, m, -direction);
+            AmdTrainTarget.Store3(slot * 12u, asuint(all(isfinite(local)) ? clamp(local, 0.0f, 64.0f) : 0.0f));
+            return local * atmosphere.w + atmosphere.rgb;
+        }
+        else
+        {
+            query = true;
+            if ((GuideFlags & kNativeAmdCachePredict) == 0u)
+                local += DirectLighting(m, q, -direction, false);
+            AmdSampleCounters.InterlockedAdd(0u, 1u, slot);
+            StoreAmdInput(AmdPredictionInput, slot, position, m, -direction);
+            const uint address = pixelIndex * 20u;
+            AmdPixelMapping.Store4(address, uint4(slot, asuint(local)));
+            AmdPixelMapping.Store(address + 16u, asuint(atmosphere.w / float(sampleCount)));
+        }
+    }
+    if (!query) local += DirectLighting(m, q, -direction, false);
+    return local * atmosphere.w + atmosphere.rgb;
+}
+
+float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, bool allowAmd = true)
 {
     const uint count = max(NativeSamples(1u), 1u);
     float3 sum = 0.0f;
@@ -346,7 +417,10 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel)
         if (dot(bounce, m.geometricNormal) > 0.0f)
         {
             float distance;
-            sum += SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+            if (i == 0u && allowAmd && (GuideFlags & kNativeAmdCacheEnabled) != 0u)
+                sum += AmdCacheGather(p, m.geometricNormal, bounce, pixel, count);
+            else
+                sum += SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
         }
     }
     return sum / float(count);
@@ -403,6 +477,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
             result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
+        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
+        {
+            result.indirect = SampleDiffuse(m, p, pixel);
+            result.indirectSampled = 1u;
+        }
         else
             result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled);
     }
