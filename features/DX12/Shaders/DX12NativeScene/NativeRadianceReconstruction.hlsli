@@ -152,7 +152,10 @@ NativeRadianceSample LoadNativeRaw(uint2 pixel)
     s.lighting.reflectedWeight = UnpackRadiance(b.y);
     s.lighting.transmittedWeight = UnpackRadiance(b.z);
     s.motion = UnpackHalf2(b.w);
-    s.lighting.transmittance = asfloat(RawRadiance.Load(address + 48u));
+    const uint composition = RawRadiance.Load(address + 48u);
+    s.lighting.transmittance = f16tof32(composition & 65535u);
+    s.lighting.blendCode = composition >> 24u;
+    s.lighting.blendOpacity = float((composition >> 16u) & 255u) / 255.0f;
     return s;
 }
 
@@ -178,7 +181,8 @@ void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radi
     RawRadiance.Store4(address + 16u, uint4(NativeSampleState(s), PackRadiance(radiance.transmitted), PackRadiance(radiance.emission), PackRadiance(radiance.atmosphere)));
     RawRadiance.Store4(address + 32u, uint4(PackRadiance(radiance.indirectWeight), PackRadiance(radiance.reflectedWeight),
         PackRadiance(radiance.transmittedWeight), PackHalf2(s.motion)));
-    RawRadiance.Store(address + 48u, asuint(radiance.transmittance));
+    RawRadiance.Store(address + 48u, f32tof16(radiance.transmittance) |
+        (uint(round(saturate(radiance.blendOpacity) * 255.0f)) << 16u) | (radiance.blendCode << 24u));
     [unroll] for (uint i = 0u; i < 4u; ++i)
         if ((radiance.sampleMask & (1u << i)) != 0u)
             RawRadiance.Store(NativeSignalAddress(pixel, i), PackRadiance(GetNativeSignal(radiance, i)));
@@ -462,8 +466,8 @@ void ReconstructRayGen()
             {
                 float3 diffuse;
                 const float3 total = DirectLightingLobes(m, p, -ray.Direction, false, diffuse, missing & 3u);
-                if ((missing & 1u) != 0u) center.lighting.direct = diffuse * m.sheetOpacity;
-                if ((missing & 2u) != 0u) center.lighting.directSpecular = max(total - diffuse, 0.0f) * m.sheetOpacity;
+                if ((missing & 1u) != 0u) center.lighting.direct = diffuse;
+                if ((missing & 2u) != 0u) center.lighting.directSpecular = max(total - diffuse, 0.0f);
             }
             if ((missing & 4u) != 0u) center.lighting.indirect = EnvironmentIrradiance(m.normal);
             if ((missing & 8u) != 0u) center.lighting.reflected = EnvironmentIrradiance(reflect(ray.Direction, m.normal));

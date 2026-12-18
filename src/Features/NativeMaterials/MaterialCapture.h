@@ -42,6 +42,15 @@ namespace NativeMaterials
 		return property && property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get();
 	}
 
+	// Zero denotes no hardware blend. Pack both NiAlphaProperty factors
+	// independently of the directional opacity model and alpha test.
+	inline uint32_t BlendCode(const RE::NiAlphaProperty* alpha)
+	{
+		if (!alpha || !alpha->GetAlphaBlending())
+			return 0u;
+		return 1u + (uint32_t(alpha->GetSrcBlendMode()) | (uint32_t(alpha->GetDestBlendMode()) << 4u));
+	}
+
 	// Capture the original effect asset and authored tint, rather than a DX11 render target.
 	inline NativeGeometry::MaterialSource CaptureEffectMaterial(const RE::BSShaderProperty* property, const RE::BSGeometry* geometry)
 	{
@@ -87,6 +96,7 @@ namespace NativeMaterials
 			const auto& runtime = geometry->GetGeometryRuntimeData();
 			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
+			result.blendCode = BlendCode(alphaProperty);
 			if (alphaProperty && alphaProperty->GetAlphaBlending() &&
 				alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
 				result.translucency = 5u;
@@ -101,6 +111,7 @@ namespace NativeMaterials
 		add(std::bit_cast<uint32_t>(result.pbr.scales[0]));
 		add(result.translucency);
 		add(result.translucencyAlpha);
+		add(result.blendCode);
 		result.identity = hash;
 		return result;
 	}
@@ -370,6 +381,7 @@ namespace NativeMaterials
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
 			const float alpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
 			const auto& settings = globals::features::extendedTranslucency.settings;
+			result.blendCode = BlendCode(alphaProperty);
 			const bool decal = property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect);
 			if (decal || alpha < 0.999f || (alphaProperty && alphaProperty->GetAlphaBlending())) {
 				uint32_t model = (!settings.SkinnedOnly || runtime.skinInstance) ? settings.AlphaMode : 0u;
@@ -395,6 +407,7 @@ namespace NativeMaterials
 		for (uint32_t shift = 0; shift < 32; shift += 8)
 			add(uint8_t(result.translucency >> shift));
 		add(uint8_t(result.translucencyAlpha));
+		add(uint8_t(result.blendCode));
 		const auto hashFloat = [&](float value) {
 			const auto bits = std::bit_cast<uint32_t>(value);
 			for (uint32_t shift = 0; shift < 32; shift += 8)

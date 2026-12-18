@@ -30,6 +30,7 @@ struct MaterialSample
     float3 reliefTangent, reliefBitangent;
     uint kind;
     bool hair, additiveEffect;
+    uint blendCode;
 };
 
 bool MaterialMapLevel(NativeGeometrySurface surface, uint index, float2 uv, float mip, out float4 texel)
@@ -361,6 +362,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         return m;
     }
     m.kind = s.materialKind;
+    m.blendCode = s.translucencyAlpha >> 8u;
     if (m.kind == MaterialWater)
     {
         ApplyWaterMaterial(m, worldPosition, hit.distance);
@@ -380,7 +382,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     if (m.kind == MaterialEffect)
     {
         float4 texel = 0.0f;
-        SampleSourceDiffuse(s, uv, texel);
+        if (!SampleSourceDiffuse(s, uv, texel))
+        {
+            m.sheetOpacity = 0.0f;
+            m.blendCode = 0u;
+            return m;
+        }
         const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
             UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
         const float4 effectTint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb,

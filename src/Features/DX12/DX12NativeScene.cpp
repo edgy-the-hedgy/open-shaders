@@ -1334,7 +1334,7 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 	emitter.palette = material.featurePath;
 	emitter.paletteFlags = material.features;
 	emitter.uvTransform = material.uvTransform;
-	emitter.additive = material.translucency == 5u;
+	emitter.blendCode = material.blendCode;
 	emitter.particles.reserve(count);
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto p = raw.positions[i] + origin;

@@ -78,7 +78,7 @@ namespace DX12Native
 			constexpr uint32_t tileSize = 32, maxLayers = 64;
 			struct Sprite {
 				float x, y, rx, ry, depth, radius;
-				uint32_t texture, additive;
+				uint32_t texture, blendCode;
 				std::array<float, 4> color, uvTransform;
 				uint32_t palette, flags;
 			};
@@ -107,7 +107,7 @@ namespace DX12Native
 						px + rx < 0 || px - rx >= c.width || py + ry < 0 || py - ry >= c.height) continue;
 					const float depth = clip(2) / w;
 					if (depth >= 0.f && depth <= 1.f)
-						sprites.push_back({ px, py, rx, ry, depth, pos[3], textures[i][0], uint32_t(emitter.additive), particle.color,
+						sprites.push_back({ px, py, rx, ry, depth, pos[3], textures[i][0], emitter.blendCode, particle.color,
 							emitter.uvTransform, textures[i][1], emitter.paletteFlags });
 				}
 			}

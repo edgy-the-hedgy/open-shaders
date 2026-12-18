@@ -33,7 +33,7 @@ namespace NativeRays
 		std::string texture, palette;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 		uint32_t paletteFlags = 0;
-		bool additive = false;
+		uint32_t blendCode = 0;
 		std::vector<Particle> particles;
 	};
 	struct ParticleFrame

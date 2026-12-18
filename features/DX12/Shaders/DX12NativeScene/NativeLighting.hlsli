@@ -351,6 +351,28 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
 }
 
+// RGB composite targets have opaque destination alpha. Factor ordering
+// follows NiAlphaProperty::AlphaFunction, including premultiplied blends.
+float3 NativeBlendFactor(uint mode, float3 src, float3 dst, float alpha)
+{
+    if (mode == 0u || mode == 8u) return 1.0f;
+    if (mode == 2u) return saturate(src);
+    if (mode == 3u) return 1.0f - saturate(src);
+    if (mode == 4u) return saturate(dst);
+    if (mode == 5u) return 1.0f - saturate(dst);
+    if (mode == 6u) return alpha;
+    if (mode == 7u) return 1.0f - alpha;
+    return 0.0f;
+}
+
+float3 NativeBlend(float3 src, float3 dst, float alpha, uint code)
+{
+    if (code == 0u || code == 0x77u) return lerp(dst, src, alpha);
+    const uint modes = code - 1u;
+    return src * NativeBlendFactor(modes & 15u, src, dst, alpha) +
+           dst * NativeBlendFactor(modes >> 4u, src, dst, alpha);
+}
+
 float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, float startDistance, out float distance)
 {
     RayDesc ray = SecondaryRay(p, normal, direction, reach);
@@ -518,7 +540,8 @@ struct NativeRadiance
     float3 atmosphere, normal, rrDiffuseAlbedo, rrSpecularAlbedo;
     float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
     float diffuseDistance;
-    uint indirectSampled, sampleMask, rrMaterial;
+    uint indirectSampled, sampleMask, rrMaterial, blendCode;
+    float blendOpacity;
 };
 
 float3 FiniteRadiance(float3 value)
@@ -557,7 +580,10 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         if (NativeSignalActive(pixel, signal)) result.sampleMask |= 1u << signal;
     if (m.kind == MaterialEffect)
     {
-        result.emission = m.emission * m.sheetOpacity;
+        result.sampleMask = 15u;
+        result.emission = m.emission;
+        result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
+        result.blendOpacity = m.sheetOpacity;
         if (NativeSamples(3u) != 0u)
         {
             float distance;
@@ -653,16 +679,13 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Alpha blended fabric is a thin sheet, not a refractive dielectric.
     // Continue the viewing ray once; retain directional opacity for the front layer.
-    if (NativeSamples(3u) != 0u && (m.additiveEffect || m.sheetOpacity < 0.999f) && !optical)
+    if (NativeSamples(3u) != 0u && (m.blendCode != 0u || m.sheetOpacity < 0.999f) && !optical)
     {
         float distance;
         result.transmitted = LayeredRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, true, hit.distance, distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
-        result.direct *= m.sheetOpacity;
-        result.directSpecular *= m.sheetOpacity;
-        result.indirectWeight *= m.sheetOpacity;
-        result.reflectedWeight *= m.sheetOpacity;
-        result.emission *= m.sheetOpacity;
+        result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
+        result.blendOpacity = m.sheetOpacity;
     }
     const float4 atmosphere = NativeAtmosphere(hit.distance);
     result.transmittance = atmosphere.w;
@@ -672,9 +695,10 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
 
 float3 CompositeNativeRadiance(NativeRadiance r)
 {
-    const float3 surface = FiniteRadiance(r.direct) + FiniteRadiance(r.directSpecular) + FiniteRadiance(r.indirect * r.indirectWeight) +
-        FiniteRadiance(r.reflected * r.reflectedWeight) + FiniteRadiance(r.transmitted * r.transmittedWeight) +
-        FiniteRadiance(r.emission);
+    const float3 front = FiniteRadiance(r.direct) + FiniteRadiance(r.directSpecular) + FiniteRadiance(r.indirect * r.indirectWeight) +
+        FiniteRadiance(r.reflected * r.reflectedWeight) + FiniteRadiance(r.emission);
+    const float3 surface = r.blendCode != 0u ? NativeBlend(front, FiniteRadiance(r.transmitted), r.blendOpacity, r.blendCode) :
+        front + FiniteRadiance(r.transmitted * r.transmittedWeight);
     return surface * saturate(r.transmittance) + FiniteRadiance(r.atmosphere);
 }
 #endif

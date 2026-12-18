@@ -468,7 +468,7 @@ void PrimaryRayGen()
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
         float2 rrDepth;
         float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
-        if (radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
+        if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
         {
             // Primary depth cannot describe the refracted background.
             guides.z = 1.0f;
@@ -663,8 +663,8 @@ void CompositeNativeParticles()
         const float alpha = saturate(shaded.a) * fade;
         const float4 fog = NativeAtmosphere(z);
         const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
-        if (info.w != 0u) color.rgb += rgb * alpha;
-        else color.rgb = lerp(color.rgb, rgb + fog.rgb, alpha);
+        const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
+        color.rgb = NativeBlend(additive ? rgb : rgb + fog.rgb, color.rgb, alpha, info.w);
         coverage += (1.0f - coverage) * alpha;
     }
     if (coverage > 0.0f)
