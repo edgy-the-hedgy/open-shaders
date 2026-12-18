@@ -17,7 +17,7 @@
 namespace NativeGeometry
 {
 	inline std::shared_ptr<const AttributeMesh> DecodeAttributes(const uint8_t* vertices, uint32_t count,
-		uint32_t stride, const AttributeLayout& layout)
+		uint32_t stride, const AttributeLayout& layout, const uint8_t* dynamicPositions = nullptr)
 	{
 		if (!vertices || !count || stride < sizeof(uint32_t) || !layout.Present())
 			return {};
@@ -48,24 +48,31 @@ namespace NativeGeometry
 				result->landWeights.clear();
 		}
 		if ((result->flags & (kGeometryHasNormal | kGeometryHasTangent)) == (kGeometryHasNormal | kGeometryHasTangent)) {
-			bool complete = true;
+			bool anyTangent = false;
 			const auto sn = [](uint32_t value, uint32_t shift) { return float((value >> shift) & 255u) * (2.0f / 255.0f) - 1.0f; };
 			for (uint32_t i = 0; i < count; ++i) {
 				auto& v = result->vertices[i];
 				const float nx = sn(v.normal, 0), ny = sn(v.normal, 8), nz = sn(v.normal, 16);
-				const float tx = sn(v.tangent, 0), ty = sn(v.tangent, 8), tz = sn(v.tangent, 16);
-				const float cx = ny * tz - nz * ty, cy = nz * tx - nx * tz, cz = nx * ty - ny * tx;
-				float orientation = cy * sn(v.normal, 24) + cz * sn(v.tangent, 24);
-				if (layout.bitangentX != AttributeLayout::Missing && layout.bitangentX <= stride - sizeof(float)) {
-					float bx;
-					std::memcpy(&bx, vertices + size_t(i) * stride + layout.bitangentX, sizeof(float));
-					orientation += cx * bx;
+				// Lighting.hlsl stores tangent X across the three W components.
+				// VA_BINORMAL.xyz supplies the second axis, not the first.
+				const float bx = sn(v.tangent, 0), by = sn(v.tangent, 8), bz = sn(v.tangent, 16);
+				float tx = 0.f;
+				const bool available = dynamicPositions || layout.bitangentX <= stride - sizeof(float);
+				if (dynamicPositions)
+					std::memcpy(&tx, dynamicPositions + size_t(i) * 16u + 12u, sizeof(tx));
+				else if (available)
+					std::memcpy(&tx, vertices + size_t(i) * stride + layout.bitangentX, sizeof(tx));
+				const float ty = sn(v.normal, 24), tz = sn(v.tangent, 24);
+				const float handedness = (ny * tz - nz * ty) * bx + (nz * tx - nx * tz) * by + (nx * ty - ny * tx) * bz;
+				if (!available || !std::isfinite(handedness) || std::abs(handedness) < 1e-5f) {
+					v.tangent = 128u << 24u;
+					continue;
 				}
-				const bool valid = std::isfinite(orientation) && std::abs(orientation) > 1e-5f;
-				complete &= valid;
-				v.tangent = (v.tangent & 0x00ffffffu) | ((valid ? (orientation > 0 ? 255u : 0u) : 128u) << 24u);
+				anyTangent = true;
+				v.tangent = uint32_t(std::clamp(tx * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) |
+					((v.normal >> 24u) << 8u) | ((v.tangent >> 24u) << 16u) | (handedness > 0.f ? 0xff000000u : 0u);
 			}
-			if (complete)
+			if (anyTangent)
 				result->flags |= kGeometryHasHandedness;
 		}
 		return result->flags ? result : nullptr;

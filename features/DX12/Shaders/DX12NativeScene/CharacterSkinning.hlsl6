@@ -79,16 +79,37 @@ float3 DisplaceFur(float3 position, uint4 bones, float3 r0, float3 r1, float3 r2
 	return all(isfinite(displaced)) ? displaced : position;
 }
 
+// Three independent axes fit the original 64-bit normal/tangent pair.
+uint PackPaletteAxis(float3 n)
+{
+	float2 p = n.xy / max(dot(abs(n), 1.0f.xxx), 1e-8f);
+	if (n.z < 0.0f)
+		p = (1.0f - abs(p.yx)) * float2(p.x < 0.0f ? -1.0f : 1.0f, p.y < 0.0f ? -1.0f : 1.0f);
+	const uint2 q = uint2(round(saturate(p * 0.5f + 0.5f) * 1023.0f));
+	return q.x | (q.y << 10u);
+}
+
 uint4 PoseAttributes(uint4 attributes, float3 r0, float3 r1, float3 r2)
 {
-	const float3 c0 = cross(r1, r2), c1 = cross(r2, r0), c2 = cross(r0, r1);
-	const float det = dot(r0, c0);
+	const float det = dot(r0, cross(r1, r2));
 	const bool validTransform = isfinite(det) && abs(det) > 1e-12f;
-	const float3 sourceNormal = DecodeDirection(attributes.y);
-	float3 n = float3(dot(c0, sourceNormal), dot(c1, sourceNormal), dot(c2, sourceNormal)) * sign(det);
+	const float3x3 rs = float3x3(r0, r1, r2);
+	if (attributes.z == (127u << 24u))
+	{
+		attributes.yz = 0u;
+		if (validTransform)
+		{
+			const uint x = PackPaletteAxis(float3(r0.x, r1.x, r2.x));
+			const uint y = PackPaletteAxis(float3(r0.y, r1.y, r2.y));
+			const uint z = PackPaletteAxis(float3(r0.z, r1.z, r2.z));
+			attributes.y = x | (y << 20u);
+			attributes.z = (y >> 12u) | (z << 8u) | 0x80000000u;
+		}
+		return attributes;
+	}
+	float3 n = mul(rs, DecodeDirection(attributes.y));
 	const bool validNormal = validTransform && (attributes.y & 0x00ffffffu) != 0u && NormalizeDirection(n);
-	const float3 sourceTangent = DecodeDirection(attributes.z);
-	float3 t = float3(dot(r0, sourceTangent), dot(r1, sourceTangent), dot(r2, sourceTangent));
+	float3 t = mul(rs, DecodeDirection(attributes.z));
 	if (validNormal)
 		t -= n * dot(n, t);
 	const bool validTangent = validTransform && (attributes.z & 0x00ffffffu) != 0u && NormalizeDirection(t);

@@ -1127,6 +1127,11 @@ namespace DX12Native
 							(source.kind == CharacterSurface::Kind::RigidMover || posed ? UINT32_MAX : (kGeometryHasUV | kGeometryHasColor));
 						if (posed) {
 							record.flags |= kGeometryPosedAttributes;
+							if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
+								part.material.kind != NativeMaterials::Kind::Effect) {
+								record.flags |= kGeometryModelPalette;
+								record.flags &= ~(kGeometryHasNormal | kGeometryHasTangent | kGeometryHasHandedness);
+							}
 							record.flags &= ~kGeometryHasLandWeights;
 						} else if (!part.attributes->landWeights.empty()) {
 							record.landWeightOffset = record.attributeOffset + uint32_t(part.attributes->VertexBytes());

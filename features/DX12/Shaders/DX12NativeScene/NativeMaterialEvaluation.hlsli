@@ -54,6 +54,31 @@ float3 SafeNormal(float3 v, float3 fallback)
     return all(isfinite(v)) && len > 1e-12f ? v * rsqrt(len) : fallback;
 }
 
+float3 UnpackPaletteAxis(uint packed)
+{
+    const float2 xy = float2(packed & 1023u, (packed >> 10u) & 1023u) * (2.0f / 1023.0f) - 1.0f;
+    float3 n = float3(xy, 1.0f - abs(xy.x) - abs(xy.y));
+    if (n.z < 0.0f)
+        n.xy = (1.0f - abs(xy.yx)) * float2(xy.x < 0.0f ? -1.0f : 1.0f, xy.y < 0.0f ? -1.0f : 1.0f);
+    return normalize(n);
+}
+
+float3 PoseModelNormal(uint2 basis, float3 localNormal)
+{
+    const float3 x = UnpackPaletteAxis(basis.x);
+    const float3 y = UnpackPaletteAxis((basis.x >> 20u) | (basis.y << 12u));
+    const float3 z = UnpackPaletteAxis(basis.y >> 8u);
+    return localNormal.x * x + localNormal.y * y + localNormal.z * z;
+}
+
+float3 NativeTangentNormal(float3 sampleValue)
+{
+    float3 normal = sampleValue * 2.0f - 1.0f;
+    if (sampleValue.z == 0.0f)
+        normal.z = sqrt(saturate(1.0f - dot(normal.xy, normal.xy)));
+    return normal;
+}
+
 static const uint MaterialHeightAlpha = 256u;
 #include "Common/NativeParallaxStability.hlsli"
 static const float NativeHeightMaskEpsilon = 4.0f / 255.0f;
@@ -328,8 +353,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         float4 normalTexel;
         if (MaterialMapLevel(s, normalIndex, layerUv, NativeMapMip(normalIndex, layerDx, layerDy), normalTexel))
         {
-            const float2 xy = normalTexel.xy * 2.0f - 1.0f;
-            normal += float3(xy, sqrt(saturate(1.0f - dot(xy, xy)))) * weight;
+            normal += NativeTangentNormal(normalTexel.xyz) * weight;
             layerRoughness = clamp(1.0f - normalTexel.a, 0.5f, 0.95f);
             normalTotal += weight;
         }
@@ -591,10 +615,10 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.roughness = clamp(float(s.materialGloss & 65535u) / 65535.0f, 0.045f, 1.0f);
         m.specular = float(s.materialGloss >> 16u) / 65535.0f;
     }
-    // For posed model-space maps y/z are the skinned basis axes,
+    // For posed model-space maps y/z pack the three skinned basis axes,
     // not the interpolated mesh normal and UV tangent.
     const bool modelSpace = (s.materialFeatures & 128u) != 0u;
-    const bool posedModel = modelSpace && (s.flags & kGeometryPosedAttributes) != 0u;
+    const bool posedModel = modelSpace && (s.flags & kGeometryModelPalette) != 0u;
     float3 smoothNormal;
     if (!posedModel && (s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
@@ -616,9 +640,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         const float3 world = TransformEdge(s, local);
         tangent = SafeNormal(world - m.normal * dot(world, m.normal), 0.0f);
         const float handedness = dot(float3(UnpackRGBA(a.z).w, UnpackRGBA(b.z).w, UnpackRGBA(c.z).w), w) > 0.5f ? 1.0f : -1.0f;
-        bitangent = cross(m.normal, tangent) * handedness;
-        tangent *= s.uvTransform.x < 0.0f ? -1.0f : 1.0f;
-        bitangent *= s.uvTransform.y < 0.0f ? -1.0f : 1.0f;
+        const float transformSign = dot(s.row0.xyz, cross(s.row1.xyz, s.row2.xyz)) < 0.0f ? -1.0f : 1.0f;
+        bitangent = cross(m.normal, tangent) * (handedness * transformSign);
     }
     const float2 originalUv = uv;
     const bool parallax = allowParallax && s.heightIndex != 0xffffffffu &&
@@ -675,7 +698,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         NativeUvFootprint(uvTriangle, worldPosition, primary, hit.distance, dx, dy);
         materialMip = NativeMapMip(s.materialIndex, dx, dy);
     }
-    m.tangent = tangent;
+    m.tangent = (m.kind == MaterialHair || (m.kind == MaterialPBR && (s.materialFeatures & 16u) != 0u)) ? bitangent : tangent;
     float4 texel;
     const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
     if (!landscape && m.kind == MaterialLandscape)
@@ -738,18 +761,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     {
         // Model-space normals are stored XZY. Their gloss lives in a separate map.
         const float3 localNormal = texel.xzy * 2.0f - 1.0f;
-        float3 mapped = TransformEdge(s, localNormal);
+        float3 mapped = localNormal;
         if (posedModel)
         {
-            mapped = m.normal;
-            if (all((uint3(a.y, b.y, c.y) >> 24u) != 0u) && all((uint3(a.z, b.z, c.z) >> 24u) != 128u))
-            {
-                const float3 axisZ = SafeNormal((UnpackRGBA(a.y).xyz * w.x + UnpackRGBA(b.y).xyz * w.y + UnpackRGBA(c.y).xyz * w.z) * 2.0f - 1.0f, 0.0f);
-                const float3 rawX = (UnpackRGBA(a.z).xyz * w.x + UnpackRGBA(b.z).xyz * w.y + UnpackRGBA(c.z).xyz * w.z) * 2.0f - 1.0f;
-                const float3 axisX = SafeNormal(rawX - axisZ * dot(rawX, axisZ), 0.0f);
-                const float signY = dot(float3(UnpackRGBA(a.z).w, UnpackRGBA(b.z).w, UnpackRGBA(c.z).w), w) > 0.5f ? 1.0f : -1.0f;
-                mapped = axisX * localNormal.x + cross(axisZ, axisX) * signY * localNormal.y + axisZ * localNormal.z;
-            }
+            const bool valid = all((uint3(a.z, b.z, c.z) & 0x80000000u) != 0u);
+            mapped = valid ? PoseModelNormal(a.yz, localNormal) * w.x + PoseModelNormal(b.yz, localNormal) * w.y +
+                PoseModelNormal(c.yz, localNormal) * w.z : m.normal;
         }
         mapped = SafeNormal(mapped, m.normal);
         if (dot(mapped, m.geometricNormal) > 0.0f)
@@ -760,8 +777,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     else if (!landscape && !modelSpace && dot(tangent, tangent) > 0.5f && MaterialMapLevel(s, s.normalIndex, uv, NativeMapMip(s.normalIndex, dx, dy), texel))
     {
         nativeSpecularMask = texel.a;
-        const float2 xy = texel.xy * 2.0f - 1.0f;
-        const float3 tn = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
+        const float3 tn = NativeTangentNormal(texel.xyz);
         const float3 mapped = SafeNormal(tangent * tn.x + bitangent * tn.y + m.normal * tn.z, m.normal);
         if (dot(mapped, m.geometricNormal) > 0.0f)
             m.normal = mapped;
@@ -868,8 +884,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.coatRoughness *= texel.a;
                 if ((flags & 4096u) != 0u && dot(tangent, tangent) > 0.5f)
                 {
-                    const float2 xy = texel.xy * 2.0f - 1.0f;
-                    const float3 tn = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
+                    const float3 tn = NativeTangentNormal(texel.xyz);
                     const float3 mapped = SafeNormal(tangent * tn.x + bitangent * tn.y + m.normal * tn.z, m.normal);
                     if (dot(mapped, m.geometricNormal) > 0.0f)
                         m.coatNormal = mapped;

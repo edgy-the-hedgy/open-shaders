@@ -456,7 +456,8 @@ namespace DX12Native
 				if (packedVertices.empty())
 					return;
 				const auto count = uint32_t(packedVertices.size() / stride);
-				renderingPart->attributes = NativeGeometry::DecodeAttributes(packedVertices.data(), count, stride, layout);
+				renderingPart->attributes = NativeGeometry::DecodeAttributes(packedVertices.data(), count, stride, layout,
+					packedPositions.empty() ? nullptr : packedPositions.data());
 				const auto* source = packedPositions.empty() ? packedVertices.data() : packedPositions.data();
 				const auto positionStride = packedPositions.empty() ? stride : 16u;
 				positions.resize(count);
@@ -703,7 +704,8 @@ namespace DX12Native
 				part.firstVertex = base;
 				part.vertexCount = uint32_t(count);
 				if (!deferDecode)
-					part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
+					part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc),
+						dynamic ? deformed.data() : nullptr);
 				CaptureRenderingMaterial(part, runtime.shaderProperty.get(),
 					runtime.alphaProperty.get(), desc, skinTextures, actorMaterial,
 					&geometry,
@@ -1008,7 +1010,7 @@ namespace DX12Native
 					return;
 				}
 				metadata.attributes = NativeGeometry::DecodeAttributes(stream.packedVertices.data(), metadata.vertexCount,
-					stream.stride, stream.layout);
+					stream.stride, stream.layout, dynamic ? stream.packedPositions.data() : nullptr);
 				out.partRecords.push_back(std::move(metadata));
 				return;
 			}
@@ -2274,15 +2276,12 @@ namespace DX12Native
 							!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, next->vertices))
 							continue;
 						std::copy(part.attributes->vertices.begin(), part.attributes->vertices.end(), attributes.begin() + part.firstVertex);
-						// Model-space maps need the skinning transform itself at the hit.
-						// Pose a canonical +Z normal and +X tangent through the same
-						// weighted bone palette without adding a separate vertex stream.
-						if ((part.material.features & NativeMaterials::kModelSpaceNormal) && part.material.kind != NativeMaterials::Kind::Effect) {
-							for (uint32_t j = 0; j < part.vertexCount; ++j) {
-								auto& vertex = attributes[part.firstVertex + j];
-								vertex.normal = 0xffff8080u;
-								vertex.tangent = 0xff8080ffu;
-							}
+						// 127 is reserved in the bind tangent high byte. Model-space maps
+						// use all three normalized palette axes in the existing two words.
+						if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
+							part.material.kind != NativeMaterials::Kind::Effect) {
+							for (uint32_t j = 0; j < part.vertexCount; ++j)
+								attributes[part.firstVertex + j].tangent = 127u << 24u;
 						}
 						publication->offsets[i] = uint32_t(uint64_t(part.firstVertex) * sizeof(NativeGeometry::VertexAttributes));
 					}
