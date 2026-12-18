@@ -1380,7 +1380,10 @@ namespace DX12Native
 		std::shared_ptr<RadianceHistory> radiance;
 		winrt::com_ptr<ID3D12Resource> exposure;
 		std::optional<NativeComposite::FrameIdentity> exposureIdentity;
-		std::array<std::shared_ptr<Frame>, 2> slots;
+		// Two normal slots plus one budget-admitted spill slot when presentation
+		// or FG still owns both. Prefer a retired matching allocation every time.
+		static constexpr size_t kSlotCount = 3;
+		std::array<std::shared_ptr<Frame>, kSlotCount> slots;
 		std::mutex mutex;
 		std::optional<NativeComposite::Output> mailbox;
 		uint32_t mailboxMode = 0;
@@ -1443,14 +1446,15 @@ namespace DX12Native
 		uint64_t TrackedBytes() const
 		{
 			uint64_t bytes = radiance ? radiance->bytes : 0;
-			const RadianceHistory* counted = nullptr;
+			std::array<const RadianceHistory*, kSlotCount> counted{};
+			size_t count = 0;
 			for (const auto& slot : slots) {
 				if (!slot)
 					continue;
 				bytes += slot->allocationBytes;
-				if (slot->radiance && slot->radiance != radiance && slot->radiance.get() != counted) {
+				if (slot->radiance && slot->radiance != radiance && !std::ranges::contains(counted, slot->radiance.get())) {
 					bytes += slot->radiance->bytes;
-					counted = slot->radiance.get();
+					counted[count++] = slot->radiance.get();
 				}
 			}
 			return bytes;
@@ -1493,6 +1497,7 @@ namespace DX12Native
 				if (requestedTraversal && !traversal)
 					++unavailable;
 				std::shared_ptr<Frame>* available = nullptr;
+				unsigned bestRank = 0, leased = 0, executing = 0;
 				for (auto& slot : slots) {
 					if (slot && slot->readyValue == UINT64_MAX && !GpuDeviceRemoved(device)) {
 						const auto rescue = slot->ready.Next();
@@ -1540,14 +1545,27 @@ namespace DX12Native
 						timingValid.store(sampled, std::memory_order_release);
 						slot->timingPending = false;
 					}
-					if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))) {
-						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal &&
-							(!early || !early->target || !*available || early->target.get() != (*available)->visibility.get())))
-							available = &slot;
+					if (slot && slot.use_count() != 1) {
+						++leased;
+						continue;
+					}
+					if (slot && !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
+						++executing;
+						continue;
+					}
+					const bool match = slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal;
+					const bool prefetched = match && early && early->target && early->target.get() == slot->visibility.get();
+					const unsigned rank = prefetched ? 4u : match ? 3u : slot ? 2u : 1u;
+					if (rank > bestRank) {
+						bestRank = rank;
+						available = &slot;
 					}
 				}
+				TracyPlot("NativeVisibility.LeasedSlots", int64_t(leased));
+				TracyPlot("NativeVisibility.ExecutingSlots", int64_t(executing));
 				if (!available) {
 					++slotDeferred;
+					TracyPlot("NativeVisibility.SlotMisses", int64_t(slotDeferred.load()));
 					return;
 				}
 				attempted = available;
@@ -1558,6 +1576,7 @@ namespace DX12Native
 						radiance.reset();
 					frame = CreateFrame(backend, camera.renderExtent, format, traversal, TrackedBytes());
 					if (!frame) {
+						TracyPlot("NativeVisibility.SlotBudgetMissFrame", int64_t(camera.identity.frame));
 						++slotDeferred;
 						return;
 					}

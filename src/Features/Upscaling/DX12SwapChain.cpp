@@ -1130,7 +1130,7 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		upscaling.fidelityFX.RegisterFrameGenerationUI(upscaling.fidelityFX.isFrameGenActive);
 	if (nativeScene || upscaling.fidelityFX.HasNativeFrameGenerationLease()) {
 		// Release the producer slot as soon as the scene draw retires, not on
-		// back-buffer reuse. Both primary visibility slots may otherwise stay
+		// back-buffer reuse. Primary visibility slots may otherwise stay
 		// leased while the next mandatory NC publication waits for a slot.
 		const auto sceneDone = interopFence.Next();
 		const HRESULT hr = commandQueue->Signal(interopFence.fence12.get(), sceneDone);
