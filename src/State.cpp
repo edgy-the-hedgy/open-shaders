@@ -44,6 +44,10 @@
 #include "Features/SceneManager.h"
 #include "Features/SceneSelector.h"
 #include "Features/Skin.h"
+#include "Features/HairSpecular.h"
+#include "Features/FurShells.h"
+#include "Features/ExtendedTranslucency.h"
+#include "Features/LODBlending.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/TerrainBlending.h"
@@ -976,6 +980,20 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				feature->installed = ec || iniExists;
 				if (Feature::IsFeatureReplaced(featureName, Feature::ReplacementState::Effective)) {
 					feature->loaded = false;
+					// Native capture consumes the merged material settings without installing
+					// the replaced features' shaders, hooks or D3D11 resources.
+					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+						using namespace globals::features;
+						if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
+							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending) {
+							auto values = settings.value(feature->GetName(), json::object());
+							feature->LoadSettings(values);
+							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
+								if (feature == &skin) skin.settings.EnableSkin = false;
+								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;
+							}
+						}
+					}
 					if (!restoring && !restoringDefaults)
 						logger::info("Feature '{}' suppressed by DX12 renderer mode.", featureName);
 					return;

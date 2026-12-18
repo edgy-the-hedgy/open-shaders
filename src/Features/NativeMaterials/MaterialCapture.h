@@ -606,10 +606,13 @@ namespace NativeMaterials
 			}
 		}
 		if (result.kind == Kind::Skin)
-			CaptureSkin(result, skinTextures ? skinTextures : lighting.textureSet.get(),
-				feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint);
-		else if (result.kind == Kind::Hair)
+			CaptureSkin(result, lighting.textureSet ? lighting.textureSet.get() : skinTextures,
+				property, actorMaterial ? const_cast<RE::BSGeometry*>(geometry) : nullptr);
+		else if (result.kind == Kind::Hair && globals::features::hairSpecular.settings.Enabled) {
 			CaptureHair(result);
+			if (property && property->flags.any(Flag::kBackLighting))
+				result.feature2Path = authoredOrLive(7u, lighting.specularBackLightingTexture);
+		}
 		if (actorMaterial && !result.diffusePath.empty() && result.kind != Kind::Eye &&
 			result.kind != Kind::Landscape && result.kind != Kind::Water && result.kind != Kind::Effect)
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
@@ -711,8 +714,11 @@ namespace NativeMaterials
 		for (float value : result.specularTint) hashFloat(value);
 		hashFloat(result.roughness);
 		hashFloat(result.specular);
-		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra, &result.pbr.thin, &result.pbr.glint })
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra, &result.pbr.glint })
 			for (float value : *values) hashFloat(value);
+		// Animated sweat and water levels are shading inputs, not a change of surface.
+		if (!(result.features & kSkinProfile))
+			for (float value : result.pbr.thin) hashFloat(value);
 		if (result.landscape)
 			for (const auto& layer : result.landscape->pbr) {
 				for (float value : layer.scales) hashFloat(value);

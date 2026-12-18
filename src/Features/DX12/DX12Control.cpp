@@ -3,6 +3,7 @@
 #include "../NativeComposite/NativeComposite.h"
 #include "../NativeLLF/NativeLLF.h"
 #include "../NativeTextures/NativeTextures.h"
+#include "../Skin.h"
 #include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
@@ -426,6 +427,8 @@ void DX12Control::DataLoaded()
 		return;
 	Lighting().DataLoaded();
 	Resources().DataLoaded();
+	if (GetNativeTextures())
+		globals::features::skin.DataLoaded();
 }
 
 NativeComposite::Composite* DX12Control::GetComposite() const

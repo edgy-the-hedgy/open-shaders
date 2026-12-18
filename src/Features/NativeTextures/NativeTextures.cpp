@@ -699,7 +699,7 @@ namespace NativeTextures
 					const auto& path = paths[i];
 					auto found = current->sources.find(path);
 					if (found == current->sources.end()) {
-						const bool shaderAsset = (path.starts_with(kNativeSnowAssetPrefix) || path == "shaders\\skin\\skin_detail_n.dds" || path == "shaders\\hair\\tangentshift.dds") && Util::IsValidGameAssetPath(path, "shaders", ".dds");
+						const bool shaderAsset = (path.starts_with(kNativeSnowAssetPrefix) || path.starts_with("shaders\\skin\\") || path == "shaders\\hair\\tangentshift.dds") && Util::IsValidGameAssetPath(path, "shaders", ".dds");
 						if ((!Util::IsValidTexturePath(path) && !shaderAsset) || path.starts_with(kDummyPrefix))
 							continue;
 						found = current->sources.try_emplace(path).first;
