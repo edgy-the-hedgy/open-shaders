@@ -238,7 +238,7 @@ namespace DX12Native
 				needsAdvance = (a_state->inputs && (!completed ||
 					completed->geometryRevision != a_state->inputs->geometryRevision ||
 					completed->scope != a_state->inputs->residency->requested.front().scope)) ||
-					acceleration.HasPendingBuilds();
+					acceleration.HasPendingBuilds() || (a_state->renderingGeometry && acceleration.topStale);
 				for (const auto& build : acceleration.builds) {
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;

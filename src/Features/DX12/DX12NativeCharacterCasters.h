@@ -157,6 +157,7 @@ namespace DX12Native
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
+		std::vector<uintptr_t> rigidIdentities;
 		bool validateSourceAge = false, nonOpaqueActor = false, viewModel = false, worldBody = false;
 		uint8_t VisibilityMask() const
 		{
@@ -1317,7 +1318,9 @@ namespace DX12Native
 			auto* device = backend.d3d12Device.get();
 			if (pipeline && (owner.d3d12Device.get() != device || owner.commandQueue.get() != backend.commandQueue.get()))
 				throw std::runtime_error("Character caster device changed");
-			if (pipeline && !renderingMetadata)
+			// Mover submission may overlap a pose still recording with this pair.
+			// Acquire a new shader generation only between actor jobs.
+			if (pipeline && (!renderingMetadata || pendingActors))
 				return true;
 			auto program = renderingMetadata ? AcquireNativeSkinning(device) : CreateSkinning(device, false);
 			if (!program.state)
@@ -1372,9 +1375,7 @@ namespace DX12Native
 			BeginMoverFrame(frame, scope);
 			const auto participation = observedParticipation ? *observedParticipation : ClassifyGeometry(geometry, renderingMetadata && bool(geometry.GetGeometryRuntimeData().alphaProperty), false, frame, renderingMetadata);
 			if (!participation) {
-				if (std::erase_if(movers, [&](const auto& mover) { return mover.mesh->geometry.get() == &geometry; }))
-					++moverRevision;
-				seenMovers.erase(&geometry);
+				ExcludeRigidMover(geometry, frame, scope);
 				return;
 			}
 			const uint32_t mask = (participation.receiver ? kDynamicReceiver : 0u) | (participation.caster ? kDynamicCaster : 0u);
@@ -1540,6 +1541,16 @@ namespace DX12Native
 
 		void ExcludeRigidMover(RE::BSGeometry& geometry, uint32_t frame, uint32_t scope)
 		{
+			if (renderingMetadata) {
+				// Explicit exclusion supersedes the normal pose-age window. Never
+				// republish an excluded prop as a second copy of an actor surface.
+				const auto id = reinterpret_cast<uintptr_t>(&geometry);
+				if (combined && combined->scope == scope && std::ranges::binary_search(combined->rigidIdentities, id))
+					combined.reset();
+				if (pendingMovers && pendingMovers->scope == scope &&
+					std::ranges::binary_search(pendingMovers->requestedIdentities, id))
+					pendingMovers->excluded.insert(id);
+			}
 			if (moverScope != scope || moverFrame != frame || !seenMovers.erase(&geometry))
 				return;
 			if (std::erase_if(movers, [&](const auto& mover) { return mover.mesh->geometry.get() == &geometry; }))
@@ -2439,6 +2450,9 @@ namespace DX12Native
 			NativeActorBackend backend;
 			VideoMemoryBudget budget;
 			std::vector<MoverInput> inputs;
+			// Only the engine thread touches these collections, including during late draws.
+			std::vector<uintptr_t> requestedIdentities;
+			std::unordered_set<uintptr_t> excluded;
 			std::shared_ptr<CharacterCasterFrame> npc, player, worldBody, slot;
 			winrt::com_ptr<ID3D12Fence> completion;
 			uint32_t frame = 0, scope = 0, capacity = 0, buildLimit = 0;
@@ -2481,6 +2495,9 @@ namespace DX12Native
 			if (work->canceled.load(std::memory_order_acquire) || scope != work->scope ||
 				work->viewEpoch != playerViewEpoch || !slot->Submitted(frame, scope))
 				return;
+			for (const auto id : work->excluded)
+				if (std::ranges::binary_search(slot->rigidIdentities, id))
+					return;
 			if (work->native && work->actorsVersion != actorRevision &&
 				((work->npc && !actorFrames[0]) || (work->player && !actorFrames[1]) ||
 					(work->worldBody && !actorFrames[kWorldBodyGroup])))
@@ -2533,6 +2550,7 @@ namespace DX12Native
 			next->rigidResources.clear();
 			next->surfaces.clear();
 			next->rigidInstances = 0;
+			next->rigidIdentities.clear();
 			next->bounds = {};
 			constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 			const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
@@ -2657,6 +2675,7 @@ namespace DX12Native
 				instance.AccelerationStructure = blas->GetGPUVirtualAddress();
 				instances.push_back(instance);
 				if (work.native) {
+					next->rigidIdentities.push_back(mover.identity);
 					auto& surface = next->surfaces.emplace_back(CharacterSurface{ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
 						mover.identity, mover.transform });
 					surface.partRecords = mover.partRecords;
@@ -2669,8 +2688,10 @@ namespace DX12Native
 				next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
 				++next->rigidInstances;
 			}
-			if (work.native)
+			if (work.native) {
+				std::ranges::sort(next->rigidIdentities);
 				TracyPlot("DX12.Characters.ActorMoverDuplicatesRemoved", int64_t(duplicateMovers));
+			}
 			if (!next->rigidInstances && !duplicateMovers && !multipleActors) {
 				DX::ThrowIfFailed(cmd->Close());
 				return;
@@ -2846,6 +2867,12 @@ namespace DX12Native
 					for (const auto& mover : movers)
 						work->inputs.push_back({ mover.mesh->buffers, mover.mesh->partRecords,
 							reinterpret_cast<uintptr_t>(mover.mesh->geometry.get()), mover.transform, mover.mask });
+				}
+				if (renderingMetadata && hasMovers) {
+					work->requestedIdentities.reserve(work->inputs.size());
+					for (const auto& input : work->inputs)
+						work->requestedIdentities.push_back(input.identity);
+					std::ranges::sort(work->requestedIdentities);
 				}
 				work->slotIndex = size_t(selected - moverSlots.begin());
 				work->slot = *selected ? std::move(*selected) : std::make_shared<CharacterCasterFrame>();
