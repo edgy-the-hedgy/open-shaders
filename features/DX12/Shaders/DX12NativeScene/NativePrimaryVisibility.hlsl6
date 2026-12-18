@@ -470,7 +470,7 @@ void PrimaryRayGen()
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin))
     {
-        payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+        payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));

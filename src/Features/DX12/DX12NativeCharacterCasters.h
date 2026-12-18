@@ -21,6 +21,7 @@
 #include "RE/B/BipedAnim.h"
 #include "RE/B/BGSTextureSet.h"
 #include "RE/N/NiSwitchNode.h"
+#include "RE/P/PlayerCamera.h"
 #include "RE/B/BSDynamicTriShape.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSMeshLODTriShape.h"
@@ -61,7 +62,7 @@ namespace DX12Native
 	{
 		uintptr_t objectIdentity = 0, nameIdentity = 0, sourceVertices = 0;
 		std::array<float, 12> sourcePose{};
-		uint32_t actorIdentity = 0;
+		uint32_t actorIdentity = 0, equipmentSlot = UINT32_MAX;
 		bool activeEquipment = false;
 		uint32_t firstPrimitive = 0, primitiveCount = 0, firstVertex = 0, vertexCount = 0;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
@@ -147,7 +148,7 @@ namespace DX12Native
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
 		uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
-		bool validateSourceAge = false, nonOpaqueActor = false;
+		bool validateSourceAge = false, nonOpaqueActor = false, viewModel = false;
 		std::vector<uint32_t> topologyIndices;
 		std::vector<CharacterSurface> surfaces; // Exactly TLAS instance order, one BLAS geometry per record.
 		CasterBounds bounds;
@@ -419,7 +420,8 @@ namespace DX12Native
 			std::vector<ActorPartInput> pendingParts;
 			size_t slot = 0;
 			uint32_t interval = 0, rejected = 0, observedActors = 0;
-			bool attempted = false, admitted = false, empty = false;
+			bool attempted = false, admitted = false, empty = false, viewModel = false;
+			Bone projectionCorrection{};
 			std::shared_ptr<CharacterCasterFrame> result;
 			std::string failure;
 		};
@@ -884,20 +886,24 @@ namespace DX12Native
 		{
 			std::unordered_map<const RE::NiAVObject*, RE::BSTextureSet*> equipped;
 			std::unordered_set<const RE::NiAVObject*> buffered;
+			std::unordered_map<const RE::NiAVObject*, uint32_t> slots;
 			bool torsoEquipped = false, torsoSuppliesBody = false;
 			RE::BSTextureSet* torsoSkin = nullptr;
 
-			explicit ActorCloneOwnership(RE::Actor& actor, const RE::NiAVObject* root, bool rendering)
+			explicit ActorCloneOwnership(RE::Actor& actor, const RE::NiAVObject* root, bool rendering, bool viewModel)
 			{
 				if (!rendering)
 					return;
-				const auto& biped = actor.GetBiped(false);
+				const auto& biped = actor.GetBiped(viewModel);
 				if (!biped)
 					return;
 				const auto* npc = actor.GetActorBase();
 				const auto sex = npc ? uint32_t(npc->GetSex()) : UINT32_MAX;
-				for (const auto& part : biped->objects)
+				uint32_t slot = 0;
+				for (const auto& part : biped->objects) {
+					const auto index = slot++;
 					if (part.item && part.partClone && part.partClone.get() != root) {
+						slots.try_emplace(part.partClone.get(), index);
 						auto* skin = part.skinTexture;
 						if (!skin && part.addon && sex < std::size(part.addon->skinTextures))
 							skin = part.addon->skinTextures[sex];
@@ -905,6 +911,7 @@ namespace DX12Native
 						if (!inserted && !it->second)
 							it->second = skin;
 					}
+				}
 				for (const auto& part : biped->bufferedObjects)
 					if (part.partClone && part.partClone.get() != root && !equipped.contains(part.partClone.get()))
 						buffered.insert(part.partClone.get());
@@ -927,7 +934,7 @@ namespace DX12Native
 					});
 			}
 
-			bool Resolve(RE::BSGeometry& geometry, const RE::NiAVObject* root, bool& activeClone, RE::BSTextureSet*& skinTextures) const
+			bool Resolve(RE::BSGeometry& geometry, const RE::NiAVObject* root, bool& activeClone, RE::BSTextureSet*& skinTextures, uint32_t* slot = nullptr) const
 			{
 				const RE::NiAVObject* child = nullptr;
 				for (RE::NiAVObject* node = &geometry; node && node != root; child = node, node = node->parent) {
@@ -944,6 +951,8 @@ namespace DX12Native
 					if (!activeClone) {
 						if (const auto found = equipped.find(node); found != equipped.end()) {
 							activeClone = true;
+							if (slot)
+								*slot = slots.at(node);
 							skinTextures = found->second;
 						} else if (buffered.contains(node)) {
 							return false;
@@ -953,6 +962,60 @@ namespace DX12Native
 				return true;
 			}
 		};
+
+		static bool InViewModelCamera()
+		{
+			auto* camera = globals::game::playerCamera;
+			return !globals::game::isVR && camera && camera->currentState &&
+				camera->currentState == camera->GetRuntimeData().cameraStates[RE::CameraStates::kFirstPerson];
+		}
+
+		// Project the first-person rig into the world camera's frustum, preserving
+		// depth and its previous posed stream. Engine access stays on the capture thread.
+		static Bone ViewModelProjection()
+		{
+			Bone out{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+			auto* camera = globals::game::playerCamera;
+			if (!camera || !camera->cameraRoot)
+				return out;
+			const auto& lens = camera->GetRuntimeData2();
+			const float scale = [](const auto& data) {
+				if constexpr (requires { data.firstPersonFOV; }) {
+					if (data.worldFOV > 1.f && data.worldFOV < 179.f && data.firstPersonFOV > 1.f && data.firstPersonFOV < 179.f) {
+						constexpr float radians = 0.00872664626f;
+						return std::tan(float(data.worldFOV) * radians) / std::tan(float(data.firstPersonFOV) * radians);
+					}
+				}
+				return 1.f;
+			}(lens);
+			if (scale == 1.f)
+				return out;
+			const auto& cameraPose = camera->cameraRoot->world;
+			const auto& rotation = cameraPose.rotate.entry;
+			const auto position = std::array{ cameraPose.translate.x, cameraPose.translate.y, cameraPose.translate.z };
+			for (size_t r = 0; r < 3; ++r) {
+				out[r * 4 + 3] = position[r];
+				for (size_t c = 0; c < 3; ++c) {
+					const float component = (r == c ? scale : 0.f) + (1.f - scale) * rotation[r][1] * rotation[c][1];
+					out[r * 4 + c] = component;
+					out[r * 4 + 3] -= component * position[c];
+				}
+			}
+			return out;
+		}
+
+		static void ApplyViewModelProjection(Snapshot& snapshot, const Bone& projection)
+		{
+			if (!Finite(projection))
+				return;
+			for (auto& matrix : snapshot.bones) {
+				const auto original = matrix;
+				for (size_t r = 0; r < 3; ++r)
+					for (size_t c = 0; c < 4; ++c)
+						matrix[r*4+c] = projection[r*4] * original[c] + projection[r*4+1] * original[4+c] +
+							projection[r*4+2] * original[8+c] + (c == 3 ? projection[r*4+3] : 0.f);
+			}
+		}
 
 		static void Capture(bool playerOnly, InfluenceCache& cache, ActorInput& input, bool rendering)
 		{
@@ -967,11 +1030,11 @@ namespace DX12Native
 			const auto captureActor = [&](RE::Actor* actor) {
 				if (!actor || actors >= kMaxActors || !needsMore() || !actor->Is3DLoaded())
 					return;
-				RE::NiPointer<RE::NiAVObject> root{ actor->Get3D(false) };
+				RE::NiPointer<RE::NiAVObject> root{ actor->Get3D(input.viewModel) };
 				if (!root)
 					return;
 				++actors;
-				const ActorCloneOwnership ownership(*actor, root.get(), rendering);
+				const ActorCloneOwnership ownership(*actor, root.get(), rendering, input.viewModel);
 				std::unordered_set<const RE::BSGeometry*> visited;
 				Util::ForEachGeometryWhile(root.get(), [&](RE::BSGeometry* geometry) {
 					if (input.pendingParts.size() >= kMaxParts) {
@@ -982,16 +1045,17 @@ namespace DX12Native
 						return false;
 					RE::BSTextureSet* skinTextures = nullptr;
 					bool activeClone = false;
+					uint32_t equipmentSlot = UINT32_MAX;
 					if (rendering) {
 						if (!geometry || !visited.insert(geometry).second ||
-							!ownership.Resolve(*geometry, root.get(), activeClone, skinTextures)) {
+							!ownership.Resolve(*geometry, root.get(), activeClone, skinTextures, &equipmentSlot)) {
 							++staleCloneParts;
 							return needsMore();
 						}
 						if (!skinTextures && geometry->name.c_str() &&
 							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), true, true))
 							skinTextures = ownership.torsoSkin;
-						if (playerOnly && !activeClone && geometry->name.c_str() &&
+						if (!activeClone && geometry->name.c_str() &&
 							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), ownership.torsoSuppliesBody, true)) {
 							++hiddenTorsoParts;
 							return needsMore();
@@ -1003,8 +1067,9 @@ namespace DX12Native
 						(part.rigid.partRecords.size() == 1 ? &part.rigid.partRecords.front() : nullptr);
 					if (metadata) {
 						metadata->activeEquipment = activeClone;
+						metadata->equipmentSlot = equipmentSlot;
 						metadata->actorIdentity = actor->GetFormID();
-						if (playerOnly && !activeClone && geometry->name.c_str() &&
+						if (!activeClone && geometry->name.c_str() &&
 							NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), ownership.torsoEquipped,
 								metadata->material.diffusePath.empty())) {
 							++hiddenTorsoParts;
@@ -1327,10 +1392,18 @@ namespace DX12Native
 			return nullptr;
 		}
 		// Render-owner handoff: accept already submitted worker results without touching engine animation.
-		void HarvestForRendering(uint32_t scope)
+		void HarvestForRendering(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool finalOffer)
 		{
-			if (renderingMetadata && scope)
-				HarvestActorWork(scope);
+			if (!renderingMetadata || !scope)
+				return;
+			HarvestActorWork(scope);
+			if (finalOffer && (attemptedFrame != frame || attemptedScope != scope ||
+				attemptedMoverRevision != moverRevision || attemptedActorRevision != actorRevision || !combined ||
+				!combined->Submitted(frame, scope))) {
+				// Reassemble from the latest submitted groups. Do not recapture
+				// animation or publish an isolated player over a complete scene.
+				PublishMovers(backend, frame, scope);
+			}
 		}
 		int64_t PoseAge(uint32_t group, uint32_t frame, uint32_t scope) const
 		{
@@ -1549,6 +1622,9 @@ namespace DX12Native
 					input.failure = "Character caster frame pool busy";
 					return;
 				}
+				input.viewModel = group == 1u && renderingMetadata && InViewModelCamera();
+				if (input.viewModel)
+					input.projectionCorrection = ViewModelProjection();
 				Capture(group == 1u, actorInfluences[group], input, renderingMetadata);
 				input.rejected = input.snapshot.rejected;
 				if (input.pendingParts.empty() && (input.snapshot.vertices.empty() || input.snapshot.indices.empty())) {
@@ -1576,12 +1652,18 @@ namespace DX12Native
 						auto& cache = owner->actorInfluences[group];
 						DecodeActorParts(input, cache);
 						cache.Trim(input.snapshot.parts);
-						if (group == 1u && owner->renderingMetadata) {
+						if (owner->renderingMetadata) {
 							auto& snapshot = input.snapshot;
 							const auto status = NativeGeometry::ReconcileActorParts(snapshot.partRecords, snapshot.indices);
 							snapshot.parts -= status.removed;
-							TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.missingRemoved));
-							TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
+							if (group == 1u) {
+								TracyPlot("DX12.Characters.PlayerMissingKept", int64_t(status.missing - status.missingRemoved));
+								TracyPlot("DX12.Characters.PlayerDuplicatesRemoved", int64_t(status.removed));
+							} else {
+								TracyPlot("DX12.Characters.NPCDuplicatesRemoved", int64_t(status.removed));
+							}
+							if (input.viewModel)
+								ApplyViewModelProjection(snapshot, input.projectionCorrection);
 						}
 						input.rejected = input.snapshot.rejected;
 						if (!input.snapshot.vertices.empty() && !input.snapshot.indices.empty())
@@ -1607,6 +1689,11 @@ namespace DX12Native
 		// Each completed group transfers independently; the worker never touches a published input again.
 		void HarvestActorWork(uint32_t scope)
 		{
+			if (renderingMetadata && actorFrames[1] && actorFrames[1]->viewModel != InViewModelCamera()) {
+				actorFrames[1].reset();
+				combined.reset();
+				++actorRevision;
+			}
 			if (!pendingActors)
 				return;
 			const auto work = pendingActors;
@@ -1621,6 +1708,8 @@ namespace DX12Native
 						continue;
 					rejectedParts += input.rejected;
 					failure = std::move(input.failure);
+					if (renderingMetadata && group == 1u && input.viewModel != InViewModelCamera())
+						continue;
 					if (input.result || input.empty) {
 						// Keep an admitted pose through a transient empty capture, not through an empty NPC population.
 						if (renderingMetadata && (group == 1u || input.observedActors != 0) && input.empty && !input.result &&
@@ -1775,6 +1864,7 @@ namespace DX12Native
 				next->allowedAge = renderingMetadata ? kFullNativeCharacterPoseAge : DX12::kMaximumCharacterPoseAge;
 				next->validateSourceAge = false;
 				next->nonOpaqueActor = nonOpaque;
+				next->viewModel = input.viewModel;
 				next->parts = snapshot.parts;
 				next->vertices = uint32_t(snapshot.vertices.size());
 				next->triangles = uint32_t(snapshot.indices.size() / 3);
@@ -1836,9 +1926,10 @@ namespace DX12Native
 				}
 				D3D12_RAYTRACING_INSTANCE_DESC instance{};
 				instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-				instance.InstanceMask = kDynamicReceiver | kDynamicCaster;
+				instance.InstanceMask = next->viewModel ? kDynamicViewModel : kDynamicReceiver | kDynamicCaster;
 				instance.AccelerationStructure = next->bottom->GetGPUVirtualAddress();
 				if (reuse) {
+					UpdateTable(next->instance.get(), std::vector{ instance });
 					DX::ThrowIfFailed(next->allocator->Reset());
 					DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), pipeline.get()));
 				} else {
@@ -1999,7 +2090,7 @@ namespace DX12Native
 					D3D12_RAYTRACING_INSTANCE_DESC instance{};
 					instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
 					instance.InstanceID = UINT(instances.size());
-					instance.InstanceMask = kDynamicReceiver | kDynamicCaster;
+					instance.InstanceMask = actor->viewModel ? kDynamicViewModel : kDynamicReceiver | kDynamicCaster;
 					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 					instances.push_back(instance);
 					if (renderingMetadata) {

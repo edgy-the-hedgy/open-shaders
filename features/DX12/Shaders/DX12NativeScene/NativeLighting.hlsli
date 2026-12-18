@@ -393,7 +393,8 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     distance = -1.0f;
     [loop] for (uint layer = 0u; layer < min(16u, uint(TransportTuning.y)); ++layer)
     {
-        const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+        const uint receiverMask = kDynamicReceiver | (startDistance > 0.0f ? kDynamicViewModel : 0u);
+        const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
         if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface) break;
         const float3 q = ray.Origin + direction * hit.distance;

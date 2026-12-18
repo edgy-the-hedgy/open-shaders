@@ -104,6 +104,17 @@ namespace NativeGeometry
 		return ReconcileParts(parts, indices, [](const auto& a, const auto& b, size_t i, size_t j) {
 			if (!a.actorIdentity || a.actorIdentity != b.actorIdentity || !b.attributes)
 				return false;
+			if constexpr (requires { a.equipmentSlot; }) {
+				if (a.activeEquipment && b.activeEquipment && a.equipmentSlot != b.equipmentSlot)
+					return false;
+				// A detached physics clone may have an independent transform and
+				// vertex stream. Only collapse the missing-source copy in an active
+				// slot, after the caller confirms identical relative connectivity.
+				if (a.activeEquipment && b.activeEquipment && a.equipmentSlot != UINT32_MAX &&
+					a.nameIdentity && a.nameIdentity == b.nameIdentity &&
+					a.material.diffusePath.empty() && !b.material.diffusePath.empty())
+					return true;
+			}
 			const bool samePlacement = a.nameIdentity && a.nameIdentity == b.nameIdentity &&
 				a.sourceVertices && a.sourceVertices == b.sourceVertices && a.sourcePose == b.sourcePose &&
 				(a.material.diffusePath == b.material.diffusePath || a.material.diffusePath.empty() || b.material.diffusePath.empty());

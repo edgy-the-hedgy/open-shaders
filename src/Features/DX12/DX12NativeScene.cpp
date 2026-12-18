@@ -874,7 +874,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		scene.reset();
 	// Harvest completed preparation only; never capture unfinished animation at camera publication.
 	if (scope && characterCasters)
-		characterCasters->HarvestForRendering(scope);
+		characterCasters->HarvestForRendering(*backend, camera->identity.frame, scope, required);
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
