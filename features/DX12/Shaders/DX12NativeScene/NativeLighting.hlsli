@@ -142,6 +142,26 @@ float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light, out float3 di
     return max(0.0f, scattering * m.hairSpecular * fiberCos) + diffuseLobe;
 }
 
+// Approximate the baseline binomial glint distribution for traced hits.
+// The probability of seeing a facet comes from the projected footprint.
+// A lower bound limits hot pixels, and normalization preserves the GGX mean.
+float NativeGlintDistribution(MaterialSample m, float3 halfVector, float ggx, float peak)
+{
+    const float chance = saturate(m.glintRoughness * ggx / max(peak, 1e-6f));
+    const float expected = m.glintCount * chance;
+    if (expected >= 8.0f || dot(m.tangent, m.tangent) < 0.5f) return ggx;
+    const float probability = clamp(1.0f - exp(-expected), 0.0625f, 1.0f);
+    const float2 slope = float2(dot(halfVector, m.tangent), dot(halfVector, cross(m.normal, m.tangent))) / m.glintRoughness;
+    const int2 cell = int2(floor(slope));
+    const float2 f = frac(slope);
+    const uint seed = m.glintSeed + uint(cell.x) + 257u * uint(cell.y);
+    const float4 samples = float4(NativeGlintUniform(seed), NativeGlintUniform(seed + 1u),
+        NativeGlintUniform(seed + 257u), NativeGlintUniform(seed + 258u));
+    const float4 visible = step(samples, probability);
+    const float2 rows = lerp(visible.xz, visible.yw, f.x);
+    return ggx * lerp(1.0f, lerp(rows.x, rows.y, f.y) / probability, m.glintWeight);
+}
+
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
     if (m.hair && m.hairGloss > 0.0f && dot(m.tangent, m.tangent) > 0.5f)
@@ -154,7 +174,9 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
     const float a = m.roughness * m.roughness;
     const float a2 = a * a;
     const float d = (1.0f - nh * nh) + nh * nh * a2;
-    const float distribution = a2 / max(NativePi * d * d, 1e-12f);
+    float distribution = a2 / max(NativePi * d * d, 1e-12f);
+    [branch] if (m.glintWeight > 0.0f && nl > 0.0f)
+        distribution = NativeGlintDistribution(m, halfVector, distribution, rcp(max(NativePi * a2, 1e-12f)));
     const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
     const float3 f = Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), vh);

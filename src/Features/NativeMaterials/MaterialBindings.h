@@ -69,20 +69,34 @@ namespace NativeMaterials
 				record.landPbrScales[1] = material.specularTint;
 				if (material.kind != Kind::Water && material.kind != Kind::Effect) {
 					record.landPbrScales[2] = material.pbr.thin;
+					if (pbr && !(material.features & (kCoat | kHair | kFuzz)))
+						record.landPbrScales[3] = material.pbr.glint;
 					record.landDiffuse[0] = Add(material.glossPath, true);
 					record.landDiffuse[1] = Add(material.tintPath, true);
 					record.landDiffuse[2] = Add(material.detailPath, true);
 					record.landDiffuse[3] = Add(material.innerLayerPath, false);
 				}
 			}
-			else if (material.landscape)
+			else if (material.landscape) {
+				// Terrain has no coat F0. Its fourth scale carries an exactly
+				// representable 24-bit integer for each of the six glint profiles.
+				const auto pack = [&](const std::array<float, 4>& glint) {
+					if (!(glint[1] > 1.1f)) return 0.f;
+					return float(unorm((glint[0] - 1.f) / 2.f, 15u) |
+						(unorm(glint[1] / 40.f, 255u) << 4u) |
+						(unorm(glint[2] / 0.3f, 63u) << 12u) |
+						(unorm(glint[3] / 5.f, 63u) << 18u));
+				};
+				record.pbrScales[3] = pack(material.pbr.glint);
 				for (size_t layer = 0; layer < material.landscape->diffuse.size(); ++layer) {
 					record.landDiffuse[layer] = Add(material.landscape->diffuse[layer], false);
 					record.landNormal[layer] = Add(material.landscape->normal[layer], true);
 					record.landProperties[layer] = Add(material.landscape->properties[layer], true);
 					record.landHeight[layer] = Add(material.landscape->height[layer], true);
 					record.landPbrScales[layer] = material.landscape->pbr[layer].scales;
+					record.landPbrScales[layer][3] = pack(material.landscape->pbr[layer].glint);
 				}
+			}
 		}
 
 	private:

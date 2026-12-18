@@ -150,6 +150,10 @@ namespace NativeMaterials
 					p.fuzz = { finite(multi.parallaxLayerThickness, 1.f), finite(multi.parallaxRefractionScale, 1.f),
 						finite(multi.parallaxInnerLayerUScale, 1.f), finite(multi.parallaxInnerLayerVScale, 0.f) };
 					p.extra[1] = multi.envmapScale < 1.f ? finite(multi.envmapScale, 0.f) : -1.f;
+				} else if (property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kFitSlope)) {
+					p.glint = { std::max(1.f, finite(multi.parallaxLayerThickness, 1.5f, 3.f)),
+						finite(multi.parallaxRefractionScale, 1.f, 40.f), std::max(0.005f, finite(multi.parallaxInnerLayerUScale, 0.015f, 0.3f)),
+						finite(multi.parallaxInnerLayerVScale, 2.f, 5.f) };
 				}
 			}
 		}
@@ -528,11 +532,13 @@ namespace NativeMaterials
 		for (float value : result.specularTint) hashFloat(value);
 		hashFloat(result.roughness);
 		hashFloat(result.specular);
-		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra, &result.pbr.thin })
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra, &result.pbr.thin, &result.pbr.glint })
 			for (float value : *values) hashFloat(value);
 		if (result.landscape)
-			for (const auto& layer : result.landscape->pbr)
+			for (const auto& layer : result.landscape->pbr) {
 				for (float value : layer.scales) hashFloat(value);
+				for (float value : layer.glint) hashFloat(value);
+			}
 		if (material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
 			const auto featureValue = uint32_t(feature);
 			for (uint32_t shift = 0; shift < 32; shift += 8)

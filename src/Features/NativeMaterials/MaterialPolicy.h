@@ -20,6 +20,7 @@ namespace NativeMaterials
 		std::array<float, 4> subsurface{ 1.f, 1.f, 1.f, 0.f }; // color, thickness
 		std::array<float, 4> coat{ 1.f, 1.f, 1.f, 1.f }; // color, weight
 		std::array<float, 4> fuzz{ 1.f, 1.f, 1.f, 0.f }; // color, weight
+		std::array<float, 4> glint{}; // footprint scale, log density, microfacet roughness, density variation
 		std::array<float, 4> thin{ 0.5f, 0.5f, 1.f, 1.f }; // front/back specular weights, back roughness scale, vertex AO strength
 		std::array<float, 4> extra{ 1.f, -1.f, 0.75f, 0.f }; // coat roughness, fuzz roughness, SSS balance
 	};

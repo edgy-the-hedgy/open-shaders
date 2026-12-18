@@ -441,6 +441,10 @@ namespace NativeTextures
 		result.parameters.fuzz = color(config->fuzzColor, sane(config->fuzzWeight, 0.f, 0.f, 1.f));
 		result.parameters.extra = { sane(config->coatRoughness, 1.f, 0.045f, 1.f), sane(config->fuzzRoughness, -1.f, -1.f, 1.f),
 			sane(config->subsurfaceBalance, 0.75f, 0.f, 1.f), sane(config->innerLayerDisplacementOffset, 0.f, -1.f, 1.f) };
+		const auto& glint = config->glintParameters;
+		if (glint.enabled)
+			result.parameters.glint = { sane(glint.screenSpaceScale, 1.5f, 1.f, 3.f), sane(glint.logMicrofacetDensity, 1.f, 1.f, 40.f),
+				sane(glint.microfacetRoughness, 0.015f, 0.005f, 0.3f), sane(glint.densityRandomization, 2.f, 0.f, 5.f) };
 		result.parameters.thin = { sane(config->thinSurfaceSpecularWeight, 0.5f, 0.f, 1.f),
 			sane(config->thinSurfaceBackSpecularWeight, 0.5f, 0.f, 1.f),
 			sane(config->thinSurfaceBackRoughnessScale, 1.f, 0.f, 3.f), 1.f };

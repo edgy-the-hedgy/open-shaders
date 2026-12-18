@@ -25,6 +25,8 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     uint reliefIndex, reliefClamp, reliefAlpha;
+    uint glintSeed;
+    float glintCount, glintRoughness, glintWeight;
     float2 reliefUv;
     float reliefHeight, reliefScale, reliefMip;
     float3 reliefTangent, reliefBitangent;
@@ -210,6 +212,36 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
     return displaced;
 }
 
+uint NativeGlintHash(uint bits)
+{
+    bits ^= bits >> 16u;
+    bits *= 0x7feb352du;
+    bits ^= bits >> 15u;
+    bits *= 0x846ca68bu;
+    return bits ^ (bits >> 16u);
+}
+
+float NativeGlintUniform(uint bits)
+{
+    return (float(NativeGlintHash(bits) >> 9u) + 0.5f) / 8388608.0f;
+}
+
+// Match the baseline's authored units. DXR supplies ray differentials
+// instead of pixel derivatives and derives noise from the surface coordinates.
+void PrepareNativeGlints(float4 profile, float2 uv, float2 dx, float2 dy, float weight, inout MaterialSample m)
+{
+    const float area = abs(dx.x * dy.y - dx.y * dy.x) * profile.x * profile.x;
+    if (profile.y <= 1.1f || weight <= 0.0f || area < 1e-14f || !isfinite(area)) return;
+    const float lod = clamp(floor(log2(area) * 0.5f), -20.0f, 16.0f);
+    const uint2 cell = asuint(floor(uv * exp2(-lod)));
+    const uint seed = NativeGlintHash(cell.x ^ NativeGlintHash(cell.y) ^ asuint(lod));
+    const float variation = sqrt(-2.0f * log(NativeGlintUniform(seed))) * cos(6.2831853f * NativeGlintUniform(seed + 1u));
+    m.glintSeed = seed;
+    m.glintCount = max(1.0f, area * exp(clamp(profile.y + profile.w * variation, 0.0f, 50.0f)));
+    m.glintRoughness = clamp(profile.z, 0.005f, 0.3f);
+    m.glintWeight = saturate(weight);
+}
+
 bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
     float3 tangent, float3 bitangent, NativeUvTriangle layerTriangle, bool relief, float3 view, float3 position, bool primary, inout MaterialSample m)
 {
@@ -236,6 +268,8 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     float2 layerDx, layerDy;
     NativeUvFootprint(layerTriangle, position, primary, hit.distance, layerDx, layerDy);
     float3 diffuse = 0.0f, normal = 0.0f;
+    float4 glints = 0.0f;
+    float glintWeight = 0.0f;
     float roughness = 0.0f, metallic = 0.0f, ao = 0.0f, specular = 0.0f, total = 0.0f, normalTotal = 0.0f;
     [unroll] for (uint layer = 0u; layer < 6u; ++layer)
     {
@@ -266,6 +300,15 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         float4 color;
         if (!MaterialMapLevel(s, diffuseIndex, layerUv, NativeMapMip(diffuseIndex, layerDx, layerDy), color))
             continue;
+        if (primary && scales.w > 1.0f)
+        {
+            const uint packedGlint = uint(scales.w);
+            glints += weight * float4(1.0f + float(packedGlint & 15u) * (2.0f / 15.0f),
+                float((packedGlint >> 4u) & 255u) * (40.0f / 255.0f),
+                float((packedGlint >> 12u) & 63u) * (0.3f / 63.0f),
+                float(packedGlint >> 18u) * (5.0f / 63.0f));
+            glintWeight += weight;
+        }
         diffuse += max(color.rgb, 0.0f) * weight;
         total += weight;
         float layerRoughness = 0.72f;
@@ -294,6 +337,8 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     }
     if (total <= 0.001f)
         return false;
+    if (glintWeight > 0.001f)
+        PrepareNativeGlints(glints / glintWeight, uv, layerDx, layerDy, glintWeight / total, m);
     m.baseColor = diffuse / total;
     m.roughness = roughness / total;
     m.metallic = metallic / total;
@@ -481,8 +526,16 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     const float3 vertexColor = (s.flags & kGeometryHasColor) != 0u ?
         UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z : 1.0f;
     const float3 tint = UnpackRGBA(s.materialTint).rgb;
-    const float3 pbrTint = m.kind == MaterialPBR ?
-        lerp(1.0f, NativeDecodeColor(vertexColor), saturate(s.landPbrScales[2].w)) : vertexColor;
+    float3 pbrTint = vertexColor;
+    if (m.kind == MaterialPBR)
+    {
+        if (primary && s.landPbrScales[3].y > 1.1f)
+            PrepareNativeGlints(s.landPbrScales[3], originalUv, dx, dy, 1.0f, m);
+        const float3 linearVertex = NativeDecodeColor(vertexColor);
+        const float vertexAO = max(linearVertex.r, max(linearVertex.g, linearVertex.b));
+        const float3 vertexTint = vertexAO > 0.0f ? linearVertex / max(vertexAO, 1e-6f) : 1.0f;
+        pbrTint = vertexTint * lerp(1.0f, vertexAO, saturate(s.landPbrScales[2].w));
+    }
     if ((s.materialFeatures & 524288u) != 0u && m.kind == MaterialSkin)
     {
         // FaceGen's tint/detail equation runs on authored colors. Keep
