@@ -178,7 +178,14 @@ namespace DX12Native
 				return reverse ? a.depth > b.depth : a.depth < b.depth;
 			});
 			const uint32_t cols = (c.width + tileSize - 1) / tileSize, rows = (c.height + tileSize - 1) / tileSize;
-			std::vector<std::vector<uint32_t>> tiles(size_t(cols) * rows);
+			const size_t tileCount = size_t(cols) * rows;
+			// Keep one contiguous scratch list. No allocation or growth per covered tile.
+			auto lists = std::make_unique_for_overwrite<uint32_t[]>(tileCount * maxLayers);
+			std::vector<uint8_t> counts(tileCount);
+			std::vector<uint32_t> fullColumns(rows);
+			words.reserve(sprites.size() * (offsetof(Sprite, stripIndex) / 4) +
+				quads.size() * (sizeof(NativeComposite::StripQuad) / 4) + tileCount * 2);
+			size_t references = 0;
 			for (const auto& s : sprites) {
 				const float hx = s.HalfWidth(), hy = s.HalfHeight();
 				const auto address = uint32_t(words.size() * 4);
@@ -189,22 +196,34 @@ namespace DX12Native
 					words.insert(words.end(), quad.begin(), quad.end());
 				}
 				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
-				for (auto y = tile(s.y - hy, c.height); y <= tile(s.y + hy, c.height); ++y)
-					for (auto x = tile(s.x - hx, c.width); x <= tile(s.x + hx, c.width); ++x) {
-						auto& list = tiles[y * cols + x];
-						if (list.size() < maxLayers) list.push_back(address);
+				const auto x0 = tile(s.x - hx, c.width), x1 = tile(s.x + hx, c.width);
+				const auto y0 = tile(s.y - hy, c.height), y1 = tile(s.y + hy, c.height);
+				for (auto y = y0; y <= y1; ++y) {
+					if (fullColumns[y] == cols)
+						continue;
+					for (auto x = x0; x <= x1; ++x) {
+						const size_t index = size_t(y) * cols + x;
+						auto& count = counts[index];
+						if (count == maxLayers)
+							continue;
+						lists[index * maxLayers + count++] = address;
+						++references;
+						if (count == maxLayers)
+							++fullColumns[y];
 					}
+				}
 			}
 			const size_t table = words.size();
-			words.resize(table + tiles.size() * 2);
+			words.reserve(table + tileCount * 2 + references);
+			words.resize(table + tileCount * 2);
 			c.padding[0] = uint32_t(table * 4);
 			c.padding[1] = cols;
 			c.padding[2] = tileSize;
-			for (size_t i = 0; i < tiles.size(); ++i) {
-				const auto& list = tiles[i];
-				words[table + i*2] = uint32_t(words.size() * 4);
-				words[table + i*2 + 1] = uint32_t(list.size());
-				words.insert(words.end(), list.rbegin(), list.rend());
+			for (size_t i = 0; i < tileCount; ++i) {
+				words[table + i * 2] = uint32_t(words.size() * 4);
+				words[table + i * 2 + 1] = counts[i];
+				for (size_t j = counts[i]; j; --j)
+					words.push_back(lists[i * maxLayers + j - 1]);
 			}
 			return distortionReady && std::ranges::any_of(sprites, [](const auto& sprite) { return (sprite.flags & 32u) != 0u; });
 		}
@@ -788,7 +807,7 @@ namespace DX12Native
 			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
 			std::vector<uint8_t> linearTextures;
-			uint64_t lightGridSerial = 0, gridAllocation = 0;
+			uint64_t lightGridSerial = 0, gridAllocation = 0, effectAllocation = 0;
 			uint32_t skyMeshStart = 0;
 			std::array<NativeRays::SkyDome::Mesh, 33> skyMeshes{};
 			winrt::com_ptr<ID3D12Resource> cacheReadback;
@@ -1659,8 +1678,14 @@ namespace DX12Native
 				const bool exposureContinuous = frame->exposure && exposureIdentity && camera.historyValid &&
 					exposureIdentity->generation == camera.identity.generation && camera.identity.frame - exposureIdentity->frame == 1u;
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration || radiance->filterEnabled != lighting.nativeReconstruction || radiance->rayTuning != lighting.rayTuning || radiance->cacheTuning != lighting.cacheTuning || radiance->requestedLogCapacity != lighting.cacheLogSize ||
-						(radiance->resetSerial != lighting.cacheReset && (!radiance->cacheBytes || (radiance->amdCache && radiance->amdCache->failed)))) {
+					const bool amdMode = lighting.radianceCache == NativeRays::RadianceCacheMode::AmdFsr;
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache ||
+						radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration ||
+						radiance->filterEnabled != lighting.nativeReconstruction ||
+						(amdMode && radiance->cacheTuning[3] != lighting.cacheTuning[3]) ||
+						(lighting.UsesSpatialCache() && radiance->requestedLogCapacity != lighting.cacheLogSize) ||
+						(lighting.radianceCache != NativeRays::RadianceCacheMode::Off && radiance->resetSerial != lighting.cacheReset &&
+							(!radiance->cacheBytes || (radiance->amdCache && radiance->amdCache->failed)))) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
@@ -1676,7 +1701,14 @@ namespace DX12Native
 									return true;
 							return false;
 						};
-						const bool resetCache = radiance->resetSerial != lighting.cacheReset ||
+						// Invalidate samples in place when only shader constants changed.
+						const bool tuningChanged = radiance->rayTuning != lighting.rayTuning ||
+							(lighting.radianceCache != NativeRays::RadianceCacheMode::Off && radiance->cacheTuning != lighting.cacheTuning);
+						radiance->rayTuning = lighting.rayTuning;
+						radiance->cacheTuning = lighting.cacheTuning;
+						if (tuningChanged)
+							radiance->valid = radiance->previousValid = radiance->cachePreviousValid = false;
+						const bool resetCache = tuningChanged || radiance->resetSerial != lighting.cacheReset ||
 							changed(lighting.sunColor, radiance->lastSun) || changed(lighting.ambient, radiance->lastAmbient);
 						radiance->lastSun = lighting.sunColor;
 						radiance->lastAmbient = lighting.ambient;
@@ -1883,15 +1915,35 @@ namespace DX12Native
 							handle.ptr += index * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 							device->CreateShaderResourceView(frame->distortionSource.get(), nullptr, handle);
 						}
-						copyDistortion = AppendParticles(effectWords, constants, *lighting.particles, particleTextures, distortion && bool(frame->distortionSource));
-						const auto bytes = effectWords.size() * sizeof(uint32_t);
-						if (bytes) {
-							if (!frame->effectTiles || frame->effectTiles->GetDesc().Width < bytes)
-								frame->effectTiles = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
-									CD3DX12_RESOURCE_DESC::Buffer(bytes), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeComposite::EffectTiles");
-							Util::WriteNativeUpload(frame->effectTiles.get(), effectWords.data(), bytes);
+						try {
+							copyDistortion = AppendParticles(effectWords, constants, *lighting.particles, particleTextures, distortion && bool(frame->distortionSource));
+							const auto bytes = effectWords.size() * sizeof(uint32_t);
+							if (bytes && (!frame->effectTiles || frame->effectTiles->GetDesc().Width < bytes)) {
+								const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+								const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+								const auto tracked = TrackedBytes();
+								const auto limit = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
+								if (allocation && tracked < limit && allocation <= limit - tracked) {
+									auto upload = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+										CD3DX12_RESOURCE_DESC::Buffer(allocation), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeComposite::EffectTiles");
+									if (upload) {
+										frame->effectTiles = std::move(upload);
+										frame->allocationBytes = frame->allocationBytes - frame->effectAllocation + allocation;
+										frame->effectAllocation = allocation;
+									}
+								}
+							}
+							if (bytes && frame->effectTiles && frame->effectTiles->GetDesc().Width >= bytes) {
+								Util::WriteNativeUpload(frame->effectTiles.get(), effectWords.data(), bytes);
+								TracyPlot("NativeComposite.EffectUploadBytes", int64_t(bytes));
+							} else {
+								constants.padding[2] = 0;
+							}
+						} catch (const std::exception&) {
+							// Particle memory pressure must not discard this frame's world rendering.
+							constants.padding[2] = 0;
 						}
-						TracyPlot("NativeComposite.EffectUploadBytes", int64_t(bytes));
+						TracyPlot("NativeComposite.EffectUploadDeferred", int64_t(!effectWords.empty() && !constants.padding[2]));
 					}
 					UploadLightGrid(*frame, device, TrackedBytes(), lightGrid, lightGridSerial, lighting.environment, constants.environment);
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
@@ -2127,7 +2179,7 @@ namespace DX12Native
 				dynamicInstances = moving ? uint32_t(moving->surfaces.size()) : 0u;
 				rigidInstances = moving ? moving->rigidInstances : 0u;
 				actorTriangles = moving ? moving->triangles : 0u;
-				filterActive = traversal && frame->radiance && frame->radiance->scratch;
+				filterActive = traversal && frame->radiance && frame->radiance->filterEnabled && frame->radiance->history[0];
 				if (!traversal) {
 					clusteredLights = 0;
 					clusterOverflow = 0;
@@ -2289,8 +2341,10 @@ namespace DX12Native
 		const uint32_t prepared = programs->prepared.load(std::memory_order_acquire);
 		if (!(prepared & RegenerationPack))
 			lighting.amdRayRegeneration = false;
-		if (!(prepared & AmdCacheApply) && lighting.radianceCache == NativeRays::RadianceCacheMode::AmdFsr)
+		if (!(prepared & AmdCacheApply) && lighting.radianceCache == NativeRays::RadianceCacheMode::AmdFsr) {
 			lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
+			lighting.cacheOverlay = false;
+		}
 		// At most one final recording can own history. Rejection never executes
 		// the record path on the render thread, including during shutdown.
 		if (globals::game::quitGame)

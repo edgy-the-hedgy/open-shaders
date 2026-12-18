@@ -313,7 +313,8 @@ uint32_t DX12NativeScene::RequestedPipelineOptions() const
 	uint32_t options = overlapStatic.load(std::memory_order_relaxed) ? DX12Native::StaticOverlap : 0u;
 	if (nativeReconstruction.load(std::memory_order_relaxed) && experimentalRR.load(std::memory_order_relaxed))
 		options |= DX12Native::RegenerationPack;
-	if (NativeRays::kAmdRadianceCacheImplemented && radianceCache.load(std::memory_order_relaxed) == NativeRays::RadianceCacheMode::AmdFsr)
+	if (NativeRays::kAmdRadianceCacheImplemented && nativeSamples[1].load(std::memory_order_relaxed) &&
+		radianceCache.load(std::memory_order_relaxed) == NativeRays::RadianceCacheMode::AmdFsr)
 		options |= DX12Native::AmdCacheApply;
 	return options;
 }
