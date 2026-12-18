@@ -8,6 +8,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,7 +59,7 @@ namespace DX12Native
 		bool HasPendingBuilds() const
 		{
 			for (const auto& build : builds)
-				if (build.allocator)
+				if (build.fence)
 					return true;
 			return false;
 		}
@@ -94,7 +95,7 @@ namespace DX12Native
 		void Submit(Build& a_build);
 		void Retire();
 		// Batch valid leading meshes within DXGI and transient budgets.
-		bool BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes);
+		bool BuildBottoms(Build& a_build, std::span<const std::shared_ptr<const DX12::Shape>> a_shapes);
 		bool BuildTop(Build& a_build);
 		// Compact live BLAS only when allocation pages are saved.
 		bool BuildCompaction(Build& a_build, const Compaction& a_compaction);
@@ -114,6 +115,10 @@ namespace DX12Native
 		std::vector<Compaction> compactions;
 		// Mesh residency is independent of placement revision. Reset/scope changes invalidate it.
 		std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> wantedMeshes;
+		// One worklist per placement revision. Meshes already in flight cross
+		// revision boundaries only within a single residency epoch.
+		std::vector<std::shared_ptr<const DX12::Shape>> pendingMeshes;
+		size_t nextMesh = 0;
 		uint64_t meshEpoch = 0;
 		// The published TLAS still points at bottom levels that compacted copies have replaced.
 		bool topStale = false;

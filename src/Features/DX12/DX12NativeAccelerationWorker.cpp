@@ -182,7 +182,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> completed;
 		winrt::com_ptr<ID3D12Fence> waitFence;
 		uint64_t waitValue = 0;
-		bool needsAdvance = false;
+		bool needsAdvance = false, fillSecondSlot = false;
 		uint64_t deferredRevision = UINT64_MAX;
 		std::string failure;
 
@@ -229,6 +229,7 @@ namespace DX12Native
 			}
 			if (a_state->acceleration && failure.empty()) {
 				auto& acceleration = *a_state->acceleration;
+				const auto previousFence = acceleration.nextFence;
 				acceleration.Advance(a_state->inputs);
 				if (acceleration.BudgetDeferred() && a_state->inputs && a_state->inputs->residency && a_state->inputs->residency->wholeCell)
 					deferredRevision = a_state->inputs->geometryRevision;
@@ -242,6 +243,11 @@ namespace DX12Native
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;
 				}
+				// Queue the second independent batch before waiting for the
+				// first. Never spin on a failed admission or a saturated pool.
+				fillSecondSlot = a_state->renderingGeometry && acceleration.nextFence != previousFence && waitValue &&
+					acceleration.nextMesh < acceleration.pendingMeshes.size() &&
+					std::ranges::any_of(acceleration.builds, [](const auto& build) { return !build.fence; });
 				if (waitValue)
 					waitFence = acceleration.completion;
 			}
@@ -262,6 +268,8 @@ namespace DX12Native
 			a_state->waitRegistered = false;
 			a_state->waitReady = false;
 		}
+		if (fillSecondSlot)
+			a_state->waitReady = true;
 		if (!a_state->closing && epoch == a_state->epoch) {
 			a_state->budgetDeferredRevision.store(deferredRevision, std::memory_order_release);
 			if (!failure.empty()) {

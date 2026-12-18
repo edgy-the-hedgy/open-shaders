@@ -119,8 +119,13 @@ namespace DX12Native
 	{
 		a_build.generation = generation;
 		a_build.meshEpoch = meshEpoch;
-		DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a_build.allocator.put())));
-		DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a_build.allocator.get(), nullptr, IID_PPV_ARGS(a_build.commands.put())));
+		if (a_build.allocator && a_build.commands) {
+			DX::ThrowIfFailed(a_build.allocator->Reset());
+			DX::ThrowIfFailed(a_build.commands->Reset(a_build.allocator.get(), nullptr));
+		} else {
+			DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a_build.allocator.put())));
+			DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a_build.allocator.get(), nullptr, IID_PPV_ARGS(a_build.commands.put())));
+		}
 	}
 
 	void AccelerationScene::Submit(Build& a_build)
@@ -140,7 +145,7 @@ namespace DX12Native
 		nextFence = signalValue;
 	}
 
-	bool AccelerationScene::BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes)
+	bool AccelerationScene::BuildBottoms(Build& a_build, std::span<const std::shared_ptr<const DX12::Shape>> a_shapes)
 	{
 		ZoneScopedN("DX12::Acceleration::BuildBLAS");
 		const auto allocation = [&](uint64_t a_bytes, bool a_unorderedAccess) {
@@ -203,8 +208,9 @@ namespace DX12Native
 			return false;
 		}
 
-		a_build.sourceUpload = Buffer(batch.sourceBytes, D3D12_HEAP_TYPE_UPLOAD,
-			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::RigidGeometryUpload");
+		if (!a_build.sourceUpload || a_build.sourceUpload->GetDesc().Width < batch.sourceBytes)
+			a_build.sourceUpload = Buffer(batch.sourceBytes, D3D12_HEAP_TYPE_UPLOAD,
+				D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::RigidGeometryUpload");
 		winrt::com_ptr<ID3D12Resource> geometry;
 		if (renderingGeometry) {
 			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(batch.sourceBytes);
@@ -227,8 +233,9 @@ namespace DX12Native
 			}
 		}
 
-		a_build.scratch = Buffer(batch.scratchBytes, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::BLASScratch");
+		if (!a_build.scratch || a_build.scratch->GetDesc().Width < batch.scratchBytes)
+			a_build.scratch = Buffer(batch.scratchBytes, D3D12_HEAP_TYPE_DEFAULT,
+				D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::BLASScratch");
 		const auto results = Buffer(batch.resultBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::BLAS");
 		a_build.bottomLevels.reserve(planned.size());
@@ -374,9 +381,15 @@ namespace DX12Native
 		instances.reserve(target->geometry.size());
 		top->bottoms.reserve(target->geometry.size());
 
+		// A BLAS compaction changes only acceleration addresses. The input
+		// publication and GPU geometry backing survived unchanged.
 		std::optional<NativeGeometry::Builder> geometryBuilder;
-		if (renderingGeometry)
-			geometryBuilder.emplace();
+		if (renderingGeometry) {
+			if (published && published->inputs == target && published->renderGeometry)
+				top->renderGeometry = published->renderGeometry;
+			else
+				geometryBuilder.emplace();
+		}
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
@@ -410,8 +423,9 @@ namespace DX12Native
 		}
 
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
-		a_build.sourceUpload = Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD,
-			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::InstanceUpload");
+		if (!a_build.sourceUpload || a_build.sourceUpload->GetDesc().Width < bytes)
+			a_build.sourceUpload = Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD,
+				D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::InstanceUpload");
 		Util::WriteNativeUpload(a_build.sourceUpload.get(), instances.data(), size_t(bytes));
 
 		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
@@ -428,8 +442,9 @@ namespace DX12Native
 		top->tlasBytes = info.ResultDataMaxSizeInBytes;
 		top->acceleration = Buffer(info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::TLAS");
-		a_build.scratch = Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::TLASScratch");
+		if (!a_build.scratch || a_build.scratch->GetDesc().Width < info.ScratchDataSizeInBytes)
+			a_build.scratch = Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+				D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::TLASScratch");
 		// Reserve the required TLAS and scratch first; optional shading metadata must not starve intersection publication.
 		if (geometryBuilder)
 			top->renderGeometry = geometryBuilder->Finish(device.get());
@@ -479,7 +494,19 @@ namespace DX12Native
 					QueueCompaction(build);
 				TracyPlot("DX12.Acceleration.ReusedAcrossRevisions", int64_t(reused));
 			}
-			build = {};
+			// Never recycle an allocator, staging memory or scratch before its
+			// producer fence retires. Do not retain a loading-sized high water mark.
+			Build reusable;
+			if (renderingGeometry && build.meshEpoch == meshEpoch && target) {
+				reusable.allocator = std::move(build.allocator);
+				reusable.commands = std::move(build.commands);
+				constexpr auto perBuffer = kBottomBatchDuringSurfaceBytes / 2;
+				if (build.sourceUpload && build.sourceUpload->GetDesc().Width <= perBuffer)
+					reusable.sourceUpload = std::move(build.sourceUpload);
+				if (build.scratch && build.scratch->GetDesc().Width <= perBuffer)
+					reusable.scratch = std::move(build.scratch);
+			}
+			build = std::move(reusable);
 		}
 	}
 
@@ -489,6 +516,11 @@ namespace DX12Native
 		++meshEpoch;
 		target.reset();
 		wantedMeshes.clear();
+		decltype(pendingMeshes){}.swap(pendingMeshes);
+		nextMesh = 0;
+		for (auto& build : builds)
+			if (!build.fence)
+				build = {};
 		bottoms.clear();
 		compactions.clear();
 		topStale = false;
@@ -522,9 +554,26 @@ namespace DX12Native
 			targetRevision = target->geometryRevision;
 			targetScope = scope;
 			wantedMeshes.clear();
-			for (const auto& input : target->geometry)
-				if (input)
-					wantedMeshes.insert(input->mesh);
+			pendingMeshes.clear();
+			nextMesh = 0;
+			// Derive the unique missing set once. A newer placement can still use
+			// the exact immutable position/index data already on the native queue.
+			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> inFlight;
+			if (renderingGeometry)
+				for (const auto& build : builds)
+					if (build.fence && build.meshEpoch == meshEpoch && build.compacted.empty())
+						for (const auto& bottom : build.bottomLevels)
+							inFlight.insert(bottom->shape->mesh);
+			for (const auto& input : target->geometry) {
+				if (!input || !wantedMeshes.insert(input->mesh).second)
+					continue;
+				if (renderingGeometry && !bottoms.contains(input->mesh) && !inFlight.contains(input->mesh))
+					pendingMeshes.push_back(input);
+			}
+			if (renderingGeometry) {
+				TracyPlot("DX12.Acceleration.ReusedMeshes", int64_t(wantedMeshes.size() - pendingMeshes.size()));
+				TracyPlot("DX12.Acceleration.MissingMeshes", int64_t(pendingMeshes.size()));
+			}
 			std::erase_if(bottoms, [&](const auto& pair) {
 				return !wantedMeshes.contains(pair.first);
 			});
@@ -532,6 +581,18 @@ namespace DX12Native
 			std::erase_if(compactions, [&](const Compaction& pending) {
 				return std::ranges::none_of(pending.sources, [&](const auto& source) { return IsLive(source); });
 			});
+			// Metadata-only grid revisions may reference the same frozen
+			// instance array. Preserve the producer fence and shader table.
+			if (renderingGeometry && published && published->inputs && published->scope == scope &&
+				!topStale && published->renderGeometry && pendingMeshes.empty() &&
+				published->inputs->preparedInstanceCount == target->preparedInstanceCount &&
+				published->inputs->geometry == target->geometry) {
+				auto unchanged = std::make_shared<TopLevel>(*published);
+				unchanged->inputs = target;
+				unchanged->geometryRevision = targetRevision;
+				published = std::move(unchanged);
+				TracyPlot("DX12.Acceleration.ReusedInstances", int64_t(target->geometry.size()));
+			}
 		}
 		if (!target)
 			return;
@@ -541,36 +602,55 @@ namespace DX12Native
 
 		Build* available = nullptr;
 		for (auto& build : builds)
-			if (!build.allocator) {
+			if (!build.fence) {
 				available = &build;
 				break;
 			}
 		if (!available)
 			return;
 		try {
-			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> building, queued;
-			for (const auto& build : builds)
-				if (build.generation == generation ||
-					(renderingGeometry && build.meshEpoch == meshEpoch && build.compacted.empty() && !build.top))
-					for (const auto& bottom : build.bottomLevels)
-						building.insert(bottom->shape->mesh);
-			std::vector<std::shared_ptr<const DX12::Shape>> missing;
-			bool pending = false;
-			for (const auto& input : target->geometry) {
-				if (!input || bottoms.contains(input->mesh))
-					continue;
-				if (building.contains(input->mesh))
-					pending = true;
-				else if (queued.insert(input->mesh).second)
-					missing.push_back(input);
+			if (renderingGeometry) {
+				if (nextMesh < pendingMeshes.size()) {
+					// A bounded prefix keeps the planner's temporary vector small
+					// even while first entering a world with many unique meshes.
+					constexpr size_t maxBatchMeshes = 512;
+					const auto count = std::min(maxBatchMeshes, pendingMeshes.size() - nextMesh);
+					if (BuildBottoms(*available, std::span{ pendingMeshes }.subspan(nextMesh, count))) {
+						nextMesh += available->bottomLevels.size();
+						TracyPlot("DX12.Acceleration.BuiltMeshes", int64_t(available->bottomLevels.size()));
+					} else {
+						*available = {};
+					}
+					return;
+				}
+				if (bottoms.size() != wantedMeshes.size())
+					return;
+				pendingMeshes.clear();
+				nextMesh = 0;
+			} else {
+				std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> building, queued;
+				for (const auto& build : builds)
+					if (build.generation == generation)
+						for (const auto& bottom : build.bottomLevels)
+							building.insert(bottom->shape->mesh);
+				std::vector<std::shared_ptr<const DX12::Shape>> missing;
+				bool pending = false;
+				for (const auto& input : target->geometry) {
+					if (!input || bottoms.contains(input->mesh))
+						continue;
+					if (building.contains(input->mesh))
+						pending = true;
+					else if (queued.insert(input->mesh).second)
+						missing.push_back(input);
+				}
+				if (!missing.empty()) {
+					if (!BuildBottoms(*available, missing))
+						*available = {};
+					return;
+				}
+				if (pending)
+					return;
 			}
-			if (!missing.empty()) {
-				if (!BuildBottoms(*available, missing))
-					*available = {};
-				return;
-			}
-			if (pending)
-				return;
 			if (current) {
 				while (!compactions.empty()) {
 					const auto compaction = std::move(compactions.back());

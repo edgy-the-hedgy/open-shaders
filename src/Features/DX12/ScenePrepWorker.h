@@ -83,6 +83,7 @@ namespace DX12
 		std::vector<std::pair<std::string, uint32_t>> rejectionReasons;
 		uint32_t failedShapes = 0;
 		uint32_t rejectedLights = 0;
+		bool fullNative = false;
 	};
 
 	struct SceneCaptureMeshCache
