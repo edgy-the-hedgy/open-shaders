@@ -126,6 +126,7 @@ public:
 	/** @brief Queue loading menu edges without touching render resources. */
 	static void RegisterSceneTransitions();
 	static bool IsNativePreviewOpen();
+	static uint32_t NativePreviewRevision();
 	/** @brief Drain transitions before the frame's first rendering pass. */
 	void DispatchSceneTransitions();
 	/** @brief Per-frame reset: advances timer, caches menu state, resets descriptors and frame counters. */

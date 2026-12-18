@@ -998,6 +998,7 @@ void HDRDisplay::SetUIBuffer()
 			++uiGeneration;
 		}
 
+		upscaling.dx12SwapChain.SetNativeMenuUISeparate(uiBufferMode.useUIBuffer);
 		fb.RTV = Util::AsW32(targetRTV);
 		globals::d3d::context->OMSetRenderTargets(1, &targetRTV, nullptr);
 		return;
@@ -1328,6 +1329,7 @@ void HDRDisplay::ApplyHDR()
 				// SetUIBuffer keeps non-FG fallback UI in kFRAMEBUFFER; FG keeps using
 				// uiBufferWrapped for FidelityFX UI composition.
 				context->CopyResource(upscaling.dx12SwapChain.swapChainBufferWrapped->resource11, Util::AsReal(framebufferRT.texture));
+				upscaling.dx12SwapChain.SetNativeMenuUISeparate(false);
 			} else {
 				ID3D11Texture2D* backBuffer = nullptr;
 				HRESULT hr = globals::d3d::swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
@@ -1349,6 +1351,7 @@ void HDRDisplay::ApplyHDR()
 			upscaling.dx12SwapChain.swapChainBufferWrapped->resource11 &&
 			outputTexture && outputTexture->resource) {
 			context->CopyResource(upscaling.dx12SwapChain.swapChainBufferWrapped->resource11, outputTexture->resource.get());
+			upscaling.dx12SwapChain.SetNativeMenuUISeparate(false);
 		}
 	} else {
 		ID3D11Texture2D* backBuffer = nullptr;

@@ -140,6 +140,12 @@ public:
 	void ClearUIBuffer();
 	bool HasNativeUIComposition() const { return nativeUiPipeline && nativeUiSrvHeap && nativeUiRtvHeap; }
 	bool HasNativeScenePresentation() const { return HasNativeUIComposition() && nativeScenePipeline && nativeSceneSrvHeap; }
+	// Set by the UI redirect and by completed HDR output copies. Cleared with the surface.
+	void SetNativeMenuUISeparate(bool separate)
+	{
+		if (HasNativeScenePresentation())
+			nativeMenuUISeparate = separate;
+	}
 	void BeginNativeSceneFrame(uint32_t frame);
 	void CancelNativeSceneFrame();
 	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous);
@@ -206,6 +212,7 @@ private:
 	struct NativeSceneImage
 	{
 		uint32_t frame = 0;
+		uint32_t previewRevision = 0;
 		winrt::com_ptr<ID3D12Resource> color;
 		winrt::com_ptr<ID3D12Fence> ready;
 		uint64_t value = 0;
@@ -217,8 +224,10 @@ private:
 	// Independent of the DXR output slots. Only the presentation queue reads or writes this image.
 	winrt::com_ptr<ID3D12Resource> nativeLastWorld;
 	uint64_t lastWorldGeneration = 0;
+	uint32_t lastWorldPreviewRevision = 0;
 	uint32_t lastWorldCell = 0, lastWorldFrame = 0, worldReplays = 0;
 	bool lastWorldHDR = false;
+	std::optional<bool> nativeMenuUISeparate;
 	bool CanReplayWorld(const NativeSceneImage& image) const;
 	std::optional<NativeSceneImage> pendingNativeScene;
 	std::array<std::optional<NativeSceneImage>, kMaxBackBuffers> inFlightNativeScenes;

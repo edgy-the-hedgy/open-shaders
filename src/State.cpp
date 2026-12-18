@@ -98,7 +98,27 @@ namespace
 		RE::InventoryMenu::MENU_NAME, RE::MagicMenu::MENU_NAME, RE::BookMenu::MENU_NAME,
 		RE::RaceSexMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME, RE::CraftingMenu::MENU_NAME, RE::BarterMenu::MENU_NAME
 	};
-	std::atomic<uint32_t> nativePreviewMask{ 0 };
+	// Publish mask and revision together. An open/close pair between renders still
+	// invalidates the previously displayed world, even when the mask ends at zero.
+	static_assert(nativePreviewMenus.size() <= 32);
+	std::atomic<uint64_t> nativePreviewState{ 0 };
+
+	uint64_t NextPreviewState(uint64_t current, uint32_t mask)
+	{
+		return (((current >> 32) + 1) << 32) | mask;
+	}
+
+	void ReconcileNativePreviews(RE::UI& ui)
+	{
+		auto before = nativePreviewState.load(std::memory_order_acquire);
+		uint32_t mask = 0;
+		for (size_t i = 0; i < nativePreviewMenus.size(); ++i)
+			if (ui.IsMenuOpen(nativePreviewMenus[i]))
+				mask |= 1u << i;
+		// If an event arrived during enumeration, keep the newer event state.
+		if (uint32_t(before) != mask)
+			nativePreviewState.compare_exchange_strong(before, NextPreviewState(before, mask), std::memory_order_acq_rel);
+	}
 
 	class LoadingMenuEvents final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
@@ -109,10 +129,14 @@ namespace
 				for (size_t i = 0; i < nativePreviewMenus.size(); ++i) {
 					if (event->menuName != nativePreviewMenus[i])
 						continue;
-					if (event->opening)
-						nativePreviewMask.fetch_or(1u << i, std::memory_order_release);
-					else
-						nativePreviewMask.fetch_and(~(1u << i), std::memory_order_release);
+					const uint32_t bit = 1u << i;
+					auto current = nativePreviewState.load(std::memory_order_acquire);
+					for (;;) {
+						const auto mask = uint32_t(current);
+						const auto next = event->opening ? mask | bit : mask & ~bit;
+						if (nativePreviewState.compare_exchange_weak(current, NextPreviewState(current, next), std::memory_order_acq_rel))
+							break;
+					}
 					break;
 				}
 			}
@@ -142,18 +166,20 @@ namespace
 
 bool State::IsNativePreviewOpen()
 {
-	return nativePreviewMask.load(std::memory_order_acquire) != 0;
+	return uint32_t(nativePreviewState.load(std::memory_order_acquire)) != 0;
+}
+
+uint32_t State::NativePreviewRevision()
+{
+	return uint32_t(nativePreviewState.load(std::memory_order_acquire) >> 32);
 }
 
 void State::RegisterSceneTransitions()
 {
 	if (auto* ui = globals::game::ui) {
 		ui->AddEventSink<RE::MenuOpenCloseEvent>(&loadingMenuEvents);
-		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
-			for (size_t i = 0; i < nativePreviewMenus.size(); ++i)
-				if (ui->IsMenuOpen(nativePreviewMenus[i]))
-					nativePreviewMask.fetch_or(1u << i, std::memory_order_release);
-		}
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+			ReconcileNativePreviews(*ui);
 	} else
 		logger::error("Cannot register scene transitions: UI event source not found");
 }
@@ -586,6 +612,10 @@ void State::Reset()
 		isLoadingMenuOpen = ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
 		isMapMenuOpen = ui->IsMenuOpen(RE::MapMenu::MENU_NAME);
 		isStatsMenuOpen = ui->IsMenuOpen(RE::StatsMenu::MENU_NAME);
+		// Recover missed close events without querying every preview on every frame.
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
+			frameCount % (IsNativePreviewOpen() ? 15u : 60u) == 0)
+			ReconcileNativePreviews(*ui);
 	} else {
 		isMainMenuOpen = false;
 		isLoadingMenuOpen = false;

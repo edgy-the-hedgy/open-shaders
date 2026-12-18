@@ -351,6 +351,7 @@ void DX12SwapChain::CreateNativeUIComposition(DXGI_FORMAT format)
 {
 	nativeUiPipeline = nullptr;
 	nativeMenuPipeline = nullptr;
+	nativeMenuUISeparate.reset();
 	nativeLastWorld = nullptr;
 	lastWorldGeneration = 0;
 	nativeScenePipeline = nullptr;
@@ -478,8 +479,9 @@ void DX12SwapChain::BeginNativeSceneFrame(uint32_t frame)
 {
 	if (!HasNativeScenePresentation())
 		return;
-	if (!pendingNativeScene || pendingNativeScene->frame != frame)
-		pendingNativeScene = NativeSceneImage{ .frame = frame };
+	const auto revision = State::NativePreviewRevision();
+	if (!pendingNativeScene || pendingNativeScene->frame != frame || pendingNativeScene->previewRevision != revision)
+		pendingNativeScene = NativeSceneImage{ .frame = frame, .previewRevision = revision };
 }
 
 void DX12SwapChain::CancelNativeSceneFrame()
@@ -503,7 +505,7 @@ bool DX12SwapChain::CanReplayWorld(const NativeSceneImage& image) const
 	constexpr uint32_t maxGap = 2;
 	const uint32_t age = image.frame - lastWorldFrame;
 	return nativeLastWorld && image.continuous && image.generation && image.generation == lastWorldGeneration &&
-		image.cell && image.cell == lastWorldCell && age && age <= maxGap && worldReplays < maxGap;
+		image.previewRevision == lastWorldPreviewRevision && image.cell && image.cell == lastWorldCell && age && age <= maxGap && worldReplays < maxGap;
 }
 
 bool DX12SwapChain::IsNativeSceneFramePending(uint32_t frame) const
@@ -589,6 +591,7 @@ void DX12SwapChain::RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D1
 			lastWorldFrame = image.frame;
 			lastWorldCell = image.cell;
 			lastWorldGeneration = image.generation;
+			lastWorldPreviewRevision = image.previewRevision;
 			return;
 		}
 		lastWorldGeneration = 0;
@@ -752,7 +755,7 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			constexpr float black[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
 			d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, black);
 			if (pendingNativeScene)
-				pendingNativeScene = NativeSceneImage{ .frame = pendingNativeScene->frame };
+				pendingNativeScene = NativeSceneImage{ .frame = pendingNativeScene->frame, .previewRevision = pendingNativeScene->previewRevision };
 			upscaling.frameGenerationPrepared = false;
 		}
 	}
@@ -795,10 +798,14 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	inFlightNativeScenes[frameIndex].reset();
 	// A menu may open after pre-upscale; never present a queued world image over it.
 	const bool menu = HasNativeScenePresentation() && upscaling.IsNativeCompatibilityView();
-	const bool nativeMenu = menu && !isHDR && nativeMenuPipeline;
+	// HDR output and its fallback already contain menu UI. If HDR was requested
+	// but its resources are unavailable, the UI redirect can still be separate.
+	const bool overlaySeparate = menu ? nativeMenuUISeparate.value_or(!isHDR) : !isHDR;
+	const bool nativeMenu = menu && overlaySeparate && nativeMenuPipeline;
 	const bool nativeScene = HasNativeScenePresentation() && pendingNativeScene.has_value() && !menu;
 	if (nativeScene) {
-		if (!globals::game::graphicsState || pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount()) {
+		if (!globals::game::graphicsState || pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount() ||
+			pendingNativeScene->previewRevision != State::NativePreviewRevision()) {
 			pendingNativeScene = NativeSceneImage{};
 			upscaling.frameGenerationPrepared = false;
 		}
@@ -836,7 +843,7 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			const auto release = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 			commandLists[frameIndex]->ResourceBarrier(1, &release);
 		}
-		if (!nativeMenu && !isHDR && HasNativeUIComposition() && !upscaling.ShouldUseFrameGenerationThisFrame())
+		if (!nativeMenu && overlaySeparate && HasNativeUIComposition() && !upscaling.ShouldUseFrameGenerationThisFrame())
 			CompositeNativeUI(commandLists[frameIndex].get(), realSwapChain);
 		const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
 		commandLists[frameIndex]->ResourceBarrier(1, &finish);
@@ -1082,6 +1089,7 @@ void DX12SwapChain::SetColorSpace(bool enableHDR)
 
 void DX12SwapChain::ClearUIBuffer()
 {
+	nativeMenuUISeparate.reset();
 	if (!uiBufferWrapped)
 		return;
 
