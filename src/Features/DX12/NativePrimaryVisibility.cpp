@@ -55,13 +55,15 @@ namespace DX12Native
 			std::array<Cloud, 32> clouds{};
 			std::array<uint32_t, 4> textures{};
 			std::array<std::array<float, 4>, 3> disc{}, tint{};
+			std::array<std::array<float, 4>, 3> starBasis{};
+			std::array<float, 4> sunGlare{}, moonGlare{}, skyTuning{};
 			std::array<float, 4> sky{}, waterMultiplier{}, submergedColor{}, submergedRange{};
 			std::array<uint32_t, 4> waterNormals{};
 			std::array<std::array<float, 4>, 3> waterMotion{};
 			std::array<float, 4> flowGrid{};
 			std::array<std::array<uint32_t, 4>, 7> flowCells{};
 		};
-		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 15 + 8) * 16);
+		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 21 + 8) * 16);
 
 		struct Constants
 		{
@@ -1227,6 +1229,10 @@ namespace DX12Native
 					environment.disc = source.disc;
 					environment.tint = source.tint;
 					environment.sky = source.sky;
+					environment.starBasis = source.starBasis;
+					environment.sunGlare = source.sunGlare;
+					environment.moonGlare = source.moonGlare;
+					environment.skyTuning = source.skyTuning;
 					environment.waterMultiplier = source.waterMultiplier;
 					environment.submergedColor = source.submergedColor;
 					environment.submergedRange = source.submergedRange;
@@ -1248,7 +1254,7 @@ namespace DX12Native
 					for (size_t i = 0; i < count; ++i) {
 						const auto& layer = source.clouds[i];
 						environment.clouds[i] = { layer.color, layer.uv, {
-							textures.Add(layer.texture, false), textures.Add(layer.previous, false), 0, 0 } };
+							textures.Add(layer.texture, false), textures.Add(layer.previous, false), std::bit_cast<uint32_t>(layer.blend), 0 } };
 					}
 				}
 				NativeTextures::DiffuseSnapshot diffuse;

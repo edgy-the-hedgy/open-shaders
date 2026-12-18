@@ -34,6 +34,8 @@ cbuffer PrimaryInputs : register(b0)
     NativeCloudLayer CloudLayers[32];
     uint4 CelestialMaps;
     float4 DiscDirections[3], DiscColors[3];
+    float4 StarBasis[3];
+    float4 SunGlare, MoonGlare, SkyTuning;
     float4 SkyLayers, WaterMultiplier, SubmergedColor, SubmergedRange;
     uint4 WaterNormalMaps;
     float4 WaterMotion[3];

@@ -64,11 +64,14 @@ namespace NativeRays
 		{
 			std::array<float, 4> color{}, uv{};
 			std::string texture, previous;
+			float blend = 1.f;
 		};
 		std::vector<Cloud> clouds;
 		std::array<std::string, 4> textures; // Sun, Masser, Secunda, stars
 		std::array<std::array<float, 4>, 3> disc{}, tint{};
-		std::array<float, 4> sky{}; // Star visibility, rotation, weather blend, cloud count
+		std::array<float, 4> sky{}; // Star visibility, aerosol load, weather blend, cloud count
+		std::array<std::array<float, 4>, 3> starBasis{}; // World-to-star axes and RGB tint
+		std::array<float, 4> sunGlare{}, moonGlare{}, skyTuning{};
 		std::array<float, 4> waterMultiplier{ 1, 1, 1, 0 };
 		std::array<float, 4> submergedColor{}, submergedRange{};
 		std::array<std::string, 3> waterNormals;

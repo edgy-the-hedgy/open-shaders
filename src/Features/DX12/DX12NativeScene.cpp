@@ -215,6 +215,12 @@ void DX12NativeScene::DrawSettings()
 namespace
 {
 	struct NativeTuningControl { const char* key; const char* label; float initial, low, high; };
+	constexpr NativeTuningControl skyControls[]{
+		{ "SkyExtinction", "Celestial extinction", 1.f, 0.f, 2.f },
+		{ "SkyAerosols", "Aerosol density", 1.f, 0.f, 3.f },
+		{ "SkyCloudRelight", "Cloud scattering", 0.6f, 0.f, 2.f },
+		{ "SkyGlare", "Sun and moon glow", 1.f, 0.f, 3.f }
+	};
 	constexpr NativeTuningControl exposureControls[]{
 		{ "ExposureCompensation", "Exposure compensation (EV)", 0.f, -4.f, 4.f },
 		{ "MinimumExposure", "Minimum exposure", 0.125f, 0.03125f, 4.f },
@@ -276,6 +282,9 @@ namespace
 
 void DX12NativeScene::DrawEyeAdaptationSettings()
 {
+	ImGui::SeparatorText("Sky and atmosphere");
+	for (size_t i = 0; i < std::size(skyControls); ++i)
+		DrawTuning(skyControls[i], skyTuning[i], false);
 	ImGui::SeparatorText("Native eye adaptation");
 	bool enabled = EyeAdaptationEnabled();
 	if (ImGui::Checkbox("Enable native eye adaptation", &enabled))
@@ -677,6 +686,11 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 		const float v = profile.value(c.key, c.initial);
 		transportTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
 	}
+	for (size_t i = 0; i < std::size(skyControls); ++i) {
+		const auto& c = skyControls[i];
+		const float v = profile.value(c.key, c.initial);
+		skyTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	eyeAdaptation.store(profile.value("NativeEyeAdaptation", false), std::memory_order_relaxed);
 	for (size_t i = 0; i < std::size(exposureControls); ++i) {
 		const auto& c = exposureControls[i];
@@ -747,6 +761,8 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		output[shadowControls[i].key] = instance ? instance->shadowPolicy[i].load(std::memory_order_relaxed) : shadowControls[i].initial;
 	output["CacheLogSize"] = instance ? instance->cacheLogSize.load(std::memory_order_relaxed) : 16u;
 	output["AmdCacheMode"] = instance ? instance->amdCacheMode.load(std::memory_order_relaxed) : 0u;
+	for (size_t i = 0; i < std::size(skyControls); ++i)
+		output[skyControls[i].key] = instance ? instance->skyTuning[i].load(std::memory_order_relaxed) : skyControls[i].initial;
 	output["NativeEyeAdaptation"] = instance && instance->EyeAdaptationEnabled();
 	for (size_t i = 0; i < std::size(exposureControls); ++i)
 		output[exposureControls[i].key] = instance ? instance->exposureTuning[i].load(std::memory_order_relaxed) : exposureControls[i].initial;
@@ -1080,7 +1096,10 @@ namespace
 		if (sky.stars && sky.stars->stars && sky.stars->alpha > 0.f) {
 			environment.sky[0] = sky.stars->alpha;
 			const auto& rotation = sky.stars->stars->world.rotate.entry;
-			environment.sky[1] = std::atan2(rotation[1][0], rotation[0][0]);
+			const auto& stars = sky.skyColor[RE::TESWeather::ColorTypes::kStars];
+			const std::array<float, 3> tint{ stars.red, stars.green, stars.blue };
+			for (size_t i = 0; i < 3; ++i)
+				environment.starBasis[i] = { rotation[0][i], rotation[1][i], rotation[2][i], EnvironmentValue(tint[i], 1.f) };
 			Util::ForEachGeometryWhile(sky.stars->stars.get(), [&](RE::BSGeometry* geometry) {
 				if (geometry && !geometry->GetAppCulled())
 					environment.textures[3] = baseMap(skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get()));
@@ -1088,12 +1107,23 @@ namespace
 			});
 		}
 		const auto* weather = sky.currentWeather;
+		environment.sky[2] = sky.lastWeather ? std::min(EnvironmentValue(sky.currentWeatherPct, 1.f), 1.f) : 1.f;
+		const auto aerosol = [](const RE::TESWeather* state) {
+			using Flag = RE::TESWeather::WeatherDataFlag;
+			if (!state) return 1.f;
+			if (state->data.flags.any(Flag::kSnow, Flag::kRainy)) return 2.f;
+			return state->data.flags.any(Flag::kCloudy) ? 1.35f : 1.f;
+		};
+		environment.sky[1] = std::lerp(aerosol(sky.lastWeather), aerosol(weather), environment.sky[2]);
 		if (!weather || !sky.clouds)
 			return;
-		environment.sky[2] = sky.lastWeather ? std::min(EnvironmentValue(sky.currentWeatherPct, 1.f), 1.f) : 1.f;
 		const auto layers = std::min<uint32_t>(uint32_t(std::size(sky.clouds->clouds)), sky.clouds->numLayers);
 		environment.clouds.reserve(layers);
-		const float hours = globals::game::calendar ? EnvironmentValue(globals::game::calendar->GetHoursPassed(), 0.f) : 0.f;
+		const double hours = globals::game::calendar ? EnvironmentValue(globals::game::calendar->GetHoursPassed(), 0.f) : 0.f;
+		const auto offset = [hours](int speed) { return float(std::fmod(double(speed) * hours / 1024.0, 1.0)); };
+		const auto enabled = [](const RE::TESWeather* source, uint32_t slot) {
+			return source && slot < 32u && !(source->cloudLayerDisabledBits & (1u << slot));
+		};
 		for (uint32_t i = 0; i < layers; ++i) {
 			auto* geometry = sky.clouds->clouds[i].get();
 			if (!geometry || geometry->GetAppCulled()) continue;
@@ -1101,16 +1131,33 @@ namespace
 			if (!property || !(property->kBlendColor.alpha > 0.f)) continue;
 			NativeRays::EnvironmentInputs::Cloud layer;
 			const auto& tint = property->kBlendColor;
-			layer.color = { tint.red, tint.green, tint.blue, tint.alpha };
-			layer.texture = texturePath(weather->cloudTextures[i].textureName.c_str());
-			if (layer.texture.empty()) layer.texture = baseMap(property);
-			if (environment.sky[2] < 1.f)
-				layer.previous = texturePath(sky.lastWeather->cloudTextures[i].textureName.c_str());
+			layer.color = { EnvironmentValue(tint.red, 1.f), EnvironmentValue(tint.green, 1.f),
+				EnvironmentValue(tint.blue, 1.f), std::min(EnvironmentValue(tint.alpha, 0.f), 1.f) };
+			// Live properties carry the actual TEXLERP pairing and fraction. Weather
+			// paths remain authoritative when either source was replaced by a dummy.
+			const bool currentEnabled = enabled(weather, i);
+			const bool previousEnabled = environment.sky[2] < 1.f && enabled(sky.lastWeather, i);
+			if (!currentEnabled && !previousEnabled) continue;
+			if (currentEnabled) layer.texture = texturePath(weather->cloudTextures[i].textureName.c_str());
+			if (previousEnabled) layer.previous = texturePath(sky.lastWeather->cloudTextures[i].textureName.c_str());
+			layer.blend = environment.sky[2];
+			const auto* primary = weather;
+			const auto* secondary = sky.lastWeather ? sky.lastWeather : weather;
+			const auto base = baseMap(property);
+			const auto blend = texturePath(property->pBlendTexture ? property->pBlendTexture->name.c_str() : nullptr);
+			if (currentEnabled && previousEnabled && !base.empty() && !blend.empty() && base != blend && std::isfinite(property->fBlendValue)) {
+				// Store base in the second binding and interpolate towards the blend map.
+				if (!layer.texture.empty() && base == layer.texture)
+					std::swap(primary, secondary);
+				layer.previous = base;
+				layer.texture = blend;
+				layer.blend = std::clamp(property->fBlendValue, 0.f, 1.f);
+			} else if (currentEnabled && layer.texture.empty()) {
+				layer.texture = base;
+			}
 			if (layer.texture.empty() && layer.previous.empty()) continue;
-			const auto offset = [&](int speed) { return std::fmod(float(speed) * hours / 1024.f, 1.f); };
-			const auto* prior = sky.lastWeather ? sky.lastWeather : weather;
-			layer.uv = { offset(weather->cloudLayerSpeedX[i]), offset(weather->cloudLayerSpeedY[i]),
-				offset(prior->cloudLayerSpeedX[i]), offset(prior->cloudLayerSpeedY[i]) };
+			layer.uv = { offset(primary->cloudLayerSpeedX[i]), offset(primary->cloudLayerSpeedY[i]),
+				offset(secondary->cloudLayerSpeedX[i]), offset(secondary->cloudLayerSpeedY[i]) };
 			environment.clouds.push_back(std::move(layer));
 		}
 	}
@@ -1267,6 +1314,10 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 					return std::array<float, 4>{ c.red, c.green, c.blue, 1.0f };
 				};
 				using WeatherColor = RE::TESWeather::ColorTypes;
+				for (size_t i = 0; i < skyTuning.size(); ++i)
+					lighting.environment.skyTuning[i] = skyTuning[i].load(std::memory_order_relaxed);
+				lighting.environment.sunGlare = color(WeatherColor::kSunGlare);
+				lighting.environment.moonGlare = color(WeatherColor::kMoonGlare);
 				lighting.skyUpper = color(WeatherColor::kSkyUpper);
 				lighting.skyLower = color(WeatherColor::kSkyLower);
 				lighting.skyHorizon = color(WeatherColor::kHorizon);

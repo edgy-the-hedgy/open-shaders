@@ -220,6 +220,28 @@ bool SkyMap(uint index, float2 uv, bool repeatMap, out float4 texel)
     return SampleSourceDiffuse(s, uv, texel);
 }
 
+// The same two extinction profiles as Effects11/SkyScattering. Remove the
+// zenith optical depth because Skyrim has already exposed the source colors.
+float3 NativeCelestialTransmittance(float elevation)
+{
+    const float2 heights = float2(8000.0f, 1200.0f);
+    const float2 slope = sqrt(3185500.0f / heights);
+    const float2 y = slope * saturate(elevation);
+    const float2 depth = max(0.0f, 2.0f * slope * heights *
+        (rcp(y + sqrt(y * y + 4.0f / NativePi)) - rcp(slope + sqrt(slope * slope + 4.0f / NativePi))));
+    const float3 rayleigh = float3(6.6049e-6f, 12.345e-6f, 29.413e-6f) * depth.x;
+    const float mie = 4.44e-5f * depth.y * SkyLayers.y * SkyTuning.y;
+    return exp(-SkyTuning.x * (rayleigh + mie));
+}
+
+// Normalized Henyey-Greenstein phase. Optical depth controls the amount of
+// scattered light while authored time-of-day colors retain hue and exposure.
+float NativeSkyPhase(float cosine, float g)
+{
+    const float denom = max(1.0f + g * g - 2.0f * g * cosine, 0.001f);
+    return (1.0f - g * g) * rsqrt(denom) / (4.0f * NativePi * denom);
+}
+
 float3 SkyRadiance(float3 direction)
 {
     // Interior misses must not expose an exterior sky. DALC still supplies local ambient.
@@ -235,15 +257,33 @@ float3 SkyRadiance(float3 direction)
     else if (direction.z < 0.0f)
         return EnvironmentIrradiance(direction);
     const float3 discSun = DiscDirections[0].w > 0.0f ? DiscDirections[0].xyz : SunDirection.xyz;
-    const float sunCosine = saturate(dot(direction, SafeNormal(discSun, float3(0, 0, 1))));
-    sky += SkySunColor.rgb * 0.12f * pow(sunCosine, 32.0f);
+    const float3 solarAxis = SafeNormal(discSun, float3(0, 0, 1));
+    const float solarAngle = clamp(dot(direction, solarAxis), -1.0f, 1.0f);
+    const float sunCosine = saturate(solarAngle);
+    const float3 transmission = NativeCelestialTransmittance(altitude);
+    const float3 sunTint = max(0.0f, SkySunColor.rgb) * smoothstep(-0.15f, 0.04f, solarAxis.z);
+    const float3 sunGlow = sunTint * max(SunGlare.rgb, 0.0f) * NativeSkyPhase(solarAngle, 0.76f);
+    float3 moonGlow = 0.0f;
+    [unroll] for (uint moon = 1u; moon <= 2u; ++moon)
+    {
+        if (DiscDirections[moon].w <= 0.0f) continue;
+        const float cosine = clamp(dot(direction, DiscDirections[moon].xyz), -1.0f, 1.0f);
+        const float3 tint = max(DiscColors[moon].rgb, 0.0f) * saturate(DiscColors[moon].a);
+        moonGlow += tint * NativeSkyPhase(cosine, 0.9f);
+    }
+    moonGlow *= max(0.0f, MoonGlare.rgb) * saturate(SkyLayers.x);
+    const float3 halo = transmission * SkyTuning.w * (0.16f * sunGlow + 0.025f * moonGlow);
+    sky += halo;
     if (SkyLayers.x > 0.0f && altitude > 0.0f)
     {
         float4 stars;
-        const float2 starUV = float2((atan2(direction.y, direction.x) - SkyLayers.y) / (2.0f * NativePi) + 0.5f,
-            acos(altitude) / NativePi);
+        const float3 starDir = SafeNormal(float3(dot(StarBasis[0].xyz, direction), dot(StarBasis[1].xyz, direction),
+            dot(StarBasis[2].xyz, direction)), direction);
+        const float3 starTint = float3(StarBasis[0].w, StarBasis[1].w, StarBasis[2].w);
+        const float2 starUV = float2(atan2(starDir.y, starDir.x) / (2.0f * NativePi) + 0.5f,
+            acos(clamp(starDir.z, -1.0f, 1.0f)) / NativePi);
         if (SkyMap(CelestialMaps.w, starUV, true, stars))
-            sky += stars.rgb * stars.a * SkyLayers.x * smoothstep(0.0f, 0.12f, altitude);
+            sky += transmission * starTint * stars.rgb * stars.a * SkyLayers.x * smoothstep(0.0f, 0.12f, altitude);
     }
     bool sunReady = false;
     [unroll] for (uint i = 0u; i < 3u; ++i)
@@ -258,24 +298,28 @@ float3 SkyRadiance(float3 direction)
         float4 disc;
         if (!SkyMap(CelestialMaps[i], uv, false, disc)) continue;
         if (i == 0u) sunReady = true;
-        sky = lerp(sky, disc.rgb * DiscColors[i].rgb, saturate(disc.a * DiscColors[i].a));
+        sky = lerp(sky, transmission * disc.rgb * DiscColors[i].rgb, saturate(disc.a * DiscColors[i].a));
     }
-    if (!sunReady) sky += SkySunColor.rgb * pow(sunCosine, 16384.0f);
+    if (!sunReady) sky += transmission * sunTint * pow(sunCosine, 16384.0f);
     // The projected cloud dome is shared by camera and reflected sky rays.
-    if (altitude > 0.0f)
+    if (altitude > 0.0f && SkyLayers.w > 0.0f)
     {
         const float2 dome = 0.5f + 0.5f * direction.xy / (1.0f + altitude);
+        const float3 relight = SkyTuning.z * (0.4f * sunGlow + 0.03f * moonGlow) * transmission;
         [loop] for (uint i = 0u; i < min(32u, uint(SkyLayers.w)); ++i)
         {
             const NativeCloudLayer layer = CloudLayers[i];
             const float2 uv = dome + layer.uv.xy;
             float4 cloud, prior;
             const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
-            if (SkyLayers.z < 1.0f && SkyMap(layer.textures.y, dome + layer.uv.zw, true, prior))
-                cloud = resident ? lerp(prior, cloud, SkyLayers.z) : prior;
+            const float blend = saturate(asfloat(layer.textures.z));
+            if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, dome + layer.uv.zw, true, prior))
+                cloud = resident ? lerp(prior, cloud, blend) : prior;
             else if (!resident) continue;
             const float alpha = saturate(layer.color.a * cloud.a) * smoothstep(0.0f, 0.04f, altitude);
-            sky = lerp(sky, cloud.rgb * layer.color.rgb, alpha);
+            const float luminance = saturate(dot(cloud.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
+            const float visibility = luminance * exp(-alpha * max(SkyLayers.y, 1.0f) * 2.0f);
+            sky = lerp(sky, cloud.rgb * layer.color.rgb + relight * visibility, alpha);
         }
     }
     return max(sky, 0.0f);
