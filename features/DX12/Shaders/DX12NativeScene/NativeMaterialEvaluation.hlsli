@@ -47,7 +47,7 @@ struct MaterialSample
     // Until the destination is known, a soft sheet stores the pre-fade
     // BaseColor alpha in sheetOpacity and defers the property and palette.
     float effectProperty;
-    uint effectPaletteKey;
+    uint effectPaletteKey, effectAlphaTest;
     bool effectDiscard;
     float snowCoverage, skyExposure;
     float2 surfaceHeight;
@@ -447,6 +447,7 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
     {
         m.sheetOpacity = base;
         m.effectProperty = s.pbrScales.w;
+        m.effectAlphaTest = s.translucencyAlpha >> 16u;
         m.effectDiscard = NativeSoftDiscardEnabled(s, m.blendCode);
         // A shader-visible texture index fits in 20 bits. Reserve zero for
         // regular opacity, leaving 11 bits for the grayscale coordinate.

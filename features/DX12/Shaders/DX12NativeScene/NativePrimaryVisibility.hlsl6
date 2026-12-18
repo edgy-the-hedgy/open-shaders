@@ -480,15 +480,16 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         float alpha = base * surface.pbrScales.w;
         // A soft palette's final lookup depends on the opaque destination.
         // Only reject coverage here when fading cannot bring it back.
-        const bool deferred = paletteAlpha && surface.pbrScales.z > 0.0f && part.alphaTest == 0u;
+        const bool deferred = surface.pbrScales.z > 0.0f &&
+            (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) == 0u;
         if (paletteAlpha && !deferred)
             alpha = NativeEffectPaletteAlpha(surface.featureIndex, texel.a, alpha);
         const bool alphaBlend = effectBlend == 0u || effectBlend == 0x77u || effectBlend == 7u;
         const bool emptyAdd = effectBlend == 1u &&
             (mask <= 0.0f || ((surface.materialFeatures & 1u) == 0u && all(texel.rgb == 0.0f)));
-        if (emptyAdd || (alphaBlend && !deferred && alpha <= 0.0f) ||
+        if (emptyAdd || (alphaBlend && (!deferred || !paletteAlpha) && alpha <= 0.0f) ||
             (NativeSoftDiscardEnabled(surface, effectBlend) && base < 0.003f) ||
-            (part.alphaTest != 0u && !NativeAlphaPass(alpha, part.alphaThreshold, part.alphaTest >> 1u)))
+            (!deferred && part.alphaTest != 0u && !NativeAlphaPass(alpha, part.alphaThreshold, part.alphaTest >> 1u)))
             IgnoreHit();
         return;
     }

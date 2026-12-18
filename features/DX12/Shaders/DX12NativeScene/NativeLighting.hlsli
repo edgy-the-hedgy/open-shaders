@@ -916,11 +916,19 @@ float NativeEffectFade(float softDepth, float t, float opaqueT, float3 direction
 // Effect.hlsl fades and clips the base mask before applying the live
 // property and indexing the grayscale palette. Scaling the palette output
 // instead can leave a bright card at the intersection with opaque geometry.
-void ResolveSoftEffect(float fade, bool clipBase, float propertyAlpha, uint paletteKey,
+void ResolveSoftEffect(float fade, bool clipBase, float propertyAlpha, uint paletteKey, uint alphaTest,
     inout float3 source, inout float opacity, inout uint blend)
 {
     opacity *= fade;
-    if (clipBase && opacity < 0.003f)
+    bool clipped = clipBase && opacity < 0.003f;
+    if (!clipped)
+    {
+        opacity *= propertyAlpha;
+        if (paletteKey != 0u)
+            opacity = NativeEffectPaletteAlpha(paletteKey & 0xfffffu, float((paletteKey >> 20u) & 2047u) / 2047.0f, opacity);
+        clipped = !NativeAlphaPass(opacity, float(alphaTest & 255u) / 255.0f, (alphaTest >> 8u) & 7u);
+    }
+    if (clipped)
     {
         // Even ONE/ONE or ONE/ZERO must leave the entire destination intact.
         source = 0.0f;
@@ -928,9 +936,6 @@ void ResolveSoftEffect(float fade, bool clipBase, float propertyAlpha, uint pale
         blend = 0x77u;
         return;
     }
-    opacity *= propertyAlpha;
-    if (paletteKey != 0u)
-        opacity = NativeEffectPaletteAlpha(paletteKey & 0xfffffu, float((paletteKey >> 20u) & 2047u) / 2047.0f, opacity);
     if (blend == 1u) source *= fade;
 }
 
@@ -1014,9 +1019,14 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
             metadata |= (uint(round(m.effectProperty * 255.0f)) << 8u) |
                 (max(1u, f32tof16(m.effectSoftDepth)) << 16u) | (m.effectDiscard ? 0x80000000u : 0u);
             softPalettes[count] = m.effectPaletteKey;
+            // Use the composite HDR packing to fit the comparison and threshold
+            // alongside opacity without growing the layer stack.
+            layers[count++] = uint4(PackRadiance(rgb), m.effectAlphaTest | (f32tof16(opacity) << 16u),
+                asuint(traveled), metadata);
         }
-        layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
-            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), metadata);
+        else
+            layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
+                f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), metadata);
         if (code == 0x77u && m.effectSoftDepth <= 0.0f) remainingLight *= 1.0f - opacity;
         if (remainingLight <= TransportTuning.z) break;
         ray.TMin = NextLayerT(hit.distance);
@@ -1034,10 +1044,11 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         float alpha = f16tof32(data.y >> 16u);
         if ((data.w >> 16u) != 0u)
         {
+            src = UnpackRadiance(data.x);
             const float softDepth = f16tof32((data.w >> 16u) & 32767u);
             const float fade = NativeEffectFade(softDepth, asfloat(data.z), backdrop.distance, direction);
             ResolveSoftEffect(fade, (data.w & 0x80000000u) != 0u, float((data.w >> 8u) & 255u) / 255.0f,
-                softPalettes[count], src, alpha, blend);
+                softPalettes[count], data.y & 65535u, src, alpha, blend);
         }
         background = NativeBlend(src, dst, alpha, blend);
         farFog = nearFog;
@@ -1283,7 +1294,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             if (m.effectSoftDepth > 0.0f)
             {
                 const float fade = NativeEffectFade(m.effectSoftDepth, hit.distance, backdrop.distance, ray.Direction);
-                ResolveSoftEffect(fade, m.effectDiscard, m.effectProperty, m.effectPaletteKey,
+                ResolveSoftEffect(fade, m.effectDiscard, m.effectProperty, m.effectPaletteKey, m.effectAlphaTest,
                     result.emission, result.blendOpacity, result.blendCode);
                 result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - result.blendOpacity;
             }

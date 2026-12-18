@@ -135,6 +135,8 @@ namespace NativeMaterials
 				palette = Util::NormalizeTexturePath(material->greyscaleTexture->name.c_str());
 			if (Util::IsValidTexturePath(palette) && !palette.starts_with(NativeTextures::kDummyPrefix))
 				result.featurePath = std::move(palette);
+			else if (material->greyscaleTexturePath.empty() && !material->greyscaleTexture)
+				result.features = 0u;  // No palette was authored. The source is ordinary color.
 		}
 		// The palette bits remain isolated in features so ordinary effects retain
 		// their color sampling mode. The effect-only PBR lanes carry falloff,

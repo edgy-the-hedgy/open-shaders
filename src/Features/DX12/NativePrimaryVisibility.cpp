@@ -1190,6 +1190,13 @@ namespace DX12Native
 							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
 							entry.alphaThreshold = part.alphaThreshold;
 							entry.materialAlpha = part.materialAlpha;
+							if (part.material.kind == NativeMaterials::Kind::Effect && record.pbrScales[2] > 0.f) {
+								// Soft coverage is resolved after tracing the destination.
+								// Effect records use only the low two bytes for alpha and blend.
+								const uint32_t threshold = uint32_t(std::clamp(part.alphaThreshold, 0.f, 1.f) * 255.f + 0.5f);
+								record.translucencyAlpha = (record.translucencyAlpha & 0xffffu) |
+									((threshold | ((part.alphaComparison & 7u) << 8u)) << 16u);
+							}
 							result.alphaPaths.push_back(record.materialIndex);
 						}
 					}
