@@ -33,6 +33,15 @@
 #include "RE/N/NiPSysData.h"
 #include "RE/B/BSSkyShaderProperty.h"
 #include "RE/S/Sky.h"
+#include "RE/S/Stars.h"
+#include "RE/T/TES.h"
+#include "RE/B/BSTriShape.h"
+#include "RE/P/PlayerCharacter.h"
+#include "RE/C/Clouds.h"
+#include "RE/M/Moon.h"
+#include "RE/T/TESWaterForm.h"
+#include "RE/E/ExtraCellWaterType.h"
+#include "Utils/ActorUtils.h"
 #include "RE/T/TESWeather.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/U/UI.h"
@@ -882,6 +891,117 @@ namespace
 	}
 }
 
+namespace
+{
+	float EnvironmentValue(float value, float fallback)
+	{
+		return std::isfinite(value) ? std::max(value, 0.f) : fallback;
+	}
+
+	void CaptureSubmersion(NativeRays::EnvironmentInputs& environment)
+	{
+		const auto* player = globals::game::player;
+		if (!player || !globals::game::shadowState || !player->loadedData || player->loadedData->underwaterCount <= 0)
+			return;
+		auto eye = Util::GetEyePosition(0);
+		const float depth = globals::game::player->GetWaterHeight() - eye.z;
+		if (!std::isfinite(depth) || depth <= 0.f)
+			return;
+		const auto* water = [](const auto& data) -> const RE::TESWaterForm* {
+			if constexpr (requires { data.currentWaterType; }) return data.currentWaterType;
+			return nullptr;
+		}(*player->loadedData);
+		if (!water && globals::game::tes) {
+			if (auto* cell = globals::game::tes->GetCell(eye))
+				if (const auto* extra = cell->extraList.GetByType<RE::ExtraCellWaterType>())
+					water = extra->water;
+			if (const auto* world = globals::game::tes->GetRuntimeData2().worldSpace; !water && world)
+				water = world->worldWater;
+		}
+		if (!water)
+			return;
+		const auto& data = water->data;
+		const auto& color = data.deepWaterColor;
+		environment.submergedColor = { color.red / 255.f, color.green / 255.f, color.blue / 255.f, depth };
+		const float nearFog = EnvironmentValue(data.underwaterFogDistNear, 0.f);
+		environment.submergedRange = { nearFog, std::max(nearFog + 1.f, EnvironmentValue(data.underwaterFogDistFar, 2048.f)),
+			std::min(1.f, EnvironmentValue(data.underwaterFogAmount, 1.f)), 0.f };
+	}
+
+	void CaptureCelestialLayers(NativeRays::EnvironmentInputs& environment, RE::Sky& sky)
+	{
+		if (!sky.root)
+			return;
+		const auto texturePath = [](const char* path) {
+			if (!path || !*path) return std::string{};
+			auto normalized = Util::NormalizeTexturePath(path);
+			return Util::IsValidTexturePath(normalized) && !normalized.starts_with(NativeTextures::kDummyPrefix) ?
+				normalized : std::string{};
+		};
+		const auto baseMap = [&](auto* property) -> std::string {
+			if (!property) return {};
+			if constexpr (requires { property->GetBaseTexture()->name.c_str(); }) {
+				const auto& bound = property->GetBaseTexture();
+				return texturePath(bound ? bound->name.c_str() : nullptr);
+			}
+			return {};
+		};
+		const auto captureDisc = [&](size_t i, RE::BSGeometry* geometry, const RE::NiPoint3& direction) {
+			if (!geometry || geometry->GetAppCulled())
+				return;
+			auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
+			if (!property) return;
+			const auto& color = property->kBlendColor;
+			const float radius = Util::GetBillboardHalfTan(geometry, sky.root->world.translate, 0.f);
+			if (!(radius > 0.f && color.alpha > 0.f)) return;
+			environment.disc[i] = { direction.x, direction.y, direction.z, radius };
+			environment.tint[i] = { color.red, color.green, color.blue, color.alpha };
+			environment.textures[i] = baseMap(property);
+		};
+		if (sky.sun) captureDisc(0, sky.sun->sunBase.get(), Util::GetSunDirection());
+		const auto captureMoon = [&](size_t i, const RE::Moon* moon) {
+			if (moon && moon->root && !moon->root->GetAppCulled() && moon->moonNode && !moon->moonNode->GetAppCulled())
+				captureDisc(i, moon->moonMesh.get(), Util::GetMoonDirection(moon));
+		};
+		captureMoon(1, sky.masser);
+		captureMoon(2, sky.secunda);
+		if (sky.stars && sky.stars->stars && sky.stars->alpha > 0.f) {
+			environment.sky[0] = sky.stars->alpha;
+			const auto& rotation = sky.stars->stars->world.rotate.entry;
+			environment.sky[1] = std::atan2(rotation[1][0], rotation[0][0]);
+			Util::ForEachGeometryWhile(sky.stars->stars.get(), [&](RE::BSGeometry* geometry) {
+				if (geometry && !geometry->GetAppCulled())
+					environment.textures[3] = baseMap(skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get()));
+				return environment.textures[3].empty();
+			});
+		}
+		const auto* weather = sky.currentWeather;
+		if (!weather || !sky.clouds)
+			return;
+		environment.sky[2] = sky.lastWeather ? std::min(EnvironmentValue(sky.currentWeatherPct, 1.f), 1.f) : 1.f;
+		const auto layers = std::min<uint32_t>(uint32_t(std::size(sky.clouds->clouds)), sky.clouds->numLayers);
+		environment.clouds.reserve(layers);
+		const float hours = globals::game::calendar ? EnvironmentValue(globals::game::calendar->GetHoursPassed(), 0.f) : 0.f;
+		for (uint32_t i = 0; i < layers; ++i) {
+			auto* geometry = sky.clouds->clouds[i].get();
+			if (!geometry || geometry->GetAppCulled()) continue;
+			auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
+			if (!property || !(property->kBlendColor.alpha > 0.f)) continue;
+			NativeRays::EnvironmentInputs::Cloud layer;
+			const auto& tint = property->kBlendColor;
+			layer.color = { tint.red, tint.green, tint.blue, tint.alpha };
+			layer.texture = texturePath(weather->cloudTextures[i].textureName.c_str());
+			if (layer.texture.empty()) layer.texture = baseMap(property);
+			if (environment.sky[2] < 1.f)
+				layer.previous = texturePath(sky.lastWeather->cloudTextures[i].textureName.c_str());
+			if (layer.texture.empty() && layer.previous.empty()) continue;
+			const auto offset = [&](int speed) { return std::fmod(float(speed) * hours / 1024.f, 1.f); };
+			layer.uv = { offset(weather->cloudLayerSpeedX[i]), offset(weather->cloudLayerSpeedY[i]), 0, 0 };
+			environment.clouds.push_back(std::move(layer));
+		}
+	}
+}
+
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)
 {
 	if (!WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
@@ -948,6 +1068,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.inventory.reset();
 		const auto* manager = globals::game::smState;
 		const bool exterior = !Util::IsInterior();
+		CaptureSubmersion(lighting.environment);
 		const auto now = std::chrono::steady_clock::now().time_since_epoch();
 		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
 		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;
@@ -1023,6 +1144,8 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				lighting.skyUpper = color(WeatherColor::kSkyUpper);
 				lighting.skyLower = color(WeatherColor::kSkyLower);
 				lighting.skyHorizon = color(WeatherColor::kHorizon);
+				lighting.environment.waterMultiplier = color(WeatherColor::kWaterMultiplier);
+				CaptureCelestialLayers(lighting.environment, *sky);
 				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
 					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
 						const auto& c = property->kBlendColor;

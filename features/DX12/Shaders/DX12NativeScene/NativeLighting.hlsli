@@ -207,6 +207,14 @@ float3 EnvironmentIrradiance(float3 direction)
     return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
 }
 
+bool SkyMap(uint index, float2 uv, bool repeatMap, out float4 texel)
+{
+    NativeGeometrySurface s = (NativeGeometrySurface)0;
+    s.materialIndex = index;
+    s.clampMode = repeatMap ? 3u : 0u;
+    return SampleSourceDiffuse(s, uv, texel);
+}
+
 float3 SkyRadiance(float3 direction)
 {
     // Interior misses must not expose an exterior sky. DALC still supplies local ambient.
@@ -221,8 +229,50 @@ float3 SkyRadiance(float3 direction)
             lerp(SkyHorizon.rgb, SkyLower.rgb, saturate(-direction.z));
     else if (direction.z < 0.0f)
         return EnvironmentIrradiance(direction);
-    const float sunCosine = saturate(dot(direction, SafeNormal(SunDirection.xyz, float3(0, 0, 1))));
-    sky += SkySunColor.rgb * (0.12f * pow(sunCosine, 32.0f) + pow(sunCosine, 16384.0f));
+    const float3 discSun = DiscDirections[0].w > 0.0f ? DiscDirections[0].xyz : SunDirection.xyz;
+    const float sunCosine = saturate(dot(direction, SafeNormal(discSun, float3(0, 0, 1))));
+    sky += SkySunColor.rgb * 0.12f * pow(sunCosine, 32.0f);
+    if (SkyLayers.x > 0.0f && altitude > 0.0f)
+    {
+        float4 stars;
+        const float2 starUV = float2((atan2(direction.y, direction.x) - SkyLayers.y) / (2.0f * NativePi) + 0.5f,
+            acos(altitude) / NativePi);
+        if (SkyMap(CelestialMaps.w, starUV, true, stars))
+            sky += stars.rgb * stars.a * SkyLayers.x * smoothstep(0.0f, 0.12f, altitude);
+    }
+    bool sunReady = false;
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+    {
+        const float4 axis = DiscDirections[i];
+        const float depth = dot(axis.xyz, direction);
+        if (axis.w <= 0.0f || depth <= 0.0f) continue;
+        const float3 right = SafeNormal(cross(axis.xyz, float3(0, 0, 1)), float3(1, 0, 0));
+        const float3 up = cross(right, axis.xyz);
+        const float2 uv = 0.5f + float2(dot(direction, right), -dot(direction, up)) * (0.5f / (depth * axis.w));
+        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        float4 disc;
+        if (!SkyMap(CelestialMaps[i], uv, false, disc)) continue;
+        if (i == 0u) sunReady = true;
+        sky = lerp(sky, disc.rgb * DiscColors[i].rgb, saturate(disc.a * DiscColors[i].a));
+    }
+    if (!sunReady) sky += SkySunColor.rgb * pow(sunCosine, 16384.0f);
+    // The projected cloud dome is shared by camera and reflected sky rays.
+    if (altitude > 0.0f)
+    {
+        const float2 dome = 0.5f + 0.5f * direction.xy / (1.0f + altitude);
+        [loop] for (uint i = 0u; i < min(32u, uint(SkyLayers.w)); ++i)
+        {
+            const NativeCloudLayer layer = CloudLayers[i];
+            const float2 uv = dome + layer.uv.xy;
+            float4 cloud, prior;
+            const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
+            if (SkyLayers.z < 1.0f && SkyMap(layer.textures.y, uv, true, prior))
+                cloud = resident ? lerp(prior, cloud, SkyLayers.z) : prior;
+            else if (!resident) continue;
+            const float alpha = saturate(layer.color.a * cloud.a) * smoothstep(0.0f, 0.04f, altitude);
+            sky = lerp(sky, cloud.rgb * layer.color.rgb, alpha);
+        }
+    }
     return max(sky, 0.0f);
 }
 
@@ -429,7 +479,8 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     uint count = 0u;
     float remainingLight = 1.0f;
     float traveled = startDistance;
-    float3 background = SkyRadiance(direction);
+    float3 background = 0.0f;
+    bool reachedSky = true;
     distance = -1.0f;
     // Reserve a terminal destination hit after the last stored sheet.
     const uint layerLimit = clamp(uint(TransportTuning.y), 1u, 16u);
@@ -449,27 +500,29 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
         if (layer == layerLimit || code == 0x11u || (code == 0x77u && opacity >= 1.0f))
         {
             background = local;
+            reachedSky = false;
             break;
         }
         const float3 rgb = clamp(local, 0.0f, 65504.0f);
         layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
             f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code);
         if (code == 0x77u) remainingLight *= 1.0f - opacity;
-        if (remainingLight <= TransportTuning.z) { background = 0.0f; break; }
+        if (remainingLight <= TransportTuning.z) { reachedSky = false; break; }
         ray.TMin = NextLayerT(hit.distance);
         if (ray.TMin >= ray.TMax) break;
     }
-    float4 farFog = NativeAtmosphere(traveled);
+    if (reachedSky) background = SkyRadiance(direction);
+    float4 farFog = NativeAtmosphere(traveled, direction.z);
     [loop] while (count > 0u)
     {
         const uint4 data = layers[--count];
-        const float4 nearFog = NativeAtmosphere(asfloat(data.z));
+        const float4 nearFog = NativeAtmosphere(asfloat(data.z), direction.z);
         const float3 dst = (background * farFog.w + max(farFog.rgb - nearFog.rgb, 0.0f)) / max(nearFog.w, 1e-5f);
         const float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
         background = NativeBlend(src, dst, f16tof32(data.y >> 16u), data.w);
         farFog = nearFog;
     }
-    const float4 firstFog = NativeAtmosphere(startDistance);
+    const float4 firstFog = NativeAtmosphere(startDistance, direction.z);
     return (background * farFog.w + max(farFog.rgb - firstFog.rgb, 0.0f)) / max(firstFog.w, 1e-5f);
 }
 
@@ -544,7 +597,7 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
     if (m.kind == MaterialEffect || m.blendCode != 0u || m.sheetOpacity < 0.999f)
         return SecondaryRadiance(p, geometric, direction, NativeSecondaryReach, false, distance);
     float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) * (1.0f - m.transmission);
-    const float4 atmosphere = NativeAtmosphere(hit.distance);
+    const float4 atmosphere = NativeAtmosphere(hit.distance, ray.Direction.z);
     const float3 position = (q - AmdCacheOrigin.xyz) * AmdCacheOrigin.w + 0.5f;
     // Keep fine specular transport, emissive geometry, and out-of-volume samples analytic.
     bool query = false;
@@ -636,6 +689,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     if (hit.surface == kPrimaryMissSurface)
     {
         result.emission = SkyRadiance(ray.Direction);
+        if (SubmergedColor.w > 0.0f)
+        {
+            const float4 fog = NativeAtmosphere(ray.TMax, ray.Direction.z);
+            result.emission = result.emission * fog.w + fog.rgb;
+        }
         return result;
     }
     if (hit.surface == kPrimaryUnavailableSurface)
@@ -669,7 +727,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             result.transmitted = ContinueCameraRay(ray, hit.distance);
             result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         }
-        const float4 fog = NativeAtmosphere(hit.distance);
+        const float4 fog = NativeAtmosphere(hit.distance, ray.Direction.z);
         result.transmittance = fog.w;
         result.atmosphere = fog.rgb;
         return result;
@@ -747,9 +805,10 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
                 if (m.kind == MaterialWater && ray.Direction.z < 0.0f)
                 {
                     const float depth = distance >= 0.0f ? distance : NativeSecondaryReach;
-                    const float3 attenuation = exp(-depth * float3(0.012f, 0.0045f, 0.0025f));
-                    const float3 deepColor = m.baseColor * EnvironmentIrradiance(float3(0, 0, 1));
-                    value = value * attenuation + deepColor * (1.0f - attenuation);
+                    const float opticalDepth = depth / max(1.0f, m.waterFogDistance);
+                    const float3 attenuation = exp(-opticalDepth * float3(6.0f, 3.0f, 2.0f));
+                    const float3 medium = lerp(m.waterShallow, m.baseColor, saturate(opticalDepth));
+                    value = value * attenuation + medium * EnvironmentIrradiance(float3(0, 0, 1)) * (1.0f - attenuation);
                 }
                 result.transmitted += value;
             }
@@ -765,7 +824,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;
     }
-    const float4 atmosphere = NativeAtmosphere(hit.distance);
+    const float4 atmosphere = NativeAtmosphere(hit.distance, ray.Direction.z);
     result.transmittance = atmosphere.w;
     result.atmosphere = atmosphere.rgb;
     return result;

@@ -45,6 +45,20 @@ namespace DX12Native
 		constexpr std::array<DXGI_FORMAT, kGuideCount> kGuideFormats{
 			DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM
 		};
+		struct EnvironmentConstants
+		{
+			struct Cloud
+			{
+				std::array<float, 4> color{}, uv{};
+				std::array<uint32_t, 4> textures{};
+			};
+			std::array<Cloud, 32> clouds{};
+			std::array<uint32_t, 4> textures{};
+			std::array<std::array<float, 4>, 3> disc{}, tint{};
+			std::array<float, 4> sky{}, waterMultiplier{}, submergedColor{}, submergedRange{};
+		};
+		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 11) * 16);
+
 		struct Constants
 		{
 			Matrix inverseProjection, inverseView;
@@ -62,10 +76,11 @@ namespace DX12Native
 			std::array<uint32_t, 8> winterTextureIndices{};
 			std::array<float, 4> amdCacheOrigin{}, rayTuning{}, cacheTuning{}, exposureSettings{}, exposureTemporal{};
 			std::array<float, 12> transportTuning{};
+			EnvironmentConstants environment{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 896);
+		static_assert(sizeof(Constants) == 896 + sizeof(EnvironmentConstants));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -1051,6 +1066,28 @@ namespace DX12Native
 						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0),
 							dynamicBindings.textures.Add(emitter.palette, false) });
 				}
+				EnvironmentConstants environment;
+				environment.textures.fill(UINT32_MAX);
+				if (traversal && mode == kPrimaryRendered) {
+					const auto& source = lighting.environment;
+					auto& textures = dynamicBindings.textures;
+					textures.IndexExisting();
+					environment.disc = source.disc;
+					environment.tint = source.tint;
+					environment.sky = source.sky;
+					environment.waterMultiplier = source.waterMultiplier;
+					environment.submergedColor = source.submergedColor;
+					environment.submergedRange = source.submergedRange;
+					for (size_t i = 0; i < source.textures.size(); ++i)
+						environment.textures[i] = textures.Add(source.textures[i], false);
+					const auto count = std::min(source.clouds.size(), environment.clouds.size());
+					environment.sky[3] = float(count);
+					for (size_t i = 0; i < count; ++i) {
+						const auto& layer = source.clouds[i];
+						environment.clouds[i] = { layer.color, layer.uv, {
+							textures.Add(layer.texture, false), textures.Add(layer.previous, false), 0, 0 } };
+					}
+				}
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
@@ -1222,6 +1259,7 @@ namespace DX12Native
 					constants.fogFarColor = lighting.fogFarColor;
 					constants.fogParameters = lighting.fogParameters;
 					constants.surfaceEnvironment = lighting.surfaceEnvironment;
+					constants.environment = environment;
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;

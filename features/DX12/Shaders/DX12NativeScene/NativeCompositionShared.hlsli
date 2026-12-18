@@ -55,13 +55,24 @@ bool NativeAlphaPass(float a, float threshold, uint comparison)
 }
 
 // Beer-style segment transmittance fitted to the engine's weather fog range.
-float4 NativeAtmosphere(float distance)
+float4 NativeAtmosphere(float distance, float vertical)
 {
+    if (SubmergedColor.w > 0.0f && distance > 0.0f)
+    {
+        const float path = vertical > 0.0f ? min(distance, SubmergedColor.w / vertical) : distance;
+        const float f = saturate((path - SubmergedRange.x) / max(SubmergedRange.y - SubmergedRange.x, 1.0f));
+        const float a = f * SubmergedRange.z;
+        return float4(SubmergedColor.rgb * WaterMultiplier.rgb * a, 1.0f - a);
+    }
     if (FogFarColor.w <= 0.0f || !all(isfinite(FogParameters)) ||
         FogParameters.y <= FogParameters.x || distance <= 0.0f)
         return float4(0, 0, 0, 1);
     const float t = saturate((distance - FogParameters.x) / (FogParameters.y - FogParameters.x));
-    const float opacity = pow(t, clamp(FogParameters.z, 0.1f, 8.0f)) * saturate(FogParameters.w);
+    // Integrate an exponentially decreasing density along the exterior ray.
+    const float h = clamp(distance * vertical / max(FogParameters.y, 1.0f), -2.0f, 2.0f);
+    const float density = Ambient.w > 0.5f && abs(h) > 0.001f ?
+        (1.0f - exp(-h)) / (h < 0.0f ? min(h, -0.001f) : max(h, 0.001f)) : 1.0f;
+    const float opacity = (1.0f - pow(1.0f - pow(t, clamp(FogParameters.z, 0.1f, 8.0f)), density)) * saturate(FogParameters.w);
     const float3 fog = max(lerp(FogNearColor.rgb, FogFarColor.rgb, t), 0.0f);
     return float4(fog * opacity, 1.0f - opacity);
 }

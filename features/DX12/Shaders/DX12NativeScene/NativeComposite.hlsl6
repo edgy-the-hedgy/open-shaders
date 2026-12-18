@@ -61,7 +61,7 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
         const float fade = abs(scene.w) < 1e-6f ? 1.0f :
             saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
         const float alpha = saturate(shaded.a) * fade;
-        const float4 fog = NativeAtmosphere(z);
+        const float4 fog = NativeAtmosphere(z, 0.0f);
         const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
         const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
         const float3 source = additive ? rgb : rgb + fog.rgb;

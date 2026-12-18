@@ -1,3 +1,8 @@
+struct NativeCloudLayer
+{
+    float4 color, uv;
+    uint4 textures;
+};
 cbuffer PrimaryInputs : register(b0)
 {
     row_major float4x4 InverseProjection;
@@ -26,4 +31,8 @@ cbuffer PrimaryInputs : register(b0)
     float4 RayTuning, CacheTuning;
     float4 ExposureSettings, ExposureTemporal;
     float4 TransportTuning, SpatialTuning, AmdTuning;
+    NativeCloudLayer CloudLayers[32];
+    uint4 CelestialMaps;
+    float4 DiscDirections[3], DiscColors[3];
+    float4 SkyLayers, WaterMultiplier, SubmergedColor, SubmergedRange;
 };

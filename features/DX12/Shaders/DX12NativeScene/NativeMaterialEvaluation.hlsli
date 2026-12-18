@@ -24,6 +24,8 @@ struct MaterialSample
     float skinSecondaryRoughness, skinSecondaryWeight;
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
+    float3 waterShallow;
+    float waterFogDistance;
     uint reliefIndex, reliefClamp, reliefAlpha;
     uint glintSeed;
     float glintCount, glintRoughness, glintWeight;
@@ -477,7 +479,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if (m.kind != MaterialLandscape && s.emissionIndex == 0xffffffffu && s.landPbrScales[0].w > 0.0f)
                 m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
-                ApplyWaterMaterial(m, worldPosition, hit.distance);
+                ApplyWaterMaterial(m, s, worldPosition, hit.distance);
             else if (m.kind == MaterialEffect)
             {
                 m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
@@ -494,7 +496,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
     if (m.kind == MaterialWater)
     {
-        ApplyWaterMaterial(m, worldPosition, hit.distance);
+        ApplyWaterMaterial(m, s, worldPosition, hit.distance);
         return m;
     }
     if (m.kind == MaterialPBR)

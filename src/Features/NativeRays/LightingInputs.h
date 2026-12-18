@@ -46,6 +46,23 @@ namespace NativeRays
 		std::vector<ParticleEmitter> emitters;
 	};
 
+	// Immutable assets and values from the render thread. No sky scene objects
+	// are retained by the asynchronous DXR worker.
+	struct EnvironmentInputs
+	{
+		struct Cloud
+		{
+			std::array<float, 4> color{}, uv{};
+			std::string texture, previous;
+		};
+		std::vector<Cloud> clouds;
+		std::array<std::string, 4> textures; // Sun, Masser, Secunda, stars
+		std::array<std::array<float, 4>, 3> disc{}, tint{};
+		std::array<float, 4> sky{}; // Star visibility, rotation, weather blend, cloud count
+		std::array<float, 4> waterMultiplier{ 1, 1, 1, 0 };
+		std::array<float, 4> submergedColor{}, submergedRange{};
+	};
+
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
@@ -59,6 +76,7 @@ namespace NativeRays
 		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
+		EnvironmentInputs environment;
 		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
 		bool UsesSpatialCache() const { return radianceCache == RadianceCacheMode::NativeSpatial; }
 		std::array<float, 3> shadowPolicy{ 0.01f, 0.5f, 1.f };

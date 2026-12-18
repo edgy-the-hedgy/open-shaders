@@ -24,6 +24,7 @@
 #include "RE/B/BSLightingShaderMaterialHairTint.h"
 #include "RE/B/BSEffectShaderData.h"
 #include "RE/B/BSShaderProperty.h"
+#include "RE/B/BSWaterShaderMaterial.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
 #include "RE/N/NiRTTI.h"
@@ -201,6 +202,54 @@ namespace NativeMaterials
 		return result;
 	}
 
+	// Reuse the material parameter block for water (disjoint from lighting PBR).
+	// Each surface owns its optical profile, including overlapping river and lake meshes.
+	template <class Water>
+	inline void CaptureWaterProfile(NativeGeometry::MaterialSource& result, const Water& water)
+	{
+		const auto nonnegative = [](float x, float fallback) {
+			return std::isfinite(x) ? std::max(x, 0.f) : fallback;
+		};
+		if constexpr (requires { water.shallowWaterColor.red; water.deepWaterColor.red;
+				water.reflectionAmount; water.specularPower; water.refractionMagnitude; }) {
+			const auto& shallow = water.shallowWaterColor;
+			const auto& deep = water.deepWaterColor;
+			result.pbr.subsurface = { nonnegative(shallow.red, 0.f), nonnegative(shallow.green, 0.f),
+				nonnegative(shallow.blue, 0.f), 1024.f };
+			if constexpr (requires { water.aboveWaterFogDistFar; })
+				result.pbr.subsurface[3] = nonnegative(water.aboveWaterFogDistFar, 1024.f);
+			result.pbr.coat = { nonnegative(deep.red, 0.f), nonnegative(deep.green, 0.f),
+				nonnegative(deep.blue, 0.f), nonnegative(water.reflectionAmount, 1.f) };
+			result.pbr.scales = { nonnegative(water.specularPower, 256.f), nonnegative(water.refractionMagnitude, 1.f), 0.f, 1.f };
+			result.features |= 1u;
+		}
+		if constexpr (requires { water.normalTexture1; water.normalTexture2; water.normalTexture3; }) {
+			const auto source = [](const auto& texture) {
+				if (!texture || !texture->name.c_str()) return std::string{};
+				auto path = Util::NormalizeTexturePath(texture->name.c_str());
+				return Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix) ? path : std::string{};
+			};
+			result.normalPath = source(water.normalTexture1);
+			result.propertiesPath = source(water.normalTexture2);
+			result.featurePath = source(water.normalTexture3);
+			for (size_t i = 0; i < 3; ++i) {
+				if constexpr (requires { water.uvScaleA[i]; water.amplitudeA[i]; }) {
+					result.pbr.fuzz[i] = nonnegative(water.uvScaleA[i], 1.f);
+					result.pbr.extra[i] = nonnegative(water.amplitudeA[i], 0.1f);
+				} else {
+					result.pbr.fuzz[i] = float(1u << i);
+					result.pbr.extra[i] = 0.1f;
+				}
+			}
+		}
+		for (const auto* path : { &result.normalPath, &result.propertiesPath, &result.featurePath })
+			for (unsigned char ch : *path)
+				result.identity = (result.identity ^ ch) * 1099511628211ull;
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
+			for (float value : *values)
+				result.identity = (result.identity ^ std::bit_cast<uint32_t>(value)) * 1099511628211ull;
+	}
+
 	// Full Native reads the packed NIF parameters directly, without installing
 	// the TruePBR material subclass or changing the engine shader property.
 	inline void CapturePbrOverrides(NativeGeometry::MaterialSource& result, const RE::BSLightingShaderMaterialBase& lighting,
@@ -274,6 +323,8 @@ namespace NativeMaterials
 			// Optical defaults are independent of texture residency. The water property
 			// is not layout-compatible with a lighting material or texture set.
 			result.identity = 0x5741544552ull;
+			if (material)
+				CaptureWaterProfile(result, *static_cast<const RE::BSWaterShaderMaterial*>(material));
 			return result;
 		}
 		if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)

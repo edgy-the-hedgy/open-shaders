@@ -111,7 +111,7 @@ float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplit
     return direction * (amplitude * frequency * cos(dot(p, direction) * frequency + phase));
 }
 
-void ApplyWaterMaterial(inout MaterialSample m, float3 p, float distance)
+void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 p, float distance)
 {
     const float t = SurfaceEnvironment.x;
     const float fade = 1.0f - smoothstep(1000.0f, 9000.0f, distance);
@@ -119,6 +119,25 @@ void ApplyWaterMaterial(inout MaterialSample m, float3 p, float distance)
         NativeWaveSlope(p.xy, float2(-0.3162f, 0.9487f), 0.043f, 0.65f, -2.0f * t);
     slope += fade * (NativeWaveSlope(p.xy, float2(0.6f, -0.8f), 0.16f, 0.14f, 3.0f * t) +
         NativeWaveSlope(p.xy, float2(-0.8f, -0.6f), 0.31f, 0.045f, -4.0f * t));
+    // Sample authored normals in world space so the animation stays continuous
+    // across cell boundaries and meshes without UV streams.
+    const uint3 maps = uint3(s.normalIndex, s.propertiesIndex, s.featureIndex);
+    float2 detail = 0.0f;
+    bool textured = false;
+    s.clampMode = 3u;
+    [unroll] for (uint layer = 0u; layer < 3u; ++layer)
+    {
+        if (maps[layer] >= DiffuseCount || s.pbrExtra[layer] <= 0.0f) continue;
+        const float scale = clamp(s.pbrFuzz[layer], 0.01f, 256.0f);
+        const float2 velocity = layer == 0u ? float2(1, 0) : (layer == 1u ? float2(-1, 1) : float2(0, -2));
+        const float2 uv = p.xy * scale / 4096.0f + velocity * (t / 6.2831853f);
+        float4 texel;
+        if (!MaterialMapLevel(s, maps[layer], uv, max(0.0f, log2(max(distance * scale, 1.0f) / 2048.0f)), texel))
+            continue;
+        detail += (texel.xy * 2.0f - 1.0f) * min(s.pbrExtra[layer], 1.0f);
+        textured = true;
+    }
+    if (textured) slope = slope * 0.25f + clamp(detail, -0.5f, 0.5f) * lerp(0.25f, 1.0f, fade);
     m.normal = NativeProceduralNormal(m.geometricNormal, float3(slope, 0.0f));
     m.ior = 1.333f;
     m.specular = 0.0204f;
@@ -126,6 +145,18 @@ void ApplyWaterMaterial(inout MaterialSample m, float3 p, float distance)
     m.roughness = lerp(0.045f, 0.075f, saturate(length(slope) * 5.0f));
     m.transmission = 1.0f;
     m.scatterColor = float3(0.76f, 0.90f, 0.96f);
+    m.waterFogDistance = 768.0f;
+    m.waterShallow = m.baseColor;
+    if ((s.materialFeatures & 1u) != 0u)
+    {
+        m.waterShallow = s.pbrSubsurface.rgb * WaterMultiplier.rgb;
+        m.baseColor = s.pbrCoat.rgb * WaterMultiplier.rgb;
+        m.waterFogDistance = max(1.0f, s.pbrSubsurface.w);
+        m.specular = saturate(m.specular * s.pbrCoat.w);
+        m.roughness = clamp(sqrt(2.0f / (s.pbrScales.x + 2.0f)), 0.035f, 0.35f);
+        m.ior = lerp(1.0001f, 1.333f, saturate(s.pbrScales.y));
+        m.scatterColor = 1.0f;
+    }
     m.metallic = 0.0f;
     m.ao = 1.0f;
     m.emission = 0.0f;
