@@ -3,37 +3,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <utility>
-#include <string_view>
-#include <array>
 #include <cstddef>
 #include <vector>
 
 namespace NativeGeometry
 {
-	/** Suppress only missing-source naked torso shapes when worn body armor owns the slot. */
-	constexpr bool HiddenNakedTorso(std::string_view name, bool torsoEquipped, bool missingDiffuse)
-	{
-		if (!torsoEquipped || !missingDiffuse)
-			return false;
-		std::array<char, 32> normalized{};
-		size_t length = 0;
-		for (char ch : name) {
-			if (ch == ' ' || ch == '_' || ch == '-')
-				continue;
-			if (length == normalized.size())
-				return false;
-			normalized[length++] = ch >= 'A' && ch <= 'Z' ? char(ch + ('a' - 'A')) : ch;
-		}
-		std::string_view body(normalized.data(), length);
-		if (!body.empty() && (body.back() == '0' || body.back() == '1'))
-			body.remove_suffix(1);
-		return body == "femalebody" || body == "malebody" || body == "nakedbody" ||
-			body == "femalenakedbody" || body == "malenakedbody" || body == "nakedtorso" ||
-			body == "cbbe" || body == "cbbebody" || body == "3ba" || body == "3babody" ||
-			body == "3bbb" || body == "3bbbbody" || body == "cbbe3bbbbody" || body == "cbbe3babody" ||
-			body == "unp" || body == "uunp";
-	}
-
 	struct Reconciliation
 	{
 		uint32_t missing = 0, removed = 0, missingRemoved = 0;
@@ -122,7 +96,7 @@ namespace NativeGeometry
 				// For equivalent geometry, favor available authored data. Slot
 				// ownership alone must not replace a textured mesh with a dud.
 				if (!a.material.diffusePath.empty() && !b.material.diffusePath.empty() &&
-					a.objectIdentity != b.objectIdentity && a.activeEquipment == b.activeEquipment) {
+					a.objectIdentity != b.objectIdentity) {
 					if constexpr (requires { a.material.identity; })
 						if (a.material.identity != b.material.identity)
 							return false; // Preserve intentional layered materials.
@@ -132,7 +106,7 @@ namespace NativeGeometry
 				return rank(a) < rank(b) || (rank(a) == rank(b) && j < i);
 			}
 			return !a.activeEquipment && b.activeEquipment && a.nameIdentity && a.nameIdentity == b.nameIdentity &&
-				(a.material.diffusePath.empty() || a.material.diffusePath == b.material.diffusePath);
+				a.material.diffusePath.empty() && !b.material.diffusePath.empty();
 		});
 	}
 

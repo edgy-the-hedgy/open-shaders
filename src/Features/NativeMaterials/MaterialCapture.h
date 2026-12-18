@@ -328,7 +328,7 @@ namespace NativeMaterials
 
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
-		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false, const RE::BSGeometry* geometry = nullptr)
+		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, const RE::BSGeometry* geometry = nullptr)
 	{
 		NativeGeometry::MaterialSource result;
 		if (IsEffectProperty(property))
@@ -374,26 +374,25 @@ namespace NativeMaterials
 		};
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		const auto feature = material->GetFeature();
-		const bool skinMaterial = skinGeometry || Classify(result.diffusePath, {}, {}) == Kind::Skin || feature == RE::BSShaderMaterial::Feature::kFaceGen ||
-			feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
-			(property && property->flags.any(Flag::kModelSpaceNormals));
+		using Feature = RE::BSShaderMaterial::Feature;
+		const bool skinMaterial = feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint;
 		const auto boundPath = [&](const auto& texture) {
 			return texture && texture->name.c_str() ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
 		};
 		const auto selectSource = [&](std::string& path, const auto& texture, uint32_t slot) {
 			const auto live = boundPath(texture);
-			if (texture && !validSource(live) && (actorMaterial || !validSource(path))) {
+			if (texture && !validSource(live)) {
 				auto original = NativeTextures::OriginalMaterialSource(lighting, texture.get(), slot);
 				if (validSource(original)) {
 					path = std::move(original);
 					return;
 				}
 			}
-			if (actorMaterial && validSource(live)) {
+			if (validSource(live)) {
 				path = live;
 				return;
 			}
-			if (skinTextures && skinMaterial) {
+			if (skinTextures && skinMaterial && !validSource(path)) {
 				if (const auto* authored = skinTextures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(slot))) {
 					auto skin = Util::NormalizeTexturePath(authored);
 					if (validSource(skin)) {
@@ -403,36 +402,22 @@ namespace NativeMaterials
 				}
 			}
 			if (!validSource(path))
-				path = validSource(live) ? live : std::string{};
+				path.clear();
 		};
 		selectSource(result.diffusePath, lighting.diffuseTexture, NativeTextures::kDiffuseSlot);
 		selectSource(result.normalPath, lighting.normalTexture, NativeTextures::kNormalSlot);
 		const auto alphaSource = Util::NormalizeTexturePath(alphaDiffusePath);
-		if (validSource(alphaSource) && (!actorMaterial || result.diffusePath.empty()))
+		if (validSource(alphaSource) && result.diffusePath.empty())
 			result.diffusePath = alphaSource;
-		for (const auto& path : authoredPaths) {
-			if (!validSource(path))
-				continue;
-			if (NativeMaterials::PackedPbr(path))
-				result.propertiesPath = path;
-			else if (NativeMaterials::HeightMap(path))
-				result.heightPath = path;
-			else if (NativeMaterials::EmissionMap(path))
-				result.emissionPath = path;
-			else if (result.propertiesPath.empty() && (path.ends_with("_m.dds") || path.ends_with("_cm.dds")))
-				result.propertiesPath = path;
-		}
-		result.kind = Classify(result.diffusePath, result.propertiesPath, result.heightPath);
+		// Start with the NIF technique. Only that technique can assign specialized slots.
+		if (feature == Feature::kTreeAnim)
+			result.kind = Kind::Foliage;
 		// Full Native leaves TruePBR's material replacement inactive, so this is
 		// the original six-layer landscape layout (base plus five additional tiles).
 		if (IsLayeredTerrain(feature)) {
 			const auto* landscape = feature == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend ?
 				static_cast<const RE::BSLightingShaderMaterialLandscape*>(material) : nullptr;
 			result.kind = Kind::Landscape;
-			if (!PackedPbr(result.propertiesPath)) {
-				result.propertiesPath.clear();
-				result.heightPath.clear();
-			}
 			auto layers = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
 			for (size_t layer = 0; layer < layers->diffuse.size(); ++layer) {
 				const auto path = [&](const auto& texture) {
@@ -474,13 +459,13 @@ namespace NativeMaterials
 			result.kind = Kind::Distant;
 		}
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
-		// Only interpret its slots on world geometry with a valid packed-map source.
-		const auto authoredPbr = !IsTerrain(property) ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
-		if (!IsTerrain(property) && (authoredPbr || (property && property->flags.any(Flag::kMenuScreen))) && validSource(authoredPaths[kPbrPropertiesSlot]))
+		// Terrain has an independent per-tile TXST contract.
+		const bool terrain = IsTerrain(property);
+		const auto authoredPbr = !terrain ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
+		const bool packedSlot = validSource(authoredPaths[kPbrPropertiesSlot]);
+		if (!terrain && UsePbrLayout(bool(authoredPbr), property && property->flags.any(Flag::kMenuScreen), packedSlot)) {
 			result.kind = Kind::PBR;
-		if (result.kind == Kind::PBR) {
-			if (validSource(authoredPaths[kPbrPropertiesSlot]) && (authoredPbr || PackedPbr(authoredPaths[kPbrPropertiesSlot]) || (property && property->flags.any(Flag::kMenuScreen)) || result.propertiesPath.empty()))
-				result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
+			if (packedSlot) result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
 			if (validSource(authoredPaths[kPbrHeightSlot])) result.heightPath = authoredPaths[kPbrHeightSlot];
 			if (validSource(authoredPaths[kPbrEmissionSlot])) result.emissionPath = authoredPaths[kPbrEmissionSlot];
 			if (validSource(authoredPaths[kPbrFeature0Slot])) result.featurePath = authoredPaths[kPbrFeature0Slot];
@@ -506,10 +491,9 @@ namespace NativeMaterials
 					result.features |= authoredPbr->features;
 			}
 			CapturePbrOverrides(result, lighting, property, bool(authoredPbr));
-			result.acceptsProjection = !actorMaterial && property && property->flags.any(Flag::kVertexLighting) &&
+			result.acceptsProjection = !actorMaterial && property &&
 				!property->flags.any(Flag::kMultiLayerParallax);
 		}
-		using Feature = RE::BSShaderMaterial::Feature;
 		const auto authoredOrLive = [&](uint32_t slot, const auto& texture) {
 			auto live = boundPath(texture);
 			if (validSource(live))
@@ -563,7 +547,7 @@ namespace NativeMaterials
 			}
 		}
 		if (result.kind != Kind::PBR) {
-			if (feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint || (skinGeometry && result.kind == Kind::Legacy))
+			if (skinMaterial)
 				result.kind = Kind::Skin;
 			else if (feature == Feature::kHairTint)
 				result.kind = Kind::Hair;
@@ -585,18 +569,18 @@ namespace NativeMaterials
 			if (!result.tintPath.empty() || !result.detailPath.empty())
 				result.features |= kFaceMaps;
 		}
-		if (feature == Feature::kFaceGenRGBTint) {
+		if (feature == Feature::kFaceGenRGBTint && result.kind == Kind::Skin) {
 			const auto& color = static_cast<const RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
 			result.tint = { color.red, color.green, color.blue };
 			result.features |= kFaceTint;
-		} else if (feature == Feature::kHairTint) {
+		} else if (feature == Feature::kHairTint && result.kind == Kind::Hair) {
 			const auto& color = static_cast<const RE::BSLightingShaderMaterialHairTint*>(material)->tintColor;
 			result.tint = { color.red, color.green, color.blue };
 			result.features |= kHairTint;
 		}
 		for (auto& value : result.tint)
 			value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 1.0f;
-		if (result.normalPath.ends_with("_msn.dds") || (property && property->flags.any(Flag::kModelSpaceNormals)))
+		if (property && property->flags.any(Flag::kModelSpaceNormals))
 			result.features |= kModelSpaceNormal;
 		if ((result.features & kModelSpaceNormal) && result.kind != Kind::PBR && result.kind != Kind::Landscape &&
 			result.kind != Kind::Distant)
@@ -611,7 +595,7 @@ namespace NativeMaterials
 			if (std::isfinite(level))
 				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
 		}
-		if (result.kind != Kind::Landscape && property && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+		if (!terrain && property && property->flags.any(Flag::kOwnEmit) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 			const auto* shader = static_cast<const RE::BSLightingShaderProperty*>(property);
 			if (const auto* c = shader->emissiveColor; c && std::isfinite(shader->emissiveMult)) {
 				const auto channel = [&](float value) {
@@ -629,7 +613,7 @@ namespace NativeMaterials
 		if (actorMaterial && !result.diffusePath.empty() && result.kind != Kind::Eye &&
 			result.kind != Kind::Landscape && result.kind != Kind::Water && result.kind != Kind::Effect)
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
-		if (property && !IsTerrain(property))
+		if (property && !terrain)
 			result.features |= WinterMaterialFeatures(uint64_t(property->flags.underlying()), property->flags.any(Flag::kProjectedUV), actorMaterial);
 		// Keep an explicit optical response separate from alpha coverage. Only
 		// world lighting materials can supply this byte. Skin, worn gear and
@@ -660,7 +644,7 @@ namespace NativeMaterials
 			add(uint8_t(result.features >> shift));
 		// Match the baseline admission rule: alpha blended geometry with an explicit
 		// model override or the configured default. Do not treat cutout hair as glass.
-		if (geometry && property && !IsTerrain(property) && !(result.features & kAuthoredSnow) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+		if (geometry && property && !terrain && !(result.features & kAuthoredSnow) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 			const auto& runtime = geometry->GetGeometryRuntimeData();
 			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
@@ -703,7 +687,7 @@ namespace NativeMaterials
 					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
 				}
 			}
-			if (actorMaterial && result.translucency && !property->flags.any(Flag::kVertexAlpha))
+			if (result.translucency && (feature == Feature::kTreeAnim || !property->flags.any(Flag::kVertexAlpha, Flag::kVertexColors)))
 				result.ignoreVertexOpacity = true;
 		}
 		add(uint8_t(result.ignoreVertexOpacity));
@@ -755,7 +739,7 @@ namespace NativeMaterials
 		// stable lighting identity across animated UV and color changes.
 		if (actorMaterial && property && result.kind != Kind::Landscape)
 			result.membrane = CaptureActorMembrane(*property);
-		if (!result.diffusePath.empty() || !result.normalPath.empty())
+		if (terrain || !result.diffusePath.empty() || !result.normalPath.empty())
 			result.identity = hash ? hash : 1;
 		return result;
 	}

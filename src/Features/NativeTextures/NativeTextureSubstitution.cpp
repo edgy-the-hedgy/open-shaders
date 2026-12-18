@@ -172,14 +172,15 @@ namespace NativeTextures
 		Pointer TrySource(const std::string& path, uint32_t slot, bool direct = false)
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
+			const auto* owner = loadContext.material;
+			const bool faceMaterial = owner && (owner->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
+				owner->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen);
 			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
 				// Loading-screen models can reference ordinary world texture paths. Preserve
 				// these requests even without a recognisable menu model path.
 				(State::IsNativePreviewOpen() && !landscapeLoad) ||
 				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true) ||
-				PreserveSkinSource(path, slot) || (slot <= kNormalSlot && loadContext.material &&
-					(loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
-						loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen)))
+				PreserveSkinSource(faceMaterial, !owner && !direct && !landscapeLoad, slot))
 				return {};
 			Pointer dummy;
 			// Inspect the original DDS before choosing the correct resource dimension.
@@ -276,8 +277,7 @@ namespace NativeTextures
 						if (authored) {
 							if (auto dummy = TrySource(Util::NormalizeTexturePath(authored), uint32_t(slot))) {
 								// An override set may not be the material's durable TXST.
-								const bool overrideSet = loadContext.material && set != loadContext.material->textureSet.get() &&
-									uint32_t(slot) <= kNormalSlot;
+								const bool overrideSet = loadContext.material && set != loadContext.material->textureSet.get();
 								if (!overrideSet || RememberSourceAlias(Util::NormalizeTexturePath(authored), dummy, uint32_t(slot))) {
 									out = std::move(dummy);
 									return;
@@ -359,13 +359,10 @@ namespace NativeTextures
 					};
 					source->diffuse[layer] = get(0);
 					source->normal[layer] = get(1);
-					const auto pbr = GetAuthoredPbr(set);
-					const auto properties = get(NativeMaterials::kPbrPropertiesSlot);
-					if (pbr || NativeMaterials::PackedPbr(properties)) {
-						source->properties[layer] = properties;
+					if (const auto pbr = GetAuthoredPbr(set)) {
+						source->properties[layer] = get(NativeMaterials::kPbrPropertiesSlot);
 						source->height[layer] = get(NativeMaterials::kPbrHeightSlot);
-						if (pbr)
-							source->pbr[layer] = pbr->parameters;
+						source->pbr[layer] = pbr->parameters;
 					}
 				}
 				std::scoped_lock lock(landscapeMutex);

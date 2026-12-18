@@ -1900,13 +1900,10 @@ TEST_CASE("Player reconciliation preserves ambiguous surfaces and remaps survivi
 TEST_CASE("Native material bindings separate color and linear views", "[dx12][geometry]")
 {
 	using namespace NativeMaterials;
-	CHECK(Classify("textures\\wall.dds", "textures\\wall_rmaos.dds", "") == Kind::PBR);
-	CHECK(Classify("textures\\wall.dds", "", "textures\\wall_p.dds") == Kind::Parallax);
-	CHECK(Classify("textures\\actors\\character\\eyes\\eye.dds", "", "") == Kind::Eye);
-	CHECK(Classify("textures\\water\\river.dds", "", "") == Kind::Water);
-	CHECK(Classify("textures\\landscape\\dirt.dds", "", "") == Kind::Landscape);
-	CHECK(Classify("textures\\terrain\\tamriel\\lod.dds", "", "") == Kind::Distant);
-	CHECK(Classify("textures\\landscape\\dirt.dds", "textures\\dirt_rmaos.dds", "") == Kind::PBR);
+	CHECK(UsePbrLayout(true, false, false));
+	CHECK(UsePbrLayout(false, true, true));
+	CHECK_FALSE(UsePbrLayout(false, false, true));
+	CHECK_FALSE(UsePbrLayout(false, true, false));
 	TextureBindings table;
 	NativeGeometry::MaterialSource material;
 	material.diffusePath = material.normalPath = "textures\\shared.dds";
@@ -2003,18 +2000,28 @@ TEST_CASE("Native specialized material parameters remain publication local", "[d
 	CHECK(record.materialFeatures == NativeMaterials::kHairTint);
 }
 
-TEST_CASE("Full Native hides only missing naked torsos covered by worn armor", "[dx12][geometry]")
+TEST_CASE("An equipped clone only replaces a missing source with matching topology", "[dx12][geometry]")
 {
-	CHECK(NativeGeometry::HiddenNakedTorso("FemaleBody_1", true, true));
-	CHECK(NativeGeometry::HiddenNakedTorso("Male Body", true, true));
-	CHECK(NativeGeometry::HiddenNakedTorso("NakedTorso", true, true));
-	CHECK(NativeGeometry::HiddenNakedTorso("3BA", true, true));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBody", false, true));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBody", true, false));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleHands", true, true));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleHead", true, true));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("ArmorBody", true, true));
-	CHECK_FALSE(NativeGeometry::HiddenNakedTorso("FemaleBodyArmor", true, true));
+	struct Part
+	{
+		uintptr_t objectIdentity, nameIdentity, sourceVertices;
+		uint32_t actorIdentity, firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool activeEquipment, bindPose, attributes;
+		std::array<float, 12> sourcePose{};
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 10, 100, 1, 0, 1, 0, 3, false, true, true, {}, { "" } },
+		{ 2, 10, 101, 1, 1, 1, 3, 3, true, true, true, {}, { "base.dds" } },
+		{ 3, 10, 102, 1, 2, 1, 6, 3, false, true, true, {}, { "base.dds" } },
+		{ 4, 10, 103, 1, 3, 1, 9, 3, false, true, true, {}, { "" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 10 };
+	const auto result = NativeGeometry::ReconcileActorParts(parts, indices);
+	CHECK(result.missingRemoved == 1);
+	REQUIRE(parts.size() == 3);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts.back().objectIdentity == 4);
 }
 
 TEST_CASE("Native complex parallax shares the linear packed-map binding", "[dx12][materials]")
@@ -2112,7 +2119,7 @@ TEST_CASE("Active actor clones win without dropping distinct armor surfaces", "[
 		struct Material { std::string diffusePath; } material;
 	};
 	std::vector<Part> parts{
-		{ 1, 10, 100, 1, 0, 1, 0, 3, false, true, true, {}, { "body.dds" } },
+		{ 1, 10, 101, 1, 0, 1, 0, 3, false, true, true, {}, { "body.dds" } },
 		{ 2, 10, 101, 1, 1, 1, 3, 3, true, true, true, {}, { "body.dds" } },
 		{ 3, 10, 101, 1, 2, 1, 6, 3, true, true, true, {}, { "body.dds" } },
 		{ 4, 10, 101, 2, 3, 1, 9, 3, true, true, true, {}, { "body.dds" } },
@@ -2135,11 +2142,11 @@ TEST_CASE("Active actor clones win without dropping distinct armor surfaces", "[
 TEST_CASE("Skin source retention survives copied material bindings", "[dx12][textures]")
 {
 	using namespace NativeTextures;
-	CHECK(PreserveSkinSource("textures\\actors\\character\\female\\femalebody_1.dds", kDiffuseSlot));
-	CHECK(PreserveSkinSource("textures\\actors\\character\\female\\femalehands_1_msn.dds", kNormalSlot));
-	CHECK(PreserveSkinSource("textures\\actors\\character\\facegendata\\facetint\\face.dds", kDiffuseSlot));
-	CHECK_FALSE(PreserveSkinSource("textures\\armor\\steel\\body.dds", kDiffuseSlot));
-	CHECK_FALSE(PreserveSkinSource("textures\\actors\\character\\female\\femalebody_1.dds", 4));
+	CHECK(PreserveSkinSource(true, false, kDiffuseSlot));
+	CHECK(PreserveSkinSource(true, false, kNormalSlot));
+	CHECK(PreserveSkinSource(false, true, kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource(false, false, kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource(true, false, 4));
 }
 
 

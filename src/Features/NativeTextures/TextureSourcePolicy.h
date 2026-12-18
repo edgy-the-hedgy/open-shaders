@@ -49,13 +49,9 @@ namespace NativeTextures
 
 	// Skin overrides and FaceGen are copied between engine materials. A shared
 	// dummy cannot preserve the original source through those copies.
-	constexpr bool PreserveSkinSource(std::string_view path, uint32_t slot)
+	constexpr bool PreserveSkinSource(bool faceMaterial, bool unownedSet, uint32_t slot)
 	{
-		if (slot > kNormalSlot || !path.starts_with("textures\\actors\\character\\"))
-			return false;
-		return path.find("facegen") != std::string_view::npos ||
-			path.find("body") != std::string_view::npos || path.find("head") != std::string_view::npos ||
-			path.find("hands") != std::string_view::npos || path.find("feet") != std::string_view::npos;
+		return slot <= kNormalSlot && (faceMaterial || unownedSet);
 	}
 
 	// Requests outside a texture set have no durable material binding. Only admit

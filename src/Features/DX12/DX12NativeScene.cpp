@@ -2392,7 +2392,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		const auto* property = geometryRuntime.shaderProperty.get();
 		candidate.attributes = NativeGeometry::CaptureLayout(desc);
 		if (property && property->material) {
-			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property, nullptr, false, false, &geometry);
+			candidate.material = NativeGeometry::CaptureMaterial(property->material, {}, property, nullptr, false, &geometry);
 			if (fullNative && reference && candidate.material.acceptsProjection)
 				NativeMaterials::BindProjection(candidate.material, NativeMaterials::CaptureProjection(reference->GetBaseObject()));
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
@@ -2532,7 +2532,7 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 			const auto* material = rt.shaderProperty->material;
 			if (material && material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
 				const auto current = DX12::CaptureAlphaBakeMaterial(*rt.alphaProperty,
-					*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true);
+					*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true, rt.shaderProperty.get());
 				coverageMatches = current && *current == *shape->bakedCoverage;
 			}
 		}

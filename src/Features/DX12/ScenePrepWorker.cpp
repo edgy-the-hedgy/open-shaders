@@ -176,7 +176,7 @@ namespace DX12
 					return GeometryInspectResult::Rejected;
 				}
 				a_out.alpha = CaptureAlphaBakeMaterial(*runtime.alphaProperty,
-					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc, fullNative);
+					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc, fullNative, property);
 				if (!a_out.alpha) {
 					a_outReason = "unsupported alpha material";
 					return GeometryInspectResult::Rejected;
@@ -222,7 +222,7 @@ namespace DX12
 			if (fullNative) {
 				a_out.attributes = NativeGeometry::CaptureLayout(desc);
 				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
-					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, false, &a_geom);
+					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, &a_geom);
 			}
 			return GeometryInspectResult::Accepted;
 		}

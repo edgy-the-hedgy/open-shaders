@@ -1,6 +1,9 @@
 #pragma once
 #include "AlphaBakeData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
+#include "../NativeTextures/NativeTextures.h"
+#include "RE/B/BSShaderProperty.h"
+#include "Utils/StringUtils.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiAlphaProperty.h"
@@ -14,7 +17,8 @@
 namespace DX12
 {
 	inline std::optional<AlphaBakeMaterial> CaptureAlphaBakeMaterial(const RE::NiAlphaProperty& alpha,
-		const RE::BSLightingShaderMaterialBase& material, RE::BSGraphics::VertexDesc desc, bool nativeComparison = false)
+		const RE::BSLightingShaderMaterialBase& material, RE::BSGraphics::VertexDesc desc, bool nativeComparison = false,
+		const RE::BSShaderProperty* property = nullptr)
 	{
 		using Vertex = RE::BSGraphics::Vertex;
 		if (!alpha.GetAlphaTesting() || !desc.HasFlag(Vertex::VF_UV))
@@ -24,7 +28,15 @@ namespace DX12
 			if (const auto* path = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(0)))
 				result.path = path;
 		}
-		if (result.path.empty() && material.diffuseTexture)
+		if (nativeComparison && material.diffuseTexture) {
+			const auto* name = material.diffuseTexture->name.c_str();
+			auto live = name ? Util::NormalizeTexturePath(name) : std::string{};
+			if (!Util::IsValidTexturePath(live) || live.starts_with(NativeTextures::kDummyPrefix))
+				live = NativeTextures::OriginalMaterialSource(material, material.diffuseTexture.get(), NativeTextures::kDiffuseSlot);
+			if (Util::IsValidTexturePath(live) && !live.starts_with(NativeTextures::kDummyPrefix))
+				result.path = std::move(live);
+		}
+		if (result.path.empty() && material.diffuseTexture && material.diffuseTexture->name.c_str())
 			result.path = material.diffuseTexture->name.c_str();
 		std::ranges::replace(result.path, '/', '\\');
 		std::ranges::transform(result.path, result.path.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
@@ -50,6 +62,9 @@ namespace DX12
 		result.uvOffset = desc.GetAttributeOffset(Vertex::VA_TEXCOORD0);
 		result.colorOffset = desc.GetAttributeOffset(Vertex::VA_COLOR);
 		result.vertexAlpha = desc.HasFlag(Vertex::VF_COLORS);
+		if (nativeComparison && property)
+			result.vertexAlpha &= material.GetFeature() != RE::BSShaderMaterial::Feature::kTreeAnim &&
+				property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors, RE::BSShaderProperty::EShaderPropertyFlag::kVertexAlpha);
 		if (!std::isfinite(result.scaleU) || !std::isfinite(result.scaleV) || !std::isfinite(result.offsetU) ||
 			!std::isfinite(result.offsetV) || !std::isfinite(result.materialAlpha) || result.materialAlpha < 0 ||
 			desc.GetSize() < 4u || result.uvOffset > desc.GetSize() - 4u ||
