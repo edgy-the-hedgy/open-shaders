@@ -296,6 +296,11 @@ namespace NativeMaterials
 					result.translucency = model | (pack(settings.AlphaReduction) << 8u) |
 						(pack(settings.AlphaSoftness) << 16u) | (pack(settings.AlphaStrength) << 24u);
 					result.translucencyAlpha = pack(alpha);
+				} else if (alphaProperty && alphaProperty->GetAlphaBlending() && !alphaProperty->GetAlphaTesting() &&
+					alphaProperty->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne) {
+					// Standard source-over coverage is separate from the optional anisotropic model.
+					result.translucency = 4u;
+					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
 				}
 			}
 		}

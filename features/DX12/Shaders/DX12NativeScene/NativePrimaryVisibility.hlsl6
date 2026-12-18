@@ -262,8 +262,14 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
 {
     // Static traversal forces opaque: only animated cutout candidates reach here.
     NativeDynamicPart part;
-    if (GeometryIndex() != 0u || !FindDynamicPart(InstanceIndex(), PrimitiveIndex(), part) || part.alphaTest == 0u)
+    if (GeometryIndex() != 0u || !FindDynamicPart(InstanceIndex(), PrimitiveIndex(), part))
         return;
+    if (part.surface.translucency != 0u && part.alphaTest == 0u && (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0u)
+    {
+        IgnoreHit();
+        return;
+    }
+    if (part.alphaTest == 0u) return;
     const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
     NativeGeometrySurface surface;
@@ -429,12 +435,12 @@ void PrimaryRayGen()
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
         float2 rrDepth;
         float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
-        if (radiance.opticalTransmission > 0.0f)
+        if (radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
         {
             // Primary depth cannot describe the refracted background.
             guides.z = 1.0f;
             UpscaleReactive[pixel] = 1.0f;
-            UpscaleComposition[pixel] = saturate(radiance.opticalTransmission);
+            UpscaleComposition[pixel] = saturate(max(radiance.opticalTransmission, max(radiance.transmittedWeight.x, max(radiance.transmittedWeight.y, radiance.transmittedWeight.z))));
         }
         // Geometry motion alone does not describe the displaced material UV under camera motion.
         if (radiance.parallaxPixels > 0.0f && guides.z < 1.0f)

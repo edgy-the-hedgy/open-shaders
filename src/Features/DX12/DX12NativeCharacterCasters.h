@@ -475,10 +475,10 @@ namespace DX12Native
 
 		// Reuse the static alpha capture convention; animated cutouts are evaluated at ray hits.
 		static void CaptureRenderingMaterial(CharacterPart& part, const RE::BSShaderProperty* property,
-			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false)
+			const RE::NiAlphaProperty* alpha, RE::BSGraphics::VertexDesc desc, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false, const RE::BSGeometry* geometry = nullptr)
 		{
 			const auto* material = property ? property->material : nullptr;
-			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial, skinGeometry);
+			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial, skinGeometry, geometry);
 			if (part.material.kind == NativeMaterials::Kind::Water)
 				return; // Transmissive receiver, never binary alpha coverage.
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
@@ -487,7 +487,7 @@ namespace DX12Native
 				*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc);
 			if (!coverage || !part.attributes || !(part.attributes->flags & NativeGeometry::kGeometryHasUV))
 				return;
-			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property, skinTextures, actorMaterial, skinGeometry);
+			part.material = NativeGeometry::CaptureMaterial(material, coverage->path, property, skinTextures, actorMaterial, skinGeometry, geometry);
 			if (part.material.diffusePath.empty())
 				return;
 			part.alphaTest = true;
@@ -575,7 +575,7 @@ namespace DX12Native
 				part.attributes = NativeGeometry::DecodeAttributes(runtime.rendererData->rawVertexData, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
 				CaptureRenderingMaterial(part, runtime.shaderProperty.get(),
 					runtime.alphaProperty.get(), desc, skinTextures, actorMaterial,
-					geometry.name.c_str() && NativeGeometry::HiddenNakedTorso(geometry.name.c_str(), true, true));
+					geometry.name.c_str() && NativeGeometry::HiddenNakedTorso(geometry.name.c_str(), true, true), &geometry);
 				out.partRecords.push_back(std::move(part));
 			}
 			out.indices.insert(out.indices.end(), indices.begin(), indices.end());
@@ -588,7 +588,7 @@ namespace DX12Native
 			if (!geometry)
 				return false;
 			const auto& runtime = geometry->GetGeometryRuntimeData();
-			const auto participation = ClassifyGeometryWithRuntime(*geometry, runtime, rendering && !mover, !mover, UINT32_MAX);
+			const auto participation = ClassifyGeometryWithRuntime(*geometry, runtime, rendering && !mover, !mover, UINT32_MAX, false, rendering);
 			if (!participation || (!mover && (!participation.receiver || !participation.caster)))
 				return false;
 			const auto* property = runtime.shaderProperty.get();
@@ -667,7 +667,7 @@ namespace DX12Native
 				part.vertexCount = uint32_t(count);
 				part.attributes = NativeGeometry::DecodeAttributes(raw, uint32_t(count), stride, NativeGeometry::CaptureLayout(desc));
 				CaptureRenderingMaterial(part, property, runtime.alphaProperty.get(), desc, skinTextures, !mover,
-					geometry->name.c_str() && NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), true, true));
+					geometry->name.c_str() && NativeGeometry::HiddenNakedTorso(geometry->name.c_str(), true, true), geometry);
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
@@ -1088,7 +1088,7 @@ namespace DX12Native
 			const GeometryParticipation* observedParticipation = nullptr, bool knownLiveOwner = false)
 		{
 			BeginMoverFrame(frame, scope);
-			const auto participation = observedParticipation ? *observedParticipation : ClassifyGeometry(geometry, renderingMetadata && bool(geometry.GetGeometryRuntimeData().alphaProperty));
+			const auto participation = observedParticipation ? *observedParticipation : ClassifyGeometry(geometry, renderingMetadata && bool(geometry.GetGeometryRuntimeData().alphaProperty), false, frame, renderingMetadata);
 			if (!participation) {
 				if (std::erase_if(movers, [&](const auto& mover) { return mover.mesh->geometry.get() == &geometry; }))
 					++moverRevision;
@@ -1617,7 +1617,7 @@ namespace DX12Native
 				D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 				geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
 				const bool nonOpaque = renderingMetadata && std::ranges::any_of(snapshot.partRecords,
-					[](const CharacterPart& part) { return part.alphaTest; });
+					[](const CharacterPart& part) { return part.alphaTest || part.material.translucency != 0u; });
 				geometry.Flags = nonOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 				geometry.Triangles.VertexCount = UINT(snapshot.vertices.size());
 				geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
@@ -1975,7 +1975,7 @@ namespace DX12Native
 							}
 							D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 							geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-							geometry.Flags = renderingMetadata && mesh.partRecords && !mesh.partRecords->empty() && mesh.partRecords->front().alphaTest ?
+							geometry.Flags = renderingMetadata && mesh.partRecords && !mesh.partRecords->empty() && (mesh.partRecords->front().alphaTest || mesh.partRecords->front().material.translucency != 0u) ?
 								D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 							geometry.Triangles.VertexBuffer = { positions->GetGPUVirtualAddress(), sizeof(mesh.positions.front()) };
 							geometry.Triangles.VertexCount = UINT(mesh.positions.size());

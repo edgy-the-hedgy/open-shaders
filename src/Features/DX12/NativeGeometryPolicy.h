@@ -61,7 +61,7 @@ namespace DX12Native
 	}
 
 	inline GeometryParticipation ClassifyGeometryWithRuntime(RE::BSGeometry& geometry, const auto& runtime,
-		bool allowAlphaBake, bool actor, uint32_t frame, bool verifiedLightingProperty = false)
+		bool allowAlphaBake, bool actor, uint32_t frame, bool verifiedLightingProperty = false, bool nativeTransparency = false)
 	{
 		if (geometry.GetAppCulled())
 			return { false, false, GeometryRejection::Hidden };
@@ -110,6 +110,9 @@ namespace DX12Native
 			return { false, false, GeometryRejection::Billboard };
 		const bool alphaTest = runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting();
 		const bool alphaBlend = runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending();
+		if (nativeTransparency && alphaBlend && !alphaTest && runtime.alphaProperty->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne &&
+			!HasBillboardAncestor(geometry.parent, frame))
+			return { true, actor, GeometryRejection::None }; // Live source-over receiver; no opaque world shadow.
 		if (alphaBlend && (!alphaTest || actor || runtime.alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne))
 			return { false, false, GeometryRejection::Blended };
 		if (alphaTest && !allowAlphaBake && !(actor && runtime.skinInstance && !alphaBlend))
@@ -123,8 +126,8 @@ namespace DX12Native
 		return { depthWriting, caster, GeometryRejection::None };
 	}
 
-	inline GeometryParticipation ClassifyGeometry(RE::BSGeometry& geometry, bool allowAlphaBake, bool actor = false, uint32_t frame = UINT32_MAX)
+	inline GeometryParticipation ClassifyGeometry(RE::BSGeometry& geometry, bool allowAlphaBake, bool actor = false, uint32_t frame = UINT32_MAX, bool nativeTransparency = false)
 	{
-		return ClassifyGeometryWithRuntime(geometry, geometry.GetGeometryRuntimeData(), allowAlphaBake, actor, frame);
+		return ClassifyGeometryWithRuntime(geometry, geometry.GetGeometryRuntimeData(), allowAlphaBake, actor, frame, false, nativeTransparency);
 	}
 }

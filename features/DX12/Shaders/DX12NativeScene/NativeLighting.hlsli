@@ -353,16 +353,32 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
 
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
 {
-    const RayDesc ray = SecondaryRay(p, normal, direction, reach);
-    const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
-    distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
-    if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
-        return SkyRadiance(direction);
-    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, false, shadows);
-    const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
-        (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, shadows);
-    const float4 atmosphere = NativeAtmosphere(hit.distance);
-    return local * atmosphere.w + atmosphere.rgb;
+    RayDesc ray = SecondaryRay(p, normal, direction, reach);
+    float3 accumulated = 0.0f;
+    float throughput = 1.0f;
+    distance = -1.0f;
+    // Bounded front-to-back source-over composition. No recursion or new
+    // pipeline state: the same hit supplies opacity and authored lighting.
+    [loop] for (uint layer = 0u; layer < 4u; ++layer)
+    {
+        const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+        if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
+        if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
+            return accumulated + throughput * SkyRadiance(direction);
+        const float3 q = ray.Origin + direction * hit.distance;
+        const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
+        const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
+            (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, q, -direction, shadows);
+        const float4 atmosphere = NativeAtmosphere(hit.distance);
+        const float opacity = NativeSamples(3u) == 0u ? 1.0f : saturate(m.sheetOpacity);
+        accumulated += throughput * (local * opacity * atmosphere.w + atmosphere.rgb);
+        throughput *= (1.0f - opacity) * atmosphere.w;
+        if (throughput <= 0.002f) return accumulated;
+        const float remaining = ray.TMax - hit.distance - NativeRayBias;
+        if (remaining <= NativeRayBias) break;
+        ray = SecondaryRay(q, m.geometricNormal, direction, remaining);
+    }
+    return accumulated + throughput * SkyRadiance(direction);
 }
 
 float2 PixelRandom(uint2 pixel, uint sampleIndex)

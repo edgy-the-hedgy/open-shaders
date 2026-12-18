@@ -1256,7 +1256,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	}
 	const auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, fullNative && bool(geometryRuntime.alphaProperty), false, frame,
-		verifiedProperty && geometryRuntime.shaderProperty.get() == verifiedProperty);
+		verifiedProperty && geometryRuntime.shaderProperty.get() == verifiedProperty, fullNative);
 	if (!participation) {
 		if (globals::state && globals::state->IsDeveloperMode())
 			geometryRejectionCounts[size_t(participation.rejection)].fetch_add(1, std::memory_order_relaxed);
@@ -1310,6 +1310,9 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (!ancestryRead)
 		return;
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
+	// Blended material state and transforms stay live even on fixed references.
+	if (fullNative && geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending() && !geometryRuntime.alphaProperty->GetAlphaTesting())
+		placement = NativeGeometry::Placement::Live;
 	if (placement == NativeGeometry::Placement::Fixed) {
 		constexpr uint32_t kMaxOwnerDepth = NativeGeometry::kSceneOwnerDepth;
 		const auto* root = reference->Get3D(false);
