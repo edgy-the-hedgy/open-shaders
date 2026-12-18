@@ -22,6 +22,7 @@
 #include "../../ReverseZ.h"
 #include "../../Upscaling.h"
 #include "../../DX12/DX12Control.h"
+#include "../../DX12/DX12NativeScene.h"
 #include "../../DX12/DX12GpuRetirement.h"
 #include "../../NativeComposite/NativeComposite.h"
 #include "../DX12SwapChain.h"
@@ -949,7 +950,9 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 	}
 
 	const bool fullNative = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
-	const bool autoExposure = !fullNative || globals::features::upscaling.settings.nativeFsrAutoExposure;
+	const bool ncExposure = fullNative && !globals::features::upscaling.IsNativeCompatibilityView() &&
+		globals::features::dx12NativeScene().EyeAdaptationEnabled();
+	const bool autoExposure = !fullNative || (!ncExposure && globals::features::upscaling.settings.nativeFsrAutoExposure);
 	const bool needsRecreate =
 		!allContextsValid ||
 		runtimeUpscalerContextCount != a_contextCount ||
@@ -1392,7 +1395,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 				}
 				ID3D12DescriptorHeap* heaps[]{ commandContext->exposureGpuUav.get() };
 				commandList->SetDescriptorHeaps(1, heaps);
-				const float configured = upscaling.settings.nativeFsrExposure;
+				const float configured = native && native->eyeAdapted ? 1.f : upscaling.settings.nativeFsrExposure;
 				const float exposure = std::isfinite(configured) ? std::clamp(configured, 0.125f, 8.0f) : 1.0f;
 				const float clear[]{ exposure, exposure, exposure, exposure };
 				commandList->ClearUnorderedAccessViewFloat(commandContext->exposureGpuUav->GetGPUDescriptorHandleForHeapStart(),

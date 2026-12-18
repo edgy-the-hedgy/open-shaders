@@ -25,7 +25,7 @@ namespace NativeComposite
 	{
 		std::array<winrt::com_ptr<ID3D12Resource>, kUpscaleInputCount> resources;
 		winrt::com_ptr<ID3D12Fence> ready;
-		bool resetHistory = true;
+		bool resetHistory = true, eyeAdapted = false;
 		TemporalParameters temporal;
 	};
 

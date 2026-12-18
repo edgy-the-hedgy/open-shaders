@@ -182,6 +182,8 @@ void DX12Control::DrawSimpleSettings()
 		if (changed)
 			DX12::WorkloadBudget().Configure(settings.Budget);
 	}
+	if (GetExecutionPolicy().fullNative)
+		Scene().DrawEyeAdaptationSettings();
 	if (GetExecutionPolicy().legacyShadows) {
 		ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
 		Scene().DrawSettings();

@@ -202,6 +202,13 @@ void DX12NativeScene::DrawSettings()
 namespace
 {
 	struct NativeTuningControl { const char* key; const char* label; float initial, low, high; };
+	constexpr NativeTuningControl exposureControls[]{
+		{ "ExposureCompensation", "Exposure compensation (EV)", 0.f, -4.f, 4.f },
+		{ "MinimumExposure", "Minimum exposure", 0.125f, 0.03125f, 4.f },
+		{ "MaximumExposure", "Maximum exposure", 8.f, 0.25f, 32.f },
+		{ "DarkAdaptationSpeed", "Dark adaptation speed", 1.5f, 0.1f, 12.f },
+		{ "LightAdaptationSpeed", "Light adaptation speed", 3.f, 0.1f, 12.f }
+	};
 	constexpr NativeTuningControl rayControls[]{
 		{ "SecondaryReach", "Secondary ray reach", 8192.f, 256.f, 65536.f },
 		{ "SpatialDepthTolerance", "Spatial relative depth tolerance", 0.025f, 0.005f, 0.2f },
@@ -226,6 +233,18 @@ namespace
 		} else if (ImGui::SliderFloat(c.label, &v, c.low, c.high, "%.3f", ImGuiSliderFlags_AlwaysClamp))
 			value.store(v, std::memory_order_relaxed);
 	}
+}
+
+void DX12NativeScene::DrawEyeAdaptationSettings()
+{
+	ImGui::SeparatorText("Native eye adaptation");
+	bool enabled = EyeAdaptationEnabled();
+	if (ImGui::Checkbox("Enable native eye adaptation", &enabled))
+		eyeAdaptation.store(enabled, std::memory_order_relaxed);
+	ImGui::BeginDisabled(!enabled);
+	for (size_t i = 0; i < std::size(exposureControls); ++i)
+		DrawTuning(exposureControls[i], exposureTuning[i], false);
+	ImGui::EndDisabled();
 }
 
 void DX12NativeScene::DrawRaySettings()
@@ -537,6 +556,12 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
 	nativeReconstruction.store(profile.value("NativeReconstruction", true), std::memory_order_relaxed);
+	eyeAdaptation.store(profile.value("NativeEyeAdaptation", false), std::memory_order_relaxed);
+	for (size_t i = 0; i < std::size(exposureControls); ++i) {
+		const auto& c = exposureControls[i];
+		const float v = profile.value(c.key, c.initial);
+		exposureTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	for (size_t i = 0; i < std::size(rayControls); ++i) {
 		const auto& c = rayControls[i];
 		const float v = profile.value(c.key, c.initial);
@@ -593,6 +618,9 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		output[prefix + "QuarterResolution"] = instance && instance->nativeQuarter[i].load(std::memory_order_relaxed);
 		output[NativeRays::SamplingPolicy::keys[i]] = instance ? instance->nativeSamples[i].load(std::memory_order_relaxed) : NativeRays::SamplingPolicy::defaults[i];
 	}
+	output["NativeEyeAdaptation"] = instance && instance->EyeAdaptationEnabled();
+	for (size_t i = 0; i < std::size(exposureControls); ++i)
+		output[exposureControls[i].key] = instance ? instance->exposureTuning[i].load(std::memory_order_relaxed) : exposureControls[i].initial;
 	for (size_t i = 0; i < std::size(rayControls); ++i)
 		output[rayControls[i].key] = instance ? instance->rayTuning[i].load(std::memory_order_relaxed) : rayControls[i].initial;
 	for (size_t i = 0; i < std::size(cacheControls); ++i)
@@ -814,6 +842,9 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	NativeRays::LightingInputs lighting;
 	lighting.amdRayRegeneration = false; // Experimental provider retained, but deferred.
 	lighting.nativeReconstruction = nativeReconstruction.load(std::memory_order_relaxed);
+	lighting.eyeAdaptation = EyeAdaptationEnabled();
+	for (size_t i = 0; i < lighting.exposureTuning.size(); ++i)
+		lighting.exposureTuning[i] = exposureTuning[i].load(std::memory_order_relaxed);
 	for (size_t i = 0; i < lighting.rayTuning.size(); ++i)
 		lighting.rayTuning[i] = rayTuning[i].load(std::memory_order_relaxed);
 	for (size_t i = 0; i < lighting.cacheTuning.size(); ++i)

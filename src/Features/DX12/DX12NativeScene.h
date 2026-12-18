@@ -25,6 +25,8 @@
 struct DX12NativeScene final
 {
 	void DrawSettings();
+	void DrawEyeAdaptationSettings();
+	bool EyeAdaptationEnabled() const { return eyeAdaptation.load(std::memory_order_relaxed); }
 	void DrawMaterialSettings();
 	void DrawRaySettings();
 	void DrawRadianceCacheSettings();
@@ -135,6 +137,8 @@ private:
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
 	std::atomic<bool> nativeReconstruction{ true };
+	std::atomic<bool> eyeAdaptation{ false };
+	std::array<std::atomic<float>, 5> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f };
 	std::array<std::atomic<float>, 4> rayTuning{ 8192.f, 0.025f, 0.05f, 8.f };
 	std::array<std::atomic<float>, 6> cacheTuning{ 16.f, 7.f, 8.f, 32.f, 16.f, 32768.f };
 	std::atomic<NativeRays::RadianceCacheMode> radianceCache{ NativeRays::RadianceCacheMode::NativeSpatial };

@@ -39,6 +39,7 @@ RWTexture2D<float4> RRSpecular[2] : register(u23);
 RWTexture2D<float4> RRDiffuse[2] : register(u25);
 RWTexture2D<float4> RRInput[4] : register(u27);
 RWTexture2D<float4> RROutput[4] : register(u31);
+RWByteAddressBuffer NativeExposure : register(u35);
 cbuffer RRDispatch : register(b1) { uint RRSignalMask; };
 
 cbuffer PrimaryInputs : register(b0)
@@ -67,6 +68,7 @@ cbuffer PrimaryInputs : register(b0)
     uint4 WinterMainIndices, WinterAltIndices;
     float4 AmdCacheOrigin;
     float4 RayTuning, CacheTuning;
+    float4 ExposureSettings, ExposureTemporal;
 };
 
 struct PrimaryPayload
@@ -590,3 +592,5 @@ void PrimaryRayGen()
     float2 unusedRRDepth;
     WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }
+
+#include "NativeCompositeExposure.hlsli"
