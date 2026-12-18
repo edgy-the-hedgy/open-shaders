@@ -581,7 +581,9 @@ namespace DX12Native
 			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
 			std::vector<uint8_t> linearTextures;
-			uint64_t lightGridSerial = 0;
+			uint64_t lightGridSerial = 0, gridAllocation = 0;
+			uint32_t skyMeshStart = 0;
+			std::array<NativeRays::SkyDome::Mesh, 33> skyMeshes{};
 			winrt::com_ptr<ID3D12Resource> cacheReadback;
 			uint32_t pendingCacheMode = 0;
 #ifdef TRACY_ENABLE
@@ -591,6 +593,107 @@ namespace DX12Native
 			bool timingPending = false;
 #endif
 		};
+
+		// Header word 15 holds the star projector address. A zero address selects
+		// the analytic fallback. The grid retains its entire 16-word header even
+		// with no local lights, so sky evaluation never depends on LLF activity.
+		void UploadLightGrid(Frame& frame, ID3D12Device* device, uint64_t tracked,
+			const NativeRays::LightGrid& grid, uint64_t serial, const NativeRays::EnvironmentInputs& source,
+			EnvironmentConstants& environment)
+		{
+			struct Projector
+			{
+				std::array<std::array<float, 3>, 3> axes;
+				uint32_t mesh;
+				bool operator==(const Projector&) const = default;
+			};
+			static_assert(sizeof(Projector) == 40);
+			constexpr uint32_t tailLimit = 512u * 1024u;
+			const auto gridBytes = uint32_t(grid.words.size() * sizeof(uint32_t));
+			std::array<Projector, 33> projectors{};
+			std::array<uint32_t, 33> offsets{};
+			decltype(frame.skyMeshes) meshes{};
+			uint32_t meshCount = 0, projectorCount = 0;
+			const uint32_t meshStart = gridBytes + uint32_t(sizeof(projectors));
+			uint32_t end = meshStart;
+			const auto append = [&](const NativeRays::SkyDome& dome) -> uint32_t {
+				if (!dome.mesh || dome.mesh->empty()) return 0;
+				uint32_t m = 0;
+				while (m < meshCount && meshes[m] != dome.mesh) ++m;
+				if (m == meshCount) {
+					const auto bytes = dome.mesh->size() * sizeof(uint32_t);
+					if (bytes > tailLimit - (end - gridBytes)) return 0;
+					meshes[m] = dome.mesh;
+					offsets[m] = end;
+					end += uint32_t(bytes);
+					++meshCount;
+				}
+				const Projector data{ dome.axes, offsets[m] };
+				uint32_t p = 0;
+				while (p < projectorCount && projectors[p] != data) ++p;
+				if (p == projectorCount) projectors[projectorCount++] = data;
+				return gridBytes + p * uint32_t(sizeof(Projector));
+			};
+			uint32_t stars = environment.textures[3] == UINT32_MAX ? 0u : append(source.stars);
+			const size_t clouds = std::min(source.clouds.size(), environment.clouds.size());
+			if (environment.sky[3] > 0.f)
+				for (size_t i = 0; i < clouds; ++i)
+					environment.clouds[i].textures[3] = append(source.clouds[i].projection);
+
+			const auto capacity = frame.lightingGrid ? frame.lightingGrid->GetDesc().Width : 0;
+			const auto allocate = [&](uint32_t bytes) {
+				const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+				const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				if (bytes > gridBytes) {
+					const auto limit = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
+					if (!allocation || tracked >= limit || allocation > limit - tracked) return false;
+				}
+				auto buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeRays::LightGrid");
+				if (!buffer) return false;
+				frame.lightingGrid = std::move(buffer);
+				frame.allocationBytes = frame.allocationBytes - frame.gridAllocation + allocation;
+				frame.gridAllocation = allocation;
+				frame.lightGridSerial = 0;
+				frame.skyMeshStart = 0;
+				return true;
+			};
+			if (meshCount && end > capacity) {
+				bool expanded = false;
+				try {
+					expanded = allocate(end);
+				} catch (const std::exception&) {
+					// Keep the ordinary lighting path on devices under pressure.
+				}
+				if (!expanded) {
+					meshes = {};
+					meshCount = projectorCount = stars = 0;
+					for (auto& cloud : environment.clouds) cloud.textures[3] = 0;
+				}
+			}
+			if (!meshCount && gridBytes > capacity && !allocate(gridBytes))
+				throw std::runtime_error("Native light grid allocation failed");
+
+			const bool newGrid = !serial || frame.lightGridSerial != serial;
+			const bool newMeshes = meshCount && (meshStart != frame.skyMeshStart || frame.skyMeshes != meshes);
+			if (!newGrid && !meshCount && !frame.skyMeshStart) return;
+			Util::NativeUploadMapping mapping(frame.lightingGrid.get());
+			if (newGrid) {
+				mapping.Write(0, grid.words.data(), gridBytes);
+				TracyPlot("NativeRays.ClusteredLights", int64_t(grid.lights));
+				TracyPlot("NativeRays.ClusterOverflow", int64_t(grid.overflow));
+			}
+			mapping.Write(60, &stars, sizeof(stars));
+			if (projectorCount)
+				mapping.Write(gridBytes, projectors.data(), projectorCount * sizeof(Projector));
+			if (newMeshes)
+				for (uint32_t i = 0; i < meshCount; ++i)
+					mapping.Write(offsets[i], meshes[i]->data(), meshes[i]->size() * sizeof(uint32_t));
+			frame.skyMeshes = std::move(meshes);
+			frame.skyMeshStart = meshCount ? meshStart : 0;
+			frame.lightGridSerial = serial;
+			TracyPlot("NativeRays.SkyProjectionBytes", meshCount ? int64_t(end - gridBytes) : int64_t(0));
+		}
 
 		// Resources from a different native device must never be bound by GPU address.
 		bool SameDevice(ID3D12DeviceChild* child, ID3D12Device* expected)
@@ -1581,17 +1684,7 @@ namespace DX12Native
 						}
 						TracyPlot("NativeComposite.EffectUploadBytes", int64_t(bytes));
 					}
-					if (frame->lightGridSerial != lightGridSerial) {
-						const auto& words = lightGrid.words;
-						const auto lightBytes = uint64_t(words.size()) * sizeof(uint32_t);
-						if (!frame->lightingGrid || frame->lightingGrid->GetDesc().Width < lightBytes)
-							frame->lightingGrid = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
-								CD3DX12_RESOURCE_DESC::Buffer(lightBytes), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeRays::LightGrid");
-						Util::WriteNativeUpload(frame->lightingGrid.get(), words.data(), size_t(lightBytes));
-						frame->lightGridSerial = lightGridSerial;
-						TracyPlot("NativeRays.ClusteredLights", int64_t(lightGrid.lights));
-						TracyPlot("NativeRays.ClusterOverflow", int64_t(lightGrid.overflow));
-					}
+					UploadLightGrid(*frame, device, TrackedBytes(), lightGrid, lightGridSerial, lighting.environment, constants.environment);
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					const auto history = frame->radiance;
 					auto* amd = history && history->amdCache && !history->amdCache->failed ? history->amdCache.get() : nullptr;

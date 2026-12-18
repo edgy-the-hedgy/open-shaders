@@ -61,6 +61,13 @@ namespace NativeRays
 		std::vector<ParticleEmitter> emitters;
 	};
 
+	struct SkyDome
+	{
+		using Mesh = std::shared_ptr<const std::vector<uint32_t>>;
+		Mesh mesh;
+		std::array<std::array<float, 3>, 3> axes{};
+	};
+
 	// Immutable assets and values from the render thread. No sky scene objects
 	// are retained by the asynchronous DXR worker.
 	struct WaterFlowGrid
@@ -78,8 +85,10 @@ namespace NativeRays
 			std::array<float, 4> color{}, uv{};
 			std::string texture, previous;
 			float blend = 1.f;
+			SkyDome projection;
 		};
 		std::vector<Cloud> clouds;
+		SkyDome stars;
 		std::array<std::string, 4> textures; // Sun, Masser, Secunda, stars
 		std::array<std::array<float, 4>, 3> disc{}, tint{};
 		std::array<float, 4> sky{}; // Star visibility, aerosol load, weather blend, cloud count

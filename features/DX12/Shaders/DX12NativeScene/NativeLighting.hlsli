@@ -212,6 +212,44 @@ float3 EnvironmentIrradiance(float3 direction)
     return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
 }
 
+// Match Sky.hlsl's mesh TEXCOORD0 and vertex opacity. Each bin contains
+// offsets to oriented triangle edge planes and packed half-precision UVs.
+// The determinant cancels when normalizing the three ray/plane weights.
+bool NativeDomeUV(uint projector, float3 direction, out float3 mapped)
+{
+    mapped = 0.0f;
+    if (projector == 0u) return false;
+    const float3 d = float3(dot(asfloat(LightGrid.Load3(projector)), direction),
+        dot(asfloat(LightGrid.Load3(projector + 12u)), direction),
+        dot(asfloat(LightGrid.Load3(projector + 24u)), direction));
+    const uint mesh = LightGrid.Load(projector + 36u);
+    const float3 magnitude = abs(d);
+    const uint axis = magnitude.x >= max(magnitude.y, magnitude.z) ? 0u : (magnitude.y >= magnitude.z ? 1u : 2u);
+    if (magnitude[axis] < 1e-8f) return false;
+    const uint face = axis * 2u + (d[axis] < 0.0f ? 1u : 0u);
+    const float2 square = 0.5f + 0.5f * float2(d[(axis + 1u) % 3u], d[(axis + 2u) % 3u]) / magnitude[axis];
+    const uint2 tile = min(uint2(saturate(square) * 16.0f), 15u);
+    const uint2 span = LightGrid.Load2(mesh + (face * 256u + tile.y * 16u + tile.x) * 8u);
+    [loop] for (uint i = 0u; i < min(span.y, 32u); ++i)
+    {
+        const uint address = mesh + LightGrid.Load(mesh + span.x + 4u * i);
+        const uint4 a = LightGrid.Load4(address);
+        const uint4 b = LightGrid.Load4(address + 16u);
+        const uint4 c = LightGrid.Load4(address + 32u);
+        float3 w = float3(dot(asfloat(a.xyz), d), dot(asfloat(b.xyz), d), dot(asfloat(c.xyz), d));
+        if (any(w < -1e-6f)) continue;
+        w = max(w, 0.0f);
+        const float total = w.x + w.y + w.z;
+        if (total < 1e-8f) continue;
+        w /= total;
+        mapped.xy = UnpackUV(a.w) * w.x + UnpackUV(b.w) * w.y + UnpackUV(c.w) * w.z;
+        const uint packedAlpha = LightGrid.Load(address + 48u);
+        mapped.z = dot(w, float3(packedAlpha & 255u, (packedAlpha >> 8u) & 255u, (packedAlpha >> 16u) & 255u)) / 255.0f;
+        return true;
+    }
+    return false;
+}
+
 bool SkyMap(uint index, float2 uv, bool repeatMap, out float4 texel)
 {
     NativeGeometrySurface s = (NativeGeometrySurface)0;
@@ -280,8 +318,11 @@ float3 SkyRadiance(float3 direction)
         const float3 starDir = SafeNormal(float3(dot(StarBasis[0].xyz, direction), dot(StarBasis[1].xyz, direction),
             dot(StarBasis[2].xyz, direction)), direction);
         const float3 starTint = float3(StarBasis[0].w, StarBasis[1].w, StarBasis[2].w);
-        const float2 starUV = float2(atan2(starDir.y, starDir.x) / (2.0f * NativePi) + 0.5f,
+        float2 starUV = float2(atan2(starDir.y, starDir.x) / (2.0f * NativePi) + 0.5f,
             acos(clamp(starDir.z, -1.0f, 1.0f)) / NativePi);
+        float3 starProjection;
+        if (NativeDomeUV(LightGrid.Load(60u), direction, starProjection))
+            starUV = starProjection.xy;
         if (SkyMap(CelestialMaps.w, starUV, true, stars))
             sky += transmission * starTint * stars.rgb * stars.a * SkyLayers.x * smoothstep(0.0f, 0.12f, altitude);
     }
@@ -305,18 +346,26 @@ float3 SkyRadiance(float3 direction)
     if (altitude > 0.0f && SkyLayers.w > 0.0f)
     {
         const float2 dome = 0.5f + 0.5f * direction.xy / (1.0f + altitude);
+        const float3 fallback = float3(dome, smoothstep(0.0f, 0.04f, altitude));
+        float3 projected = fallback;
+        uint lastProjector = 0u;
         const float3 relight = SkyTuning.z * (0.4f * sunGlow + 0.03f * moonGlow) * transmission;
         [loop] for (uint i = 0u; i < min(32u, uint(SkyLayers.w)); ++i)
         {
             const NativeCloudLayer layer = CloudLayers[i];
-            const float2 uv = dome + layer.uv.xy;
+            if (lastProjector != layer.textures.w)
+            {
+                lastProjector = layer.textures.w;
+                if (!NativeDomeUV(lastProjector, direction, projected)) projected = fallback;
+            }
+            const float2 uv = projected.xy + layer.uv.xy;
             float4 cloud, prior;
             const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
             const float blend = saturate(asfloat(layer.textures.z));
-            if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, dome + layer.uv.zw, true, prior))
+            if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, projected.xy + layer.uv.zw, true, prior))
                 cloud = resident ? lerp(prior, cloud, blend) : prior;
             else if (!resident) continue;
-            const float alpha = saturate(layer.color.a * cloud.a) * smoothstep(0.0f, 0.04f, altitude);
+            const float alpha = saturate(layer.color.a * cloud.a * projected.z);
             const float luminance = saturate(dot(cloud.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
             const float visibility = luminance * exp(-alpha * max(SkyLayers.y, 1.0f) * 2.0f);
             sky = lerp(sky, cloud.rgb * layer.color.rgb + relight * visibility, alpha);

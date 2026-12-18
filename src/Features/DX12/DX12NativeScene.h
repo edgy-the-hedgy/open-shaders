@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "../NativeRays/LightingInputs.h"
+#include "../NativeRays/SkyDome.h"
 #include <vector>
 
 
@@ -100,6 +101,7 @@ private:
 	DX12Native::PrimaryVisibility primaryVisibility;
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
+	NativeRays::SkyDomeCache skyDomeCache;
 	NativeRays::WinterInputs nativeWinter;
 	std::shared_ptr<const NativeRays::WaterFlowGrid> nativeFlow;
 	std::mutex particleMutex;

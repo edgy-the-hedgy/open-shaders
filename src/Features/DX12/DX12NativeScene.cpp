@@ -1061,10 +1061,11 @@ namespace
 			std::min(1.f, EnvironmentValue(data.underwaterFogAmount, 1.f)), 0.f };
 	}
 
-	void CaptureCelestialLayers(NativeRays::EnvironmentInputs& environment, RE::Sky& sky)
+	void CaptureCelestialLayers(NativeRays::EnvironmentInputs& environment, RE::Sky& sky, NativeRays::SkyDomeCache& domes)
 	{
 		if (!sky.root)
 			return;
+		domes.BeginFrame();
 		const auto texturePath = [](const char* path) {
 			if (!path || !*path) return std::string{};
 			auto normalized = Util::NormalizeTexturePath(path);
@@ -1108,6 +1109,8 @@ namespace
 			Util::ForEachGeometryWhile(sky.stars->stars.get(), [&](RE::BSGeometry* geometry) {
 				if (geometry && !geometry->GetAppCulled())
 					environment.textures[3] = baseMap(skyrim_cast<RE::BSSkyShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get()));
+				if (geometry && !environment.textures[3].empty())
+					environment.stars = domes.Capture(0, *geometry, sky.root->world.translate);
 				return environment.textures[3].empty();
 			});
 		}
@@ -1163,6 +1166,7 @@ namespace
 			if (layer.texture.empty() && layer.previous.empty()) continue;
 			layer.uv = { offset(primary->cloudLayerSpeedX[i]), offset(primary->cloudLayerSpeedY[i]),
 				offset(secondary->cloudLayerSpeedX[i]), offset(secondary->cloudLayerSpeedY[i]) };
+			layer.projection = domes.Capture(i + 1u, *geometry, sky.root->world.translate);
 			environment.clouds.push_back(std::move(layer));
 		}
 	}
@@ -1327,7 +1331,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				lighting.skyLower = color(WeatherColor::kSkyLower);
 				lighting.skyHorizon = color(WeatherColor::kHorizon);
 				lighting.environment.waterMultiplier = color(WeatherColor::kWaterMultiplier);
-				CaptureCelestialLayers(lighting.environment, *sky);
+				CaptureCelestialLayers(lighting.environment, *sky, skyDomeCache);
 				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
 					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
 						const auto& c = property->kBlendColor;
@@ -2156,6 +2160,7 @@ void DX12NativeScene::ResetNativeFrameState()
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;
 	nativeWinterScope = 0;
+	skyDomeCache = {};
 	nativeWinter = {};
 	nativeFlow.reset();
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
