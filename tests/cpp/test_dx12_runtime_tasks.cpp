@@ -2208,3 +2208,38 @@ TEST_CASE("Native terrain retains independent RMAOS and height bindings per laye
 	CHECK(table.linear[record.landProperties[0]] == 1);
 	CHECK(table.linear[record.landHeight[0]] == 1);
 }
+
+TEST_CASE("Native skin profiles retain linear control, wet, detail and thickness maps", "[dx12][materials]")
+{
+	using namespace NativeMaterials;
+	NativeGeometry::MaterialSource material;
+	material.kind = Kind::Skin;
+	material.features = kSkinProfile;
+	material.propertiesPath = "textures\\skin_rfaos.dds";
+	material.featurePath = "textures\\skin_wet.dds";
+	material.feature2Path = "shaders\\skin\\skin_detail_n.dds";
+	material.heightPath = "textures\\skin_thickness.dds";
+	material.pbr.scales = { 0.7f, 0.35f, 0.0278f, 0.15f };
+	TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.materialFeatures == kSkinProfile);
+	CHECK(record.pbrScales == material.pbr.scales);
+	CHECK(table.linear[record.propertiesIndex] == 1);
+	CHECK(table.linear[record.featureIndex] == 1);
+	CHECK(table.linear[record.feature2Index] == 1);
+	CHECK(table.linear[record.heightIndex] == 1);
+}
+
+TEST_CASE("Native hair tangent shift is a linear data texture", "[dx12][materials]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Hair;
+	material.features = NativeMaterials::kHairProfile;
+	material.featurePath = "shaders\\hair\\tangentshift.dds";
+	NativeMaterials::TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.materialFeatures == NativeMaterials::kHairProfile);
+	CHECK(table.linear[record.featureIndex] == 1);
+}

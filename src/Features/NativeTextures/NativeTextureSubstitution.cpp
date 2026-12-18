@@ -438,7 +438,7 @@ namespace NativeTextures
 		result.parameters.coat = color(config->coatColor, sane(config->coatStrength, 1.f, 0.f, 1.f));
 		result.parameters.fuzz = color(config->fuzzColor, sane(config->fuzzWeight, 0.f, 0.f, 1.f));
 		result.parameters.extra = { sane(config->coatRoughness, 1.f, 0.045f, 1.f), sane(config->fuzzRoughness, -1.f, -1.f, 1.f),
-			sane(config->subsurfaceBalance, 0.75f, 0.f, 1.f), 0.f };
+			sane(config->subsurfaceBalance, 0.75f, 0.f, 1.f), sane(config->innerLayerDisplacementOffset, 0.f, -1.f, 1.f) };
 		if (config->thinSurface || config->foliage)
 			result.features |= NativeMaterials::kThin;
 		if (config->foliage)

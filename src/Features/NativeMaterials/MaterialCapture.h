@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../NativeGeometry/NativeGeometryData.h"
+#include "CharacterMaterialCapture.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
 #include "../NativeTextures/NativeTextures.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
@@ -154,10 +155,11 @@ namespace NativeMaterials
 		}
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
 		// Only interpret its slots on world geometry with a valid packed-map source.
-		if (result.kind != Kind::Landscape && property && property->flags.any(Flag::kMenuScreen) && validSource(authoredPaths[kPbrPropertiesSlot]))
+		const auto authoredPbr = result.kind != Kind::Landscape ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
+		if (result.kind != Kind::Landscape && (authoredPbr || (property && property->flags.any(Flag::kMenuScreen))) && validSource(authoredPaths[kPbrPropertiesSlot]))
 			result.kind = Kind::PBR;
 		if (result.kind == Kind::PBR) {
-			if (validSource(authoredPaths[kPbrPropertiesSlot]) && (PackedPbr(authoredPaths[kPbrPropertiesSlot]) || (property && property->flags.any(Flag::kMenuScreen)) || result.propertiesPath.empty()))
+			if (validSource(authoredPaths[kPbrPropertiesSlot]) && (authoredPbr || PackedPbr(authoredPaths[kPbrPropertiesSlot]) || (property && property->flags.any(Flag::kMenuScreen)) || result.propertiesPath.empty()))
 				result.propertiesPath = authoredPaths[kPbrPropertiesSlot];
 			if (validSource(authoredPaths[kPbrHeightSlot])) result.heightPath = authoredPaths[kPbrHeightSlot];
 			if (validSource(authoredPaths[kPbrEmissionSlot])) result.emissionPath = authoredPaths[kPbrEmissionSlot];
@@ -178,10 +180,10 @@ namespace NativeMaterials
 					if (property->flags.any(Flag::kEffectLighting)) result.features |= kPbrFoliage;
 				}
 			}
-			if (auto authored = NativeTextures::GetAuthoredPbr(lighting.textureSet.get())) {
-				result.pbr = authored->parameters;
+			if (authoredPbr) {
+				result.pbr = authoredPbr->parameters;
 				if ((result.features & (kCoat | kHair)) == 0)
-					result.features |= authored->features;
+					result.features |= authoredPbr->features;
 			}
 		}
 		using Feature = RE::BSShaderMaterial::Feature;
@@ -248,6 +250,11 @@ namespace NativeMaterials
 			if (std::isfinite(level))
 				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
 		}
+		if (result.kind == Kind::Skin)
+			CaptureSkin(result, skinTextures ? skinTextures : lighting.textureSet.get(),
+				feature == Feature::kFaceGen || feature == Feature::kFaceGenRGBTint);
+		else if (result.kind == Kind::Hair)
+			CaptureHair(result);
 		result.features |= WinterMaterialFeatures(result.diffusePath,
 			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
 		// Include the effective path even when it came from a live texture binding.

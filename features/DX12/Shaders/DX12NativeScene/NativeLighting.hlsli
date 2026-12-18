@@ -70,8 +70,61 @@ float3 Fresnel(float3 f0, float cosine)
     return f0 + (1.0f - f0) * (a * a * a * a * a);
 }
 
+float NativeSkinSpecular(float roughness, float nv, float nl, float nh)
+{
+    const float a2 = pow(max(roughness, 0.02f), 4.0f);
+    const float d = 1.0f + nh * nh * (a2 - 1.0f);
+    const float k = pow(roughness + 1.0f, 2.0f) * 0.125f;
+    const float g = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
+    return a2 * g / max(NativePi * d * d * 4.0f * nv * nl, 1e-6f);
+}
+
+float NativeLongitudinal(float theta, float center, float width)
+{
+    const float x = (theta - center) / max(width, 0.025f);
+    return exp(-0.5f * x * x) / (2.506628f * max(width, 0.025f));
+}
+
+// Strand-local reflective / transmission / internally reflected lobes.
+// No screen-space light vectors or raster derivatives are required.
+float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light)
+{
+    const float3 t = SafeNormal(m.tangent - m.normal * dot(m.tangent, m.normal), m.tangent);
+    const float3 h = SafeNormal(view + light, m.normal);
+    const float sinV = clamp(dot(t, view), -0.999f, 0.999f);
+    const float sinL = clamp(dot(t, light), -0.999f, 0.999f);
+    const float theta = (asin(sinV) + asin(sinL)) * 0.5f;
+    const float3 lv = SafeNormal(light - t * sinL, m.normal);
+    const float3 vv = SafeNormal(view - t * sinV, m.normal);
+    const float azimuth = dot(lv, vv);
+    const float fiberCos = sqrt(saturate(1.0f - sinL * sinL));
+    const float width = clamp(rsqrt(max(m.hairGloss, 1.0f)), 0.04f, 1.0f);
+    float3 scattering;
+    if (m.hairMode < 0.5f)
+    {
+        const float3 t1 = SafeNormal(t + m.normal * m.hairShift, t);
+        const float3 t2 = SafeNormal(t + m.normal * m.hairShift2, t);
+        const float r = pow(saturate(1.0f - pow(dot(t1, h), 2.0f)), m.hairGloss * 0.5f);
+        const float r2 = pow(saturate(1.0f - pow(dot(t2, h), 2.0f)), m.hairGloss * 0.25f);
+        scattering = (r * m.specular + r2 * 0.5f * m.baseColor) / NativePi;
+    }
+    else
+    {
+        const float f = Fresnel(float3(0.0465f, 0.0465f, 0.0465f), saturate(dot(view, h))).x;
+        const float r = NativeLongitudinal(theta, -0.08f + m.hairShift * 0.2f, width) * (0.25f + 0.75f * saturate(azimuth));
+        const float tt = NativeLongitudinal(theta, 0.04f, width * 0.65f) * (0.25f + 0.75f * saturate(-azimuth));
+        const float trt = NativeLongitudinal(theta, 0.12f + m.hairShift2 * 0.2f, width * 1.5f) * (0.5f + 0.5f * saturate(azimuth));
+        const float3 absorption = exp(-m.hairAbsorption * 2.0f);
+        scattering = (f * r + (1.0f - f) * (1.0f - f) * tt * absorption * m.transmission +
+            f * (1.0f - f) * (1.0f - f) * trt * absorption * absorption) / NativePi;
+    }
+    return max(0.0f, (scattering * m.hairSpecular + m.baseColor * m.hairDiffuse * (1.0f - m.transmission) * 0.25f / NativePi) * fiberCos);
+}
+
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
 {
+    if (m.hair && m.hairGloss > 0.0f && dot(m.tangent, m.tangent) > 0.5f)
+        return NativeHairBRDF(m, view, light);
     const float nv = max(dot(m.normal, view), 1e-4f);
     const float nl = saturate(dot(m.normal, light));
     const float3 halfVector = SafeNormal(view + light, m.normal);
@@ -85,8 +138,8 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light)
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
     const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), vh);
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
-    if (m.hair && dot(m.tangent, m.tangent) > 0.5f)
-        specular *= 0.5f + pow(saturate(1.0f - abs(dot(m.tangent, halfVector))), 8.0f);
+    if (m.kind == MaterialSkin && m.skinSecondaryWeight > 0.0f)
+        specular = lerp(specular, f * NativeSkinSpecular(m.skinSecondaryRoughness, nv, nl, nh), saturate(m.skinSecondaryWeight));
     const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * m.baseColor / NativePi;
     const float scatteringCosine = lerp(nl, saturate(-dot(m.normal, light)), m.subsurfaceBalance);
     const float3 back = m.ior <= 1.0f ? m.scatterColor * m.transmission * scatteringCosine / NativePi : 0.0f;
@@ -142,13 +195,36 @@ float4 NativeAtmosphere(float distance)
     return float4(fog * opacity, 1.0f - opacity);
 }
 
+float NativeReliefVisibility(MaterialSample m, float3 light)
+{
+    if (m.reliefIndex == 0xffffffffu || m.reliefScale <= 0.0f || m.reliefHeight >= 0.999f)
+        return 1.0f;
+    const float facing = dot(light, m.geometricNormal);
+    if (facing <= 0.0f)
+        return 1.0f;
+    const float2 travel = float2(dot(light, m.reliefTangent), dot(light, m.reliefBitangent)) *
+        (0.1f * m.reliefScale / max(0.3f + facing * 0.7f, 0.01f));
+    NativeGeometrySurface s = (NativeGeometrySurface)0;
+    s.heightIndex = m.reliefIndex;
+    s.clampMode = m.reliefClamp;
+    float visibility = 1.0f;
+    [unroll] for (uint i = 1u; i <= 4u; ++i)
+    {
+        const float h = lerp(m.reliefHeight, 1.0f, float(i) * 0.25f);
+        const float sampled = NativeMeshHeight(s, m.reliefUv + travel * (h - m.reliefHeight), m.reliefMip, m.reliefAlpha != 0u);
+        if (isfinite(sampled))
+            visibility = min(visibility, 1.0f - smoothstep(0.03f, 0.12f, sampled - h));
+    }
+    return visibility;
+}
+
 float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
 {
     float3 result = 0.0f;
     if (any(SunColor.rgb > 0.0f))
     {
         const float3 l = SafeNormal(SunDirection.xyz, float3(0, 0, 1));
-        const float3 brdf = EvaluateBRDF(m, view, l);
+        const float3 brdf = EvaluateBRDF(m, view, l) * (shadows ? NativeReliefVisibility(m, l) : 1.0f);
         if (any(brdf > 0.0f))
             result += brdf * SunColor.rgb * (shadows ? VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
     }
@@ -236,7 +312,7 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
     distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
-    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, shadows, false);
+    const MaterialSample m = EvaluateMaterial(hit, -direction, ray.Origin + direction * hit.distance, false, shadows);
     const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao * (1.0f - m.metallic) *
         (1.0f - m.transmission) + DirectLighting(m, ray.Origin + direction * hit.distance, -direction, shadows);
     const float4 atmosphere = NativeAtmosphere(hit.distance);

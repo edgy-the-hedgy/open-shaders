@@ -20,6 +20,13 @@ struct MaterialSample
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
     float coatSpecular, fuzzRoughness, subsurfaceBalance;
+    float skinSecondaryRoughness, skinSecondaryWeight;
+    float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
+    float3 hairAbsorption;
+    uint reliefIndex, reliefClamp, reliefAlpha;
+    float2 reliefUv;
+    float reliefHeight, reliefScale, reliefMip;
+    float3 reliefTangent, reliefBitangent;
     uint kind;
     bool hair;
 };
@@ -64,6 +71,7 @@ float NativeMeshHeight(NativeGeometrySurface surface, float2 uv, float mip, bool
 }
 
 #define NATIVE_MESH_MARCH_NAME NativeMeshMarch
+#define NATIVE_MESH_MARCH_CONTACT
 #define NATIVE_MESH_MARCH_ARGUMENTS NativeGeometrySurface surface, bool alpha, float refHeight
 #define NATIVE_MESH_MARCH_MIN_STEPS 12.0f
 #define NATIVE_MESH_MARCH_REFERENCE refHeight
@@ -142,14 +150,20 @@ float NativeParallaxMip(float2 dx, float2 dy, float2 dimensions)
 }
 
 float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTriangle, float2 uv,
-    float3 view, float3 geometricNormal, float3 smoothNormal, float3 position, out float materialMip, out float parallaxPixels)
+    float3 view, float3 geometricNormal, float3 smoothNormal, float3 position, bool cameraFootprint, float rayDistance, out float materialMip, out float parallaxPixels, out float2 contact)
 {
     materialMip = parallaxPixels = 0.0f;
+    contact = 0.0f;
     if (surface.heightIndex >= DiffuseCount || DiffuseReady.Load(surface.heightIndex * 4u) == 0u)
         return uv;
     float2 dx, dy;
-    if (!NativeParallaxFootprint(uvTriangle, position, dx, dy))
-        return uv;
+    if (!cameraFootprint || !NativeParallaxFootprint(uvTriangle, position, dx, dy))
+    {
+        // Secondary paths have no screen derivatives. Estimate a ray cone from hit distance and local UV density.
+        const float cone = max(rayDistance, 1.0f) / max(float(Size.y), 1.0f);
+        dx = uvTriangle.uv1 * cone / max(length(uvTriangle.e1), 1e-4f);
+        dy = uvTriangle.uv2 * cone / max(length(uvTriangle.e2), 1e-4f);
+    }
     uint width, height, levels;
     const uint heightIndex = NonUniformResourceIndex(surface.heightIndex);
     DiffuseTextures[heightIndex].GetDimensions(0u, width, height, levels);
@@ -158,7 +172,7 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
     materialMip = NativeParallaxMip(dx, dy, float2(width, height));
     const float facing = saturate(dot(view, geometricNormal));
     float scale = NativeParallax::Strength(facing, materialMip);
-    if (surface.materialKind == MaterialPBR)
+    if (surface.materialKind == MaterialPBR || surface.materialKind == MaterialLandscape)
         scale *= surface.pbrScales.z;
     // Avoid sweeping a clamped texture's border across its visible surface.
     if ((surface.clampMode & 2u) == 0u)
@@ -191,15 +205,17 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
     const float mip = min(max(materialMip, alpha ? 1.0f : 0.0f), float(levels - 1u));
     // Center at the authored mean when the mip chain reaches 1x1; a flat map then cannot slide.
     const bool completeMips = (max(width, height) >> min(levels - 1u, 31u)) <= 1u;
-    const float referenceHeight = completeMips ? (alpha ? coarse.a : coarse.r) : 0.5f;
-    const float2 displaced = NativeMeshMarch(uv, tangentView, scale, mip, flatten, 1.0f, surface, alpha, referenceHeight);
+    const float referenceHeight = saturate((completeMips ? (alpha ? coarse.a : coarse.r) : 0.5f) +
+        ((surface.materialFeatures & 16384u) != 0u ? surface.pbrExtra.w : 0.0f));
+    const float2 displaced = NativeMeshMarch(uv, tangentView, scale, mip, flatten, 1.0f, surface, alpha, referenceHeight, contact);
+    contact.y = contact.y > 0.0f ? scale : 0.0f;
     const float uvPerPixel = max(length(dx), length(dy));
     parallaxPixels = length(displaced - uv) / max(uvPerPixel, 1e-6f);
     return displaced;
 }
 
 bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
-    float3 tangent, float3 bitangent, inout MaterialSample m)
+    float3 tangent, float3 bitangent, NativeUvTriangle layerTriangle, bool relief, float3 view, float3 position, bool primary, inout MaterialSample m)
 {
     if ((s.flags & (kGeometryHasLandWeights | kGeometryAlphaBaked)) != kGeometryHasLandWeights ||
         s.landWeightOffset == 0xffffffffu)
@@ -235,17 +251,28 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         const float4 scales = layer == 0u ? s.pbrScales : s.landPbrScales[max(layer, 1u) - 1u];
         // Native height-aware blend: retain the engine's six authored weights,
         // favour locally raised surfaces without displacing their primary rays.
+        float2 layerUv = uv;
+        float layerMip = 0.0f, offsetPixels = 0.0f;
+        float2 contact;
+        if (relief && heightIndex != 0xffffffffu)
+        {
+            NativeGeometrySurface layerSurface = s;
+            layerSurface.heightIndex = heightIndex;
+            layerSurface.pbrScales = scales;
+            layerUv = MaterialParallaxUV(layerSurface, layerTriangle, uv, view, m.geometricNormal, m.normal, position, primary, hit.distance, layerMip, offsetPixels, contact);
+            m.parallaxPixels = max(m.parallaxPixels, offsetPixels);
+        }
         float4 heightTexel;
-        if (MaterialMap(s, heightIndex, uv, heightTexel))
+        if (MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel))
             weight *= exp2(clamp((heightTexel.r - 0.5f) * scales.z * 2.0f, -2.0f, 2.0f));
         float4 color;
-        if (!MaterialMap(s, diffuseIndex, uv, color))
+        if (!MaterialMapLevel(s, diffuseIndex, layerUv, layerMip, color))
             continue;
         diffuse += max(color.rgb, 0.0f) * weight;
         total += weight;
         float layerRoughness = 0.72f;
         float4 normalTexel;
-        if (MaterialMap(s, normalIndex, uv, normalTexel))
+        if (MaterialMapLevel(s, normalIndex, layerUv, layerMip, normalTexel))
         {
             const float2 xy = normalTexel.xy * 2.0f - 1.0f;
             normal += float3(xy, sqrt(saturate(1.0f - dot(xy, xy)))) * weight;
@@ -253,7 +280,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
             normalTotal += weight;
         }
         float4 packed;
-        if (MaterialMap(s, propertiesIndex, uv, packed))
+        if (MaterialMapLevel(s, propertiesIndex, layerUv, layerMip, packed))
         {
             roughness += clamp(packed.r * scales.x, 0.045f, 1.0f) * weight;
             metallic += saturate(packed.g) * weight;
@@ -293,6 +320,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
 {
     MaterialSample m = (MaterialSample)0;
     m.baseColor = 0.5f;
+    m.reliefIndex = 0xffffffffu;
     m.roughness = 0.72f;
     m.ao = 1.0f;
     m.specular = 0.04f;
@@ -331,7 +359,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         ApplyWaterMaterial(m, worldPosition, hit.distance);
         return m;
     }
-    if (m.kind != MaterialPBR)
+    if (m.kind == MaterialPBR)
+        m.specular = saturate(s.pbrScales.y);
+    else
     {
         m.roughness = clamp(float(s.materialGloss & 65535u) / 65535.0f, 0.045f, 1.0f);
         m.specular = float(s.materialGloss >> 16u) / 65535.0f;
@@ -357,10 +387,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     const bool parallax = allowParallax && s.heightIndex != 0xffffffffu &&
         (m.kind == MaterialParallax || m.kind == MaterialComplex || m.kind == MaterialPBR);
     const bool missingFrame = dot(tangent, tangent) < 0.5f &&
-        (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape);
+        (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape || m.kind == MaterialHair || m.kind == MaterialSkin);
     float materialMip = 0.0f;
-    NativeUvTriangle uvTriangle;
-    if ((parallax || missingFrame) && ReadUvTriangle(hit, s, a, b, c, uvTriangle))
+    NativeUvTriangle uvTriangle = (NativeUvTriangle)0;
+    const bool terrainRelief = allowParallax && m.kind == MaterialLandscape;
+    const bool hasTriangle = (parallax || missingFrame || terrainRelief || m.kind == MaterialSkin || m.kind == MaterialHair) && ReadUvTriangle(hit, s, a, b, c, uvTriangle);
+    if (hasTriangle)
     {
         if (missingFrame && !DeriveUvFrame(uvTriangle, m.normal, tangent, bitangent))
             tangent = bitangent = 0.0f;
@@ -373,12 +405,23 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 const float eta = (1.0f - f) / (1.0f + f);
                 reliefView = SafeNormal(-refract(-view, m.normal, eta), view);
             }
-            uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, worldPosition, materialMip, m.parallaxPixels);
+            float2 contact;
+            uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, worldPosition, primary, hit.distance, materialMip, m.parallaxPixels, contact);
+            if (contact.y > 0.0f && DeriveUvFrame(uvTriangle, m.geometricNormal, m.reliefTangent, m.reliefBitangent))
+            {
+                m.reliefUv = uv;
+                m.reliefHeight = contact.x;
+                m.reliefScale = contact.y;
+                m.reliefMip = materialMip;
+                m.reliefIndex = s.heightIndex;
+                m.reliefClamp = s.clampMode;
+                m.reliefAlpha = s.materialFeatures & MaterialHeightAlpha;
+            }
         }
     }
     m.tangent = tangent;
     float4 texel;
-    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, m);
+    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
     if (!landscape && SampleSourceDiffuseLevel(s, uv, materialMip, texel))
         m.baseColor = max(texel.rgb, 0.0f);
     const float3 vertexColor = (s.flags & kGeometryHasColor) != 0u ?
@@ -390,15 +433,18 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.baseColor *= lerp(1.0f, tint, vertexColor.g);
     else
         m.baseColor *= vertexColor;
+    float nativeSpecularMask = 1.0f;
     const bool modelSpace = (s.materialFeatures & 128u) != 0u;
     if (!landscape && modelSpace && (s.flags & kGeometryPosedAttributes) == 0u && MaterialMapLevel(s, s.normalIndex, uv, materialMip, texel))
     {
+        nativeSpecularMask = texel.a;
         const float3 mapped = SafeNormal(TransformEdge(s, texel.xyz * 2.0f - 1.0f), m.normal);
         if (dot(mapped, m.geometricNormal) > 0.0f)
             m.normal = mapped;
     }
     else if (!landscape && !modelSpace && dot(tangent, tangent) > 0.5f && MaterialMapLevel(s, s.normalIndex, uv, materialMip, texel))
     {
+        nativeSpecularMask = texel.a;
         const float2 xy = texel.xy * 2.0f - 1.0f;
         const float3 tn = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
         const float3 mapped = SafeNormal(tangent * tn.x + bitangent * tn.y + m.normal * tn.z, m.normal);
@@ -494,19 +540,101 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if ((flags & 32768u) != 0u && MaterialMapLevel(s, s.heightIndex, uv, materialMip, texel))
                 m.fuzzRoughness = saturate(texel.g);
         }
+        if ((flags & 65536u) != 0u && (flags & 1u) == 0u)
+        {
+            m.transmission = 0.35f;
+            m.scatterColor = m.baseColor;
+        }
         // TruePBR thin surfaces are sheets, not dielectric volumes. Keep
         // their scattering in the direct/indirect diffuse lobes, not refraction.
         m.hair = (flags & 16u) != 0u;
+        if (m.hair)
+        {
+            m.hairGloss = max(2.0f, 2.0f / max(m.roughness * m.roughness, 0.01f) - 2.0f);
+            m.hairMode = m.hairSpecular = m.hairDiffuse = 1.0f;
+            m.hairAbsorption = -log(clamp(m.baseColor, 0.02f, 0.999f));
+        }
     }
     if (m.kind == MaterialSkin)
     {
-        m.roughness = max(m.roughness, 0.35f);
-        m.transmission = 0.12f;
+        if ((s.materialFeatures & 131072u) != 0u)
+        {
+            m.baseColor *= s.pbrSubsurface.w;
+            m.roughness = s.pbrScales.x;
+            m.skinSecondaryRoughness = s.pbrScales.y;
+            m.skinSecondaryWeight = s.pbrScales.w;
+            m.specular = saturate(s.pbrScales.z * nativeSpecularMask * s.pbrCoat.w);
+            m.fuzz = s.pbrFuzz.x * s.pbrFuzz.z;
+            m.fuzzRoughness = s.pbrFuzz.y;
+            m.fuzzColor = m.baseColor;
+            if (MaterialMapLevel(s, s.propertiesIndex, uv, materialMip, texel))
+            {
+                m.roughness = texel.r * s.pbrCoat.x;
+                m.skinSecondaryRoughness = texel.r * s.pbrCoat.y;
+                m.fuzz *= saturate(texel.g);
+                m.ao = saturate(texel.b);
+                m.specular = saturate(0.08f * texel.a * s.pbrCoat.z);
+            }
+            const float edge = pow(1.0f - saturate(dot(m.normal, view)), 2.0f) * s.pbrSubsurface.z;
+            m.roughness = clamp(m.roughness + edge, 0.02f, 1.0f);
+            m.skinSecondaryRoughness = clamp(m.skinSecondaryRoughness + edge, 0.02f, 1.0f);
+            float thickness = 1.0f;
+            if (MaterialMapLevel(s, s.heightIndex, uv, materialMip, texel))
+                thickness = 1.0f - saturate(texel.r);
+            m.transmission = saturate(s.pbrSubsurface.x * exp(-thickness / max(s.pbrSubsurface.y, 0.001f)));
+            m.scatterColor = m.baseColor * float3(1.0f, 0.55f, 0.35f);
+            m.subsurfaceBalance = 0.5f;
+            // Blend detail in a basis reprojected onto the mapped normal, including model-space heads.
+            float3 skinTangent = SafeNormal(tangent - m.normal * dot(tangent, m.normal), 0.0f);
+            if (dot(skinTangent, skinTangent) > 0.5f)
+            {
+                float3 skinBitangent = cross(m.normal, skinTangent) * (dot(cross(m.normal, skinTangent), bitangent) < 0.0f ? -1.0f : 1.0f);
+                float4 detailMask, detailNormal;
+                if (MaterialMapLevel(s, s.feature2Index, uv, materialMip, detailMask) &&
+                    MaterialMapLevel(s, s.feature2Index, uv * s.pbrExtra.y, materialMip, detailNormal))
+                {
+                    float2 xy = (detailNormal.xy * 2.0f - 1.0f) * s.pbrExtra.x * detailMask.a;
+                    const float3 mapped = SafeNormal(m.normal + skinTangent * xy.x + skinBitangent * xy.y, m.normal);
+                    if (dot(mapped, m.geometricNormal) > 0.0f) m.normal = mapped;
+                }
+                float wetness = saturate(s.pbrExtra.w * s.pbrExtra.z);
+                if (MaterialMapLevel(s, s.featureIndex, uv, materialMip, texel))
+                {
+                    wetness *= texel.a;
+                    float2 xy = (texel.xy * 2.0f - 1.0f) * wetness;
+                    const float3 mapped = SafeNormal(m.normal + skinTangent * xy.x + skinBitangent * xy.y, m.normal);
+                    if (dot(mapped, m.geometricNormal) > 0.0f) m.normal = mapped;
+                }
+                m.roughness = lerp(m.roughness, 0.18f, wetness);
+                m.skinSecondaryRoughness = lerp(m.skinSecondaryRoughness, 0.08f, wetness);
+            }
+        }
+        else
+        {
+            m.roughness = max(m.roughness, 0.35f);
+            m.transmission = 0.12f;
+        }
     }
     else if (m.kind == MaterialHair)
     {
         m.roughness = max(m.roughness, 0.3f);
         m.transmission = 0.18f;
+        if ((s.materialFeatures & 262144u) != 0u)
+        {
+            m.hairGloss = s.pbrScales.x;
+            m.hairSpecular = s.pbrScales.y;
+            m.hairDiffuse = s.pbrScales.z;
+            m.hairMode = s.pbrScales.w;
+            const float luminance = dot(m.baseColor, float3(0.2126f, 0.7152f, 0.0722f));
+            m.baseColor = max(lerp(luminance.xxx, m.baseColor, s.pbrExtra.z) * s.pbrCoat.x, 0.0f);
+            float shift = 0.0f;
+            if (MaterialMapLevel(s, s.featureIndex, uv, materialMip, texel))
+                shift = texel.r * 2.0f - 1.0f;
+            m.hairShift = s.pbrExtra.x * shift;
+            m.hairShift2 = s.pbrExtra.y * shift;
+            m.hairAbsorption = -log(clamp(m.baseColor, 0.02f, 0.999f));
+            m.transmission = saturate(0.18f * s.pbrExtra.w);
+        }
     }
     else if (m.kind == MaterialEye)
     {
