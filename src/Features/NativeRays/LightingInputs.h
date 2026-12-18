@@ -58,6 +58,7 @@ namespace NativeRays
 		bool UsesSpatialCache() const { return radianceCache == RadianceCacheMode::NativeSpatial; }
 		SamplingPolicy sampling;
 		bool amdRayRegeneration = false;
+		std::array<float, 12> transportTuning{};
 		bool nativeReconstruction = true, eyeAdaptation = false;
 		std::array<float, 5> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f };
 		std::array<float, 4> rayTuning{ 8192.f, 0.025f, 0.05f, 8.f };

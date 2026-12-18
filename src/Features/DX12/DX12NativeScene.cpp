@@ -217,6 +217,26 @@ namespace
 		{ "TemporalDepthTolerance", "Temporal relative depth tolerance", 0.05f, 0.005f, 0.2f },
 		{ "HistoryAge", "Maximum history frames", 8.f, 1.f, 32.f }
 	};
+	constexpr NativeTuningControl transportControls[]{
+		{ "RayOriginBias", "Ray origin bias", 0.2f, 0.005f, 2.f },
+		{ "TransparencyLayers", "Transparent continuation layers", 4.f, 1.f, 16.f },
+		{ "TransparencyCutoff", "Remaining light cutoff", 0.002f, 0.f, 0.1f },
+		{ "TraceSunShadows", "Trace sun shadows", 1.f, 0.f, 1.f },
+		{ "CacheMinRoughness", "Minimum roughness", 0.45f, 0.f, 1.f },
+		{ "CacheMaxMetallic", "Maximum metallic", 0.5f, 0.f, 1.f },
+		{ "CacheMaxTransmission", "Maximum transmission", 0.1f, 0.f, 1.f },
+		{ "CacheHistoryWeight", "Refresh history weight", 0.5f, 0.f, 0.99f },
+		{ "AmdMinRoughness", "Minimum roughness", 0.35f, 0.f, 1.f },
+		{ "AmdMaxMetallic", "Maximum metallic", 0.2f, 0.f, 1.f },
+		{ "AmdRadianceLimit", "Training and prediction radiance limit", 64.f, 1.f, 1024.f },
+		{ "CachePhaseSampling", "Rotate 2x2 tracing phases", 1.f, 0.f, 1.f }
+	};
+	void DrawTransportSwitch(size_t index, std::atomic<float>& value)
+	{
+		bool enabled = value.load(std::memory_order_relaxed) >= 0.5f;
+		if (ImGui::Checkbox(transportControls[index].label, &enabled))
+			value.store(enabled ? 1.f : 0.f, std::memory_order_relaxed);
+	}
 	constexpr NativeTuningControl cacheControls[]{
 		{ "CacheCellSize", "World cell size", 16.f, 2.f, 128.f },
 		{ "CacheAge", "Maximum sample age", 7.f, 0.f, 32.f },
@@ -261,7 +281,15 @@ void DX12NativeScene::DrawRaySettings()
 			nativeSamples[i].store(count, std::memory_order_relaxed);
 	}
 	DrawTuning(rayControls[0], rayTuning[0], true);
+	for (size_t i = 0; i < 3; ++i)
+		DrawTuning(transportControls[i], transportTuning[i], i == 1);
+	DrawTransportSwitch(3, transportTuning[3]);
 	ImGui::BeginDisabled(!reconstruction);
+	bool rr = experimentalRR.load(std::memory_order_relaxed);
+	if (ImGui::Checkbox("Test FSR Ray Regeneration", &rr))
+		experimentalRR.store(rr, std::memory_order_relaxed);
+	if (rr && reconstruction && !primaryVisibility.GetStatus().value("amdRayRegenerationMask", 0u))
+		ImGui::TextDisabled("No RR signals active. Using native reconstruction.");
 	for (size_t i = 1; i < std::size(rayControls); ++i)
 		DrawTuning(rayControls[i], rayTuning[i], i == 3);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
@@ -288,10 +316,15 @@ void DX12NativeScene::DrawRadianceCacheSettings()
 	if (cache == int(RadianceCacheMode::NativeSpatial)) {
 		for (size_t i = 0; i < 3; ++i)
 			DrawTuning(cacheControls[i], cacheTuning[i], i != 0);
+		for (size_t i = 4; i < 8; ++i)
+			DrawTuning(transportControls[i], transportTuning[i], false);
+		DrawTransportSwitch(11, transportTuning[11]);
 		ImGui::TextDisabled("Cache entries: 65536");
 	} else if (cache == int(RadianceCacheMode::AmdFsr)) {
 		for (size_t i = 3; i < std::size(cacheControls); ++i)
 			DrawTuning(cacheControls[i], cacheTuning[i], true);
+		for (size_t i = 8; i < 11; ++i)
+			DrawTuning(transportControls[i], transportTuning[i], false);
 		const auto info = primaryVisibility.GetStatus();
 		ImGui::Text("AMD model epochs: %u", info.value("amdCacheFrames", 0u));
 		if (!info.value("amdCacheActive", false))
@@ -558,6 +591,12 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
 	nativeReconstruction.store(profile.value("NativeReconstruction", true), std::memory_order_relaxed);
+	experimentalRR.store(profile.value("ExperimentalRayRegeneration", false), std::memory_order_relaxed);
+	for (size_t i = 0; i < std::size(transportControls); ++i) {
+		const auto& c = transportControls[i];
+		const float v = profile.value(c.key, c.initial);
+		transportTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
+	}
 	eyeAdaptation.store(profile.value("NativeEyeAdaptation", false), std::memory_order_relaxed);
 	for (size_t i = 0; i < std::size(exposureControls); ++i) {
 		const auto& c = exposureControls[i];
@@ -609,6 +648,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "RuntimeUnificationRadius", instance ? instance->runtimeUnificationRadius.load(std::memory_order_relaxed) : SettingsDefaults::runtimeRadius },
 		{ "PreparedExclusionRadius", instance ? instance->preparedExclusionRadius.load(std::memory_order_relaxed) : SettingsDefaults::preparedRadius },
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
+		{ "ExperimentalRayRegeneration", instance && instance->experimentalRR.load(std::memory_order_relaxed) },
 		{ "NativeReconstruction", !instance || instance->nativeReconstruction.load(std::memory_order_relaxed) },
 		{ "RadianceCacheMode", uint32_t(instance ? instance->radianceCache.load(std::memory_order_relaxed) : NativeRays::RadianceCacheMode::NativeSpatial) },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
@@ -623,6 +663,8 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 	output["NativeEyeAdaptation"] = instance && instance->EyeAdaptationEnabled();
 	for (size_t i = 0; i < std::size(exposureControls); ++i)
 		output[exposureControls[i].key] = instance ? instance->exposureTuning[i].load(std::memory_order_relaxed) : exposureControls[i].initial;
+	for (size_t i = 0; i < std::size(transportControls); ++i)
+		output[transportControls[i].key] = instance ? instance->transportTuning[i].load(std::memory_order_relaxed) : transportControls[i].initial;
 	for (size_t i = 0; i < std::size(rayControls); ++i)
 		output[rayControls[i].key] = instance ? instance->rayTuning[i].load(std::memory_order_relaxed) : rayControls[i].initial;
 	for (size_t i = 0; i < std::size(cacheControls); ++i)
@@ -842,8 +884,10 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
-	lighting.amdRayRegeneration = false; // Experimental provider retained, but deferred.
 	lighting.nativeReconstruction = nativeReconstruction.load(std::memory_order_relaxed);
+	lighting.amdRayRegeneration = lighting.nativeReconstruction && experimentalRR.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < lighting.transportTuning.size(); ++i)
+		lighting.transportTuning[i] = transportTuning[i].load(std::memory_order_relaxed);
 	lighting.eyeAdaptation = EyeAdaptationEnabled();
 	for (size_t i = 0; i < lighting.exposureTuning.size(); ++i)
 		lighting.exposureTuning[i] = exposureTuning[i].load(std::memory_order_relaxed);

@@ -60,10 +60,11 @@ namespace DX12Native
 			std::array<float, 4> winterAngles{}, winterClimate{}, winterMap{}, winterMainTint{}, winterAltTint{}, winterOptions{};
 			std::array<uint32_t, 8> winterTextureIndices{};
 			std::array<float, 4> amdCacheOrigin{}, rayTuning{}, cacheTuning{}, exposureSettings{}, exposureTemporal{};
+			std::array<float, 12> transportTuning{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 848);
+		static_assert(sizeof(Constants) == 896);
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -280,6 +281,7 @@ namespace DX12Native
 			bool regenerationRequested = false, filterEnabled = true;
 			std::array<float, 4> rayTuning{};
 			std::array<float, 6> cacheTuning{};
+			std::array<float, 12> transportTuning{};
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
@@ -1039,7 +1041,7 @@ namespace DX12Native
 					frame->radiance = radiance;
 					if (radiance && (!radiance->identity || *radiance->identity != camera.identity)) {
 						const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
-						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope &&
+						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope && radiance->transportTuning == lighting.transportTuning &&
 							radiance->samplingKey == (lighting.sampling.Pack() | (uint32_t(lighting.radianceCache) << 16)) &&
 							NativeRays::ConsecutiveRadianceFrame(radiance->identity->frame, radiance->identity->generation,
 								camera.identity.frame, camera.identity.generation, camera.historyValid);
@@ -1049,6 +1051,7 @@ namespace DX12Native
 							radiance->cacheInitialized = false;
 						radiance->geometryRevision = geometryRevision;
 						radiance->samplingKey = lighting.sampling.Pack() | (uint32_t(lighting.radianceCache) << 16);
+						radiance->transportTuning = lighting.transportTuning;
 						radiance->scope = frameScope;
 						radiance->current ^= 1u;
 						radiance->identity = camera.identity;
@@ -1103,6 +1106,7 @@ namespace DX12Native
 					constants.guidePadding[0] = camera.identity.frame;
 					constants.guidePadding[1] = lighting.sampling.Pack();
 					constants.rayTuning = lighting.rayTuning;
+					constants.transportTuning = lighting.transportTuning;
 					std::copy_n(lighting.exposureTuning.begin(), 4, constants.exposureSettings.begin());
 					constants.exposureTemporal = { lighting.exposureTuning[4], std::clamp(camera.temporal.frameTimeMs * 0.001f, 0.f, 0.25f),
 						exposureContinuous ? 1.f : 0.f, 0.f };
@@ -1441,6 +1445,8 @@ namespace DX12Native
 				current->mailbox->format == format &&
 				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
 				current->offeredLighting.particles == lighting.particles &&
+				current->offeredLighting.amdRayRegeneration == lighting.amdRayRegeneration &&
+				current->offeredLighting.transportTuning == lighting.transportTuning &&
 				current->offeredLighting.nativeReconstruction == lighting.nativeReconstruction &&
 				current->offeredLighting.sampling.Pack() == lighting.sampling.Pack() &&
 				current->offeredLighting.sampling.PackLayout() == lighting.sampling.PackLayout() &&

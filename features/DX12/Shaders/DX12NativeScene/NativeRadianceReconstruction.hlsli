@@ -238,7 +238,7 @@ void ApplyAmdCacheRayGen()
     const uint raw = NativeSignalAddress(pixel, 2u);
     const float3 current = UnpackRadiance(RawRadiance.Load(raw));
     // Replace just the queried secondary sample and keep its existing path throughput.
-    const float3 delta = (min(estimate, 64.0f) - original) * weight;
+    const float3 delta = (min(estimate, AmdTuning.z) - original) * weight;
     RawRadiance.Store(raw, PackRadiance(max(current + delta, 0.0f)));
 }
 

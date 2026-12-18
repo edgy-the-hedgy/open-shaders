@@ -69,6 +69,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 AmdCacheOrigin;
     float4 RayTuning, CacheTuning;
     float4 ExposureSettings, ExposureTemporal;
+    float4 TransportTuning, SpatialTuning, AmdTuning;
 };
 
 struct PrimaryPayload

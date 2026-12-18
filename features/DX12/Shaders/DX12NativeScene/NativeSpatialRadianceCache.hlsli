@@ -24,8 +24,8 @@ bool NativeCacheKey(PrimaryPayload hit, MaterialSample m, float3 p, out uint2 ke
     key = 0u;
     address = 0u;
     if ((GuideFlags & kNativeCacheEnabled) == 0u || GuidePadding.x == 0xffffffffu ||
-        (hit.surface & kPrimaryDynamicSurfaceBit) != 0u || m.roughness < 0.45f ||
-        m.metallic > 0.5f || m.transmission > 0.1f || !all(isfinite(p)))
+        (hit.surface & kPrimaryDynamicSurfaceBit) != 0u || m.roughness < SpatialTuning.x ||
+        m.metallic > SpatialTuning.y || m.transmission > SpatialTuning.z || !all(isfinite(p)))
         return false;
     NativeGeometrySurface s;
     uint primitive, firstVertex, buffer;
@@ -50,7 +50,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     sampled = 1u;
     // Rotate one of four 2x2 phases. Without reconstruction trace every pixel
     // that cannot reuse a cache value, preserving raw-mode lighting.
-    const bool trace = (GuideFlags & kNativeFilterEnabled) == 0u || (GuideFlags & kNativeCacheEnabled) == 0u ||
+    const bool trace = AmdTuning.w < 0.5f || (GuideFlags & kNativeFilterEnabled) == 0u || (GuideFlags & kNativeCacheEnabled) == 0u ||
         ((pixel.x & 1u) | ((pixel.y & 1u) << 1u)) == (GuidePadding.x & 3u);
     if (!NativeCacheKey(hit, m, p, key, address))
     {
@@ -90,7 +90,7 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
         value = SampleDiffuse(m, p, pixel);
         if (usable && previousAge < uint(CacheTuning.y))
         {
-            value = lerp(value, estimate, 0.5f);
+            value = lerp(value, estimate, SpatialTuning.w);
             samples = min(previousSamples + 1u, 4u);
         }
     }

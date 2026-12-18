@@ -29,7 +29,7 @@ bool NativeSignalActive(uint2 pixel, uint signal)
     return (layout & 1u) == 0u || ((pixel.x + pixel.y + frame) & 1u) == 0u;
 }
 
-static const float NativeRayBias = 0.2f;
+#define NativeRayBias (TransportTuning.x)
 #define NativeSecondaryReach (max(RayTuning.x, 1.0f))
 
 PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
@@ -252,7 +252,7 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
         const float3 brdf = ((activeLobes & 1u) != 0u ? diffuse : 0.0f) + ((activeLobes & 2u) != 0u ? total - diffuse : 0.0f);
         if (any(brdf > 0.0f))
         {
-            const float3 scale = SunColor.rgb * (shadows ? NativeReliefVisibility(m, l) * VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
+            const float3 scale = SunColor.rgb * (shadows && TransportTuning.w >= 0.5f ? NativeReliefVisibility(m, l) * VisibilityToLight(p, m.geometricNormal, l, NativeSecondaryReach * 8.0f) : 1.0f);
             result += brdf * scale;
             if ((activeLobes & 1u) != 0u) diffuseResult += diffuse * scale;
         }
@@ -360,7 +360,7 @@ float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, b
     distance = -1.0f;
     // Bounded front-to-back source-over composition. No recursion or new
     // pipeline state: the same hit supplies opacity and authored lighting.
-    [loop] for (uint layer = 0u; layer < 4u; ++layer)
+    [loop] for (uint layer = 0u; layer < uint(TransportTuning.y); ++layer)
     {
         const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
@@ -379,7 +379,7 @@ float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, b
         const float opacity = NativeSamples(3u) == 0u ? 1.0f : saturate(m.sheetOpacity);
         accumulated += throughput * (local * opacity * atmosphere.w + atmosphere.rgb);
         throughput *= (m.additiveEffect && NativeSamples(3u) != 0u ? 1.0f : 1.0f - opacity) * atmosphere.w;
-        if (throughput <= 0.002f) return accumulated;
+        if (throughput <= TransportTuning.z) return accumulated;
         const float remaining = ray.TMax - hit.distance - NativeRayBias;
         if (remaining <= NativeRayBias) break;
         ray = SecondaryRay(q, m.geometricNormal, direction, remaining);
@@ -443,8 +443,8 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
     const float3 position = (q - AmdCacheOrigin.xyz) * AmdCacheOrigin.w + 0.5f;
     // Keep fine specular transport, emissive geometry, and out-of-volume samples analytic.
     bool query = false;
-    if (all(position >= 0.0f) && all(position <= 1.0f) && m.roughness >= 0.35f &&
-        m.metallic < 0.2f && m.ior <= 1.0f && !m.hair && !any(m.emission > 0.0f) &&
+    if (all(position >= 0.0f) && all(position <= 1.0f) && m.roughness >= AmdTuning.x &&
+        m.metallic <= AmdTuning.y && m.ior <= 1.0f && !m.hair && !any(m.emission > 0.0f) &&
         all(isfinite(local)))
     {
         const uint pixelIndex = pixel.x + pixel.y * Size.x;
@@ -462,7 +462,7 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
             local = m.emission + DirectLighting(m, q, -direction, true) + incoming * throughput;
             AmdSampleCounters.InterlockedAdd(4u, 1u, slot);
             StoreAmdInput(AmdTrainInput, slot, position, m, -direction);
-            AmdTrainTarget.Store3(slot * 12u, asuint(all(isfinite(local)) ? clamp(local, 0.0f, 64.0f) : 0.0f));
+            AmdTrainTarget.Store3(slot * 12u, asuint(all(isfinite(local)) ? clamp(local, 0.0f, AmdTuning.z) : 0.0f));
             return local * atmosphere.w + atmosphere.rgb;
         }
         else
