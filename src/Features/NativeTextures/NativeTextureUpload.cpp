@@ -139,130 +139,205 @@ namespace NativeTextures
 			});
 	}
 
-	std::shared_ptr<TextureUpload> UploadOriginalTexture(ID3D12Device* device, ID3D12CommandQueue* queue,
-		const std::string& path, const DirectX::TexMetadata& expected, bool& deferred)
+	bool ReadOriginalTexture(TextureSource& source)
 	{
-		ZoneScopedN("NativeTextures::UploadOriginal");
-		deferred = false;
-		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-			!MaterialFormatEligible(expected.format) ||
-			(!expected.IsCubemap() && !SourceDimensionsEligible(expected)) ||
-			(expected.IsCubemap() && expected.arraySize != 6) || DX12Native::GpuDeviceRemoved(device))
-			return {};
+		ZoneScopedN("NativeTextures::ReadDDS");
+		RE::BSResourceNiBinaryStream stream(source.path);
+		if (!stream.good() || !stream.stream || stream.stream->totalSize != source.bytes ||
+			!MaterialSourceEligible(source.metadata, source.bytes))
+			return false;
+		source.encoded.resize(size_t(source.bytes));
+		return !!stream.read(source.encoded.data(), uint32_t(source.bytes));
+	}
 
-		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ expected.format };
-		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
-			!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
-			return {};
-		const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DirectX::MakeTypeless(expected.format), expected.width,
-			uint32_t(expected.height), uint16_t(expected.arraySize), uint16_t(expected.mipLevels));
-		const uint32_t mips = uint32_t(expected.mipLevels);
-		const uint32_t count = mips * uint32_t(expected.arraySize);
-		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
-		std::vector<UINT> rows(count);
-		std::vector<UINT64> rowBytes(count);
-		uint64_t stagingSize = 0;
-		device->GetCopyableFootprints(&desc, 0, count, 0, footprints.data(), rows.data(), rowBytes.data(), &stagingSize);
-		if (!stagingSize || stagingSize > kMaxStagingBytes)
-			return {};
-		const auto stagingDesc = CD3DX12_RESOURCE_DESC::Buffer(stagingSize);
-		const auto textureBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-		const auto stagingBytes = device->GetResourceAllocationInfo(0, 1, &stagingDesc).SizeInBytes;
-		if (!textureBytes || textureBytes == UINT64_MAX || !stagingBytes || stagingBytes == UINT64_MAX)
-			return {};
-		const auto fits = [&] {
-			const auto available = DX12Native::VideoMemoryBudget{}.Query(device, 0).effectiveBytes;
-			return textureBytes <= available && stagingBytes <= available - textureBytes;
+	static bool Matches(const DirectX::TexMetadata& a, const DirectX::TexMetadata& b)
+	{
+		return a.format == b.format && a.width == b.width && a.height == b.height &&
+			a.mipLevels == b.mipLevels && a.arraySize == b.arraySize && a.dimension == b.dimension &&
+			a.IsCubemap() == b.IsCubemap() && a.depth == b.depth;
+	}
+
+	bool DecodeOriginalTexture(TextureSource& source)
+	{
+		ZoneScopedN("NativeTextures::DecodeDDS");
+		const auto bytes = std::move(source.encoded);
+		if (bytes.size() != source.bytes)
+			return false;
+		// A loose file can change after the initial header observation. Validate
+		// the resident payload before allowing DirectXTex to allocate its image.
+		DirectX::TexMetadata current{};
+		constexpr auto flags = DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION;
+		if (FAILED(DirectX::GetMetadataFromDDSMemory(bytes.data(), bytes.size(), flags, current)) ||
+			!Matches(current, source.metadata) || !MaterialSourceEligible(current, source.bytes))
+			return false;
+		return SUCCEEDED(DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), flags, nullptr, source.image)) &&
+			Matches(source.image.GetMetadata(), current);
+	}
+
+	namespace
+	{
+		struct Transfer
+		{
+			TextureSource* source = nullptr;
+			D3D12_RESOURCE_DESC desc{};
+			uint64_t allocation = 0;
+			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+			std::vector<UINT> rows;
+			std::vector<UINT64> rowBytes;
 		};
-		if (!fits()) {
-			deferred = true;
-			return {};
+
+		bool Layout(ID3D12Device* device, Transfer& item, uint64_t& end)
+		{
+			const auto& meta = item.source->metadata;
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ meta.format };
+			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+				!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
+				return false;
+			item.desc = CD3DX12_RESOURCE_DESC::Tex2D(DirectX::MakeTypeless(meta.format), meta.width,
+				uint32_t(meta.height), uint16_t(meta.arraySize), uint16_t(meta.mipLevels));
+			item.allocation = device->GetResourceAllocationInfo(0, 1, &item.desc).SizeInBytes;
+			if (!item.allocation || item.allocation == UINT64_MAX)
+				return false;
+
+			const auto count = uint32_t(meta.mipLevels * meta.arraySize);
+			item.footprints.resize(count);
+			item.rows.resize(count);
+			item.rowBytes.resize(count);
+			uint64_t bytes = 0;
+			device->GetCopyableFootprints(&item.desc, 0, count, 0, item.footprints.data(), item.rows.data(), item.rowBytes.data(), &bytes);
+			if (!bytes || bytes > kMaxStagingBytes)
+				return false;
+			constexpr uint64_t mask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u;
+			const uint64_t start = (end + mask) & ~mask;
+			for (size_t i = 0; i < count; ++i) {
+				const auto* sub = item.source->image.GetImage(i % meta.mipLevels, i / meta.mipLevels, 0);
+				if (!sub || sub->rowPitch < item.rowBytes[i] || sub->slicePitch < sub->rowPitch * item.rows[i])
+					return false;
+				item.footprints[i].Offset += start;
+			}
+			end = start + bytes;
+			return true;
 		}
 
-		// Engine resource resolution follows the actual loose-file/BSA override order.
-		RE::BSResourceNiBinaryStream stream(path);
-		if (!stream.good() || !stream.stream || !stream.stream->totalSize || stream.stream->totalSize > kMaxSourceBytes)
-			return {};
-		if (!MaterialSourceEligible(expected, stream.stream->totalSize))
-			return {};
-		std::vector<uint8_t> bytes(size_t(stream.stream->totalSize));
-		if (!stream.read(bytes.data(), uint32_t(bytes.size())))
-			return {};
-		DirectX::ScratchImage image;
-		if (FAILED(DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION, nullptr, image)))
-			return {};
-		const auto& loaded = image.GetMetadata();
-		if (loaded.format != expected.format || loaded.width != expected.width || loaded.height != expected.height ||
-			loaded.mipLevels != expected.mipLevels || loaded.arraySize != expected.arraySize ||
-			loaded.IsCubemap() != expected.IsCubemap())
-			return {};
-		for (uint32_t mip = 0; mip < count; ++mip) {
-			const auto* sub = image.GetImage(mip % mips, mip / mips, 0);
-			if (!sub || sub->rowPitch < rowBytes[mip] || sub->slicePitch < sub->rowPitch * rows[mip])
-				return {};
+		void StageTexture(ID3D12Device* device, Util::NativeUploadMapping& mapped, TextureUpload& batch, Transfer& item)
+		{
+			auto& source = *item.source;
+			const auto& meta = source.metadata;
+			auto& texture = *batch.textures.emplace_back(std::make_shared<ResidentTexture>());
+			texture.path = source.path;
+			texture.format = meta.format;
+			texture.alphaMode = static_cast<uint32_t>(source.image.GetMetadata().GetAlphaMode());
+			texture.width = uint32_t(meta.width);
+			texture.height = uint32_t(meta.height);
+			texture.mips = uint32_t(meta.mipLevels);
+			texture.arraySize = uint32_t(meta.arraySize);
+			texture.cube = meta.IsCubemap();
+			texture.allocationBytes = item.allocation;
+			texture.resource = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, item.desc, D3D12_RESOURCE_STATE_COPY_DEST, L"NativeTextures::OriginalDDS");
+			for (size_t i = 0; i < item.footprints.size(); ++i) {
+				const auto* sub = source.image.GetImage(i % meta.mipLevels, i / meta.mipLevels, 0);
+				const auto& footprint = item.footprints[i];
+				for (uint32_t row = 0; row < item.rows[i]; ++row)
+					mapped.Write(size_t(footprint.Offset) + size_t(row) * footprint.Footprint.RowPitch,
+						sub->pixels + size_t(row) * sub->rowPitch, size_t(item.rowBytes[i]));
+			}
+			source.image.Release();
+			const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(texture.descriptor.put())));
+			D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+			view.Format = texture.format;
+			view.ViewDimension = texture.cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2D;
+			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			if (texture.cube)
+				view.TextureCube.MipLevels = texture.mips;
+			else
+				view.Texture2D.MipLevels = texture.mips;
+			device->CreateShaderResourceView(texture.resource.get(), &view, texture.descriptor->GetCPUDescriptorHandleForHeapStart());
+			batch.sourceBytes += source.bytes;
 		}
-		if (!fits()) {
-			deferred = true;
-			return {};
+	}
+
+	UploadResult UploadOriginalTextures(ID3D12Device* device, ID3D12CommandQueue* queue,
+		std::span<TextureSource> sources, TextureUpload& batch, DX12Native::VideoMemoryBudget& budget, uint64_t otherStagingBytes)
+	{
+		ZoneScopedN("NativeTextures::SubmitBatch");
+		if (!device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+			batch.readyValue || DX12Native::GpuDeviceRemoved(device))
+			return UploadResult::Invalid;
+		std::vector<Transfer> items;
+		uint64_t bytes = 0, allocation = 0;
+		for (auto& source : sources) {
+			if (!source.decoded)
+				continue;
+			auto& item = items.emplace_back();
+			item.source = &source;
+			if (!Layout(device, item, bytes)) {
+				items.pop_back();
+				continue;
+			}
+			allocation += item.allocation;
+		}
+		if (items.empty())
+			return UploadResult::Invalid;
+		if (bytes > kMaxStagingBytes)
+			return UploadResult::Budget;
+		const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+		const auto size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+		if (!size || size > kMaxStagingBytes)
+			return UploadResult::Invalid;
+		if (otherStagingBytes > kMaxStagingBytes - size)
+			return UploadResult::Busy;
+		if (batch.staging && batch.staging->GetDesc().Width < bytes)
+			batch.ReleaseStaging();
+		// DXGI usage already includes in-flight batches and reusable staging.
+		const auto available = budget.Query(device, 0).effectiveBytes;
+		if (allocation > available || (!batch.staging && size > available - allocation))
+			return UploadResult::Budget;
+		if (!batch.staging) {
+			batch.staging = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeTextures::DDSBatch");
+			batch.stagingBytes = size;
 		}
 
-		auto batch = std::make_shared<TextureUpload>();
-		batch->texture = std::make_shared<ResidentTexture>();
-		auto& texture = *batch->texture;
-		texture.path = path;
-		texture.format = expected.format;
-		texture.width = uint32_t(expected.width);
-		texture.height = uint32_t(expected.height);
-		texture.mips = mips;
-		texture.arraySize = uint32_t(expected.arraySize);
-		texture.cube = expected.IsCubemap();
-		texture.allocationBytes = textureBytes;
-		batch->stagingBytes = stagingBytes;
-		batch->queue.copy_from(queue);
-		texture.resource = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COPY_DEST, L"NativeTextures::OriginalDDS");
-		batch->staging = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD, stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeTextures::DDSUpload");
-		void* mapped = nullptr;
-		const D3D12_RANGE noRead{};
-		DX::ThrowIfFailed(batch->staging->Map(0, &noRead, &mapped));
-		for (uint32_t mip = 0; mip < count; ++mip) {
-			const auto* sub = image.GetImage(mip % mips, mip / mips, 0);
-			const auto& footprint = footprints[mip];
-			for (uint32_t row = 0; row < rows[mip]; ++row)
-				std::memcpy(static_cast<uint8_t*>(mapped) + size_t(footprint.Offset) + size_t(row) * footprint.Footprint.RowPitch,
-					sub->pixels + size_t(row) * sub->rowPitch, size_t(rowBytes[mip]));
+		batch.textures.clear();
+		batch.textureBytes = allocation;
+		batch.sourceBytes = 0;
+		{
+			Util::NativeUploadMapping mapped(batch.staging.get());
+			for (auto& item : items)
+				StageTexture(device, mapped, batch, item);
 		}
-		batch->staging->Unmap(0, nullptr);
-		image.Release();
-		std::vector<uint8_t>().swap(bytes);
-
-		const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-		DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(texture.descriptor.put())));
-		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-		view.Format = texture.format;
-		view.ViewDimension = texture.cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2D;
-		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		if (texture.cube)
-			view.TextureCube.MipLevels = mips;
-		else
-			view.Texture2D.MipLevels = mips;
-		device->CreateShaderResourceView(texture.resource.get(), &view, texture.descriptor->GetCPUDescriptorHandleForHeapStart());
-
-		DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(batch->allocator.put())));
-		DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, batch->allocator.get(), nullptr,
-			IID_PPV_ARGS(batch->commands.put())));
-		DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(batch->fence.put())));
-		for (uint32_t mip = 0; mip < count; ++mip) {
-			const CD3DX12_TEXTURE_COPY_LOCATION destination(texture.resource.get(), mip);
-			const CD3DX12_TEXTURE_COPY_LOCATION source(batch->staging.get(), footprints[mip]);
-			batch->commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+		if (!batch.commands) {
+			DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(batch.fence.put())));
+			DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(batch.allocator.put())));
+			DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, batch.allocator.get(), nullptr, IID_PPV_ARGS(batch.commands.put())));
+		} else {
+			DX::ThrowIfFailed(batch.allocator->Reset());
+			DX::ThrowIfFailed(batch.commands->Reset(batch.allocator.get(), nullptr));
 		}
-		const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(texture.resource.get(),
-			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-		batch->commands->ResourceBarrier(1, &barrier);
-		DX::ThrowIfFailed(batch->commands->Close());
-		ID3D12CommandList* lists[]{ batch->commands.get() };
+		std::vector<D3D12_RESOURCE_BARRIER> transitions;
+		transitions.reserve(items.size());
+		for (size_t i = 0; i < items.size(); ++i) {
+			const auto& item = items[i];
+			const auto& texture = *batch.textures[i];
+			for (uint32_t mip = 0; mip < item.footprints.size(); ++mip) {
+				const CD3DX12_TEXTURE_COPY_LOCATION destination(texture.resource.get(), mip);
+				const CD3DX12_TEXTURE_COPY_LOCATION source(batch.staging.get(), item.footprints[mip]);
+				batch.commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+			}
+			transitions.push_back(CD3DX12_RESOURCE_BARRIER::Transition(texture.resource.get(),
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+			item.source->submitted = true;
+		}
+		batch.commands->ResourceBarrier(UINT(transitions.size()), transitions.data());
+		DX::ThrowIfFailed(batch.commands->Close());
+		batch.queue.copy_from(queue);
+		ID3D12CommandList* lists[]{ batch.commands.get() };
+		++batch.sequence;
+		batch.readyValue = UINT64_MAX;
 		queue->ExecuteCommandLists(1, lists);
-		batch->readyValue = SUCCEEDED(queue->Signal(batch->fence.get(), 1)) ? 1 : UINT64_MAX;
-		return batch;
+		if (SUCCEEDED(queue->Signal(batch.fence.get(), batch.sequence)))
+			batch.readyValue = batch.sequence;
+		return UploadResult::Submitted;
 	}
 }

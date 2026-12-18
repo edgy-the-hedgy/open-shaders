@@ -26,6 +26,7 @@ namespace NativeTextures
 	{
 		std::string path;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		uint32_t alphaMode = 0;
 		uint32_t width = 0, height = 0, mips = 0, arraySize = 1;
 		bool cube = false;
 		uint64_t allocationBytes = 0;
@@ -76,13 +77,15 @@ namespace NativeTextures
 
 		/** @brief Reports native source discovery and verified substitution candidates. */
 		nlohmann::json GetStatus() const;
+		nlohmann::json GetStreamingStatus() const;
 
 	private:
+		struct HeaderCache;
+		std::shared_ptr<HeaderCache> headers;
 		struct State;
 		std::atomic<std::shared_ptr<State>> state;
 		std::atomic<uint64_t> substitutionRequests{ 0 };
 		mutable std::mutex substitutionMutex;
 		std::unordered_map<std::string, uint32_t> substitutedPaths;
-		std::unordered_map<std::string, uint32_t> directPaths;
 	};
 }
