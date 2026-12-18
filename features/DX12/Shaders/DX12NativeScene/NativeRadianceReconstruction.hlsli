@@ -193,7 +193,7 @@ bool CompatibleReflection(NativeRadianceSample a, NativeRadianceSample b)
     return abs(da - db) < max(4.0f, da * 0.15f);
 }
 
-#ifndef NATIVE_LIGHTING_COMPUTE
+#ifdef NATIVE_AMD_APPLY
 void RecoverAmdPixel(uint2 pixel)
 {
     const uint4 visibility = Visibility[pixel.x + pixel.y * Size.x];

@@ -6,6 +6,8 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     BuildLightClusters
     BuildStaticLightGuide
     NativePrimaryVisibility
+    NativeStaticVisibility
+    NativeAmdCacheApply
     ReconstructNativeLighting
     PackNativeRayRegeneration
     ClearNativeCaches

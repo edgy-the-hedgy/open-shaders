@@ -3602,6 +3602,19 @@ namespace SIE
 			(nativeStartup.device && nativeStartup.device != device))
 			RequestNativePipelinePreparation();
 		nativeStartup.device = device;
+		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Ready) {
+			// Hot toggles extend the same revision without stalling native rendering.
+			try {
+				if (auto task = DX12Native::TakeOptionalPipelineTask())
+					compilationSet.EnqueueAux(INT_MIN, [task = std::move(task)]() -> std::optional<int> {
+						task();
+						return {};
+					});
+			} catch (const std::exception& e) {
+				logger::warn("[DX12] Optional program scheduling deferred: {}", e.what());
+			}
+			return;
+		}
 		if (nativeStartup.phase.load(std::memory_order_acquire) != NativePhase::Waiting ||
 			!upscaling.d3d12SwapChainActive || !device || !swapChain.commandQueue ||
 			GetDispatchedCompilationCount() || IsFXCCompiling())

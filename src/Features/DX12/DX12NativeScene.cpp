@@ -26,6 +26,7 @@
 #include "../NativeLLF/NativeLightRenderer.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12Control.h"
+#include "NativePipelineStartup.h"
 #include "DX12ControlMode.h"
 #include "DX12Resources.h"
 #include "Globals.h"
@@ -305,6 +306,16 @@ void DX12NativeScene::DrawEyeAdaptationSettings()
 	for (size_t i = 0; i < std::size(exposureControls); ++i)
 		DrawTuning(exposureControls[i], exposureTuning[i], false);
 	ImGui::EndDisabled();
+}
+
+uint32_t DX12NativeScene::RequestedPipelineOptions() const
+{
+	uint32_t options = overlapStatic.load(std::memory_order_relaxed) ? DX12Native::StaticOverlap : 0u;
+	if (nativeReconstruction.load(std::memory_order_relaxed) && experimentalRR.load(std::memory_order_relaxed))
+		options |= DX12Native::RegenerationPack;
+	if (NativeRays::kAmdRadianceCacheImplemented && radianceCache.load(std::memory_order_relaxed) == NativeRays::RadianceCacheMode::AmdFsr)
+		options |= DX12Native::AmdCacheApply;
+	return options;
 }
 
 void DX12NativeScene::DrawRaySettings()

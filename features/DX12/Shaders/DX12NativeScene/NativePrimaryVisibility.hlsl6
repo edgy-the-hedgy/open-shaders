@@ -75,6 +75,24 @@ void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersection
 }
 #endif
 
+#ifdef NATIVE_STATIC_ONLY
+// This pass only depends on the frozen camera and the static TLAS. Cutout
+// triangles here have already been baked, exactly as in TraceNative.
+[shader("raygeneration")]
+void StaticPrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    PrimaryPayload hit = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
+    RayDesc ray;
+    float3 origin;
+    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin))
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, hit);
+    Visibility[pixel.y * Size.x + pixel.x] = uint4(hit.surface, hit.primitive, hit.barycentrics, asuint(hit.distance));
+}
+
+#else
 float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
 {
     return float3(dot(surface.row0.xyz, edge), dot(surface.row1.xyz, edge), dot(surface.row2.xyz, edge));
@@ -327,7 +345,7 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
 #include "NativeLighting.hlsli"
 #include "NativeRadianceReconstruction.hlsli"
 
-#ifndef NATIVE_LIGHTING_COMPUTE
+#if !defined(NATIVE_LIGHTING_COMPUTE) && !defined(NATIVE_AMD_APPLY)
 
 // FSR wants current device depth and previous-minus-current motion in normalized
 // screen UV. Reconstruct both from the same primary hit that supplied scene color.
@@ -429,22 +447,6 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
     UpscaleReactive[pixel] = reactive;
     UpscaleComposition[pixel] = 0.0f;
     return float3(motion, reactive);
-}
-
-// This pass only depends on the frozen camera and the static TLAS. Cutout
-// triangles here have already been baked, exactly as in TraceNative.
-[shader("raygeneration")]
-void StaticPrimaryRayGen()
-{
-    const uint2 pixel = DispatchRaysIndex().xy;
-    if (any(pixel >= Size)) return;
-    PrimaryPayload hit = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
-    RayDesc ray;
-    float3 origin;
-    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
-        PositionAdjust, ProjectionMode, ray, origin))
-        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, hit);
-    Visibility[pixel.y * Size.x + pixel.x] = uint4(hit.surface, hit.primitive, hit.barycentrics, asuint(hit.distance));
 }
 
 // Both ray generators share the traversal contract. The production entry
@@ -685,3 +687,4 @@ void DiagnosticRayGen()
     WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }
 #endif
+#endif // NATIVE_STATIC_ONLY
