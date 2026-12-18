@@ -127,6 +127,7 @@ private:
 	std::atomic<bool> staticLightGuides{ SettingsDefaults::staticLightGuides };
 	std::atomic<bool> rtShadowsOverdrive{ SettingsDefaults::overdrive };
 	std::atomic<bool> softShadows{ SettingsDefaults::softShadows };
+	std::atomic<bool> amdRayRegeneration{ false };
 	std::atomic<NativeRays::RadianceCacheMode> radianceCache{ NativeRays::RadianceCacheMode::NativeSpatial };
 	std::array<std::atomic<bool>, 4> nativeCheckerboard{}, nativeQuarter{};
 	std::atomic<bool> snowOverride{ false };

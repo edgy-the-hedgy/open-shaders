@@ -3,6 +3,7 @@
 #include "../NativeRays/LightPublication.h"
 #include "../NativeRays/RadianceHistoryPolicy.h"
 #include "../NativeRays/AmdRadianceCache.h"
+#include "../NativeRays/AmdRayRegeneration.h"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 
 #include "DX12GpuRetirement.h"
@@ -35,7 +36,9 @@ namespace DX12Native
 		constexpr uint64_t kMaxBytecodeBytes = 4 * VideoMemoryBudget::kMiB;
 		constexpr uint64_t kTableAlignment = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
 		constexpr uint32_t kGuideCount = 4;
-		constexpr uint32_t kImageUavCount = 1 + kGuideCount;
+		using RayRegeneration = NativeRays::AmdRayRegeneration;
+		constexpr uint32_t kBaseImageUavCount = 1 + kGuideCount;
+		constexpr uint32_t kImageUavCount = kBaseImageUavCount + RayRegeneration::TextureCount;
 		constexpr std::array<DXGI_FORMAT, kGuideCount> kGuideFormats{
 			DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM
 		};
@@ -62,7 +65,7 @@ namespace DX12Native
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8 };
 
 		struct Pipeline
 		{
@@ -73,7 +76,8 @@ namespace DX12Native
 			explicit Pipeline(ID3D12Device5* device)
 			{
 				D3D12_DESCRIPTOR_RANGE ranges[]{
-					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kImageUavCount, 1, 0, 0 },
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kBaseImageUavCount, 1, 0, 0 },
+					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, RayRegeneration::TextureCount, 17, 0, kBaseImageUavCount },
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 3, 0, 0 },
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0 }
 				};
@@ -81,20 +85,20 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[22]{};
+				D3D12_ROOT_PARAMETER params[23]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 				params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-				params[3].DescriptorTable = { 1, &ranges[0] };
+				params[3].DescriptorTable = { 2, &ranges[0] };
 				params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[4].Descriptor.ShaderRegister = 1;
 				params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[5].Descriptor.ShaderRegister = 2;
 				params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-				params[6].DescriptorTable = { 1, &ranges[1] };
+				params[6].DescriptorTable = { 1, &ranges[2] };
 				params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-				params[7].DescriptorTable = { 1, &ranges[2] };
+				params[7].DescriptorTable = { 1, &ranges[3] };
 				params[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[8].Descriptor.RegisterSpace = 2;
 				params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -105,6 +109,8 @@ namespace DX12Native
 					params[11 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 					params[11 + i].Descriptor.ShaderRegister = 6 + i;
 				}
+				params[22].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+				params[22].Constants = { 1, 0, 1 };
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -130,7 +136,8 @@ namespace DX12Native
 					{ L"ClearSpatialCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"ClearAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"ApplyAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -152,7 +159,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen" };
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < std::size(names); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -193,11 +200,13 @@ namespace DX12Native
 			bool cachePreviousValid = false, cacheInitialized = false;
 			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
 			std::unique_ptr<NativeRays::AmdRadianceCache> amdCache;
+			std::unique_ptr<RayRegeneration> regeneration;
+			bool regenerationRequested = false;
 			bool valid = false, previousValid = false;
 			uint64_t bytes = 0, cacheBytes = 0;
 		};
 
-		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling)
+		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling, bool regenerationRequested)
 		{
 			const auto pixels = uint64_t(extent.width) * extent.height;
 			const auto rawDesc = CD3DX12_RESOURCE_DESC::Buffer(sampling.RawBytes(extent.width, extent.height),
@@ -211,6 +220,7 @@ namespace DX12Native
 			result->extent = extent;
 			result->cacheRequested = cacheRequested;
 			result->layoutKey = sampling.PackLayout();
+			result->regenerationRequested = regenerationRequested;
 			if (NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
@@ -222,6 +232,42 @@ namespace DX12Native
 				} catch (const std::exception&) {
 					result->scratch = nullptr;
 					result->history = {};
+				}
+			}
+			if (regenerationRequested && result->scratch) {
+				try {
+					auto rr = std::make_unique<RayRegeneration>();
+					rr->Describe(extent.width, extent.height, sampling);
+					if (rr->Load()) {
+						for (uint32_t group = 0; group < RayRegeneration::GroupCount; ++group) {
+							auto& g = rr->groups[group];
+							if (!g.signals) continue;
+							std::array<D3D12_RESOURCE_DESC, RayRegeneration::TextureCount> descriptions{};
+							uint64_t bytes = rr->QueryBytes(device, g);
+							const auto describe = [&](uint32_t slot, uint32_t width) {
+								descriptions[slot] = CD3DX12_RESOURCE_DESC::Tex2D(RayRegeneration::Format(slot), width, g.height,
+									1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+								bytes += device->GetResourceAllocationInfo(0, 1, &descriptions[slot]).SizeInBytes;
+							};
+							for (uint32_t guide = 0; guide < RayRegeneration::Input; guide += 2)
+								describe(guide + group, g.width);
+							for (uint32_t i = 0; i < RayRegeneration::SignalCount; ++i) if (g.signals & (1u << i)) {
+								describe(RayRegeneration::Input + i, g.checker & (1u << i) ? g.width / 2 : g.width);
+								describe(RayRegeneration::Output + i, g.width);
+							}
+							if (tracked + result->bytes <= allowance && bytes <= allowance - tracked - result->bytes && rr->Create(device, g)) {
+								for (uint32_t i = 0; i < descriptions.size(); ++i)
+									if (descriptions[i].Width)
+										rr->textures[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, descriptions[i],
+											D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RayRegeneration");
+								rr->bytes += bytes;
+								result->bytes += bytes;
+							} else g.failed = true;
+						}
+						if (rr->ActiveMask()) result->regeneration = std::move(rr);
+					}
+				} catch (const std::exception& e) {
+					logger::warn("[NativeRays] AMD Ray Regeneration unavailable: {}", e.what());
 				}
 			}
 			const auto cacheDesc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(kNativeCacheEntries) * kNativeCacheRecordBytes,
@@ -490,6 +536,7 @@ namespace DX12Native
 						device->CreateUnorderedAccessView(frame.guides[i].get(), nullptr, &view, handle);
 					}
 				}
+				handle.ptr += RayRegeneration::TextureCount * step;
 				D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
 				raw.Format = DXGI_FORMAT_R32_TYPELESS;
 				raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -686,7 +733,7 @@ namespace DX12Native
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
 		std::atomic<double> lastGpuMs{ 0.0 };
 		std::atomic<bool> timingValid{ false }, amdCacheActive{ false };
-		std::atomic<uint32_t> activeSamplingLayout{ 0 };
+		std::atomic<uint32_t> activeSamplingLayout{ 0 }, amdRayRegenerationMask{ 0 };
 		std::atomic<uint32_t> amdCacheFrames{ 0 };
 
 		explicit State(const GraphicsBackend& value) : backend(value) {}
@@ -865,11 +912,11 @@ namespace DX12Native
 					WriteGeometryDescriptors(device, *frame, geometry, std::move(diffuse), frame->characters, dynamicBindings);
 				frame->radiance.reset();
 				if (traversal && mode == kPrimaryRendered) {
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout()) {
+					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache || radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration) {
 						radiance.reset();
 						const auto tracked = TrackedBytes();
 						try {
-							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache, lighting.sampling);
+							radiance = CreateRadianceHistory(device, camera.renderExtent, tracked, lighting.radianceCache, lighting.sampling, lighting.amdRayRegeneration);
 						} catch (const std::exception&) {
 							// Raw native lighting remains available under memory pressure.
 						}
@@ -894,6 +941,20 @@ namespace DX12Native
 					}
 				} else if (radiance) {
 					radiance->valid = radiance->previousValid = radiance->cachePreviousValid = false;
+				}
+				if (traversal) {
+					auto handle = frame->descriptors->GetCPUDescriptorHandleForHeapStart();
+					const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					handle.ptr += kBaseImageUavCount * step;
+					for (uint32_t i = 0; i < RayRegeneration::TextureCount; ++i) {
+						D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+						view.Format = RayRegeneration::Format(i);
+						view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+						auto* texture = frame->radiance && frame->radiance->regeneration ?
+							frame->radiance->regeneration->textures[i].get() : nullptr;
+						device->CreateUnorderedAccessView(texture, nullptr, &view, handle);
+						handle.ptr += step;
+					}
 				}
 				frame->pipeline = traversal ? pipeline : nullptr;
 				DX::ThrowIfFailed(frame->allocator->Reset());
@@ -992,6 +1053,7 @@ namespace DX12Native
 					const auto bindRays = [&] {
 						commands->SetDescriptorHeaps(1, heaps);
 						commands->SetComputeRootSignature(pipeline->root.get());
+						commands->SetComputeRoot32BitConstant(22, 0, 0);
 						commands->SetComputeRootConstantBufferView(0, frame->constants->GetGPUVirtualAddress());
 						const auto staticAddress = frame->scene ? frame->scene->acceleration->GetGPUVirtualAddress() : 0;
 						const auto dynamicAddress = frame->characters ? frame->characters->acceleration->GetGPUVirtualAddress() : 0;
@@ -1023,6 +1085,10 @@ namespace DX12Native
 							commands->SetComputeRootUnorderedAccessView(16 + i, amd ? amd->buffers[i]->GetGPUVirtualAddress() : fallback);
 					};
 					bindRays();
+					auto* rr = history && history->regeneration ? history->regeneration.get() : nullptr;
+					const uint32_t rrMask = rr ? rr->ActiveMask() : 0u;
+					commands->SetComputeRoot32BitConstant(22, rrMask, 0);
+					amdRayRegenerationMask.store(0, std::memory_order_relaxed);
 					amdCacheActive.store(false, std::memory_order_relaxed);
 					amdCacheFrames.store(amd ? amd->frames : 0u, std::memory_order_relaxed);
 					if (history) {
@@ -1063,7 +1129,25 @@ namespace DX12Native
 							commands->ResourceBarrier(1, &ordered);
 						}
 					}
+					uint32_t rrSuccess = 0;
+					if (rrMask) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+						commands->ResourceBarrier(1, &ordered);
+						commands->SetComputeRoot32BitConstant(22, rrMask, 0);
+						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::RayRegenerationPack);
+						commands->ResourceBarrier(1, &ordered);
+						const auto& p = camera.entry.posAdjust;
+						const auto& previous = camera.entry.previousPosAdjust;
+						rrSuccess = rr->Dispatch(commands, camera.identity.frame, !history->previousValid,
+							camera.temporal.jitterX, camera.temporal.jitterY,
+							{ previous.x - p.x, previous.y - p.y, previous.z - p.z },
+							&camera.entry.viewData.viewMat, &camera.unjitteredProjection);
+						commands->ResourceBarrier(1, &ordered);
+						bindRays();
+						amdRayRegenerationMask.store(rrSuccess, std::memory_order_relaxed);
+					}
 					if (history && history->scratch) {
+						commands->SetComputeRoot32BitConstant(22, rrSuccess, 0);
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
 						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
@@ -1310,6 +1394,6 @@ namespace DX12Native
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },
-			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "samplingLayoutActive", current->activeSamplingLayout.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
+			{ "availableBudgetBytes", current->budgetAvailable.load() }, { "samplingLayoutActive", current->activeSamplingLayout.load() }, { "amdRayRegenerationMask", current->amdRayRegenerationMask.load() }, { "amdCacheActive", current->amdCacheActive.load() }, { "amdCacheFrames", current->amdCacheFrames.load() }, { "gpuTimingValid", current->timingValid.load() }, { "gpuMs", current->lastGpuMs.load() } };
 	}
 }

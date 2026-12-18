@@ -196,7 +196,18 @@ void DX12NativeScene::DrawSettings()
 			else
 				ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
 		}
-		ImGui::TextWrapped("Native reconstruction; AMD checkerboard-compatible trace layout. Sparse tracing requires sufficient history memory.");
+		int regeneration = amdRayRegeneration.load(std::memory_order_relaxed) ? 1 : 0;
+		const char* regenerationModes[]{ "Native reconstruction", "AMD FSR Ray Regeneration" };
+		if (ImGui::Combo("Ray regeneration provider", &regeneration, regenerationModes, int(std::size(regenerationModes))))
+			amdRayRegeneration.store(regeneration == 1, std::memory_order_relaxed);
+		if (regeneration == 1) {
+			const auto info = primaryVisibility.GetStatus();
+			ImGui::Text("AMD active signals: 0x%X / 0xF", info.value("amdRayRegenerationMask", 0u));
+			ImGui::TextWrapped("Unavailable signals fall back to native reconstruction.");
+			if (cache == int(RadianceCacheMode::NativeSpatial))
+				ImGui::TextWrapped("AMD indirect diffuse requires traced hit distances; the native spatial cache is bypassed for that signal.");
+		}
+		ImGui::TextWrapped("Sparse tracing requires sufficient history memory.");
 		for (size_t i = 0; i < nativeSamples.size(); ++i) {
 			ImGui::PushID(int(i));
 			ImGui::SeparatorText(SamplingPolicy::signalLabels[i]);
@@ -487,6 +498,7 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	const auto& profile = input;
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
+	amdRayRegeneration.store(profile.value("AmdRayRegeneration", false), std::memory_order_relaxed);
 	const auto legacyCache = profile.value("RadianceCache", true) ? NativeRays::RadianceCacheMode::NativeSpatial : NativeRays::RadianceCacheMode::Off;
 	radianceCache.store(NativeRays::SanitizeCacheMode(profile.value("RadianceCacheMode", uint32_t(legacyCache))), std::memory_order_relaxed);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
@@ -522,6 +534,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "RuntimeUnificationRadius", instance ? instance->runtimeUnificationRadius.load(std::memory_order_relaxed) : SettingsDefaults::runtimeRadius },
 		{ "PreparedExclusionRadius", instance ? instance->preparedExclusionRadius.load(std::memory_order_relaxed) : SettingsDefaults::preparedRadius },
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
+		{ "AmdRayRegeneration", instance && instance->amdRayRegeneration.load(std::memory_order_relaxed) },
 		{ "RadianceCacheMode", uint32_t(instance ? instance->radianceCache.load(std::memory_order_relaxed) : NativeRays::RadianceCacheMode::NativeSpatial) },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
@@ -747,6 +760,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
 	NativeRays::LightingInputs lighting;
+	lighting.amdRayRegeneration = amdRayRegeneration.load(std::memory_order_relaxed);
 	lighting.radianceCache = NativeRays::EffectiveCacheMode(radianceCache.load(std::memory_order_relaxed), NativeRays::kAmdRadianceCacheImplemented);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
 		lighting.sampling.counts[i] = nativeSamples[i].load(std::memory_order_relaxed);

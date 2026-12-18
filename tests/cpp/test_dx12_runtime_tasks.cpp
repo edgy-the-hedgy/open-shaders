@@ -2164,6 +2164,18 @@ TEST_CASE("Native ray sample counts remain independent and bounded in the shader
 	CHECK(sampling.PackLayout() == 0x39u);
 	// Odd extents must round up to avoid compact latched-pixel overruns.
 	CHECK(sampling.RawBytes(7, 5) == 35ull * 52 + (4ull * 5 + 4ull * 3 + 2ull * 3 + 35ull) * 4);
+	const auto rr = sampling.RegenerationGroups(1920, 1080);
+	CHECK(rr[0].signals == 0x9u);
+	CHECK(rr[0].checker == 0x1u);
+	CHECK(rr[0].width == 1920);
+	CHECK(rr[1].signals == 0x6u);
+	CHECK(rr[1].checker == 0x4u);
+	CHECK(rr[1].width == 960);
+	CHECK(rr[1].height == 540);
+	const auto odd = sampling.RegenerationGroups(1922, 1080);
+	CHECK(odd[0].signals == 0x9u);
+	CHECK(odd[1].signals == 0u); // Half-width checkerboard cannot represent 961 columns.
+	CHECK(sampling.RegenerationGroups(1921, 1080)[0].signals == 0u);
 }
 
 TEST_CASE("Radiance providers keep unavailable AMD separate from native cache", "[dx12][rays]")

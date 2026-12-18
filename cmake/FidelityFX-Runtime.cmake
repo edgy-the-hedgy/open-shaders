@@ -22,10 +22,14 @@ function(download_ffx_runtime _filename _sha256)
         )
         return()
     endif()
+    set(_hash_args "")
+    if(NOT "${_sha256}" STREQUAL "")
+        list(APPEND _hash_args EXPECTED_HASH "SHA256=${_sha256}")
+    endif()
     file(
         DOWNLOAD "${FFX_RUNTIME_BASE_URL}/${_filename}"
         "${_destination}"
-        EXPECTED_HASH "SHA256=${_sha256}"
+        ${_hash_args}
         STATUS _download_status
         TLS_VERIFY ON
         TIMEOUT 120
@@ -39,6 +43,19 @@ function(download_ffx_runtime _filename _sha256)
             FATAL_ERROR
             "Failed to download ${_filename}: ${_status_message}"
         )
+    endif()
+    if(ARGC GREATER 2)
+        find_package(Git REQUIRED)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" hash-object --no-filters "${_destination}"
+            RESULT_VARIABLE _git_status OUTPUT_VARIABLE _blob_hash OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(NOT _git_status EQUAL 0 OR NOT "${_blob_hash}" STREQUAL "${ARGV2}")
+            file(REMOVE "${_destination}")
+            message(FATAL_ERROR "FidelityFX Git blob verification failed for ${_filename}")
+        endif()
+    elseif("${_sha256}" STREQUAL "")
+        message(FATAL_ERROR "FidelityFX runtime requires an integrity pin")
     endif()
     set(FFX_RUNTIME_PAYLOAD_FILES
         ${FFX_RUNTIME_PAYLOAD_FILES}
@@ -65,6 +82,9 @@ download_ffx_runtime(
     amd_fidelityfx_radiancecache_dx12.dll
     C87394EBF928E681CD66BEA3A3A90E9CE43D0B8682FC8A404BA4512B38D88F50
 )
+
+# The official pinned SDK tree identifies this signed provider by its Git blob hash.
+download_ffx_runtime(amd_fidelityfx_denoiser_dx12.dll "" 44b7655a740017a087c745966d98a6a834e59f12)
 
 split_runtime_payload(FFX_RUNTIME)
 

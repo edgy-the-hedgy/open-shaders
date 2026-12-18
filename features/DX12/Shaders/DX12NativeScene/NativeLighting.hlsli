@@ -402,10 +402,11 @@ void StoreAmdInput(RWByteAddressBuffer buffer, uint slot, float3 position, Mater
     buffer.Store(address + 40u, asuint(saturate(m.roughness)));
 }
 
-float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel, uint sampleCount)
+float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel, uint sampleCount, out float distance)
 {
     const RayDesc ray = SecondaryRay(p, geometric, direction, NativeSecondaryReach);
     const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, kDynamicReceiver, false);
+    distance = hit.distance;
     if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         return SkyRadiance(direction);
     const float3 q = ray.Origin + direction * hit.distance;
@@ -453,8 +454,9 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
     return local * atmosphere.w + atmosphere.rgb;
 }
 
-float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, bool allowAmd = true)
+float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDistance, bool allowAmd = true)
 {
+    hitDistance = -1.0f;
     const uint count = max(NativeSamples(1u), 1u);
     float3 sum = 0.0f;
     [loop] for (uint i = 0u; i < count; ++i)
@@ -464,12 +466,19 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, bool allowAmd = tr
         {
             float distance;
             if (i == 0u && allowAmd && (GuideFlags & kNativeAmdCacheEnabled) != 0u)
-                sum += AmdCacheGather(p, m.geometricNormal, bounce, pixel, count);
+                sum += AmdCacheGather(p, m.geometricNormal, bounce, pixel, count, distance);
             else
                 sum += SecondaryRadiance(p, m.geometricNormal, bounce, NativeSecondaryReach, false, distance);
+            if (i == 0u || hitDistance < 0.0f) hitDistance = distance;
         }
     }
     return sum / float(count);
+}
+
+float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel)
+{
+    float distance;
+    return SampleDiffuse(m, p, pixel, distance);
 }
 
 #include "NativeSpatialRadianceCache.hlsli"
@@ -478,9 +487,10 @@ struct NativeRadiance
 {
     float3 direct, directSpecular, indirect, reflected, transmitted, emission;
     float3 indirectWeight, reflectedWeight, transmittedWeight;
-    float3 atmosphere, normal;
+    float3 atmosphere, normal, rrDiffuseAlbedo, rrSpecularAlbedo;
     float transmittance, roughness, opticalTransmission, reflectionDistance, parallaxPixels;
-    uint indirectSampled, sampleMask;
+    float diffuseDistance;
+    uint indirectSampled, sampleMask, rrMaterial;
 };
 
 float3 FiniteRadiance(float3 value)
@@ -493,6 +503,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     NativeRadiance result = (NativeRadiance)0;
     result.transmittance = 1.0f;
     result.reflectionDistance = -2.0f;
+    result.diffuseDistance = -1.0f;
     if (hit.surface == kPrimaryMissSurface)
     {
         result.emission = SkyRadiance(ray.Direction);
@@ -509,6 +520,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.emission = m.emission;
     result.normal = m.normal;
     result.roughness = m.roughness;
+    result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
+    result.rrSpecularAlbedo = saturate(Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view))));
+    result.rrMaterial = m.kind == MaterialSkin || m.kind == MaterialHair ? 1u : (m.kind == MaterialWater ? 2u : (m.sheetOpacity < 0.999f ? 3u : 0u));
     result.parallaxPixels = m.parallaxPixels;
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
     [unroll] for (uint signal = 0u; signal < 4u; ++signal)
@@ -529,9 +543,9 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
             result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
-        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u || NativeSignalLayout(2u) != 0u)
+        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u || NativeSignalLayout(2u) != 0u || (RRSignalMask & 4u) != 0u)
         {
-            result.indirect = SampleDiffuse(m, p, pixel);
+            result.indirect = SampleDiffuse(m, p, pixel, result.diffuseDistance);
             result.indirectSampled = 1u;
         }
         else

@@ -34,6 +34,31 @@ namespace NativeRays
 			return packed;
 		}
 
+		struct RegenerationGroup
+		{
+			uint32_t width = 0, height = 0, signals = 0, checker = 0;
+		};
+
+		constexpr std::array<RegenerationGroup, 2> RegenerationGroups(uint32_t width, uint32_t height) const
+		{
+			std::array<RegenerationGroup, 2> groups{};
+			for (std::size_t i = 0; i < quarter.size(); ++i) {
+				auto& group = groups[quarter[i] ? 1 : 0];
+				group.signals |= 1u << i;
+				if (checkerboard[i]) group.checker |= 1u << i;
+			}
+			for (std::size_t i = 0; i < groups.size(); ++i) {
+				auto& group = groups[i];
+				group.width = width >> i;
+				group.height = height >> i;
+				// Exact SDK checkerboard dimensions and exact 2x2 quarter blocks.
+				if (!group.width || !group.height || (group.checker && (group.width & 1u)) ||
+					(i && ((width | height) & 1u)))
+					group.signals = group.checker = 0;
+			}
+			return groups;
+		}
+
 		constexpr uint64_t RawBytes(uint32_t width, uint32_t height) const
 		{
 			uint64_t bytes = uint64_t(width) * height * 52;

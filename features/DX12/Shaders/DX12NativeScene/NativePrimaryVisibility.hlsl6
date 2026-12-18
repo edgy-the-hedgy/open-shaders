@@ -32,6 +32,14 @@ RWByteAddressBuffer AmdTrainInput : register(u13);
 RWByteAddressBuffer AmdTrainTarget : register(u14);
 RWByteAddressBuffer AmdSampleCounters : register(u15);
 RWByteAddressBuffer AmdPixelMapping : register(u16);
+RWTexture2D<float> RRDepth[2] : register(u17);
+RWTexture2D<float4> RRMotion[2] : register(u19);
+RWTexture2D<float4> RRNormals[2] : register(u21);
+RWTexture2D<float4> RRSpecular[2] : register(u23);
+RWTexture2D<float4> RRDiffuse[2] : register(u25);
+RWTexture2D<float4> RRInput[4] : register(u27);
+RWTexture2D<float4> RROutput[4] : register(u31);
+cbuffer RRDispatch : register(b1) { uint RRSignalMask; };
 
 cbuffer PrimaryInputs : register(b0)
 {
@@ -302,8 +310,9 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
 
 // FSR wants current device depth and previous-minus-current motion in normalized
 // screen UV. Reconstruct both from the same primary hit that supplied scene color.
-float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
+float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out float2 rrDepth)
 {
+    rrDepth = 0.0f;
     float depth = (GuideFlags & 2u) != 0u ? 0.0f : 1.0f;
     float2 motion = 0.0f;
     float reactive = hit.surface == kPrimaryUnavailableSurface ? 1.0f : 0.0f;
@@ -312,7 +321,11 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
         const float3 world = ray.Origin + ray.Direction * hit.distance;
         const float4 clip = mul(ViewProjection, float4(world - PositionAdjust.xyz, 1.0f));
         if (all(isfinite(clip)) && clip.w > 0.0f)
+            {
             depth = saturate(clip.z / clip.w);
+            const float4 viewPosition = mul(InverseProjection, clip);
+            rrDepth.x = viewPosition.z / max(abs(viewPosition.w), 1e-6f) * sign(viewPosition.w);
+        }
         else
             reactive = 1.0f;
 
@@ -351,6 +364,8 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray)
             if (all(isfinite(currentClip)) && all(isfinite(previousClip)) && currentClip.w > 0.0f && previousClip.w > 0.0f)
             {
                 motion = float2(-0.5f, 0.5f) * (currentClip.xy / currentClip.w - previousClip.xy / previousClip.w);
+                const float4 previousViewPosition = mul(InverseProjection, previousClip);
+                rrDepth.y = previousViewPosition.z / max(abs(previousViewPosition.w), 1e-6f) * sign(previousViewPosition.w) - rrDepth.x;
                 // Half-float motion is the existing FG-compatible texture contract.
                 if (!all(isfinite(motion)) || any(abs(motion) > 65504.0f))
                 {
@@ -411,7 +426,8 @@ void PrimaryRayGen()
         if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
             AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
-        float3 guides = WriteUpscaleGuides(pixel, payload, ray);
+        float2 rrDepth;
+        float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
         if (radiance.opticalTransmission > 0.0f)
         {
             // Primary depth cannot describe the refracted background.
@@ -426,6 +442,8 @@ void PrimaryRayGen()
                 smoothstep(0.15f, 2.0f, length(guides.xy * float2(Size)));
             UpscaleReactive[pixel] = max(guides.z, reactive);
         }
+        if (RRSignalMask != 0u)
+            PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
         if ((GuideFlags & kNativeReconstruct) != 0u)
             StoreNativeRawRadiance(pixel, payload, radiance, guides);
         else
@@ -562,5 +580,6 @@ void PrimaryRayGen()
             color = 1.0f;
     }
     Diagnostic[pixel] = float4(color, 1.0f);
-    WriteUpscaleGuides(pixel, payload, ray);
+    float2 unusedRRDepth;
+    WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }

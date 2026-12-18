@@ -37,6 +37,7 @@ namespace NativeRays
 		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
 		bool UsesSpatialCache() const { return radianceCache == RadianceCacheMode::NativeSpatial; }
 		SamplingPolicy sampling;
+		bool amdRayRegeneration = false;
 		std::array<float, 4> surfaceEnvironment{}; // Wave phase, weather snow, snow density, exterior.
 	};
 }

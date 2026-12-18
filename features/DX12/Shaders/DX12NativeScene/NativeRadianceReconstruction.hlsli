@@ -216,7 +216,8 @@ void RecoverAmdPixel(uint2 pixel)
         PositionAdjust, ProjectionMode, ray, origin)) return;
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, true);
-    RawRadiance.Store(NativeSignalAddress(pixel, 2u), PackRadiance(SampleDiffuse(m, p, pixel, false)));
+    float distance;
+    RawRadiance.Store(NativeSignalAddress(pixel, 2u), PackRadiance(SampleDiffuse(m, p, pixel, distance, false)));
 }
 
 [shader("raygeneration")]
@@ -244,6 +245,104 @@ void RecoverAmdCacheRayGen()
     RecoverAmdPixel(DispatchRaysIndex().xy);
 }
 
+uint RRGroup(uint signal) { return (NativeSignalLayout(signal) >> 1u) & 1u; }
+uint2 RRPhase() { return uint2(GuidePadding.x & 1u, (GuidePadding.x >> 1u) & 1u); }
+
+float2 RROctNormal(float3 normal)
+{
+    normal = SafeNormal(normal, float3(0, 0, 1));
+    float2 oct = normal.xy / max(dot(abs(normal), 1.0f.xxx), 1e-6f);
+    if (normal.z < 0.0f)
+        oct = (1.0f - abs(oct.yx)) * float2(oct.x >= 0.0f ? 1.0f : -1.0f, oct.y >= 0.0f ? 1.0f : -1.0f);
+    return oct * 0.5f + 0.5f;
+}
+
+uint2 RRInputPixel(uint2 pixel, uint signal)
+{
+    if (RRGroup(signal) != 0u) pixel >>= 1u;
+    if ((NativeSignalLayout(signal) & 1u) != 0u) pixel.x >>= 1u;
+    return pixel;
+}
+
+void PublishRayRegenerationGuides(uint2 pixel, NativeRadiance r, float3 guides, float2 depth)
+{
+    uint groups = 0u;
+    [unroll] for (uint signal = 0u; signal < 4u; ++signal)
+        if ((RRSignalMask & (1u << signal)) != 0u) groups |= 1u << RRGroup(signal);
+    [unroll] for (uint group = 0u; group < 2u; ++group)
+    {
+        if ((groups & (1u << group)) == 0u || (group != 0u && any((pixel & 1u) != RRPhase()))) continue;
+        const uint2 p = pixel >> group;
+        RRDepth[group][p] = depth.x;
+        RRMotion[group][p] = float4(guides.xy, depth.y, 0.0f);
+        RRNormals[group][p] = float4(RROctNormal(r.normal), r.roughness, float(r.rrMaterial) / 3.0f);
+        RRSpecular[group][p] = float4(r.rrSpecularAlbedo, 1.0f);
+        RRDiffuse[group][p] = float4(r.rrDiffuseAlbedo, 1.0f);
+    }
+    // Store hit distances even for known zero lighting. The actual RGB values
+    // are published after the optional neural radiance-cache inference.
+    [unroll] for (uint signal = 0u; signal < 4u; ++signal)
+    {
+        if ((RRSignalMask & (1u << signal)) == 0u || !NativeSignalActive(pixel, signal)) continue;
+        const float d = signal == 2u ? r.diffuseDistance : r.reflectionDistance;
+        RRInput[signal][RRInputPixel(pixel, signal)] = float4(0.0f, 0.0f, 0.0f,
+            signal >= 2u ? (d >= 0.0f ? min(d, 65504.0f) : 65504.0f) : 0.0f);
+    }
+}
+
+[shader("raygeneration")]
+void PackRayRegenerationRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    const NativeRadianceSample s = LoadNativeRaw(pixel);
+    [unroll] for (uint signal = 0u; signal < 4u; ++signal)
+    {
+        if ((RRSignalMask & (1u << signal)) == 0u || !NativeSignalActive(pixel, signal)) continue;
+        const uint2 p = RRInputPixel(pixel, signal);
+        float3 value = GetNativeSignal(s.lighting, signal);
+        if (signal == 2u) value *= s.lighting.indirectWeight;
+        if (signal == 3u) value *= s.lighting.reflectedWeight;
+        const float distance = RRInput[signal][p].a;
+        RRInput[signal][p] = float4(min(FiniteRadiance(value), 65504.0f), distance);
+    }
+}
+
+bool ReadRayRegeneration(uint2 pixel, NativeRadianceSample center, uint signal, out float3 result)
+{
+    result = 0.0f;
+    if (center.age == 0u || center.distance < 0.0f || (RRSignalMask & (1u << signal)) == 0u) return false;
+    float3 value = 0.0f;
+    float total = 0.0f;
+    if (RRGroup(signal) == 0u)
+    {
+        value = RROutput[signal][pixel].rgb;
+        total = all(isfinite(value)) && all(value >= 0.0f) ? 1.0f : 0.0f;
+    }
+    else
+    {
+        const int2 coarse = int2(pixel >> 1u);
+        [loop] for (int y = -1; y <= 1; ++y)
+        [loop] for (int x = -1; x <= 1; ++x)
+        {
+            const int2 q = coarse + int2(x, y);
+            if (any(q < 0) || any(q >= int2(Size >> 1u))) continue;
+            const uint2 representative = uint2(q) * 2u + RRPhase();
+            const NativeRadianceSample n = LoadNativeRaw(representative);
+            if (!CompatibleNativeSamples(center, n, 0.025f)) continue;
+            const float3 candidate = RROutput[signal][uint2(q)].rgb;
+            if (!all(isfinite(candidate)) || any(candidate < 0.0f)) continue;
+            const float weight = saturate(dot(center.lighting.normal, n.lighting.normal)) /
+                (1.0f + length(float2(representative) - float2(pixel)));
+            value += candidate * weight;
+            total += weight;
+        }
+    }
+    if (total <= 0.0f) return false;
+    result = value / total;
+    return true;
+}
+
 [shader("raygeneration")]
 void ReconstructRayGen()
 {
@@ -251,6 +350,8 @@ void ReconstructRayGen()
     if (any(pixel >= Size))
         return;
     NativeRadianceSample center = LoadNativeRaw(pixel);
+    float3 rrResults[4];
+    uint rrResolved = 0u;
     if (center.age != 0u)
     {
         NativeRadianceSample history = (NativeRadianceSample)0;
@@ -268,6 +369,17 @@ void ReconstructRayGen()
         [loop] for (uint signal = 0u; signal < 4u; ++signal)
         {
             const uint bit = 1u << signal;
+            if (ReadRayRegeneration(pixel, center, signal, rrResults[signal]))
+            {
+                rrResolved |= bit;
+                // Keep native-format history for a later provider failure,
+                // but avoid running a redundant native filter on valid SDK outputs.
+                const float3 weight = signal == 2u ? center.lighting.indirectWeight :
+                    (signal == 3u ? center.lighting.reflectedWeight : 1.0f);
+                SetNativeSignal(center.lighting, signal, rrResults[signal] / max(weight, 0.0001f));
+                center.lighting.sampleMask |= bit;
+                continue;
+            }
             const bool sampled = (center.lighting.sampleMask & bit) != 0u;
             const uint layout = NativeSignalLayout(signal);
             if (layout == 0u && signal < 2u) continue;
@@ -337,6 +449,13 @@ void ReconstructRayGen()
             if ((missing & 8u) != 0u) center.lighting.reflected = EnvironmentIrradiance(reflect(ray.Direction, m.normal));
         }
     }
+    [unroll] for (uint signal = 0u; signal < 4u; ++signal)
+        if ((rrResolved & (1u << signal)) != 0u)
+        {
+            SetNativeSignal(center.lighting, signal, rrResults[signal]);
+            if (signal == 2u) center.lighting.indirectWeight = 1.0f;
+            if (signal == 3u) center.lighting.reflectedWeight = 1.0f;
+        }
     Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
 }
 #endif
