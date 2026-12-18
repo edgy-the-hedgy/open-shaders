@@ -135,8 +135,8 @@ namespace DX12Native
 		Kind kind = Kind::NPCGroup;
 		uint32_t triangleCount = 0;
 		uintptr_t objectIdentity = 0; // Opaque session identity, never dereferenced by a consumer.
-		std::array<float, 12> transform{}, previousTransform{};
-		bool previousTransformValid = false;
+		std::array<float, 12> transform{};
+		uint64_t deformationTopology = 0;
 		std::shared_ptr<const std::vector<CharacterPart>> partRecords;
 		winrt::com_ptr<ID3D12Resource> renderPositions, renderIndices;
 		std::shared_ptr<const CharacterAttributes> renderAttributes;
@@ -1162,6 +1162,12 @@ namespace DX12Native
 					mesh->localBounds.IncludePoint(vertex.position);
 				}
 				mesh->indices = std::move(snapshot.indices);
+				if (renderingMetadata && geometry.AsDynamicTriShape()) {
+					uint64_t hash = 14695981039346656037ull;
+					for (const auto index : mesh->indices)
+						hash = (hash ^ index) * 1099511628211ull;
+					mesh->deformationTopology = hash;
+				}
 				mesh->triangleCount = uint32_t(mesh->indices.size() / 3);
 				if (renderingMetadata)
 					mesh->partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
@@ -1170,12 +1176,21 @@ namespace DX12Native
 			}
 			auto& mesh = *found->second;
 			if (renderingMetadata && observed && mesh.lastFrame != frame && mesh.partRecords && !mesh.partRecords->empty() &&
-				mesh.partRecords->front().material.kind == NativeMaterials::Kind::Effect && NativeMaterials::IsEffectProperty(runtime.shaderProperty.get())) {
-				auto material = NativeMaterials::CaptureEffectMaterial(runtime.shaderProperty.get(), &geometry);
-				if (material.identity != mesh.partRecords->front().material.identity) {
+				(runtime.alphaProperty || mesh.partRecords->front().material.translucency != 0u)) {
+				const auto& old = mesh.partRecords->front();
+				CharacterPart updated;
+				updated.attributes = old.attributes;
+				CaptureRenderingMaterial(updated, runtime.shaderProperty.get(), runtime.alphaProperty.get(), desc, nullptr, false, false, &geometry);
+				if (updated.material.identity != old.material.identity || updated.alphaThreshold != old.alphaThreshold ||
+					updated.alphaComparison != old.alphaComparison || updated.alphaTest != old.alphaTest || updated.materialAlpha != old.materialAlpha) {
 					auto edited = std::make_shared<std::vector<CharacterPart>>(*mesh.partRecords);
-					edited->front().materialAlpha = float(material.translucencyAlpha) / 255.f;
-					edited->front().material = std::move(material);
+					auto& part = edited->front();
+					part.material = std::move(updated.material);
+					part.alphaThreshold = updated.alphaThreshold;
+					part.alphaComparison = updated.alphaComparison;
+					part.alphaTest = updated.alphaTest;
+					part.vertexAlpha = updated.vertexAlpha;
+					part.materialAlpha = updated.materialAlpha;
 					mesh.partRecords = std::move(edited);
 					++moverRevision;
 				}
@@ -2062,16 +2077,7 @@ namespace DX12Native
 						surface.renderIndices = mesh.renderIndices;
 						surface.renderAttributes = mesh.renderAttributes;
 						surface.vertexCount = mesh.vertexCount;
-						if (combined && combined->scope == scope && frame - combined->frame == 1u) {
-							for (const auto& previous : combined->surfaces) {
-								if (previous.kind == surface.kind && previous.objectIdentity == surface.objectIdentity &&
-									previous.partRecords == surface.partRecords) {
-									surface.previousTransform = previous.transform;
-									surface.previousTransformValid = true;
-									break;
-								}
-							}
-						}
+						surface.deformationTopology = mesh.deformationTopology;
 					}
 					next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
 					++next->rigidInstances;
@@ -2138,6 +2144,7 @@ namespace DX12Native
 			RE::NiPointer<RE::BSGeometry> geometry;
 			std::vector<std::array<float, 3>> positions;
 			CasterBounds localBounds;
+			uint64_t deformationTopology = 0;
 			std::vector<uint32_t> indices;
 			winrt::com_ptr<ID3D12Resource> blas;
 			uint32_t triangleCount = 0;

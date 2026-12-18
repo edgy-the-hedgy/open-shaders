@@ -513,6 +513,13 @@ namespace DX12Native
 					result.buffers.push_back(resource);
 				return found->second;
 			};
+			// Match against the preceding rendered publication, not an earlier
+			// same-frame TLAS. Index once instead of scanning for every mover.
+			std::unordered_map<uintptr_t, const CharacterSurface*> previousMovers;
+			if (previous && previous->scope == characters->scope)
+				for (const auto& candidate : previous->surfaces)
+					if (candidate.kind == CharacterSurface::Kind::RigidMover && candidate.objectIdentity)
+						previousMovers.emplace(candidate.objectIdentity, &candidate);
 			for (uint32_t instance = 0; instance < characters->surfaces.size(); ++instance) {
 				const auto& source = characters->surfaces[instance];
 				if (!source.partRecords || !source.renderPositions || !source.renderIndices ||
@@ -522,6 +529,22 @@ namespace DX12Native
 				const auto positionBuffer = bufferIndex(source.renderPositions.get());
 				const auto indexBuffer = bufferIndex(source.renderIndices.get());
 				const auto* previousSurface = CompatiblePrevious(characters, previous, source);
+				const CharacterSurface* previousMover = nullptr;
+				if (source.kind == CharacterSurface::Kind::RigidMover) {
+					const auto prior = previousMovers.find(source.objectIdentity);
+					if (prior != previousMovers.end()) {
+						const auto& old = *prior->second;
+						if (old.renderPositions && old.vertexCount == source.vertexCount && old.triangleCount == source.triangleCount &&
+							old.renderPositions->GetDesc().Width >= uint64_t(source.vertexCount) * 12u) {
+							if (old.renderPositions.get() == source.renderPositions.get())
+								previousMover = &old;
+							else if (source.deformationTopology && old.deformationTopology == source.deformationTopology &&
+								old.partRecords && !old.partRecords->empty() && !source.partRecords->empty() &&
+								old.partRecords->front().sourceVertices == source.partRecords->front().sourceVertices)
+								previousMover = previousSurface = &old;
+						}
+					}
+				}
 				const auto previousBuffer = previousSurface ? bufferIndex(previousSurface->renderPositions.get()) : UINT32_MAX;
 				for (size_t i = 0; i < source.partRecords->size(); ++i) {
 					const auto& part = (*source.partRecords)[i];
@@ -549,9 +572,10 @@ namespace DX12Native
 					record.stableIdentityLow = uint32_t(identity);
 					record.stableIdentityHigh = uint32_t(identity >> 32);
 					record.transform = source.transform;
-					record.previousTransform = source.previousTransform;
-					if (source.previousTransformValid)
+					if (previousMover) {
+						record.previousTransform = previousMover->transform;
 						record.flags |= kGeometryHasPreviousTransform;
+					}
 					if (source.kind == CharacterSurface::Kind::RigidMover)
 						record.flags |= kGeometryRigidMover;
 					record.materialIdentityLow = uint32_t(part.material.identity);

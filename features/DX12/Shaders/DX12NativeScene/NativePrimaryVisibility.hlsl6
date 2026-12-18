@@ -385,7 +385,9 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
             uint firstVertex;
             if (ReadTriangle(hit, kGeometryHasPreviousTransform | kGeometryRigidMover, surface, indices, firstVertex))
             {
-                const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
+                const uint positions = (surface.flags & kGeometryHasPreviousPositions) != 0u &&
+                    surface.previousPositionBuffer < GeometryBufferCount ? surface.previousPositionBuffer : surface.bufferIndex;
+                const uint buffer = NonUniformResourceIndex(positions);
                 const float3 weights = DecodeBarycentrics(hit.barycentrics);
                 const float3 local = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u)) * weights.x +
                     asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u)) * weights.y +
