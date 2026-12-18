@@ -26,9 +26,15 @@ bool SampleWinterTexture(NativeGeometrySurface s, uint index, float2 uv, bool cl
 
 float NativeWinterExposure(float3 p, float3 normal);
 
+float2 NativeProjectionPlane(float3 p, uint axis)
+{
+    return axis == 0u ? p.yz : (axis == 1u ? p.xz : p.xy);
+}
+
 // A per-reference single-pass material uses world-space projection. The
 // underlying mesh and texture set can be shared by differently painted statics.
-void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, float3 p, float vertexAlpha, float distance, bool primary)
+void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, float3 p, float vertexAlpha, float distance, bool primary,
+    float3 vertexNormal, float3 edge1, float3 edge2)
 {
     const float4 axisSpec = asfloat(uint4(s.landNormal[0], s.landNormal[1], s.landNormal[2], s.landNormal[3]));
     const float4 falloff = asfloat(uint4(s.landHeight[0], s.landHeight[1], s.landHeight[2], s.landHeight[3]));
@@ -39,20 +45,39 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     if (coverage <= 0.0f) return;
     const float scale = 0.01f * falloff.w;
     const float3 coord = p * scale;
-    const float3 absN = abs(m.geometricNormal);
-    float3 weights = absN * absN;
-    weights *= weights;
-    weights /= max(weights.x + weights.y + weights.z, 1e-6f);
-    const float footprint = max(1e-6f, scale * distance * 2.0f / max(float(Size.y), 1.0f));
-    const float2 dx = float2(footprint, 0), dy = float2(0, footprint);
+    // Common/Triplanar.hlsli selects eligible axes from the face and blends
+    // them with the smooth mesh normal before sampling any normal map.
+    const float3 face = abs(m.geometricNormal);
+    const float3 smooth2 = vertexNormal * vertexNormal;
+    float3 weights = smooth2 * smooth2 * smooth2 * step(0.4f, face);
+    if (dot(weights, 1.0f.xxx) < 1e-8f)
+        weights = face * step(0.4f, face);
+    weights /= max(weights.x + weights.y + weights.z, 1e-8f);
+
+    // Reconstruct the screen-to-barycentric differential once. World-space
+    // projection is independent of the source mesh's texture parameterization.
+    NativeUvTriangle basis;
+    basis.e1 = edge1;
+    basis.e2 = edge2;
+    basis.uv1 = float2(1, 0);
+    basis.uv2 = float2(0, 1);
+    float2 bx = 0.0f, by = 0.0f;
+    const bool preciseFootprint = primary && NativeParallaxFootprint(basis, p, bx, by);
+    const float3 worldDx = (edge1 * bx.x + edge2 * bx.y) * scale;
+    const float3 worldDy = (edge1 * by.x + edge2 * by.y) * scale;
+    const float cone = max(1e-6f, scale * distance * 2.0f / max(float(Size.y), 1.0f));
     const uint colorMap = s.landProperties[4], normalMap = s.landNormal[4];
-    const float colorMip = NativeMapMip(colorMap, dx, dy);
-    const float normalMip = NativeMapMip(normalMap, dx, dy);
     float3 color = 0.0f, gradient = 0.0f;
+    const uint dominant = weights.x > max(weights.y, weights.z) ? 0u : (weights.y > weights.z ? 1u : 2u);
     s.clampMode = 3u;
     [unroll] for (uint i = 0u; i < 3u; ++i)
     {
-        const float2 uv = i == 0u ? coord.yz : (i == 1u ? coord.xz : coord.xy);
+        if (weights[i] <= 0.0f) continue;
+        const float2 uv = NativeProjectionPlane(coord, i);
+        const float2 dx = preciseFootprint ? NativeProjectionPlane(worldDx, i) : float2(cone, 0);
+        const float2 dy = preciseFootprint ? NativeProjectionPlane(worldDy, i) : float2(0, cone);
+        const float colorMip = NativeMapMip(colorMap, dx, dy);
+        const float normalMip = NativeMapMip(normalMap, dx, dy);
         float4 texel;
         color += weights[i] * (MaterialMapLevel(s, colorMap, uv, colorMip, texel) ? texel.rgb : 1.0f);
         if (MaterialMapLevel(s, normalMap, uv, normalMip, texel))
@@ -72,18 +97,20 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     if (primary)
     {
         const float4 glints = asfloat(uint4(s.landProperties[0], s.landProperties[1], s.landProperties[2], s.landProperties[3]));
-        const float2 uv = weights.x > max(weights.y, weights.z) ? coord.yz : (weights.y > weights.z ? coord.xz : coord.xy);
-        PrepareNativeGlints(glints, uv, dx, dy, coverage, m);
+        const float2 dx = preciseFootprint ? NativeProjectionPlane(worldDx, dominant) : float2(cone, 0);
+        const float2 dy = preciseFootprint ? NativeProjectionPlane(worldDy, dominant) : float2(0, cone);
+        PrepareNativeGlints(glints, NativeProjectionPlane(coord, dominant), dx, dy, coverage, m);
     }
 }
 
-void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary)
+void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary,
+    float3 vertexNormal, float3 edge1, float3 edge2)
 {
     if (m.kind == MaterialWater || m.kind == MaterialSkin || m.kind == MaterialHair || m.kind == MaterialEye)
         return;
     const bool projected = (s.flags & kGeometryHasProjection) != 0u;
     if (projected)
-        ApplyNativeProjection(m, s, p, vertexAlpha, hit.distance, primary);
+        ApplyNativeProjection(m, s, p, vertexAlpha, hit.distance, primary, vertexNormal, edge1, edge2);
     const bool authored = !projected && (s.materialFeatures & MaterialAuthoredSnow) != 0u;
     const bool snow = (s.materialFeatures & MaterialSnowSurface) != 0u;
     const bool ice = (s.materialFeatures & MaterialIceSurface) != 0u;

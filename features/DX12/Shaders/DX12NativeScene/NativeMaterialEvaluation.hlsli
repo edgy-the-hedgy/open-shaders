@@ -539,7 +539,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 if ((s.translucency & 255u) == 6u)
                     m.sheetOpacity = float(s.translucencyAlpha & 255u) / 255.0f;
                 m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
-                ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary);
+                ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary, m.geometricNormal, edge1, edge2);
             }
         }
         return m;
@@ -576,6 +576,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float3 smoothNormal;
     if (!posedModel && (s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
+    const float3 projectionNormal = m.normal;
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
     if (m.kind == MaterialEffect)
     {
@@ -1026,7 +1027,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     else if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&
         (s.flags & (kGeometryHasLandWeights | kGeometryFurRoot | kGeometryHasProjection)) == 0u)
         ApplyActorFur(m, s, uvTriangle, originalUv, dx, dy, view, hit.distance, primary);
-    ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
+    ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary, projectionNormal, edge1, edge2);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
     return m;
