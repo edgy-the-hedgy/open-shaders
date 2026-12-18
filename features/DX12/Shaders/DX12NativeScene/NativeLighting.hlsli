@@ -711,7 +711,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Alpha blended fabric is a thin sheet, not a refractive dielectric.
     // Continue the viewing ray once; retain directional opacity for the front layer.
-    if (NativeSamples(3u) != 0u && (m.blendCode != 0u || m.sheetOpacity < 0.999f) && !optical)
+    const bool customBlend = m.blendCode != 0u && m.blendCode != 0x77u;
+    if (NativeSamples(3u) != 0u && (customBlend || m.sheetOpacity < 1.0f) && !optical)
     {
         result.transmitted = ContinueCameraRay(ray, hit.distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;

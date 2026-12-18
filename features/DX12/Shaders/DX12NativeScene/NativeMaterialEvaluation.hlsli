@@ -340,7 +340,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         return m;
     }
     m.kind = s.materialKind;
-    m.blendCode = s.translucencyAlpha >> 8u;
+    m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
     if (m.kind == MaterialWater)
     {
         ApplyWaterMaterial(m, worldPosition, hit.distance);
@@ -697,11 +697,14 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
     const uint model = s.translucency & 255u;
     m.additiveEffect = model == 5u;
-    if (model == 4u || model == 5u)
-        m.sheetOpacity = saturate(textureAlpha * vertexAlpha * (float(s.translucencyAlpha & 255u) / 255.0f));
+    const float opacityVertex = (s.translucencyAlpha & 0x10000u) != 0u ? 1.0f : vertexAlpha;
+    if (model == 6u)
+        m.sheetOpacity = float(s.translucencyAlpha & 255u) / 255.0f;
+    else if (model == 4u || model == 5u)
+        m.sheetOpacity = saturate(textureAlpha * opacityVertex * (float(s.translucencyAlpha & 255u) / 255.0f));
     else if (model >= 1u && model <= 3u)
     {
-        const float alpha = saturate(textureAlpha * vertexAlpha * (float(s.translucencyAlpha & 255u) / 255.0f));
+        const float alpha = saturate(textureAlpha * opacityVertex * (float(s.translucencyAlpha & 255u) / 255.0f));
         const float reduction = float((s.translucency >> 8u) & 255u) / 255.0f;
         const float softness = float((s.translucency >> 16u) & 255u) / 255.0f;
         const float strength = float(s.translucency >> 24u) / 255.0f;

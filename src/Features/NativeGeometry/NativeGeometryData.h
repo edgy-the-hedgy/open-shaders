@@ -76,6 +76,7 @@ namespace NativeGeometry
 		NativeMaterials::Kind kind = NativeMaterials::Kind::Legacy;
 		uint32_t features = 0;
 		uint32_t translucency = 0, translucencyAlpha = 255, blendCode = 0;
+		bool ignoreVertexOpacity = false;
 		std::array<float, 3> tint{ 1, 1, 1 };
 		std::array<float, 4> emissive{}, specularTint{ 1, 1, 1, 0 };
 		float roughness = 0.72f, specular = 0.04f;

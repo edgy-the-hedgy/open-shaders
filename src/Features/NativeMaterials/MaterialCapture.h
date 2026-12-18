@@ -394,8 +394,15 @@ namespace NativeMaterials
 			const float alpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
 			const auto& settings = globals::features::extendedTranslucency.settings;
 			result.blendCode = BlendCode(alphaProperty);
-			const bool decal = property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect);
-			if (decal || alpha < 0.999f || (alphaProperty && alphaProperty->GetAlphaBlending())) {
+			const bool decal = property->flags.any(Flag::kDecal, Flag::kDynamicDecal) ||
+				(!actorMaterial && property->flags.any(Flag::kSoftEffect));
+			const bool actorFade = actorMaterial && !decal && !result.blendCode && alpha < 0.999f;
+			if (actorFade) {
+				// Alpha-tested coverage is already resolved by any-hit. A uniform
+				// actor fade must not reinterpret skin or armor masks as opacity.
+				result.translucency = 6u;
+				result.translucencyAlpha = uint32_t(std::clamp(std::isfinite(lighting.materialAlpha) ? alpha * lighting.materialAlpha : alpha, 0.f, 1.f) * 255.f + 0.5f);
+			} else if (decal || alpha < 0.999f || result.blendCode) {
 				uint32_t model = (!settings.SkinnedOnly || runtime.skinInstance) ? settings.AlphaMode : 0u;
 				if (const auto* data = const_cast<RE::BSGeometry*>(geometry)->GetExtraData(ExtendedTranslucency::NiExtraDataName_AnisotropicAlphaMaterial))
 					model = data->GetRTTI() == globals::rtti::NiIntegerExtraDataRTTI.get() ?
@@ -415,7 +422,10 @@ namespace NativeMaterials
 					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
 				}
 			}
+			if (actorMaterial && result.translucency && !property->flags.any(Flag::kVertexAlpha))
+				result.ignoreVertexOpacity = true;
 		}
+		add(uint8_t(result.ignoreVertexOpacity));
 		for (uint32_t shift = 0; shift < 32; shift += 8)
 			add(uint8_t(result.translucency >> shift));
 		add(uint8_t(result.translucencyAlpha));
