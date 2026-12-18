@@ -605,9 +605,10 @@ namespace DX12Native
 			{
 				std::array<std::array<float, 3>, 3> axes;
 				uint32_t mesh;
+				float scale;
 				bool operator==(const Projector&) const = default;
 			};
-			static_assert(sizeof(Projector) == 40);
+			static_assert(sizeof(Projector) == 44);
 			constexpr uint32_t tailLimit = 512u * 1024u;
 			const auto gridBytes = uint32_t(grid.words.size() * sizeof(uint32_t));
 			std::array<Projector, 33> projectors{};
@@ -628,7 +629,7 @@ namespace DX12Native
 					end += uint32_t(bytes);
 					++meshCount;
 				}
-				const Projector data{ dome.axes, offsets[m] };
+				const Projector data{ dome.axes, offsets[m], dome.scale };
 				uint32_t p = 0;
 				while (p < projectorCount && projectors[p] != data) ++p;
 				if (p == projectorCount) projectors[projectorCount++] = data;

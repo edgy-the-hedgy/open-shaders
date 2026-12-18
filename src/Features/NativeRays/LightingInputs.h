@@ -66,6 +66,7 @@ namespace NativeRays
 		using Mesh = std::shared_ptr<const std::vector<uint32_t>>;
 		Mesh mesh;
 		std::array<std::array<float, 3>, 3> axes{};
+		float scale = 1.f;
 	};
 
 	// Immutable assets and values from the render thread. No sky scene objects

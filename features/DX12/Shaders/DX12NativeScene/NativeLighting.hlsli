@@ -215,7 +215,7 @@ float3 EnvironmentIrradiance(float3 direction)
 // Match Sky.hlsl's mesh TEXCOORD0 and vertex opacity. Each bin contains
 // offsets to oriented triangle edge planes and packed half-precision UVs.
 // The determinant cancels when normalizing the three ray/plane weights.
-bool NativeDomeUV(uint projector, float3 direction, out float3 mapped)
+bool NativeDomeUV(uint projector, float3 direction, bool horizonFade, out float3 mapped)
 {
     mapped = 0.0f;
     if (projector == 0u) return false;
@@ -243,8 +243,23 @@ bool NativeDomeUV(uint projector, float3 direction, out float3 mapped)
         if (total < 1e-8f) continue;
         w /= total;
         mapped.xy = UnpackUV(a.w) * w.x + UnpackUV(b.w) * w.y + UnpackUV(c.w) * w.z;
-        const uint packedAlpha = LightGrid.Load(address + 48u);
-        mapped.z = dot(w, float3(packedAlpha & 255u, (packedAlpha >> 8u) & 255u, (packedAlpha >> 16u) & 255u)) / 255.0f;
+        if (horizonFade)
+        {
+            // Sky.hlsl HORIZFADE clamps eye-relative height at each vertex
+            // before interpolation. Reconstruct the corners in dome space
+            // so changing the star rotation requires no mesh rebuild.
+            const float3 up = asfloat(uint3(LightGrid.Load(projector + 8u), LightGrid.Load(projector + 20u),
+                LightGrid.Load(projector + 32u)));
+            const float scale = asfloat(LightGrid.Load(projector + 40u)) * asfloat(LightGrid.Load(address + 52u));
+            const float3 height = float3(dot(cross(asfloat(b.xyz), asfloat(c.xyz)), up),
+                dot(cross(asfloat(c.xyz), asfloat(a.xyz)), up), dot(cross(asfloat(a.xyz), asfloat(b.xyz)), up));
+            mapped.z = dot(w, saturate(height * (scale / 17.0f)));
+        }
+        else
+        {
+            const uint packedAlpha = LightGrid.Load(address + 48u);
+            mapped.z = dot(w, float3(packedAlpha & 255u, (packedAlpha >> 8u) & 255u, (packedAlpha >> 16u) & 255u)) / 255.0f;
+        }
         return true;
     }
     return false;
@@ -321,10 +336,14 @@ float3 SkyRadiance(float3 direction)
         float2 starUV = float2(atan2(starDir.y, starDir.x) / (2.0f * NativePi) + 0.5f,
             acos(clamp(starDir.z, -1.0f, 1.0f)) / NativePi);
         float3 starProjection;
-        if (NativeDomeUV(LightGrid.Load(60u), direction, starProjection))
+        float fade = smoothstep(0.0f, 0.12f, altitude);
+        if (NativeDomeUV(LightGrid.Load(60u), direction, true, starProjection))
+        {
             starUV = starProjection.xy;
+            fade = starProjection.z;
+        }
         if (SkyMap(CelestialMaps.w, starUV, true, stars))
-            sky += transmission * starTint * stars.rgb * stars.a * SkyLayers.x * smoothstep(0.0f, 0.12f, altitude);
+            sky += transmission * starTint * stars.rgb * stars.a * SkyLayers.x * fade;
     }
     bool sunReady = false;
     [unroll] for (uint i = 0u; i < 3u; ++i)
@@ -356,7 +375,7 @@ float3 SkyRadiance(float3 direction)
             if (lastProjector != layer.textures.w)
             {
                 lastProjector = layer.textures.w;
-                if (!NativeDomeUV(lastProjector, direction, projected)) projected = fallback;
+                if (!NativeDomeUV(lastProjector, direction, false, projected)) projected = fallback;
             }
             const float2 uv = projected.xy + layer.uv.xy;
             float4 cloud, prior;

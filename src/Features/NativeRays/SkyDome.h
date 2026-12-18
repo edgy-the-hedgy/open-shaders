@@ -71,7 +71,7 @@ namespace NativeRays
 		{
 			auto data = std::make_shared<Words>(2u * cells);
 			auto bins = std::make_unique<Bins>();
-			data->reserve(2u * cells + 13u * key.triangles);
+			data->reserve(2u * cells + 14u * key.triangles);
 			for (uint32_t t = 0; t < key.triangles; ++t) {
 				std::array<Point, 3> p{};
 				std::array<uint32_t, 3> uv{};
@@ -100,6 +100,10 @@ namespace NativeRays
 					for (float value : n)
 						scale = std::max(scale, std::abs(value));
 				if (!std::isfinite(scale) || scale < 1e-12f) continue;
+				// Restore each corner from the other two normalized edge planes.
+				// Retain the sign for meshes whose triangle winding faces inward.
+				const float cornerScale = scale * (scale / determinant);
+				if (!std::isfinite(cornerScale)) continue;
 				const auto address = uint32_t(data->size() * sizeof(uint32_t));
 				// One common factor preserves the perspective-correct barycentric weights.
 				for (uint32_t i = 0; i < 3; ++i) {
@@ -110,6 +114,7 @@ namespace NativeRays
 					data->push_back(uv[i]);
 				}
 				data->push_back(opacity);
+				data->push_back(std::bit_cast<uint32_t>(cornerScale));
 				for (uint32_t face = 0; face < 6; ++face)
 					Bin(*bins, edges, address, face, 0, 0, side);
 			}
@@ -177,6 +182,7 @@ namespace NativeRays
 				}
 			}
 			result.mesh = entry.mesh;
+			result.scale = world.scale;
 			return result;
 		}
 	};
