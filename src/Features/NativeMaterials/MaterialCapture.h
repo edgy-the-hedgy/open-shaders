@@ -22,6 +22,7 @@
 #include "RE/B/BSLightingShaderMaterialFacegenTint.h"
 #include "RE/B/BSLightingShaderMaterialFacegen.h"
 #include "RE/B/BSLightingShaderMaterialHairTint.h"
+#include "RE/B/BSEffectShaderData.h"
 #include "RE/B/BSShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
@@ -55,6 +56,56 @@ namespace NativeMaterials
 		return 1u + (uint32_t(alpha->GetSrcBlendMode()) | (uint32_t(alpha->GetDestBlendMode()) << 4u));
 	}
 
+	template <class Mode>
+	inline uint32_t EffectAddressMode(Mode mode)
+	{
+		if constexpr (requires { mode.underlying(); })
+			return uint32_t(mode.underlying()) & 3u;
+		else
+			return uint32_t(mode) & 3u;
+	}
+
+	template <class Property>
+	inline std::shared_ptr<const NativeGeometry::MaterialSource::Membrane> CaptureActorMembrane(const Property& property)
+	{
+		// Copy the actual animated effect constants while geometry is owned by the
+		// engine. Different CommonLib versions expose different effect fields.
+		if constexpr (requires { property.effectData->fillColor; property.effectData->rimColor;
+				property.effectData->edgeExponent; property.effectData->baseTexture; property.effectData->paletteTexture;
+				property.effectData->blockOutTexture; property.effectData->textureClampMode; property.effectData->baseFillAlpha;
+				property.effectData->baseFillScale; property.effectData->baseRimAlpha; property.effectData->grayscaleToColor;
+				property.effectData->grayscaleToAlpha; property.effectData->ignoreTextureAlpha;
+				property.effectData->baseTextureProjectedUVs; property.effectData->uOffset; property.effectData->vOffset;
+				property.effectData->uScale; property.effectData->vScale; }) {
+			const auto& data = property.effectData;
+			if (!data) return {};
+			const auto path = [](const auto& texture) {
+				if (!texture || !texture->name.c_str()) return std::string{};
+				auto source = Util::NormalizeTexturePath(texture->name.c_str());
+				return Util::IsValidTexturePath(source) && !source.starts_with(NativeTextures::kDummyPrefix) ? source : std::string{};
+			};
+			const auto scalar = [](float x) { return std::isfinite(x) ? std::max(x, 0.f) : 0.f; };
+			auto layer = std::make_shared<NativeGeometry::MaterialSource::Membrane>();
+			const auto& fill = data->fillColor;
+			const auto& rim = data->rimColor;
+			const float scale = scalar(data->baseFillScale);
+			layer->fill = { scalar(fill.red) * scale, scalar(fill.green) * scale, scalar(fill.blue) * scale,
+				scalar(fill.alpha) * scalar(data->baseFillAlpha) };
+			layer->rim = { scalar(rim.red), scalar(rim.green), scalar(rim.blue), scalar(rim.alpha) * scalar(data->baseRimAlpha) };
+			layer->exponent = std::clamp(scalar(data->edgeExponent), 0.001f, 128.f);
+			layer->uv = { data->uScale, data->vScale, data->uOffset, data->vOffset };
+			if (!std::ranges::all_of(layer->uv, [](float x) { return std::isfinite(x); })) return {};
+			layer->base = path(data->baseTexture);
+			layer->palette = path(data->paletteTexture);
+			layer->mask = path(data->blockOutTexture);
+			layer->flags = (data->grayscaleToColor ? 1u : 0u) | (data->grayscaleToAlpha ? 2u : 0u) |
+				(data->ignoreTextureAlpha ? 4u : 0u) | (data->baseTextureProjectedUVs ? 8u : 0u);
+			layer->clampMode = EffectAddressMode(data->textureClampMode);
+			return layer;
+		}
+		return {};
+	}
+
 	// Capture the original effect asset and authored tint, rather than a DX11 render target.
 	inline NativeGeometry::MaterialSource CaptureEffectMaterial(const RE::BSShaderProperty* property, const RE::BSGeometry* geometry)
 	{
@@ -75,6 +126,34 @@ namespace NativeMaterials
 				if (property->flags.any(EffectFlag::kGrayscaleToPaletteAlpha)) result.features |= 2u;
 				if (result.features) result.featurePath = std::move(palette);
 			}
+		}
+		// The palette bits remain isolated in features so ordinary effects retain
+		// their color sampling mode. The effect-only PBR lanes carry falloff,
+		// projection and vertex-selection data without adding any GPU buffers.
+		result.clampMode = EffectAddressMode(material->effectClampMode);
+		const bool projected = property->flags.any(EffectFlag::kProjectedUV);
+		const bool falloff = property->flags.any(EffectFlag::kFalloff);
+		result.pbr.subsurface = { material->falloffStartAngle, material->falloffStopAngle,
+			material->falloffStartOpacity, material->falloffStopOpacity };
+		const bool validFalloff = falloff && std::ranges::all_of(result.pbr.subsurface, [](float x) { return std::isfinite(x); });
+		if (!validFalloff) result.pbr.subsurface = { 0.f, 1.f, 1.f, 1.f };
+		result.pbr.extra = { validFalloff ? 1.f : 0.f, 0.f,
+			!projected && property->flags.any(EffectFlag::kVertexColors) ? 1.f : 0.f,
+			!projected && property->flags.any(EffectFlag::kVertexAlpha) ? 1.f : 0.f };
+		if (projected && geometry) {
+			const auto& bound = geometry->worldBound;
+			if (std::isfinite(bound.radius) && bound.radius > 0.f && std::isfinite(bound.center.x) &&
+				std::isfinite(bound.center.y) && std::isfinite(bound.center.z)) {
+				result.pbr.coat = { bound.center.x, bound.center.y, bound.center.z, 0.5f / bound.radius };
+				result.pbr.extra[1] = 1.f;
+			}
+		}
+		// Preserve the distinction between an untextured effect and a missing asset.
+		result.pbr.scales[1] = material->sourceTexturePath.empty() && !material->sourceTexture ? 1.f : 0.f;
+		if (result.diffusePath.empty() && material->sourceTexture && material->sourceTexture->name.c_str()) {
+			auto path = Util::NormalizeTexturePath(material->sourceTexture->name.c_str());
+			if (Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix))
+				result.diffusePath = std::move(path);
 		}
 		result.uvTransform = { material->texCoordScale[0].x, material->texCoordScale[0].y,
 			material->texCoordOffset[0].x, material->texCoordOffset[0].y };
@@ -112,7 +191,9 @@ namespace NativeMaterials
 		for (float uv : result.uvTransform) add(std::bit_cast<uint32_t>(uv));
 		add(result.features);
 		for (float tint : result.tint) add(std::bit_cast<uint32_t>(tint));
-		add(std::bit_cast<uint32_t>(result.pbr.scales[0]));
+		add(result.clampMode);
+		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.extra })
+			for (float value : *values) add(std::bit_cast<uint32_t>(value));
 		add(result.translucency);
 		add(result.translucencyAlpha);
 		add(result.blendCode);
@@ -556,6 +637,10 @@ namespace NativeMaterials
 			for (uint32_t shift = 0; shift < 32; shift += 8)
 				add(uint8_t(bits >> shift));
 		}
+		// The overlay is current-frame emission. Preserve the underlying receiver's
+		// stable lighting identity across animated UV and color changes.
+		if (actorMaterial && property && result.kind != Kind::Landscape)
+			result.membrane = CaptureActorMembrane(*property);
 		if (!result.diffusePath.empty() || !result.normalPath.empty())
 			result.identity = hash ? hash : 1;
 		return result;

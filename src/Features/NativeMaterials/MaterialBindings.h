@@ -3,6 +3,7 @@
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "../../../package/Shaders/Common/NativeGeometryABI.hlsli"
 
+#include <bit>
 #include <cmath>
 #include <unordered_map>
 
@@ -65,6 +66,20 @@ namespace NativeMaterials
 			// The layer constants are a tagged union. Non-terrain surfaces use
 			// the first two float4s for HDR emission and normalized legacy F0.
 			if (material.kind != Kind::Landscape) {
+				if (const auto& layer = material.membrane) {
+					// Remaining non-landscape slots carry the animated actor overlay.
+					for (size_t j = 0; j < layer->fill.size(); ++j)
+						record.landHeight[j] = std::bit_cast<uint32_t>(layer->fill[j]);
+					record.landPbrScales[4] = layer->rim;
+					for (size_t i = 0; i < layer->uv.size(); ++i)
+						record.landNormal[i] = std::bit_cast<uint32_t>(layer->uv[i]);
+					record.landNormal[4] = std::bit_cast<uint32_t>(layer->exponent);
+					record.landProperties[0] = Add(layer->base, (layer->flags & 3u) != 0u);
+					record.landProperties[1] = Add(layer->palette, false);
+					record.landProperties[2] = Add(layer->mask, true);
+					record.landProperties[3] = layer->flags;
+					record.landProperties[4] = layer->clampMode;
+				}
 				record.landPbrScales[0] = material.emissive;
 				record.landPbrScales[1] = material.specularTint;
 				if (material.kind != Kind::Water && material.kind != Kind::Effect) {

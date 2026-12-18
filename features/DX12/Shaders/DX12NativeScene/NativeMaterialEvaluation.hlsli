@@ -359,6 +359,88 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
 
 #include "NativeProceduralMaterials.hlsli"
 
+// The per-draw projected UV basis only exists in the engine's vertex constants.
+// Use the live mesh bound as a projector and keep wrapping in material space.
+float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
+{
+    if (!planar)
+    {
+        float angle = dot(relative.xy, relative.xy) > 1e-10f ? atan2(relative.x, relative.y) : 0.0f;
+        return float2(abs(angle) * 0.318309886f, 0.5f + relative.z);
+    }
+    const float3 n = abs(normal);
+    return 0.5f + (n.z >= max(n.x, n.y) ? relative.xy : (n.y > n.x ? relative.xz : relative.yz));
+}
+
+void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float3 view,
+    float2 uv, float4 vertex)
+{
+    if (s.pbrExtra.y > 0.5f)
+    {
+        const float3 relative = (position - s.pbrCoat.xyz) * s.pbrCoat.w;
+        uv = NativeEffectProjection(relative, m.normal, (s.flags & kGeometryHasNormal) != 0u) * s.uvTransform.xy + s.uvTransform.zw;
+    }
+    float4 texel = 1.0f;
+    if (s.pbrScales.y < 0.5f)
+    {
+        if (!SampleSourceDiffuse(s, uv, texel))
+        {
+            m.sheetOpacity = 0.0f;
+            m.blendCode = 0u;
+            return;
+        }
+    }
+    if (s.pbrExtra.z < 0.5f) vertex.rgb = 1.0f;
+    if (s.pbrExtra.w < 0.5f) vertex.a = 1.0f;
+    float falloff = 1.0f;
+    if (s.pbrExtra.x > 0.5f)
+    {
+        const float cosine = saturate(abs(dot(view, m.normal)));
+        const float4 curve = s.pbrSubsurface;
+        const float width = curve.y - curve.x;
+        const float phase = abs(width) > 1e-5f ? saturate((cosine - curve.x) / width) : step(curve.x, cosine);
+        falloff = saturate(lerp(curve.z, curve.w, phase * phase * (3.0f - 2.0f * phase)));
+    }
+    const float4 effectTint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb,
+        falloff * vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
+    const float4 shaded = NativeEffectColor(texel, effectTint, s.featureIndex, s.materialFeatures);
+    m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
+    // ONE + ONE bypasses source alpha. Apply the angular mask here exactly once.
+    if (m.blendCode == 1u) m.emission *= falloff;
+    m.sheetOpacity = saturate(shaded.a);
+    m.additiveEffect = (s.translucency & 255u) == 5u;
+    m.baseColor = 0.0f;
+    m.specular = 0.0f;
+}
+
+void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 uv, float3 view)
+{
+    const uint flags = s.landProperties[3];
+    if (m.kind == MaterialLandscape || flags == 0xffffffffu) return;
+    const float4 fill = asfloat(uint4(s.landHeight[0], s.landHeight[1], s.landHeight[2], s.landHeight[3])), rim = s.landPbrScales[4];
+    if (fill.a <= 0.0f && rim.a <= 0.0f) return;
+    const float4 transform = asfloat(uint4(s.landNormal[0], s.landNormal[1], s.landNormal[2], s.landNormal[3]));
+    const float angle = saturate(abs(dot(m.normal, view)));
+    float2 layerUV = uv;
+    if ((flags & 8u) != 0u)
+    {
+        const float3 right = SafeNormal(cross(view, float3(0, 0, 1)), float3(1, 0, 0));
+        layerUV = 0.5f + 0.5f * float2(dot(m.normal, right), dot(m.normal, cross(view, right)));
+    }
+    layerUV = layerUV * transform.xy + transform.zw;
+    s.clampMode = s.landProperties[4];
+    float4 mask = 1.0f;
+    if (s.landProperties[2] != 0xffffffffu)
+        if (!MaterialMap(s, s.landProperties[2], uv, mask)) return;
+    float4 texel = 1.0f;
+    if (s.landProperties[0] != 0xffffffffu)
+        if (!MaterialMap(s, s.landProperties[0], layerUV, texel)) return;
+    if ((flags & 4u) != 0u) texel.a = 1.0f;
+    const float4 layer = NativeEffectColor(texel, fill, s.landProperties[1], flags & 3u);
+    const float edge = pow(1.0f - angle, max(asfloat(s.landNormal[4]), 0.001f));
+    m.emission += max(0.0f, layer.rgb * saturate(layer.a) + rim.rgb * rim.a * edge * edge) * saturate(mask.a);
+}
+
 MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax)
 {
     MaterialSample m = (MaterialSample)0;
@@ -397,7 +479,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if (m.kind == MaterialWater)
                 ApplyWaterMaterial(m, worldPosition, hit.distance);
             else if (m.kind == MaterialEffect)
-                m.sheetOpacity = 0.0f;
+            {
+                m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
+                if (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f)
+                    EvaluateNativeEffect(m, s, worldPosition, view, float2(0, 0), float4(1, 1, 1, 1));
+                else m.sheetOpacity = 0.0f;
+            }
             else
                 ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary);
         }
@@ -427,23 +514,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
     if (m.kind == MaterialEffect)
     {
-        float4 texel = 0.0f;
-        if (!SampleSourceDiffuse(s, uv, texel))
-        {
-            m.sheetOpacity = 0.0f;
-            m.blendCode = 0u;
-            return m;
-        }
         const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
             UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
-        const float4 effectTint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb,
-            vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
-        const float4 shaded = NativeEffectColor(texel, effectTint, s.featureIndex, s.materialFeatures);
-        m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
-        m.sheetOpacity = saturate(shaded.a);
-        m.additiveEffect = (s.translucency & 255u) == 5u;
-        m.baseColor = 0.0f;
-        m.specular = 0.0f;
+        EvaluateNativeEffect(m, s, worldPosition, view, uv, vertex);
         return m;
     }
     const bool tangentValid = !posedModel && (s.flags & (kGeometryHasTangent | kGeometryHasHandedness)) == (kGeometryHasTangent | kGeometryHasHandedness) &&
@@ -862,6 +935,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.sheetOpacity = saturate(lerp(alpha, modeled, strength));
     }
     ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
+    if (m.kind != MaterialLandscape && s.landProperties[3] != 0xffffffffu)
+        ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
     return m;
 }
 #endif

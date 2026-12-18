@@ -66,6 +66,11 @@ namespace DX12Native
 		if (geometry.GetAppCulled())
 			return { false, false, GeometryRejection::Hidden };
 		const auto* property = runtime.shaderProperty.get();
+		// The actor capture path owns skinned effect sheets. They share the actor
+		// BLAS and route shadow visibility through the translucent any-hit path.
+		if (nativeTransparency && actor && runtime.skinInstance && property &&
+			property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get())
+			return { true, true, GeometryRejection::None };
 		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;

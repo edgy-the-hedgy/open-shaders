@@ -83,6 +83,14 @@ namespace NativeGeometry
 		std::array<float, 4> emissive{}, specularTint{ 1, 1, 1, 0 };
 		float roughness = 0.72f, specular = 0.04f;
 		NativeMaterials::PbrParameters pbr;
+		struct Membrane
+		{
+			std::array<float, 4> fill{}, rim{}, uv{};
+			float exponent = 1.f;
+			std::string base, palette, mask;
+			uint32_t flags = 0, clampMode = 0;
+		};
+		std::shared_ptr<const Membrane> membrane;
 		struct LandscapeLayers
 		{
 			std::array<std::string, 5> diffuse, normal, properties, height;
@@ -91,6 +99,8 @@ namespace NativeGeometry
 		std::shared_ptr<const LandscapeLayers> landscape;
 		uint64_t Bytes() const {
 			uint64_t bytes = diffusePath.size() + normalPath.size() + propertiesPath.size() + heightPath.size() + emissionPath.size() + featurePath.size() + feature2Path.size();
+			if (membrane)
+				bytes += sizeof(Membrane) + membrane->base.size() + membrane->palette.size() + membrane->mask.size();
 			bytes += glossPath.size() + tintPath.size() + detailPath.size() + innerLayerPath.size();
 			if (landscape) {
 				bytes += sizeof(LandscapeLayers);
