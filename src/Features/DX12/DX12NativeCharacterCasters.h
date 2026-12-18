@@ -1989,6 +1989,10 @@ namespace DX12Native
 				auto* cmd = next->commands.get();
 				std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
 				instances.reserve((hasMovers ? movers.size() : 0u) + 2u);
+				// Effect draws can reach the mover queue before scene-owner classification.
+				// Only suppress objects actually present in a submitted actor BLAS.
+				std::unordered_set<uintptr_t> actorObjects;
+				uint32_t duplicateMovers = 0;
 				for (const auto& actor : { npc, player }) {
 					if (!actor)
 						continue;
@@ -1999,9 +2003,15 @@ namespace DX12Native
 					instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 					instances.push_back(instance);
 					if (renderingMetadata) {
-						if (!actor->surfaces.empty())
-							next->surfaces.push_back(actor->surfaces.front());
-						else
+						if (!actor->surfaces.empty()) {
+							const auto& surface = actor->surfaces.front();
+							next->surfaces.push_back(surface);
+							if (hasMovers && surface.partRecords) {
+								for (const auto& part : *surface.partRecords)
+									if (part.objectIdentity && part.primitiveCount)
+										actorObjects.insert(part.objectIdentity);
+							}
+						} else
 							next->surfaces.push_back({ actor == player ? CharacterSurface::Kind::PlayerGroup : CharacterSurface::Kind::NPCGroup,
 								actor->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } });
 					}
@@ -2012,6 +2022,10 @@ namespace DX12Native
 					if (!hasMovers)
 						break;
 					auto& mesh = *mover.mesh;
+					if (!actorObjects.empty() && actorObjects.contains(reinterpret_cast<uintptr_t>(mesh.geometry.get()))) {
+						++duplicateMovers;
+						continue;
+					}
 					auto blas = mesh.blas;
 					if (!blas) {
 						const auto pending = std::ranges::find_if(built, [&](const auto& entry) { return entry.first == mover.mesh; });
@@ -2082,7 +2096,9 @@ namespace DX12Native
 					next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
 					++next->rigidInstances;
 				}
-				if (!next->rigidInstances && !(npc && player)) {
+				if (renderingMetadata)
+					TracyPlot("DX12.Characters.ActorMoverDuplicatesRemoved", int64_t(duplicateMovers));
+				if (!next->rigidInstances && !duplicateMovers && !(npc && player)) {
 					DX::ThrowIfFailed(cmd->Close());
 					return;
 				}
