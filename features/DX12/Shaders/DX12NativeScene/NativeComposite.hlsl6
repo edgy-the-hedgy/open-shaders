@@ -164,8 +164,13 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
         const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
         const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
         const float3 source = additive ? rgb : rgb + fog.rgb;
-        color.rgb = info.w == 1u ? color.rgb + source * fade : NativeBlend(source, color.rgb, alpha, info.w);
-        coverage += (1.0f - coverage) * (info.w == 1u ? fade : alpha);
+        // A black ONE/ONE texel leaves the image untouched. The temporal
+        // mask must not mark the entire moving quad as new content.
+        const float3 before = color.rgb;
+        color.rgb = info.w == 1u ? before + source * fade : NativeBlend(source, before, alpha, info.w);
+        const float3 deltaRGB = abs(color.rgb - before);
+        const float visible = saturate(max(deltaRGB.r, max(deltaRGB.g, deltaRGB.b)));
+        coverage += (1.0f - coverage) * visible;
     }
     if (coverage > 0.0f)
     {

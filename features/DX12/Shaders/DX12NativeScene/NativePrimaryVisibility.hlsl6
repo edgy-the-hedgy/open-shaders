@@ -273,13 +273,27 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
     NativeDynamicPart part;
     if (GeometryIndex() != 0u || !FindDynamicPart(InstanceIndex(), PrimitiveIndex(), part))
         return;
+    // The final destination query bypasses extra blended sheets but still
+    // tests foliage, hair and other cutouts. Closest-hit writes the real index.
+    if (payload.primitive == 1u && part.surface.translucency != 0u &&
+        (part.alphaTest == 0u || part.surface.materialKind == 11u))
+    {
+        IgnoreHit();
+        return;
+    }
     if (part.surface.translucency != 0u && part.alphaTest == 0u && (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0u)
     {
         IgnoreHit();
         return;
     }
     const bool fur = (part.surface.flags & kGeometryFurShell) != 0u;
-    if (part.alphaTest == 0u && !fur) return;
+    // A transparent texel must leave the original receiver's full lighting
+    // and motion intact. Restrict this to ordinary, UV-mapped effect cards.
+    const uint effectBlend = (part.surface.translucencyAlpha >> 8u) & 255u;
+    const bool effectCard = part.surface.materialKind == 11u && part.surface.pbrExtra.y < 0.5f &&
+        part.surface.pbrScales.y < 0.5f && (effectBlend == 0u || effectBlend == 0x77u ||
+        effectBlend == 7u || effectBlend == 1u);
+    if (part.alphaTest == 0u && !fur && !effectCard) return;
     const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
     NativeGeometrySurface surface;
@@ -303,11 +317,27 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         if (part.alphaTest == 0u) return;
     }
     float4 texel;
-    // A nonresident texture is conservative opaque until the source arrives; never drop the entire part.
+    // Keep unavailable cutouts conservative. A textured effect with no sample
+    // has no contribution and must not displace the underlying receiver.
     if (!SampleSourceDiffuse(surface, uv, texel))
     {
-        if (fur) IgnoreHit();
+        if (fur || effectCard) IgnoreHit();
         return;
+    }
+    if (effectCard)
+    {
+        const float4 vertex = (surface.flags & kGeometryHasColor) != 0u ?
+            UnpackRGBA(a.w) * weights.x + UnpackRGBA(b.w) * weights.y + UnpackRGBA(c.w) * weights.z : 1.0f;
+        const float alpha = (surface.pbrExtra.w > 0.5f ? vertex.a : 1.0f) *
+            float(surface.translucencyAlpha & 255u) / 255.0f;
+        // Palette lookups can turn zero input into visible output.
+        if (effectBlend == 1u ? ((surface.materialFeatures & 1u) == 0u && all(texel.rgb == 0.0f)) :
+            ((surface.materialFeatures & 2u) == 0u && texel.a * alpha <= 0.0f))
+        {
+            IgnoreHit();
+            return;
+        }
+        if (part.alphaTest == 0u) return;
     }
     const float vertexAlpha = part.vertexAlpha != 0u
         ? dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
@@ -484,10 +514,18 @@ void PrimaryRayGen()
     if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
         AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
     MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
-    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
+    PrimaryPayload guideHit;
+    float effectCoverage;
+    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel, guideHit, effectCoverage);
     float2 rrDepth;
-    float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
-    if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
+    float3 guides = WriteUpscaleGuides(pixel, guideHit, ray, rrDepth);
+    if (effectCoverage >= 0.0f)
+    {
+        guides.z = max(guides.z, effectCoverage);
+        UpscaleReactive[pixel] = guides.z;
+        UpscaleComposition[pixel] = effectCoverage;
+    }
+    else if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
     {
         // Primary depth cannot describe the refracted background.
         guides.z = 1.0f;

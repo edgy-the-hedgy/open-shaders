@@ -143,7 +143,12 @@ namespace NativeMaterials
 		if (!validFalloff) result.pbr.subsurface = { 0.f, 1.f, 1.f, 1.f };
 		result.pbr.extra = { validFalloff ? 1.f : 0.f, 0.f,
 			!projected && property->flags.any(EffectFlag::kVertexColors) ? 1.f : 0.f,
-			!projected && property->flags.any(EffectFlag::kVertexAlpha) ? 1.f : 0.f };
+			!projected && property->flags.any(EffectFlag::kVertexColors, EffectFlag::kVertexAlpha) ? 1.f : 0.f };
+		// Effect.hlsl uses the distance from the card to opaque scene depth.
+		// Effects do not use the third PBR scale, so keep the surface ABI intact.
+		result.pbr.scales[2] = property->flags.any(EffectFlag::kSoftEffect) &&
+			std::isfinite(material->softFalloffDepth) && material->softFalloffDepth > 0.f ?
+			std::min(material->softFalloffDepth, 65504.f) : 0.f;
 		if (projected && geometry) {
 			const auto& bound = geometry->worldBound;
 			if (std::isfinite(bound.radius) && bound.radius > 0.f && std::isfinite(bound.center.x) &&

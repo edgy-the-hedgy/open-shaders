@@ -25,7 +25,7 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     float3 waterShallow;
-    float waterFogDistance, waterFoam, sheetRefraction;
+    float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth;
     uint reliefIndex, reliefClamp, reliefAlpha;
     uint glintSeed;
     float glintCount, glintRoughness, glintWeight;
@@ -379,6 +379,7 @@ float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
 void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float3 view,
     float2 uv, float4 vertex)
 {
+    m.effectSoftDepth = s.pbrScales.z;
     if (s.pbrExtra.y > 0.5f)
     {
         const float3 relative = (position - s.pbrCoat.xyz) * s.pbrCoat.w;
@@ -534,7 +535,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
                 if (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f)
                     EvaluateNativeEffect(m, s, worldPosition, view, float2(0, 0), float4(1, 1, 1, 1));
-                else m.sheetOpacity = 0.0f;
+                else
+                {
+                    m.blendCode = 0u;
+                    m.sheetOpacity = 0.0f;
+                    m.emission = 0.0f;
+                }
             }
             else
             {

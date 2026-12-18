@@ -37,13 +37,15 @@ bool NativeSignalActive(uint2 pixel, uint signal)
 float NativeWinterExposure(float3 p, float3 normal) { return 1.0f; }
 float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reach) { return 1.0f; }
 #else
-PrimaryPayload MergeDynamicVisibility(RayDesc ray, uint movingMask, bool shadow, PrimaryPayload hit)
+PrimaryPayload MergeDynamicVisibility(RayDesc ray, uint movingMask, bool shadow, PrimaryPayload hit, bool terminal = false)
 {
     if ((SceneDomains & kPrimaryDynamicScene) != 0u && (!shadow || hit.distance < 0.0f))
     {
         if (hit.distance >= 0.0f)
             ray.TMax = min(ray.TMax, hit.distance);
-        PrimaryPayload moving = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+        // The primitive field is unused until closest-hit or miss overwrites it.
+        // On the terminal probe only, ask any-hit to pass through remaining sheets.
+        PrimaryPayload moving = { kPrimaryMissSurface, terminal ? 1u : 0u, 0u, -1.0f };
         TraceRay(DynamicScene, shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE,
             movingMask, 0u, 0u, 0u, ray, moving);
         if (moving.distance >= 0.0f && (hit.distance < 0.0f || moving.distance < hit.distance))
@@ -56,13 +58,13 @@ PrimaryPayload MergeDynamicVisibility(RayDesc ray, uint movingMask, bool shadow,
     return hit;
 }
 
-PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
+PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow, bool terminal = false)
 {
     PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
     if ((SceneDomains & kPrimaryStaticScene) != 0u)
         TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | (shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0u),
             staticMask, 0u, 0u, 0u, ray, hit);
-    return MergeDynamicVisibility(ray, movingMask, shadow, hit);
+    return MergeDynamicVisibility(ray, movingMask, shadow, hit, terminal);
 }
 
 RayDesc SecondaryRay(float3 p, float3 geometric, float3 direction, float reach)
@@ -744,30 +746,48 @@ bool QueueAmdSample(PrimaryPayload hit, MaterialSample m, float3 q, float3 direc
     return true;
 }
 
-float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
-    uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance)
+// T is absolute along the original normalized ray. Project the separation
+// onto view depth, as the raster soft-effect shader does with scene depth.
+float NativeEffectFade(float softDepth, float t, float opaqueT, float3 direction)
 {
+    if (softDepth <= 0.0f || opaqueT < 0.0f) return 1.0f;
+    const float viewScale = abs(mul(ViewProjection, float4(direction, 0.0f)).w);
+    return saturate((opaqueT - t) * (viewScale > 1e-6f ? viewScale : 1.0f) / softDepth);
+}
+
+float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
+    uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance, out PrimaryPayload backdrop)
+{
+    backdrop.surface = kPrimaryUnavailableSurface;
+    backdrop.primitive = 0u;
+    backdrop.barycentrics = 0u;
+    backdrop.distance = -1.0f;
     training = (DiffuseTraining)0;
     const float3 direction = ray.Direction;
     // Only transparent hits need deferred evaluation. RGB blend factors
     // can depend on the resolved destination, so evaluate from back to front.
-    // The terminal probe may itself be transparent. Retain it for normal
-    // back-to-front blending instead of promoting its whole quad to opaque.
+    // Retain up to 17 layers and reserve one final trace for the opaque destination.
     uint4 layers[17];
     uint count = 0u;
     float remainingLight = 1.0f;
     float traveled = startDistance;
     float3 background = 0.0f;
-    bool reachedSky = true;
+    bool reachedSky = false;
     distance = -1.0f;
     // Reserve a terminal destination hit after the last stored sheet.
     const uint layerLimit = clamp(uint(TransportTuning.y), 1u, 16u);
-    [loop] for (uint layer = 0u; layer <= layerLimit; ++layer)
+    [loop] for (uint layer = 0u; layer <= layerLimit + 1u; ++layer)
     {
         const uint receiverMask = kDynamicReceiver | (cameraContinuation ? kDynamicViewModel : kDynamicWorldBody);
-        const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false);
+        const bool terminal = layer > layerLimit;
+        const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false, terminal);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
-        if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface) break;
+        if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
+        {
+            backdrop = hit;
+            reachedSky = hit.surface == kPrimaryMissSurface;
+            break;
+        }
         const float3 q = ray.Origin + direction * hit.distance;
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
         float3 local = m.emission;
@@ -793,17 +813,20 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
         traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
-        if (code == 0x11u || (code == 0x77u && opacity >= 1.0f))
+        if (code == 0x11u || (code == 0x77u && opacity >= 1.0f && m.effectSoftDepth <= 0.0f))
         {
+            backdrop = hit;
             background = local;
-            reachedSky = false;
             break;
         }
+        // Only a confirmed miss may introduce sky radiance. Never store an
+        // eighteenth layer or promote a remaining transparent card to opaque.
+        if (terminal) break;
         const float3 rgb = clamp(local, 0.0f, 65504.0f);
         layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
-            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code);
-        if (code == 0x77u) remainingLight *= 1.0f - opacity;
-        if (remainingLight <= TransportTuning.z) { reachedSky = false; break; }
+            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code | (f32tof16(m.effectSoftDepth) << 16u));
+        if (code == 0x77u && m.effectSoftDepth <= 0.0f) remainingLight *= 1.0f - opacity;
+        if (remainingLight <= TransportTuning.z) break;
         ray.TMin = NextLayerT(hit.distance);
         if (ray.TMin >= ray.TMax) break;
     }
@@ -815,7 +838,10 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
         const float4 nearFog = NativeAtmosphere(asfloat(data.z), direction.z);
         const float3 dst = (background * farFog.w + max(farFog.rgb - nearFog.rgb, 0.0f)) / max(nearFog.w, 1e-5f);
         const float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
-        background = NativeBlend(src, dst, f16tof32(data.y >> 16u), data.w);
+        const uint blend = data.w & 255u;
+        const float fade = NativeEffectFade(f16tof32(data.w >> 16u), asfloat(data.z), backdrop.distance, direction);
+        const float alpha = f16tof32(data.y >> 16u) * fade;
+        background = NativeBlend(blend == 1u ? src * fade : src, dst, alpha, blend);
         farFog = nearFog;
     }
     const float4 firstFog = NativeAtmosphere(startDistance, direction.z);
@@ -827,7 +853,7 @@ bool NeedsDestination(MaterialSample m)
     // NiAlpha ONE/ZERO overwrites its destination. Default coverage and
     // SRC_ALPHA/INV_SRC_ALPHA overwrite only when fully opaque.
     if (m.blendCode == 0x11u) return false;
-    if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f;
+    if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f || m.effectSoftDepth > 0.0f;
     return true;
 }
 
@@ -853,9 +879,10 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDista
         {
             const RayDesc pathRay = SecondaryRay(second ? training.position : p, geometric, bounce, NativeSecondaryReach);
             DiffuseTraining request;
+            PrimaryPayload unusedBackdrop;
             float distance;
             value = LayeredRadiance(pathRay, second, 0.0f, false, true, pixel,
-                useAmd && i == 0u && !second, request, distance);
+                useAmd && i == 0u && !second, request, distance, unusedBackdrop);
             if (!second && (i == 0u || hitDistance < 0.0f)) hitDistance = distance;
             if (request.pending)
             {
@@ -878,8 +905,11 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDista
 
 #include "NativeSpatialRadianceCache.hlsli"
 
-NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel)
+NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel,
+    out PrimaryPayload guideHit, out float effectCoverage)
 {
+    guideHit = hit;
+    effectCoverage = -1.0f;
     NativeRadiance result = (NativeRadiance)0;
     result.transmittance = 1.0f;
     result.reflectionDistance = -2.0f;
@@ -1026,8 +1056,23 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
 
         float distance;
         DiffuseTraining unused;
+        PrimaryPayload backdrop;
         float3 value = LayeredRadiance(continuation, shadows, camera ? hit.distance : 0.0f,
-            camera, false, pixel, false, unused, distance);
+            camera, false, pixel, false, unused, distance, backdrop);
+        if (camera && emissionOnly && backdrop.surface != kPrimaryUnavailableSurface)
+        {
+            const float fade = NativeEffectFade(m.effectSoftDepth, hit.distance, backdrop.distance, ray.Direction);
+            result.blendOpacity *= fade;
+            if (m.blendCode == 1u) result.emission *= fade;
+            // Keep the actual hit for shading and history classification. The
+            // upscaler follows the receiver visible through the effect sheet.
+            if (m.additiveEffect || result.blendOpacity < 1.0f)
+            {
+                guideHit = backdrop;
+                const float3 change = abs(NativeBlend(result.emission, value, result.blendOpacity, result.blendCode) - value);
+                effectCoverage = saturate(max(change.r, max(change.g, change.b)));
+            }
+        }
         if (reflection)
         {
             result.reflected += value;
