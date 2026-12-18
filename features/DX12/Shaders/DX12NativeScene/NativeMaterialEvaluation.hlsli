@@ -273,14 +273,27 @@ void SetNativeGlints(float4 profile, float weight, inout MaterialSample m)
     m.glintWeight = saturate(weight);
 }
 
+// Combine only the portions that actually have glints. A non-glinting
+// overlay still removes the covered fraction of the underlying material.
+void LayerNativeGlints(float4 profile, float coverage, float glintCoverage, inout MaterialSample m)
+{
+    const float base = m.glintWeight * (1.0f - saturate(coverage));
+    const float layer = min(saturate(coverage), saturate(glintCoverage));
+    m.glintWeight = base;
+    if (layer <= 0.0f || profile.y <= 1.1f || !all(isfinite(profile))) return;
+    const float4 blended = lerp(m.glintProfile, profile, layer / (base + layer));
+    SetNativeGlints(blended, base + layer, m);
+}
+
 void PrepareNativeGlints(uint2 pixel, float2 uv, float2 dx, float2 dy, float3 bitangent, inout MaterialSample m)
 {
     // Reject singular charts before the ellipse calculation inverts the
     // Jacobian. A failed footprint leaves the ordinary GGX distribution.
     const float area = abs(dx.x * dy.y - dx.y * dy.x);
-    const float major2 = max(dot(dx, dx), dot(dy, dy));
+    // Bound determinant / trace for the inverse ellipse's smaller eigenvalue.
+    const float footprintTrace = dot(dx, dx) + dot(dy, dy);
     if (!all(isfinite(float4(dx, dy))) || !all(isfinite(uv)) ||
-        area <= max(1e-14f, major2 * 1e-3f) || dot(m.tangent, m.tangent) < 0.5f || dot(bitangent, bitangent) < 0.5f)
+        area <= max(1e-14f, footprintTrace * 1e-3f) || dot(m.tangent, m.tangent) < 0.5f || dot(bitangent, bitangent) < 0.5f)
     {
         m.glintWeight = 0.0f;
         return;

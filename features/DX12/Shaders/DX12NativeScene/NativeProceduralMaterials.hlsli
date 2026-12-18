@@ -124,9 +124,8 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     m.transmission *= 1.0f - coverage;
     m.subsurfaceShare *= 1.0f - coverage;
     m.treeWeight *= 1.0f - coverage;
-    m.glintWeight *= 1.0f - coverage;
     const float4 glints = asfloat(uint4(s.landProperties[0], s.landProperties[1], s.landProperties[2], s.landProperties[3]));
-    SetNativeGlints(glints, coverage, m);
+    LayerNativeGlints(glints, coverage, coverage, m);
 }
 
 void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary,
@@ -252,19 +251,7 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     m.fuzz *= 1.0f - coverage;
     // Only the weather layer adds the world's glint profile. Preserve
     // the authored grain on painted snow, including dry weather.
-    const float weatherCoverage = saturate(coverage - painted);
-    if (weatherCoverage > 0.0f && WinterGlint.y > 1.1f)
-    {
-        float4 profile = WinterGlint;
-        if (m.glintWeight > 0.0f)
-            profile = lerp(m.glintProfile, profile, weatherCoverage);
-        else
-            profile.y = lerp(PBR::Constants::MaxGlintDensity, profile.y, weatherCoverage);
-        m.glintProfile = profile;
-        m.glintWeight = 1.0f - painted;
-    }
-    else
-        m.glintWeight *= 1.0f - coverage;
+    LayerNativeGlints(WinterGlint, coverage, coverage - painted, m);
     m.thinSpecular = lerp(m.thinSpecular, 1.0f, coverage);
     m.transmission *= 1.0f - coverage;
     m.subsurfaceShare *= 1.0f - coverage;

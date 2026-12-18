@@ -298,10 +298,12 @@ namespace Glints
 		float microfacetCount = max(1e-8, vars.footprintArea.r * exp(logDensityRand));
 
 		// Compute binomial properties
-		float hitProba = roughness * targetNDF;
+		float hitProba = saturate(roughness * targetNDF);
 		float footprintOneHitProba = (1.0 - pow(abs(1.0 - hitProba), microfacetCount));
-		float footprintMean = (microfacetCount - 1.0) * hitProba;
-		float footprintSTD = sqrt((microfacetCount - 1.0) * hitProba * (1.0 - hitProba));
+		// Sub-facet footprints can have one hit, but no remaining trials.
+		// Preserve the fractional count for hit probability and normalization.
+		float footprintMean = max(microfacetCount - 1.0, 0.0) * hitProba;
+		float footprintSTD = sqrt(footprintMean * (1.0 - hitProba));
 		float binomialSmoothWidth = 0.1 * clamp(footprintOneHitProba * 10, 0.0, 1.0) * clamp((1.0 - footprintOneHitProba) * 10, 0.0, 1.0);
 
 		// Generate numbers of reflecting microfacets
