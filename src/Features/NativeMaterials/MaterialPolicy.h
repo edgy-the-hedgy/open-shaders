@@ -16,7 +16,7 @@ namespace NativeMaterials
 	inline constexpr uint32_t kCoatNormal = 4096u, kColoredCoat = 8192u, kInterlayer = 16384u, kFuzzRoughnessMap = 32768u;
 	inline constexpr uint32_t kPbrFoliage = 65536u;
 	inline constexpr uint32_t kSkinProfile = 131072u, kHairProfile = 262144u;
-	inline constexpr uint32_t kHumanDiffusion = 1u << 22;
+	inline constexpr uint32_t kHumanDiffusion = 1u << 22, kRooftop = 1u << 23;
 
 	struct PbrParameters
 	{

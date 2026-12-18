@@ -100,11 +100,12 @@ namespace DX12Native
 			std::array<uint32_t, 4> materialOptions{};
 			std::array<float, 4> materialLighting{};
 			SubsurfaceScattering::BlurCB diffusion{};
+			NativeRays::WeatherInputs weather{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
 		static_assert(sizeof(SubsurfaceScattering::BlurCB) == 48 * 16);
-		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants) + sizeof(SubsurfaceScattering::BlurCB));
+		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants) + sizeof(SubsurfaceScattering::BlurCB) + sizeof(NativeRays::WeatherInputs));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -1977,6 +1978,7 @@ namespace DX12Native
 						cb.MeanFreePathBase = cfg.MeanFreePathBase;
 						cb.MeanFreePathHuman = cfg.MeanFreePathHuman;
 					}
+					constants.weather = lighting.weather;
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;

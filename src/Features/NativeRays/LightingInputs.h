@@ -19,7 +19,10 @@ namespace NativeRays
 		std::array<float, 4> mapTransform{};
 		std::array<float, 4> mainTint{ 1, 1, 1, 1 }, altTint{ 1, 1, 1, 1 };
 		std::array<float, 4> options{ 0.02f, 0.02f, 0, 1 }; // F0 scales, seasonal enable, weather enable.
-		std::array<std::string, 7> textures; // Snow albedo/normal/RMAOS, ice equivalents, height map.
+		std::array<float, 4> fade{ 60000, 150000, 6144, 9192 };
+		std::array<float, 4> glint{ 1.2f, 33.f, 0.15f, 2.f };
+		float objectFade = 0.f;
+		std::array<std::string, 7> textures; // Main and alternate snow maps, then elevation.
 		float summerHeight = 20000, winterHeight = -20000, snowSpeed = 1, meltSpeed = 1;
 		unsigned summerMonth = 6, winterMonth = 0;
 	};
@@ -105,6 +108,17 @@ namespace NativeRays
 		float waterTime = 0.f;
 	};
 
+	// Copied with the light inventory. All positions, including water levels,
+	// are absolute in the same game units as the TLAS.
+	struct WeatherInputs
+	{
+		std::array<float, 4> waterGrid{};  // minimum cell xy, grid width, reserved
+		std::array<float, 28> waterHeights{};
+		std::array<float, 4> fade{}, glint{}, roof{}, melt{};
+		std::array<std::array<float, 4>, 8> fires{};
+	};
+	static_assert(sizeof(WeatherInputs) == 20 * 16);
+
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
@@ -118,6 +132,7 @@ namespace NativeRays
 		std::array<float, 4> skyUpper{}, skyLower{}, skyHorizon{};
 		std::array<float, 4> fogNearColor{}, fogFarColor{}, fogParameters{};
 		WinterInputs winter;
+		WeatherInputs weather;
 		EnvironmentInputs environment;
 		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
 		uint32_t cacheLogSize = 16, cacheReset = 0, amdCacheMode = 0;

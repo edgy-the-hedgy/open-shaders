@@ -264,7 +264,9 @@ public:
 	void DrawSettings() override;
 
 	void LoadSettings(json& o_json) override;
-	void LoadNativeHeightOffset(const json& values);
+	void LoadNativeSettings(const json& values, bool disabled);
+	FireMeltData CaptureNativeFireMelt(bool enabled, bool reset);
+	static bool IsNativeRooftop(RE::TESObjectREFR* reference);
 	void SaveSettings(json& o_json) override;
 
 	void RestoreDefaultSettings() override;

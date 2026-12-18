@@ -3,6 +3,7 @@
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "CharacterMaterialCapture.h"
 #include "Terrain.h"
+#include "../SnowCover.h"
 #include "../ExtendedTranslucency.h"
 #include "../LODBlending.h"
 #include "RE/B/BSLightingShaderProperty.h"
@@ -630,6 +631,9 @@ namespace NativeMaterials
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
 		if (property && !terrain)
 			result.features |= WinterMaterialFeatures(uint64_t(property->flags.underlying()), property->flags.any(Flag::kProjectedUV), actorMaterial);
+		if (geometry && !actorMaterial && !terrain &&
+			SnowCover::IsNativeRooftop(const_cast<RE::BSGeometry*>(geometry)->GetUserData()))
+			result.features |= kRooftop;
 		// Keep an explicit optical response separate from alpha coverage. Only
 		// world lighting materials can supply this byte. Skin, worn gear and
 		// animated effects must never gain refraction from their alpha channel.

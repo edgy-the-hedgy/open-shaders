@@ -25,6 +25,34 @@ bool SampleWinterTexture(NativeGeometrySurface s, uint index, float2 uv, bool cl
 
 float NativeWinterExposure(float3 p, float3 normal);
 
+float NativeWaterHeight(float2 p)
+{
+    const int2 cell = int2(floor(p / 4096.0f) - WeatherWaterGrid.xy);
+    if (any(cell < 0) || any(cell >= int(WeatherWaterGrid.z))) return WATER_HEIGHT_NO_TILE_SENTINEL;
+    const uint index = uint(cell.y) * uint(WeatherWaterGrid.z) + uint(cell.x);
+    return WeatherWaterHeights[index / 4u][index % 4u];
+}
+
+float NativeSnowMelt(float3 p)
+{
+    float melt = 0.0f;
+    [loop] for (uint i = 0u; i < min(uint(WinterMelt.x), 8u); ++i)
+    {
+        const float3 delta = p - WinterFires[i].xyz;
+        const float radius = WinterFires[i].w * WinterMelt.z;
+        if (radius > 0.0f)
+            melt = max(melt, 1.0f - smoothstep(0.25f * radius * radius, radius * radius, dot(delta, delta)));
+    }
+    return saturate(melt * WinterMelt.y);
+}
+
+float NativeExposureAtHit(float3 p, inout MaterialSample m)
+{
+    if (m.skyExposure < 0.0f)
+        m.skyExposure = NativeWinterExposure(p, m.geometricNormal);
+    return m.skyExposure;
+}
+
 float2 NativeProjectionPlane(float3 p, uint axis)
 {
     return axis == 0u ? p.yz : (axis == 1u ? p.xz : p.xy);
@@ -129,7 +157,11 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
 
     const float slope = saturate(m.normal.z);
     const float wobble = 1000.0f * sin(p.z * 0.001f + cos(p.x * p.y * 0.001f));
-    const float weatherRange = 1.0f - smoothstep(60000.0f, 150000.0f + wobble, hit.distance);
+    // View distance is camera-relative even when the hit is a bounce.
+    const float viewDistance = length(p - PositionAdjust.xyz);
+    const float weatherRange = 1.0f - smoothstep(WinterFade.x, max(WinterFade.x + 1.0f, WinterFade.y + wobble), viewDistance);
+    const float objectFade = terrain ? 1.0f : 1.0f - WinterRoof.w * smoothstep(WinterFade.z, WinterFade.w, viewDistance);
+    const float disp = (m.surfaceHeight.x - 0.5f) * m.surfaceHeight.y;
     const float amount = SurfaceEnvironment.y;
     const float accumulation = weather ? clamp(amount * amount * amount *
         max(500.0f, SurfaceEnvironment.z) / 500.0f * weatherRange * max(WinterAngles.x, slope), -1.0f, 1.0f) : 0.0f;
@@ -138,14 +170,25 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     {
         float4 map;
         const bool mapReady = SampleWinterTexture(s, WinterAltIndices.z, p.xy * WinterMap.xy + WinterMap.zw, true, map);
-        environment = saturate((p.z + WinterClimate.x + ((mapReady ? map.r : 0.5f) - 0.5f) * WinterClimate.z) /
-            max(WinterClimate.y, 1.0f));
+        float lift = 0.0f;
+        if ((s.materialFeatures & (1u << 23u)) != 0u && WinterRoof.x > 0.0f)
+        {
+            const float3 relative = p - float3(s.row0.w, s.row1.w, s.row2.w);
+            const float3 z = float3(s.row0.z, s.row1.z, s.row2.z);
+            const float modelHeight = dot(relative, z) / max(dot(z, z), 1e-8f);
+            lift = WinterRoof.x * smoothstep(0.5f * WinterRoof.y, WinterRoof.y, modelHeight) *
+                smoothstep(WinterRoof.z, 1.0f, NativeExposureAtHit(p, m));
+        }
+        environment = (p.z + WinterClimate.x + lift + ((mapReady ? map.r : 0.5f) - 0.5f) * WinterClimate.z) /
+            max(WinterClimate.y, 1.0f) + disp * 5.0f;
     }
     const float projection = authored ? smoothstep(-0.1f, 0.1f, slope * vertexAlpha - 0.35f - 0.2f * NativeMaterialNoise(p * 0.018f)) : 0.0f;
     const float painted = max(m.paintedSnow, projection);
-    float climate = max(environment, accumulation) * smoothstep(WinterAngles.x, WinterAngles.y, slope);
-    if (primary && climate > 0.0f && painted < 1.0f)
-        climate *= NativeWinterExposure(p, m.geometricNormal);
+    const float waterMask = smoothstep(-64.0f, 8.0f, NativeWaterHeight(p.xy) - p.z - disp);
+    float climate = saturate(saturate(max(environment, accumulation)) - waterMask) *
+        smoothstep(WinterAngles.x, WinterAngles.y, slope) * objectFade;
+    if (climate > 0.0f && painted < 1.0f)
+        climate *= NativeExposureAtHit(p, m) * (1.0f - NativeSnowMelt(p));
     // Seasonal accumulation covers only the exposed portion of the receiver.
     // The alternate world texture is a second snow recipe, never an ice switch.
     const float coverage = painted + (1.0f - painted) * saturate(climate);
@@ -165,6 +208,7 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     if (!NativeEvaluateSnowSurface(coverage, p, vertexNormal, NativeProceduralFootprint(dx, dy), primary, snow))
         return;
 
+    m.snowCoverage = coverage;
     float3 color = snow.diffuseReflectance;
     float3 normal = snow.normal;
     float roughness = snow.roughness;
@@ -178,7 +222,7 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
         const uint3 indices = alternate ? uint3(WinterMainIndices.w, WinterAltIndices.xy) : WinterMainIndices.xyz;
         const float4 tint = alternate ? WinterAltTint : WinterMainTint;
         const float scale = WinterClimate.w / 100.0f;
-        const float2 uv = p.xy * scale;
+        const float2 uv = (p.xy + m.normal.xy * (100.0f * disp)) * scale;
         const float2 du = dx.xy * scale, dv = dy.xy * scale;
         const float fraction = saturate((coverage - painted) / coverage);
         s.clampMode = 3u;
@@ -206,7 +250,21 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     m.metallic *= 1.0f - coverage;
     m.coat *= 1.0f - coverage;
     m.fuzz *= 1.0f - coverage;
-    m.glintWeight *= 1.0f - coverage;
+    // Only the weather layer adds the world's glint profile. Preserve
+    // the authored grain on painted snow, including dry weather.
+    const float weatherCoverage = saturate(coverage - painted);
+    if (weatherCoverage > 0.0f && WinterGlint.y > 1.1f)
+    {
+        float4 profile = WinterGlint;
+        if (m.glintWeight > 0.0f)
+            profile = lerp(m.glintProfile, profile, weatherCoverage);
+        else
+            profile.y = lerp(PBR::Constants::MaxGlintDensity, profile.y, weatherCoverage);
+        m.glintProfile = profile;
+        m.glintWeight = 1.0f - painted;
+    }
+    else
+        m.glintWeight *= 1.0f - coverage;
     m.thinSpecular = lerp(m.thinSpecular, 1.0f, coverage);
     m.transmission *= 1.0f - coverage;
     m.subsurfaceShare *= 1.0f - coverage;

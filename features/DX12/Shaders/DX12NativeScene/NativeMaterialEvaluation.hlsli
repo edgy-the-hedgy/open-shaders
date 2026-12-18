@@ -36,6 +36,8 @@ struct MaterialSample
     float3 hairAbsorption;
     float3 waterShallow;
     float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
+    float snowCoverage, skyExposure;
+    float2 surfaceHeight;
     uint reliefIndex, reliefClamp, reliefAlpha;
     Glints::GlintCachedVars glintCache;
     float4 glintProfile;
@@ -312,7 +314,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     float4 glints = 0.0f;
     float glintWeight = 0.0f;
     const uint snowMask = uint(s.pbrExtra.x) & 63u;
-    float snowWeight = 0.0f;
+    float snowWeight = 0.0f, sampledHeight = 0.0f, heightWeight = 0.0f;
     float roughness = 0.0f, metallic = 0.0f, ao = 0.0f, specular = 0.0f, total = 0.0f, normalTotal = 0.0f;
     // Relief tracing and the full material stack are shared by every
     // active terrain layer. Keep the loop rolled across secondary hits.
@@ -339,8 +341,9 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
             layerUv = MaterialParallaxUV(layerSurface, layerTriangle, uv, view, m.geometricNormal, m.normal, position, primary, hit.distance, layerMip, offsetPixels, contact);
             m.parallaxPixels = max(m.parallaxPixels, offsetPixels);
         }
-        float4 heightTexel;
-        if ((MaterialOptions.w & 1u) != 0u && MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel))
+        float4 heightTexel = 0.0f;
+        const bool hasHeight = heightIndex != 0xffffffffu && MaterialMapLevel(s, heightIndex, layerUv, layerMip, heightTexel);
+        if (hasHeight && (MaterialOptions.w & 1u) != 0u)
             weight *= exp2(clamp((heightTexel.r - 0.5f) * scales.z * 2.0f, -2.0f, 2.0f));
         // A snow tile owns its authored weight even when its DDS is absent.
         // Evaluate the shared snow material only once, after normalizing the paint.
@@ -360,6 +363,11 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
                 float((packedGlint >> 12u) & 63u) * (0.3f / 63.0f),
                 float(packedGlint >> 18u) * (5.0f / 63.0f));
             glintWeight += weight;
+        }
+        if (hasHeight)
+        {
+            sampledHeight += weight * saturate(heightTexel.r);
+            heightWeight += weight;
         }
         diffuse += max(color.rgb, 0.0f) * weight;
         total += weight;
@@ -399,6 +407,8 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     m.paintedSnow = saturate(snowWeight / (total + snowWeight));
     if (total <= 0.001f)
         return true;
+    if (heightWeight > 0.001f)
+        m.surfaceHeight = float2(sampledHeight / heightWeight, saturate(heightWeight / total));
     if (glintWeight > 0.001f)
         SetNativeGlints(glints / glintWeight, glintWeight / total, m);
     m.baseColor = diffuse / total;
@@ -565,6 +575,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.specular = 0.04f;
     m.ior = 1.0f;
     m.thinSpecular = 1.0f;
+    m.skyExposure = -1.0f;
+    m.surfaceHeight = float2(0.5f, 0.0f);
     m.sheetOpacity = 1.0f;
     m.coatRoughness = 0.25f;
     m.coatSpecular = 0.04f;
@@ -612,6 +624,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                     m.sheetOpacity = float(s.translucencyAlpha & 255u) / 255.0f;
                 m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
                 ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary, m.geometricNormal, edge1, edge2);
+                m.glintWeight = 0.0f; // No usable UV chart.
             }
         }
         return m;
@@ -717,6 +730,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             }
             float2 contact;
             uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, worldPosition, primary, hit.distance, materialMip, m.parallaxPixels, contact);
+            if (contact.y > 0.0f) m.surfaceHeight = float2(saturate(contact.x), 1.0f);
             if ((MaterialOptions.w & 2u) != 0u && contact.y > 0.0f && DeriveUvFrame(uvTriangle, m.geometricNormal, m.reliefTangent, m.reliefBitangent))
             {
                 m.reliefUv = uv;

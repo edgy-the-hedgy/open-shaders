@@ -546,11 +546,42 @@ void SnowCover::Prepass()
 	}
 }
 
-void SnowCover::LoadNativeHeightOffset(const json& values)
+void SnowCover::LoadNativeSettings(const json& values, bool disabled)
 {
-	// Full Native reads world files separately. Do not activate the raster
-	// feature or its gameplay hooks while loading the shared user offset.
-	settings.SnowHeightOffset = Util::ClampFinite(values.value("SnowHeightOffset", 0.0f), -MaxHeightOffset, MaxHeightOffset, 0.0f);
+	// The renderer owns the world file. Keep gameplay hooks and raster resources inactive.
+	settings = values.get<UserSettings>();
+	settings.Enable = !disabled && values.value("Enable", 1u) != 0u;
+	const FireMeltSettings defaults{};
+	fireMeltSettings.Enabled = values.value("FireMeltEnabled", defaults.Enabled);
+	fireMeltSettings.RadiusScale = values.value("FireMeltRadiusScale", defaults.RadiusScale);
+	fireMeltSettings.Strength = values.value("FireMeltStrength", defaults.Strength);
+	ValidateSettings();
+}
+
+SnowCover::FireMeltData SnowCover::CaptureNativeFireMelt(bool enabled, bool reset)
+{
+	if (reset) {
+		fireBaseCache.clear();
+		trackedFires.clear();
+		fireScanTimer = FIRE_MELT_SCAN_INTERVAL;
+		fireMeltSnap = true;
+		perFrame.fireMelt = {};
+	}
+	if (!globals::state)
+		return {};
+	const bool changed = bool(perFrame.wsettings.EnableSnowCover) != enabled;
+	perFrame.wsettings.EnableSnowCover = enabled;
+	if (frame.IsNewFrame() || reset || changed)
+		UpdateFireMelt();
+	return perFrame.fireMelt;
+}
+
+bool SnowCover::IsNativeRooftop(RE::TESObjectREFR* reference)
+{
+	// Do not mutate the raster feature's object cache from capture workers.
+	auto* base = reference ? reference->GetBaseObject() : nullptr;
+	return base && (base->GetFormType() == RE::FormType::Static || base->GetFormType() == RE::FormType::MovableStatic) &&
+		Util::IsArchitecturalModel(base->As<RE::TESModel>());
 }
 
 void SnowCover::LoadSettings(json& o_json)

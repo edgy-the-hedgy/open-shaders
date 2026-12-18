@@ -1107,6 +1107,13 @@ namespace
 			result.winterHeight = number("WinterHeightOffset", -20000.0f, -100000.0f, 100000.0f);
 			result.summerMonth = std::min(config->value("MaxSummerMonth", 6u), 11u);
 			result.winterMonth = std::min(config->value("MaxWinterMonth", 0u), 11u);
+			result.fade[0] = number("WeatherFadeStart", 60000.f, 0.f, 200000.f);
+			result.fade[1] = std::max(result.fade[0] + 1.f, number("WeatherFadeEnd", 150000.f, 1.f, 300000.f));
+			result.fade[2] = number("ObjectFadeStart", 6144.f, 0.f, 40000.f);
+			result.fade[3] = std::max(result.fade[2] + 1.f, number("ObjectFadeEnd", 9192.f, 1.f, 40001.f));
+			result.objectFade = number("ObjectFadeAmount", 0.f, 0.f, 1.f);
+			result.glint = { number("ScreenSpaceScale", 1.2f, 1.f, 3.f), number("LogMicrofacetDensity", 33.f, 0.f, 40.f),
+				number("MicrofacetRoughness", 0.15f, 0.001f, 1.f), number("DensityRandomization", 2.f, 0.001f, 5.f) };
 			result.snowSpeed = number("SnowingSpeed", 1.0f, 0.0f, 100.0f);
 			result.meltSpeed = number("MeltingSpeed", 1.0f, 0.0f, 100.0f);
 			const auto minimum = config->value("MapMin", float2(-233472.0f, 208896.0f));
@@ -1201,7 +1208,7 @@ namespace
 
 	// Keep the filenames for one five-cell neighborhood. Only the texture
 	// catalog does file I/O, and only if a published mesh requests flow.
-	void CaptureFlowGrid(NativeRays::EnvironmentInputs& environment, const RE::TESWorldSpace* world,
+	void CaptureFlowGrid(NativeRays::EnvironmentInputs& environment, NativeRays::WeatherInputs& weather, const RE::TESWorldSpace* world,
 		std::shared_ptr<const NativeRays::WaterFlowGrid>& cached)
 	{
 		using Grid = NativeRays::WaterFlowGrid;
@@ -1216,6 +1223,15 @@ namespace
 		int32_t x, y;
 		Util::WorldToCell(eye, x, y);
 		const auto left = x - Grid::Side / 2, bottom = y - Grid::Side / 2;
+		// Height comes from the live cells even when a flow DDS is missing.
+		static_assert(Grid::Side == 5);
+		weather.waterGrid = { float(left), float(bottom), float(Grid::Side), 0.f };
+		for (int32_t row = 0; row < Grid::Side; ++row)
+			for (int32_t col = 0; col < Grid::Side; ++col) {
+				const float offset = Util::TryGetWaterData((col - Grid::Side / 2) * 4096.f, (row - Grid::Side / 2) * 4096.f).w;
+				const float height = offset + eye.z;
+				weather.waterHeights[row * Grid::Side + col] = std::isfinite(height) && std::abs(height) < 1e9f ? height : -1e9f;
+			}
 		if (!cached || cached->world != world->GetFormID() || cached->left != left || cached->bottom != bottom) {
 			const auto* file = world->GetFile(0);
 			if (!file || file->GetFilename().empty())
@@ -1480,12 +1496,13 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		const bool exterior = !Util::IsInterior();
 		CaptureWaterEnvironment(lighting.environment);
 		if (exterior && location && scope)
-			CaptureFlowGrid(lighting.environment, location->worldspace, nativeFlow);
+			CaptureFlowGrid(lighting.environment, lighting.weather, location->worldspace, nativeFlow);
 		lighting.environment.waterTime = globals::state ? EnvironmentValue(globals::state->timer, 0.f) : 0.f;
 		const auto now = std::chrono::steady_clock::now().time_since_epoch();
 		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
 		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;
-		if (scope != nativeWinterScope) {
+		const bool winterChanged = scope != nativeWinterScope;
+		if (winterChanged) {
 			pendingWinter.reset();
 			requestWinter = exterior && scope;
 			nativeWinter = {};
@@ -1531,13 +1548,27 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.winter.options[0] = snowValues[5].load(std::memory_order_relaxed);
 			lighting.winter.options[1] = snowValues[6].load(std::memory_order_relaxed);
 		}
+		auto& cover = globals::features::snowCover;
+		if (!cover.settings.Enable && !overrideSnow)
+			lighting.winter.options[2] = lighting.winter.options[3] = 0.f;
+		auto& weatherInputs = lighting.weather;
+		weatherInputs.fade = nativeWinter.fade;
+		weatherInputs.glint = nativeWinter.glint;
+		weatherInputs.roof = { cover.settings.RooftopSnow, cover.settings.RooftopHeight, cover.settings.RooftopExposure, nativeWinter.objectFade };
+		const auto melt = cover.CaptureNativeFireMelt(exterior && (lighting.winter.options[2] > 0.f || lighting.winter.options[3] > 0.f), winterChanged);
+		const auto fireCount = std::min(uint32_t(melt.Count), uint32_t(weatherInputs.fires.size()));
+		weatherInputs.melt = { float(fireCount), melt.Strength, melt.RadiusScale, 0.f };
+		for (uint32_t i = 0; i < fireCount; ++i) {
+			const auto& sphere = melt.Spheres[i];
+			weatherInputs.fires[i] = { sphere.x, sphere.y, sphere.z, sphere.w };
+		}
 		if (exterior && globals::game::sky && globals::game::calendar) {
 			const auto* weather = globals::game::sky->currentWeather;
 			const bool snowing = weather && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow);
 			const bool raining = weather && !snowing && weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy);
 			const float hours = globals::game::calendar->GetHoursPassed();
 			if (std::isfinite(hours)) {
-				const float elapsed = nativeSnowHours < 0.0f ? 0.0f : std::clamp(hours - nativeSnowHours, 0.0f, 4.0f);
+				const float elapsed = nativeSnowHours < 0.0f ? 0.0f : std::max(hours - nativeSnowHours, 0.0f);
 				nativeWeatherSnow = SnowCoverMath::Accumulate(nativeWeatherSnow, elapsed, snowing, raining, nativeWinter.snowSpeed, nativeWinter.meltSpeed);
 				nativeSnowHours = hours;
 			}

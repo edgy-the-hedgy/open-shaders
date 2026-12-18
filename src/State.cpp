@@ -990,7 +990,8 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
 						using namespace globals::features;
 						if (feature == &snowCover)
-							snowCover.LoadNativeHeightOffset(settings.value(feature->GetName(), json::object()));
+							snowCover.LoadNativeSettings(settings.value(feature->GetName(), json::object()),
+								disabledFeatures.contains(featureName) && disabledFeatures[featureName]);
 						else if (feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||
 							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
 							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {

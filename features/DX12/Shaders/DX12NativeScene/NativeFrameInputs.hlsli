@@ -53,4 +53,7 @@ cbuffer PrimaryInputs : register(b0)
     uint SkinSamples, SkinScatterMode, SkinDiffusionMode;
     float4 SkinBasePath, SkinHumanPath;
     uint4 SkinUnusedRect;
+    float4 WeatherWaterGrid, WeatherWaterHeights[7];
+    float4 WinterFade, WinterGlint, WinterRoof, WinterMelt;
+    float4 WinterFires[8];
 };
