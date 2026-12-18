@@ -8,6 +8,7 @@
 #include "DX12NativeScene.h"
 #include "NativeCamera.h"
 #include "DX12Resources.h"
+#include "NativeStats.h"
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
 #include "GraphicsBackend.h"
@@ -200,7 +201,10 @@ void DX12Control::DrawSettings()
 	if (!Util::BeginPillTabBar("##DX12Tabs"))
 		return;
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.stats", "Stats"))) {
-		Resources().DrawResourceStatus();
+		if (GetExecutionPolicy().fullNative)
+			Scene().DrawNativeStatistics();
+		else
+			Resources().DrawResourceStatus();
 		Util::EndPillTabItem();
 	}
 	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.materials", "Materials"))) {
@@ -446,6 +450,8 @@ void DX12Control::PublishNativeCamera(bool required)
 {
 	if (auto* camera = GetNativeCamera())
 	{
+		ZoneScopedN("DX12.Engine.PublishNativeCamera");
+		DX12Native::Stats::EngineInterval publication(DX12Native::Stats::publishMs, "DX12.Engine.CameraPublicationMs", GetExecutionPolicy().fullNative);
 		const auto* cell = Util::GetPlayerCell();
 		const auto* playerCamera = globals::game::playerCamera;
 		const NativeComposite::FrameContext context{
@@ -467,6 +473,11 @@ void DX12Control::OnPreUpscale()
 	if (globals::game::graphicsState)
 		upscaling.fidelityFX.DiscardStaleNativeFrameGeneration(globals::game::graphicsState->GetFrameCount());
 	if (auto* composite = GetComposite()) {
+		const bool fullNative = GetExecutionPolicy().fullNative;
+		ZoneScopedN("DX12.Engine.PreUpscale");
+		DX12Native::Stats::EngineInterval interval(DX12Native::Stats::preUpscaleMs, "DX12.Engine.PreUpscaleMs", fullNative);
+		if (fullNative && globals::game::graphicsState)
+			DX12Native::Stats::ObserveFrame(globals::game::graphicsState->GetFrameCount());
 		const bool compatibility = upscaling.IsNativeCompatibilityView();
 		if (composite->SetCompatibility(compatibility)) {
 			Scene().ResetPrimaryDiagnostic();
@@ -612,6 +623,7 @@ void DX12Control::PreShadowMaps()
 {
 	if (!UsesNativeLLF())
 		return;
+	DX12Native::Stats::EngineInterval capture(DX12Native::Stats::captureMs, "DX12.Engine.PreShadowMapsMs", GetExecutionPolicy().fullNative);
 	Lighting().PreShadowMaps();
 	if (IsActive()) {
 		Resources().PreShadowMaps();
@@ -663,6 +675,7 @@ std::function<void()> DX12Control::OnRenderPassBegin(const RE::BSRenderPass* pas
 void DX12Control::OnOpaqueRasterReady()
 {
 	if (IsActive()) {
+		DX12Native::Stats::EngineInterval opaque(DX12Native::Stats::opaqueMs, "DX12.Engine.OpaqueMs", GetExecutionPolicy().fullNative);
 		Scene().OnOpaqueRasterReady();
 		if (Scene().WantsPrimaryDiagnostic())
 			PublishNativeCamera();

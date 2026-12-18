@@ -62,6 +62,8 @@
 #include "Utils/FileSystem.h"
 #include "Utils/StringUtils.h"
 #include "Utils/PerfUtils.h"
+#include "ShaderCache.h"
+#include "NativeStats.h"
 #include "Utils/TracyZones.h"
 #include <Windows.h>
 
@@ -450,6 +452,149 @@ void DX12NativeScene::DrawMaterialSettings()
 			snowValues[i].store(value, std::memory_order_relaxed);
 	}
 	ImGui::EndDisabled();
+}
+
+void DX12NativeScene::DrawNativeStatistics() const
+{
+	namespace stats = DX12Native::Stats;
+	// Sample small value records only while this tab is visible. Never hold a
+	// scene, frame slot, catalog or shader handle between UI updates.
+	static thread_local json frame, textures;
+	static thread_local DX12::TaskPoolStats pool;
+	static thread_local int64_t next = 0;
+	static thread_local bool pipelineReady = false;
+	const auto now = Util::GetQpcTicks();
+	if (!Util::QpcDeadlinePending(now, next)) {
+		next = Util::QpcDeadlineAfterMs(now, Util::GetQpcFrequency(), 250);
+		frame = primaryVisibility.GetStatus();
+		auto* catalog = globals::features::dx12Control.GetNativeTextures();
+		textures = catalog ? catalog->GetStreamingStatus() : json::object();
+		const auto scheduler = DX12::PeekTaskScheduler();
+		pool = scheduler ? scheduler->Snapshot() : DX12::TaskPoolStats{};
+		pipelineReady = globals::shaderCache && globals::shaderCache->IsNativePipelineReady();
+	}
+	const auto mib = [](uint64_t bytes) { return double(bytes) / (1024.0 * 1024.0); };
+	ImGui::SeparatorText(T("menu.dx12.native_stats.scene", "Full Native scene"));
+	ImGui::TextUnformatted(pipelineReady ? T("menu.dx12.native_stats.ready", "Native pipeline ready") :
+		T("menu.dx12.native_stats.pending", "Native pipeline unavailable or preparing"));
+	const auto scope = frame.value("submittedScope", 0u);
+	if (!frame.value("dispatches", 0ull) && !frame.value("clears", 0ull)) {
+		ImGui::TextDisabled("%s", T("menu.dx12.native_stats.no_frame", "Awaiting first submission"));
+	} else {
+		ImGui::Text(T("menu.dx12.native_stats.frame", "Last submission %u  |  Scope %08X  |  %u x %u"),
+			frame.value("submittedFrame", 0u), scope, frame.value("width", 0u), frame.value("height", 0u));
+		const auto instances = frame.value("staticInstances", 0u);
+		const auto dynamic = frame.value("dynamicInstances", 0u);
+		const auto movers = frame.value("rigidInstances", 0u);
+		ImGui::Text(T("menu.dx12.native_stats.static", "Static instances %u  |  Triangles %llu  |  BLAS %u  |  TLAS %u"),
+			instances, frame.value("staticTriangles", 0ull), frame.value("staticBlas", 0u), unsigned(instances != 0));
+		ImGui::Text(T("menu.dx12.native_stats.sources", "Prepared shapes %llu  |  Observed %llu  |  Duplicates removed %llu"),
+			frame.value("prepared", 0ull), frame.value("observed", 0ull), frame.value("duplicates", 0ull));
+		ImGui::Text(T("menu.dx12.native_stats.dynamic", "Dynamic instances %u  |  Actor groups %u  |  Rigid movers %u"),
+			dynamic, dynamic - std::min(dynamic, movers), movers);
+		ImGui::Text(T("menu.dx12.native_stats.actor", "Actor triangles %llu  |  Dynamic BLAS references %u  |  TLAS %u"),
+			frame.value("actorTriangles", 0ull), dynamic, unsigned(dynamic != 0));
+		ImGui::Text(T("menu.dx12.native_stats.lights", "Clustered lights %u  |  Overflow %u  |  Overfull cells %u"),
+			frame.value("clusteredLights", 0u), frame.value("clusterOverflow", 0u), frame.value("overfullCells", 0u));
+		if (const auto inventory = NativeLLF::Get().GetLatest(); inventory && scope && inventory->scope == scope)
+			ImGui::Text(T("menu.dx12.native_stats.inventory", "Latest light inventory %zu  |  Prepared %u"), inventory->sources.size(), unsigned(inventory->preparedCount));
+	}
+	ImGui::Text(T("menu.dx12.native_stats.total", "Dispatches %llu  |  Clears %llu  |  Static guide reuses %llu"),
+		frame.value("dispatches", 0ull), frame.value("clears", 0ull), frame.value("staticReuses", 0ull));
+	ImGui::Text(T("menu.dx12.native_stats.rebuilds", "Session BLAS builds %llu static  |  Discarded %llu  |  Actor refits %llu"),
+		stats::built.load(), stats::discarded.load(), stats::refits.load());
+
+	ImGui::SeparatorText(T("menu.dx12.native_stats.prep", "Scene preparation"));
+	if (const auto grid = globals::features::dx12Resources().GetGrid(); grid && grid->requested.front().scope) {
+		// Partial or missing prepared tiles can coexist with a populated runtime TLAS.
+		const auto describe = [](const auto& tiles, const char* name) {
+			unsigned ready = 0, partial = 0, empty = 0, pending = 0, deferred = 0, missing = 0;
+			for (const auto& tile : tiles) {
+				if (!tile) {
+					++missing;
+					continue;
+				}
+				using State = DX12::Tile::State;
+				switch (tile->state) {
+				case State::Ready: ++ready; break;
+				case State::ReadyPartial:
+				case State::EmptyPartial: ++partial; break;
+				case State::Empty: ++empty; break;
+				case State::Preparing:
+				case State::Requested: ++pending; break;
+				default: ++deferred; break;
+				}
+			}
+			ImGui::Text(T("menu.dx12.native_stats.tiles", "%s  |  Ready %u  |  Partial %u  |  Empty %u  |  Pending %u  |  Retry or deferred %u  |  Unpublished %u"),
+				name, ready, partial, empty, pending, deferred, missing);
+		};
+		if (grid->wholeCell) {
+			ImGui::TextUnformatted(T("menu.dx12.native_stats.whole_cell", "Whole-cell preparation active. Predictive ring unused."));
+		} else {
+			describe(grid->resident, T("menu.dx12.native_stats.active", "Active tiles"));
+			describe(grid->predictiveResident, T("menu.dx12.native_stats.predictive", "Predictive tiles"));
+		}
+		ImGui::Text(T("menu.dx12.native_stats.runtime", "Preparation scope %08X  |  Runtime shapes %zu  |  Runtime storage %.1f MiB"),
+			grid->requested.front().scope, grid->runtimeShapes.size(), mib(grid->runtimeBytes));
+	} else {
+		ImGui::TextDisabled("%s", T("menu.dx12.native_stats.no_grid", "No prepared grid published for the current scene"));
+	}
+	if (pool.capacity) {
+		size_t pending = 0;
+		uint64_t rejected = 0;
+		for (const auto& lane : pool.lanes) {
+			pending += lane.pending;
+			rejected += lane.rejected;
+		}
+		ImGui::Text(T("menu.dx12.native_stats.pool", "Workers %u / %u  |  Pending %zu  |  Rejected %llu"), pool.active, pool.capacity, pending, rejected);
+		const auto describe = [](DX12::TaskLane lane, const char* label) {
+			const auto& sample = pool.lanes[static_cast<size_t>(lane)];
+			ImGui::Text(T("menu.dx12.native_stats.lane", "%s  |  Active %u  |  Pending %zu  |  Last queue %.2f ms  |  Work %.2f ms"),
+				label, sample.active, sample.pending, sample.lastQueueUs / 1000.0, sample.lastExecutionUs / 1000.0);
+		};
+		describe(DX12::TaskLane::ScenePrepare, T("menu.dx12.native_stats.scene_lane", "Scene"));
+		describe(DX12::TaskLane::CharacterPrepare, T("menu.dx12.native_stats.actor_lane", "Characters"));
+		describe(DX12::TaskLane::Acceleration, T("menu.dx12.native_stats.as_lane", "Acceleration"));
+		describe(DX12::TaskLane::SurfaceVisibility, T("menu.dx12.native_stats.visibility_lane", "Visibility"));
+	}
+
+	ImGui::SeparatorText(T("menu.dx12.native_stats.streaming", "Texture streaming"));
+	ImGui::Text(T("menu.dx12.native_stats.resident", "Resident %llu (%.1f MiB)  |  Pending residency %llu  |  Headers pending %llu"),
+		textures.value("residentTextures", 0ull), mib(textures.value("residentAllocationBytes", 0ull)),
+		textures.value("pendingResidency", 0ull), textures.value("headersPending", 0ull));
+	ImGui::Text(T("menu.dx12.native_stats.uploads", "Preparing %llu  |  Pending uploads %llu  |  Batches %llu  |  %.1f MiB/s"),
+		textures.value("activePreparations", 0ull), textures.value("pendingUploads", 0ull),
+		textures.value("pendingBatches", 0ull), textures.value("uploadBytesPerSecond", 0.0) / (1024.0 * 1024.0));
+	ImGui::Text(T("menu.dx12.native_stats.upload_memory", "Staging in use %.1f MiB  |  Pooled %.1f MiB  |  Failed uploads %llu"),
+		mib(textures.value("pendingStagingBytes", 0ull)), mib(textures.value("pooledStagingBytes", 0ull)), textures.value("failedUploads", 0ull));
+
+	ImGui::SeparatorText(T("menu.dx12.native_stats.timing", "Timings in milliseconds"));
+	ImGui::Text(T("menu.dx12.native_stats.engine", "Pre-FG interval %.2f  |  Engine pre-shadow %.2f  |  Opaque %.2f  |  Pre-upscale %.2f"),
+		stats::frameMs.load(), stats::captureMs.load(), stats::opaqueMs.load(), stats::preUpscaleMs.load());
+	ImGui::Text(T("menu.dx12.native_stats.camera", "Camera publication %.2f (included in calling stage)"), stats::publishMs.load());
+	if (frame.value("gpuTimingValid", false)) {
+		ImGui::Text(T("menu.dx12.native_stats.gpu", "Retired GPU frame %u  |  Visibility command list %.2f  |  Primary rays %.2f"),
+			frame.value("timedFrame", 0u), frame.value("commandListMs", 0.0), frame.value("primaryMs", 0.0));
+		ImGui::Text(T("menu.dx12.native_stats.stages", "Radiance cache %.2f  |  Reconstruction %.2f  |  Composite %.2f"),
+			frame.value("cacheMs", 0.0), frame.value("reconstructionMs", 0.0), frame.value("compositeMs", 0.0));
+	} else {
+		ImGui::TextDisabled("%s", T("menu.dx12.native_stats.no_gpu", "No retired GPU timestamps available"));
+	}
+	if (const double ms = stats::staticBuildMs.load(); ms >= 0)
+		ImGui::Text(T("menu.dx12.native_stats.static_gpu", "Last static acceleration batch %.2f"), ms);
+	if (const double ms = stats::actorBuildMs.load(); ms >= 0)
+		ImGui::Text(T("menu.dx12.native_stats.actor_gpu", "Last skinning and actor acceleration batch %.2f"), ms);
+	if (const double ms = stats::moverBuildMs.load(); ms >= 0)
+		ImGui::Text(T("menu.dx12.native_stats.mover_gpu", "Last dynamic TLAS batch %.2f"), ms);
+
+	ImGui::SeparatorText(T("menu.dx12.native_stats.memory", "Memory in MiB"));
+	ImGui::Text(T("menu.dx12.native_stats.process", "Private commit %.0f (sampled peak %.0f)  |  Working set %.0f (peak %.0f)"),
+		mib(stats::privateBytes.load()), mib(stats::peakPrivate.load()), mib(stats::workingSet.load()), mib(stats::peakWorkingSet.load()));
+	ImGui::Text(T("menu.dx12.native_stats.local", "DXGI local %.0f / %.0f  |  Sampled peak %.0f  |  Available after reserves %.0f"),
+		mib(stats::localUsage.load()), mib(stats::localBudget.load()), mib(stats::peakLocal.load()), mib(stats::availableBytes.load()));
+	ImGui::Text(T("menu.dx12.native_stats.allocations", "Static BLAS %.1f  |  Static TLAS %.1f  |  Frame slots and history %.1f  |  Cache %.1f"),
+		mib(frame.value("staticBlasBytes", 0ull)), mib(frame.value("staticTlasBytes", 0ull)),
+		mib(frame.value("frameAllocationBytes", 0ull)), mib(frame.value("cacheAllocationBytes", 0ull)));
 }
 
 void DX12NativeScene::DrawDevSettings()
@@ -1231,6 +1376,7 @@ namespace
 
 void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required)
 {
+	ZoneScopedN("DX12.Engine.OfferPrimaryDiagnostic");
 	if (!WantsPrimaryDiagnostic() || globals::features::dx12Resources().IsLoading() ||
 		(!required && renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId()))
 		return;
@@ -1516,6 +1662,7 @@ void DX12NativeScene::PrewarmShadowResources(uint32_t frame, uint32_t scope)
 
 void DX12NativeScene::PrepareNativeFrame()
 {
+	ZoneScopedN("DX12.Engine.PrepareNativeFrame");
 	if (!runtime)
 		return;
 	if (preparingNativeFrame)
@@ -1581,6 +1728,7 @@ void DX12NativeScene::PrepareNativeFrame()
 
 void DX12NativeScene::OnOpaqueRasterReady()
 {
+	ZoneScopedN("DX12.Engine.PublishOpaqueGeometry");
 	if (!runtime)
 		return;
 	const bool legacy = globals::features::dx12Control.ExecutesLegacyShadows();
@@ -1932,6 +2080,7 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 
 void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t frame, const RE::BSShaderProperty* verifiedProperty)
 {
+	CS_DRAW_ZONE("DX12.Engine.ObserveRigidCasterReady");
 	auto* tri = geometry.AsTriShape();
 	if (!tri || (geometry.AsDynamicTriShape() && !globals::features::dx12Control.GetExecutionPolicy().fullNative)) {
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
@@ -2428,7 +2577,15 @@ json DX12NativeScene::GetStatus() const
 			{ "mappedParts", parts }, { "metadataBytes", bytes }, { "attributeSpace", "posed_world_or_rigid_local" } };
 	}
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
+		namespace stats = DX12Native::Stats;
 		status["primaryVisibility"] = primaryVisibility.GetStatus();
+		status["nativeTimingMs"] = { { "preFGInterval", stats::frameMs.load() }, { "preShadowMaps", stats::captureMs.load() },
+			{ "opaque", stats::opaqueMs.load() }, { "cameraPublication", stats::publishMs.load() }, { "preUpscale", stats::preUpscaleMs.load() },
+			{ "staticGpuBatch", stats::staticBuildMs.load() }, { "actorGpuBatch", stats::actorBuildMs.load() }, { "moverGpuBatch", stats::moverBuildMs.load() } };
+		status["nativeMemoryBytes"] = { { "private", stats::privateBytes.load() }, { "workingSet", stats::workingSet.load() },
+			{ "peakPrivateSample", stats::peakPrivate.load() }, { "peakWorkingSet", stats::peakWorkingSet.load() },
+			{ "local", stats::localUsage.load() }, { "peakLocalSample", stats::peakLocal.load() },
+			{ "localBudget", stats::localBudget.load() }, { "effectiveAvailable", stats::availableBytes.load() } };
 		status["placementObservations"] = {
 			{ "unknown", placementObservations[0].load(std::memory_order_relaxed) },
 			{ "actor", placementObservations[1].load(std::memory_order_relaxed) },

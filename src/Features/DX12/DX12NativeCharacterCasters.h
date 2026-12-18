@@ -1,5 +1,6 @@
 #pragma once
 #include "NativeResourceUpload.h"
+#include "NativeStats.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../FurShells.h"
 
@@ -178,6 +179,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
+		Stats::GpuTimeline<> gpu;
 
 		bool Submitted(uint32_t expectedFrame, uint32_t expectedScope) const
 		{
@@ -2308,6 +2310,12 @@ namespace DX12Native
 					DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), pipeline.get(), IID_PPV_ARGS(next->commands.put())));
 				}
 				auto* cmd = next->commands.get();
+				if (renderingMetadata) {
+					if (reuse && next->readyValue)
+						next->gpu.ReportBatch(Stats::actorBuildMs, "DX12.GPU.SkinAndActorASBatchMs");
+					next->gpu.Initialize(device.get(), backend.commandQueue.get());
+					next->gpu.Mark(cmd);
+				}
 				if (reuse) {
 					const auto writable = CD3DX12_RESOURCE_BARRIER::Transition(next->positions.get(),
 						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2360,6 +2368,8 @@ namespace DX12Native
 				cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 				const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
 				cmd->ResourceBarrier(1, &ready);
+				if (renderingMetadata)
+					next->gpu.Finish(cmd);
 				DX::ThrowIfFailed(cmd->Close());
 				next->readyValue = UINT64_MAX;
 				*selected = next;
@@ -2372,6 +2382,8 @@ namespace DX12Native
 				const auto value = ++nextFence;
 				DX::ThrowIfFailed(backend.commandQueue->Signal(completion.get(), value));
 				next->readyValue = value;
+				if (renderingMetadata && refit)
+					Stats::refits.fetch_add(1, std::memory_order_relaxed);
 				input.result = std::move(next);
 				input.failure.clear();
 			} catch (const std::exception& e) {
@@ -2419,6 +2431,8 @@ namespace DX12Native
 				if (selected == moverSlots.end())
 					return;
 				auto next = *selected ? *selected : std::make_shared<CharacterCasterFrame>();
+				if (renderingMetadata && next->readyValue)
+					next->gpu.ReportBatch(Stats::moverBuildMs, "DX12.GPU.MoverASBatchMs");
 				const bool retiredLayout = renderingMetadata && next->readyValue && next->scope == scope && next->instance;
 				attempted = &*selected;
 				*attempted = next;
@@ -2454,6 +2468,10 @@ namespace DX12Native
 					DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), nullptr));
 				}
 				auto* cmd = next->commands.get();
+				if (renderingMetadata) {
+					next->gpu.Initialize(device.get(), backend.commandQueue.get());
+					next->gpu.Mark(cmd);
+				}
 				std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
 				instances.reserve((hasMovers ? movers.size() : 0u) + kActorGroupCount);
 				// Effect draws can reach the mover queue before scene-owner classification.
@@ -2648,6 +2666,8 @@ namespace DX12Native
 				cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 				const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
 				cmd->ResourceBarrier(1, &ready);
+				if (renderingMetadata)
+					next->gpu.Finish(cmd);
 				DX::ThrowIfFailed(cmd->Close());
 				next->readyFence = moverCompletion;
 				next->readyValue = UINT64_MAX;

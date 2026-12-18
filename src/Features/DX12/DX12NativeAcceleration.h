@@ -2,6 +2,7 @@
 
 #include "DX12NativeSceneInputs.h"
 #include "GraphicsBackend.h"
+#include "NativeStats.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
@@ -82,6 +83,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> compactedSizes, compactedSizeReadback;
 			std::shared_ptr<TopLevel> top;
 			uint64_t fence = 0, generation = 0, meshEpoch = 0;
+			Stats::GpuTimeline<> gpu;
 		};
 		// One built batch and the sizes its bottom levels compact to.
 		struct Compaction
@@ -111,6 +113,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Device5> device;
 		winrt::com_ptr<ID3D12Fence> completion;
 		std::array<Build, 2> builds;
+		std::array<Stats::GpuTimeline<>, 2> buildTimers;
 		std::unordered_map<Util::ContentHash::Hash128, std::shared_ptr<const BottomLevel>, DX12::MeshKeyHash> bottoms;
 		std::vector<Compaction> compactions;
 		// Mesh residency is independent of placement revision. Reset/scope changes invalidate it.

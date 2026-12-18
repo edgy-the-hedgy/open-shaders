@@ -15,6 +15,7 @@
 #include "DX12TaskScheduler.h"
 #include "GraphicsInterop.h"
 #include "NativeResourceUpload.h"
+#include "NativeStats.h"
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
 #include "../NativeComposite/ComputePasses.h"
@@ -420,6 +421,7 @@ namespace DX12Native
 			auto device = programs->device.as<ID3D12Device5>();
 			if (GpuDeviceRemoved(device.get()))
 				throw std::runtime_error("Native pipeline device removed");
+			Stats::SampleMemory(device.get());
 			if (index == 0) {
 				programs->visibility = std::make_shared<Pipeline>(device.get());
 			} else if (index == 1) {
@@ -440,6 +442,7 @@ namespace DX12Native
 					main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 6);
 				}
 			}
+			Stats::SampleMemory(device.get());
 			std::scoped_lock lock(cache.mutex);
 			if (generation != cache.generation || programs != cache.staging)
 				return false;
@@ -716,12 +719,9 @@ namespace DX12Native
 			std::array<NativeRays::SkyDome::Mesh, 33> skyMeshes{};
 			winrt::com_ptr<ID3D12Resource> cacheReadback;
 			uint32_t pendingCacheMode = 0;
-#ifdef TRACY_ENABLE
-			winrt::com_ptr<ID3D12QueryHeap> timestamps;
-			winrt::com_ptr<ID3D12Resource> timestampReadback;
-			uint64_t timestampFrequency = 0;
+			Stats::GpuTimeline<8> gpu;
 			bool timingPending = false;
-#endif
+			uint32_t timingFrame = 0;
 		};
 
 		// Header word 15 holds the star projector address. A zero address selects
@@ -1252,25 +1252,8 @@ namespace DX12Native
 			frame->ready.Create(device, backend.d3d11Device.get(), "NativeVisibility::Ready");
 			frame->consumed.Create(device, backend.d3d11Device.get(), "NativeVisibility::Consumed");
 			const auto queueType = backend.commandQueue->GetDesc().Type;
-#ifdef TRACY_ENABLE
-			if (traversal) {
-				D3D12_QUERY_HEAP_DESC timing{};
-				timing.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-				timing.Count = 4;
-				if (SUCCEEDED(backend.commandQueue->GetTimestampFrequency(&frame->timestampFrequency)) && frame->timestampFrequency &&
-					SUCCEEDED(device->CreateQueryHeap(&timing, IID_PPV_ARGS(frame->timestamps.put())))) {
-					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(timing.Count * sizeof(uint64_t));
-					const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
-					if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-						D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(frame->timestampReadback.put()))))
-						frame->timestamps = nullptr;
-					else {
-						frame->timestamps->SetName(L"NativeVisibility::Timestamps");
-						frame->timestampReadback->SetName(L"NativeVisibility::TimingReadback");
-					}
-				}
-			}
-#endif
+			if (traversal)
+				frame->gpu.Initialize(device, backend.commandQueue.get());
 			DX::ThrowIfFailed(device->CreateCommandAllocator(queueType, IID_PPV_ARGS(frame->allocator.put())));
 			DX::ThrowIfFailed(device->CreateCommandList(0, queueType, frame->allocator.get(), nullptr, IID_PPV_ARGS(frame->commands.put())));
 			DX::ThrowIfFailed(frame->commands->Close());
@@ -1320,7 +1303,11 @@ namespace DX12Native
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
-		std::atomic<double> lastGpuMs{ 0.0 };
+		std::atomic<double> lastGpuMs{}, listMs{}, rayMs{}, reconstructionMs{}, compositeMs{}, cacheMs{};
+		std::atomic<uint32_t> timedFrame{}, submittedFrame{}, submittedScope{}, staticInstances{}, staticBlas{}, dynamicInstances{}, rigidInstances{};
+		std::atomic<uint64_t> staticBytes{}, topBytes{}, staticTriangles{}, actorTriangles{}, prepared{}, observed{}, duplicates{};
+		std::atomic<bool> filterActive{ false };
+		std::atomic<uint64_t> currentFenceGap{}, previousFenceGap{}, queueWaitCount{};
 		std::atomic<bool> timingValid{ false }, amdCacheActive{ false };
 		std::atomic<uint32_t> activeSamplingLayout{ 0 }, amdRayRegenerationMask{ 0 };
 		std::atomic<uint32_t> amdCacheFrames{ 0 }, spatialEntries{ 0 }, cacheSampleMode{ 0 };
@@ -1423,27 +1410,27 @@ namespace DX12Native
 							slot->pendingCacheMode = 0;
 						}
 					}
-#ifdef TRACY_ENABLE
 					if (slot && slot->timingPending && slot->readyValue &&
 						FenceValueCompleted(true, slot->ready.fence12->GetCompletedValue(), slot->readyValue)) {
-						const D3D12_RANGE read{ 0, 4 * sizeof(uint64_t) };
-						const D3D12_RANGE written{};
-						void* mapped = nullptr;
-						if (SUCCEEDED(slot->timestampReadback->Map(0, &read, &mapped))) {
-							const auto* ticks = static_cast<const uint64_t*>(mapped);
-							timingValid.store(false, std::memory_order_relaxed);
-							if (ticks[1] >= ticks[0] && ticks[2] <= ticks[0] && ticks[3] >= ticks[1]) {
-								TracyPlot("NativeVisibility.commandListGpuMs", double(ticks[3] - ticks[2]) * 1000.0 / double(slot->timestampFrequency));
-								const double ms = double(ticks[1] - ticks[0]) * 1000.0 / double(slot->timestampFrequency);
-								lastGpuMs.store(ms, std::memory_order_relaxed);
-								timingValid.store(true, std::memory_order_release);
-								TracyPlot("NativeVisibility.gpuMs", ms);
-							}
-							slot->timestampReadback->Unmap(0, &written);
-						}
+						timingValid.store(false, std::memory_order_release);
+						const auto sampled = slot->gpu.ReadRetired([&](auto ms) {
+							timedFrame = slot->timingFrame;
+							listMs = ms(0, 7);
+							lastGpuMs = ms(1, 6);
+							rayMs = ms(2, 3);
+							cacheMs = ms(1, 2) + ms(3, 4);
+							reconstructionMs = ms(4, 5);
+							compositeMs = ms(5, 6);
+							TracyPlot("NativeVisibility.commandListGpuMs", listMs.load());
+							TracyPlot("NativeVisibility.gpuMs", lastGpuMs.load());
+							TracyPlot("NativeVisibility.RayGpuMs", rayMs.load());
+							TracyPlot("NativeVisibility.CacheGpuMs", cacheMs.load());
+							TracyPlot("NativeVisibility.ReconstructionGpuMs", reconstructionMs.load());
+							TracyPlot("NativeVisibility.CompositeGpuMs", compositeMs.load());
+						});
+						timingValid.store(sampled, std::memory_order_release);
 						slot->timingPending = false;
 					}
-#endif
 					if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))) {
 						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal &&
 							(!early || !early->target || !*available || early->target.get() != (*available)->visibility.get())))
@@ -1672,10 +1659,8 @@ namespace DX12Native
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
 				auto* commands = frame->commands.get();
-#ifdef TRACY_ENABLE
-				if (traversal && frame->timestamps)
-					commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
-#endif
+				if (traversal)
+					frame->gpu.Mark(commands, 0);
 				auto* color = frame->color->resource.get();
 				ID3D12DescriptorHeap* heaps[]{ frame->descriptors.get() };
 				commands->SetDescriptorHeaps(1, heaps);
@@ -1901,10 +1886,7 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 					}
 
-#ifdef TRACY_ENABLE
-					if (frame->timestamps)
-						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-#endif
+					frame->gpu.Mark(commands, 1);
 					uint32_t clearFlags = amd ? 4u : 0u;
 					if (lighting.UsesSpatialCache() && history && history->cache[0] && (!history->cacheInitialized || collectCache))
 						clearFlags |= history->cacheInitialized ? 2u : 1u;
@@ -1917,8 +1899,10 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 						commands->SetComputeRoot32BitConstant(22, rrMask, 0);
 					}
+					frame->gpu.Mark(commands, 2);
 					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height,
 						mode == kPrimaryRendered ? PrimaryPass::Visibility : PrimaryPass::Diagnostic);
+					frame->gpu.Mark(commands, 3);
 					if (amd) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
@@ -1941,6 +1925,7 @@ namespace DX12Native
 					}
 					if (collectCache && history && history->cache[0])
 						readCache(history->cache[history->current].get(), (1ull << history->logCapacity) * kNativeCacheRecordBytes, 16);
+					frame->gpu.Mark(commands, 4);
 					uint32_t rrSuccess = 0;
 					if (rrMask) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
@@ -1964,6 +1949,7 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 						Pipeline::Compute(commands, pipeline->reconstruct.get(), camera.renderExtent.width, camera.renderExtent.height);
 					}
+					frame->gpu.Mark(commands, 5);
 					if (constants.guideFlags & kNativeCompositeLighting)
 						pipeline->composite.ComposeLighting(commands, constants.width, constants.height);
 					// Lighting and reconstruction are complete. Reuse the root signature
@@ -1987,11 +1973,7 @@ namespace DX12Native
 					if (!(constants.guideFlags & kNativeCacheOverlay))
 						pipeline->composite.Record(commands, constants.width, constants.height,
 							constants.padding[2] != 0, bool(frame->exposure), repeatExposure);
-#ifdef TRACY_ENABLE
-					if (frame->timestamps) {
-						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-					}
-#endif
+					frame->gpu.Mark(commands, 6);
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
 					commands->ResourceBarrier(1, &barrier);
 					for (const auto& guide : frame->guides) {
@@ -2005,23 +1987,24 @@ namespace DX12Native
 				}
 				const auto end = CD3DX12_RESOURCE_BARRIER::Transition(color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 				commands->ResourceBarrier(1, &end);
-#ifdef TRACY_ENABLE
-				if (traversal && frame->timestamps) {
-					commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
-					commands->ResolveQueryData(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, frame->timestampReadback.get(), 0);
-				}
-#endif
+				if (traversal)
+					frame->gpu.Finish(commands);
 				DX::ThrowIfFailed(commands->Close());
 				const auto ready = frame->ready.Next();
 				const auto consumerFenceValue = frame->consumed.Next();
+				// Queue waits are dependencies. Time spent inside Wait() on the CPU
+				// would measure enqueue cost, not the actual GPU stall.
+				uint64_t previousGap = 0, currentGap = 0;
 				if (frame->previousCharacters) {
 					const auto& previous = *frame->previousCharacters;
 					if (previous.readyFence) {
 						const auto completed = previous.readyFence->GetCompletedValue();
 						if (completed == UINT64_MAX)
 							throw std::runtime_error("Native previous dynamic scene fence removed");
-						if (completed < previous.readyValue)
+						if (completed < previous.readyValue) {
+							previousGap = previous.readyValue - completed;
 							DX::ThrowIfFailed(backend.commandQueue->Wait(previous.readyFence.get(), previous.readyValue));
+						}
 					}
 				}
 				if (frame->characters) {
@@ -2029,8 +2012,10 @@ namespace DX12Native
 					const auto completed = dynamic.readyFence->GetCompletedValue();
 					if (completed == UINT64_MAX)
 						throw std::runtime_error("Native dynamic scene fence removed");
-					if (completed < dynamic.readyValue)
+					if (completed < dynamic.readyValue) {
+						currentGap = dynamic.readyValue - completed;
 						DX::ThrowIfFailed(backend.commandQueue->Wait(dynamic.readyFence.get(), dynamic.readyValue));
+					}
 				}
 				ID3D12CommandList* lists[]{ commands };
 				frame->readyValue = UINT64_MAX; // Submission owns the slot even if its following signal fails.
@@ -2042,9 +2027,42 @@ namespace DX12Native
 					frame->radiance->valid = true;
 					frame->radiance->cacheInitialized = lighting.UsesSpatialCache() && bool(frame->radiance->cache[0]);
 				}
-#ifdef TRACY_ENABLE
-				frame->timingPending = traversal && bool(frame->timestamps);
-#endif
+				const unsigned queuedWaits = unsigned(previousGap != 0) + unsigned(currentGap != 0);
+				queueWaitCount.fetch_add(queuedWaits, std::memory_order_relaxed);
+				previousFenceGap = previousGap;
+				currentFenceGap = currentGap;
+				TracyPlot("DX12.Visibility.QueuedWaits", int64_t(queuedWaits));
+				TracyPlot("DX12.Visibility.PreviousPoseFenceGap", int64_t(previousGap));
+				TracyPlot("DX12.Visibility.CurrentPoseFenceGap", int64_t(currentGap));
+				frame->timingFrame = camera.identity.frame;
+				frame->timingPending = traversal && bool(frame->gpu.heap);
+				// Track the exact accepted draw domains. Grid residency alone is
+				// neither necessary nor sufficient for visibility of observed geometry.
+				const auto* rigid = frame->scene.get();
+				const auto* moving = frame->characters.get();
+				submittedFrame = camera.identity.frame;
+				submittedScope = rigid ? rigid->scope : moving ? moving->scope : 0u;
+				staticInstances = rigid ? uint32_t(rigid->inputs->geometry.size()) : 0u;
+				staticBlas = rigid ? uint32_t(rigid->bottoms.size()) : 0u;
+				staticBytes = rigid ? rigid->blasBytes : 0u;
+				topBytes = rigid ? rigid->tlasBytes : 0u;
+				staticTriangles = rigid ? rigid->inputs->triangles : 0u;
+				prepared = rigid ? rigid->inputs->preparedShapes : 0u;
+				observed = rigid ? rigid->inputs->observedShapes : 0u;
+				duplicates = rigid ? rigid->inputs->duplicateShapes : 0u;
+				dynamicInstances = moving ? uint32_t(moving->surfaces.size()) : 0u;
+				rigidInstances = moving ? moving->rigidInstances : 0u;
+				actorTriangles = moving ? moving->triangles : 0u;
+				filterActive = traversal && frame->radiance && frame->radiance->scratch;
+				if (!traversal) {
+					clusteredLights = 0;
+					clusterOverflow = 0;
+					overfullCells = 0;
+				}
+				TracyPlot("DX12.Geometry.Prepared", int64_t(prepared.load()));
+				TracyPlot("DX12.Geometry.Observed", int64_t(observed.load()));
+				TracyPlot("DX12.Geometry.Duplicates", int64_t(duplicates.load()));
+				TracyPlot("DX12.Geometry.DynamicInstances", int64_t(dynamicInstances.load()));
 				if (traversal)
 					++dispatched;
 				else
@@ -2057,7 +2075,8 @@ namespace DX12Native
 				TracyPlot("NativeRays.TemporalHistoryAllocated", int64_t(radiance && radiance->history[0]));
 				TracyPlot("NativeRays.ReconstructionBytes", int64_t(radiance ? radiance->bytes - radiance->cacheBytes : 0));
 				TracyPlot("NativeRays.SpatialCacheBytes", int64_t(radiance ? radiance->cacheBytes : 0));
-				budgetAvailable.store(VideoMemoryBudget{}.Query(device, 0).effectiveBytes, std::memory_order_relaxed);
+				Stats::SampleMemory(device);
+				budgetAvailable.store(Stats::availableBytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
 				NativeComposite::Output output;
 				output.identity = camera.identity;
 				output.extent = camera.renderExtent;
@@ -2267,6 +2286,17 @@ namespace DX12Native
 			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "consumerTimeouts", current->timeouts.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
+			{ "submittedFrame", current->submittedFrame.load() }, { "submittedScope", current->submittedScope.load() },
+			{ "staticInstances", current->staticInstances.load() }, { "staticBlas", current->staticBlas.load() },
+			{ "staticBlasBytes", current->staticBytes.load() }, { "staticTlasBytes", current->topBytes.load() },
+			{ "staticTriangles", current->staticTriangles.load() }, { "actorTriangles", current->actorTriangles.load() },
+			{ "dynamicInstances", current->dynamicInstances.load() }, { "rigidInstances", current->rigidInstances.load() },
+			{ "prepared", current->prepared.load() }, { "observed", current->observed.load() }, { "duplicates", current->duplicates.load() },
+			{ "timedFrame", current->timedFrame.load() }, { "commandListMs", current->listMs.load() },
+			{ "primaryMs", current->rayMs.load() }, { "cacheMs", current->cacheMs.load() },
+			{ "reconstructionMs", current->reconstructionMs.load() }, { "compositeMs", current->compositeMs.load() },
+			{ "filterActive", current->filterActive.load() }, { "queueWaitCount", current->queueWaitCount.load() },
+			{ "previousFenceGap", current->previousFenceGap.load() }, { "currentFenceGap", current->currentFenceGap.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "clusteredLights", current->clusteredLights.load() }, { "clusterOverflow", current->clusterOverflow.load() }, { "overfullCells", current->overfullCells.load() },
 			{ "domains", current->lastDomains.load() }, { "frameAllocationBytes", current->lastBytes.load() },

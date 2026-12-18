@@ -33,6 +33,7 @@ struct DX12NativeScene final
 	void DrawMaterialSettings();
 	void DrawRaySettings();
 	void DrawRadianceCacheSettings();
+	void DrawNativeStatistics() const;
 	void DrawDevSettings();
 	bool RTShadowsOverdrive() const { return rtShadowsOverdrive.load(std::memory_order_relaxed); }
 	DX12Native::NativeLightSettings NativeLLFSpatialSettings() const { return { runtimeUnificationRadius.load(), preparedExclusionRadius.load() }; }

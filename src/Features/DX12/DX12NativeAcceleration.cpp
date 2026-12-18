@@ -126,11 +126,21 @@ namespace DX12Native
 			DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a_build.allocator.put())));
 			DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a_build.allocator.get(), nullptr, IID_PPV_ARGS(a_build.commands.put())));
 		}
+		if (renderingGeometry) {
+			// Reuse the query resources of this retired slot. Each in-flight
+			// Build also retains a reference through asynchronous teardown.
+			auto& timer = buildTimers[static_cast<size_t>(&a_build - builds.data())];
+			timer.Initialize(device.get(), backend.commandQueue.get());
+			a_build.gpu = timer;
+			timer.Mark(a_build.commands.get());
+		}
 	}
 
 	void AccelerationScene::Submit(Build& a_build)
 	{
 		ZoneScopedN("DX12::Acceleration::Submit");
+		if (renderingGeometry)
+			a_build.gpu.Finish(a_build.commands.get());
 		DX::ThrowIfFailed(a_build.commands->Close());
 		ID3D12CommandList* commands[] = { a_build.commands.get() };
 		backend.commandQueue->ExecuteCommandLists(1, commands);
@@ -473,6 +483,16 @@ namespace DX12Native
 		for (auto& build : builds) {
 			if (!build.fence || build.fence > done)
 				continue;
+			if (renderingGeometry) {
+				build.gpu.ReportBatch(Stats::staticBuildMs, "DX12.GPU.StaticASBatchMs");
+				if (build.compacted.empty() && !build.bottomLevels.empty()) {
+					const auto rebuilt = build.bottomLevels.size();
+					Stats::built.fetch_add(rebuilt, std::memory_order_relaxed);
+					TracyPlot("DX12.Geometry.StaticBlasBuilt", int64_t(rebuilt));
+					if (build.meshEpoch != meshEpoch)
+						Stats::discarded.fetch_add(rebuilt, std::memory_order_relaxed);
+				}
+			}
 			// A copy stays valid across revisions while its source is still the mesh's bottom level.
 			if (!build.compacted.empty())
 				ApplyCompaction(build);
@@ -492,6 +512,9 @@ namespace DX12Native
 						++reused;
 				if (reused)
 					QueueCompaction(build);
+				const auto stale = build.bottomLevels.size() - reused;
+				Stats::discarded.fetch_add(stale, std::memory_order_relaxed);
+				TracyPlot("DX12.Geometry.StaticBlasDiscarded", int64_t(stale));
 				TracyPlot("DX12.Acceleration.ReusedAcrossRevisions", int64_t(reused));
 			}
 			// Never recycle an allocator, staging memory or scratch before its
