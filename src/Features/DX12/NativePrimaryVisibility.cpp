@@ -81,8 +81,12 @@ namespace DX12Native
 				uint32_t texture, blendCode;
 				std::array<float, 4> color, uvTransform;
 				uint32_t palette, flags;
+				float cosine, sine, softDepth;
+				uint32_t alphaTest;
+				float HalfWidth() const { return std::abs(cosine) * rx + std::abs(sine) * ry; }
+				float HalfHeight() const { return std::abs(sine) * rx + std::abs(cosine) * ry; }
 			};
-			static_assert(sizeof(Sprite) == 72);
+			static_assert(sizeof(Sprite) == 88);
 			float matrix[4][4];
 			static_assert(sizeof(matrix) == sizeof(c.viewProjection));
 			std::memcpy(matrix, &c.viewProjection, sizeof(matrix));
@@ -102,13 +106,16 @@ namespace DX12Native
 					const float w = clip(3);
 					if (!(w > 0.001f)) continue;
 					const float px = (0.5f + 0.5f * clip(0) / w) * c.width, py = (0.5f - 0.5f * clip(1) / w) * c.height;
-					const float rx = sx * pos[3] / w, ry = sy * pos[3] / w;
-					if (!std::isfinite(px + py + rx + ry) || rx < 0.25f || ry < 0.25f ||
-						px + rx < 0 || px - rx >= c.width || py + ry < 0 || py - ry >= c.height) continue;
+					const float rx = sx * pos[3] * emitter.aspect / w, ry = sy * pos[3] / w;
+					if (!std::isfinite(px + py + rx + ry) || rx < 0.25f || ry < 0.25f) continue;
 					const float depth = clip(2) / w;
-					if (depth >= 0.f && depth <= 1.f)
-						sprites.push_back({ px, py, rx, ry, depth, pos[3], textures[i][0], emitter.blendCode, particle.color,
-							emitter.uvTransform, textures[i][1], emitter.paletteFlags });
+					if (!(depth >= 0.f && depth <= 1.f)) continue;
+					const Sprite sprite{ px, py, rx, ry, depth, pos[3], textures[i][0], emitter.blendCode, particle.color,
+						emitter.uvTransform, textures[i][1], emitter.paletteFlags, std::cos(particle.angle), std::sin(particle.angle),
+						emitter.softDepth, emitter.alphaTest };
+					const float hx = sprite.HalfWidth(), hy = sprite.HalfHeight();
+					if (px + hx >= 0 && px - hx < c.width && py + hy >= 0 && py - hy < c.height)
+						sprites.push_back(sprite);
 				}
 			}
 			if (sprites.empty()) return;
@@ -119,13 +126,13 @@ namespace DX12Native
 			const uint32_t cols = (c.width + tileSize - 1) / tileSize, rows = (c.height + tileSize - 1) / tileSize;
 			std::vector<std::vector<uint32_t>> tiles(size_t(cols) * rows);
 			for (const auto& s : sprites) {
-				if (!(s.depth >= 0 && s.depth <= 1)) continue;
+				const float hx = s.HalfWidth(), hy = s.HalfHeight();
 				const auto address = uint32_t(words.size() * 4);
-				const auto packed = std::bit_cast<std::array<uint32_t, 18>>(s);
+				const auto packed = std::bit_cast<std::array<uint32_t, sizeof(Sprite) / 4>>(s);
 				words.insert(words.end(), packed.begin(), packed.end());
 				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
-				for (auto y = tile(s.y - s.ry, c.height); y <= tile(s.y + s.ry, c.height); ++y)
-					for (auto x = tile(s.x - s.rx, c.width); x <= tile(s.x + s.rx, c.width); ++x) {
+				for (auto y = tile(s.y - hy, c.height); y <= tile(s.y + hy, c.height); ++y)
+					for (auto x = tile(s.x - hx, c.width); x <= tile(s.x + hx, c.width); ++x) {
 						auto& list = tiles[y * cols + x];
 						if (list.size() < maxLayers) list.push_back(address);
 					}

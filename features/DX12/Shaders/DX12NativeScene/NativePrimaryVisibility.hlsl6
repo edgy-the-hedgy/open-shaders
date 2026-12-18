@@ -653,7 +653,11 @@ void CompositeNativeParticles()
     {
         const uint address = LightGrid.Load(list.x + 4u * i);
         const float4 rect = asfloat(LightGrid.Load4(address));
-        const float2 uv = ((float2(pixel) + 0.5f - rect.xy) / rect.zw) * 0.5f + 0.5f;
+        const uint4 params = LightGrid.Load4(address + 72u);
+        const float2 rotation = asfloat(params.xy);
+        const float2 delta = float2(pixel) + 0.5f - rect.xy;
+        const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
+        const float2 uv = (local / rect.zw) * 0.5f + 0.5f;
         if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
         const uint4 info = LightGrid.Load4(address + 16u);
         const float depth = asfloat(info.x);
@@ -666,15 +670,18 @@ void CompositeNativeParticles()
         const float4 tint = asfloat(LightGrid.Load4(address + 32u));
         const uint2 palette = LightGrid.Load2(address + 64u);
         const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y);
+        if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
+        const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;
         const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
         const float z = abs(particleView.z) / max(abs(particleView.w), 1e-6f);
         const float fade = abs(scene.w) < 1e-6f ? 1.0f :
-            saturate((abs(scene.z / scene.w) - z) / max(asfloat(info.y) * 0.25f, 0.01f));
+            saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
         const float alpha = saturate(shaded.a) * fade;
         const float4 fog = NativeAtmosphere(z);
         const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
         const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
-        color.rgb = NativeBlend(additive ? rgb : rgb + fog.rgb, color.rgb, alpha, info.w);
+        const float3 source = additive ? rgb : rgb + fog.rgb;
+        color.rgb = info.w == 1u ? color.rgb + source * fade : NativeBlend(source, color.rgb, alpha, info.w);
         coverage += (1.0f - coverage) * alpha;
     }
     if (coverage > 0.0f)

@@ -1330,6 +1330,14 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		(geometry.GetModelData().modelBound.radius * geometry.world.scale != geometry.worldBound.radius ?
 			geometry.worldBound.center : geometry.world.translate);
 	NativeRays::ParticleEmitter emitter;
+	const auto& runtime = geometry.GetGeometryRuntimeData();
+	if (const auto* alpha = runtime.alphaProperty.get(); alpha && alpha->GetAlphaTesting())
+		emitter.alphaTest = uint32_t(alpha->alphaThreshold) | (((uint32_t(alpha->alphaFlags) >> 10u) & 7u) << 8u);
+	if (const auto effectMaterial = static_cast<RE::BSEffectShaderProperty*>(runtime.shaderProperty.get())->GetMaterial();
+		effectMaterial && std::isfinite(effectMaterial->softFalloffDepth) && effectMaterial->softFalloffDepth > 0.f)
+		emitter.softDepth = effectMaterial->softFalloffDepth;
+	if (std::isfinite(raw.aspectRatio) && raw.aspectRatio > 0.f)
+		emitter.aspect = raw.aspectRatio;
 	emitter.texture = material.diffusePath;
 	emitter.palette = material.featurePath;
 	emitter.paletteFlags = material.features;
@@ -1348,7 +1356,8 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 			color[j] *= material.tint[j] * material.pbr.scales[0];
 		color[3] *= float(material.translucencyAlpha) / 255.f;
 		if (color[3] > 0.f && std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
-			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color });
+			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color,
+				raw.rotationAngles && std::isfinite(raw.rotationAngles[i]) ? raw.rotationAngles[i] : 0.f });
 	}
 	if (!emitter.particles.empty()) {
 		particleFrame.count += uint32_t(emitter.particles.size());
@@ -1657,6 +1666,11 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::ResetNativeFrameState()
 {
+	{
+		std::scoped_lock lock(particleMutex);
+		particleFrame = {};
+		capturedEmitters.clear();
+	}
 	primaryVisibility.Reset();
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;

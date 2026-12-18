@@ -27,11 +27,14 @@ namespace NativeRays
 	struct Particle
 	{
 		std::array<float, 4> positionRadius{}, color{};
+		float angle = 0.f;
 	};
 	struct ParticleEmitter
 	{
 		std::string texture, palette;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
+		float aspect = 1.f, softDepth = 0.f;
+		uint32_t alphaTest = 0;
 		uint32_t paletteFlags = 0;
 		uint32_t blendCode = 0;
 		std::vector<Particle> particles;
