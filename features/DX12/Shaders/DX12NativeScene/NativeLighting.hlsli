@@ -831,11 +831,29 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             result.transmitted /= float(count);
         }
     }
-    // Alpha blended fabric is a thin sheet, not a refractive dielectric.
-    // Continue the viewing ray once; retain directional opacity for the front layer.
+    // Resolve the destination once. Authored refraction replaces the straight
+    // path only for world sheets with an explicit nonzero refraction power.
     if (!optical && NeedsDestination(m))
     {
-        result.transmitted = ContinueCameraRay(ray, hit.distance);
+        const uint sheetSamples = NativeSamples(3u);
+        if (m.sheetRefraction > 0.0f && sheetSamples > 0u && !m.additiveEffect)
+        {
+            const float3 ideal = refract(ray.Direction, m.normal, rcp(1.0f + 0.5f * m.sheetRefraction));
+            const uint count = m.roughness <= 0.05f ? 1u : sheetSamples;
+            [loop] for (uint i = 0u; i < count; ++i)
+            {
+                float3 d = count == 1u ? ideal : SafeNormal(lerp(ideal,
+                    Hemisphere(-m.normal, PixelRandom(pixel, i + 17u)), m.roughness * m.roughness * m.sheetRefraction), ideal);
+                if (dot(d, m.geometricNormal) >= 0.0f || dot(d, d) < 1e-6f)
+                    d = ray.Direction;
+                float distance;
+                result.transmitted += SecondaryRadiance(p, m.geometricNormal, d, NativeSecondaryReach, true, distance);
+            }
+            result.transmitted /= float(count);
+            result.opticalTransmission = m.sheetRefraction;
+        }
+        else
+            result.transmitted = ContinueCameraRay(ray, hit.distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;

@@ -1740,7 +1740,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	// Blended material state and transforms stay live even on fixed references.
 	using ShaderFlag = RE::BSShaderProperty::EShaderPropertyFlag;
 	if (fullNative && (geometry.AsDynamicTriShape() ||
-		geometryRuntime.shaderProperty->flags.any(ShaderFlag::kDecal, ShaderFlag::kDynamicDecal, ShaderFlag::kSoftEffect) ||
+		geometryRuntime.shaderProperty->flags.any(ShaderFlag::kDecal, ShaderFlag::kDynamicDecal, ShaderFlag::kSoftEffect,
+			ShaderFlag::kScreendoorAlphaFade, ShaderFlag::kRefraction, ShaderFlag::kTempRefraction) ||
 		(geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending())))
 		placement = NativeGeometry::Placement::Live;
 	if (placement == NativeGeometry::Placement::Fixed) {
@@ -2011,7 +2012,8 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 			continue;
 		}
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
-		const bool dynamicCoverage = rt.shaderProperty && rt.shaderProperty->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect);
+		const bool dynamicCoverage = rt.shaderProperty && rt.shaderProperty->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect,
+			Flag::kScreendoorAlphaFade, Flag::kRefraction, Flag::kTempRefraction);
 		bool coverageMatches = !shape->alphaBaked && (!rt.alphaProperty ||
 			(!rt.alphaProperty->GetAlphaTesting() && !rt.alphaProperty->GetAlphaBlending()));
 		if (sameSource && shape->bakedCoverage && rt.alphaProperty && !rt.alphaProperty->GetAlphaBlending() &&

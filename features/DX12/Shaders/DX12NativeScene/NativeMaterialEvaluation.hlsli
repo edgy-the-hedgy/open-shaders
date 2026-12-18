@@ -25,7 +25,7 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     float3 waterShallow;
-    float waterFogDistance, waterFoam;
+    float waterFogDistance, waterFoam, sheetRefraction;
     uint reliefIndex, reliefClamp, reliefAlpha;
     uint glintSeed;
     float glintCount, glintRoughness, glintWeight;
@@ -536,7 +536,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 else m.sheetOpacity = 0.0f;
             }
             else
+            {
+                if ((s.translucency & 255u) == 6u)
+                    m.sheetOpacity = float(s.translucencyAlpha & 255u) / 255.0f;
+                m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
                 ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary);
+            }
         }
         return m;
     }
@@ -954,6 +959,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         m.roughness = max(m.roughness, 0.5f);
     const float vertexAlpha = (s.flags & kGeometryHasColor) != 0u ?
         dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
+    m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
     const uint model = s.translucency & 255u;
     m.additiveEffect = model == 5u;
     const float opacityVertex = (s.translucencyAlpha & 0x10000u) != 0u ? 1.0f : vertexAlpha;

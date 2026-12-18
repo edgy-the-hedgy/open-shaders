@@ -74,6 +74,15 @@ namespace DX12Native
 		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		// Only explicit world refraction is optical. Actor fading uses the
+		// original camera ray, even when temporary refraction flags are present.
+		if (nativeTransparency && (property->flags.any(Flag::kScreendoorAlphaFade) ||
+			(!actor && property->flags.any(Flag::kRefraction, Flag::kTempRefraction)) ||
+			(actor && property->flags.any(Flag::kTempRefraction)))) {
+			if (property->flags.any(Flag::kBillboard) || HasBillboardAncestor(geometry.parent, frame))
+				return { false, false, GeometryRejection::Billboard };
+			return { true, actor, GeometryRejection::None };
+		}
 		// Native decals are depth-tested receiver sheets. Do not retain them
 		// in the opaque classification cache or cast a rectangular shadow.
 		if (nativeTransparency && property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect))

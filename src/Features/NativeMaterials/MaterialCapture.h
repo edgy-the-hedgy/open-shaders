@@ -597,6 +597,15 @@ namespace NativeMaterials
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
 		result.features |= WinterMaterialFeatures(result.diffusePath,
 			property ? uint64_t(property->flags.underlying()) : 0ull, actorMaterial);
+		// Keep an explicit optical response separate from alpha coverage. Only
+		// world lighting materials can supply this byte. Skin, worn gear and
+		// animated effects must never gain refraction from their alpha channel.
+		const bool refractive = property && !actorMaterial && !skinMaterial &&
+			property->flags.any(Flag::kRefraction, Flag::kTempRefraction) &&
+			(result.kind == Kind::Legacy || result.kind == Kind::Complex || result.kind == Kind::Parallax || result.kind == Kind::PBR) &&
+			!(result.features & (kHair | kPbrFoliage | kSkinProfile | kHairProfile));
+		if (refractive && std::isfinite(lighting.refractionPower))
+			result.features |= uint32_t(std::clamp(std::abs(lighting.refractionPower), 0.f, 1.f) * 255.f + 0.5f) << 24u;
 		// Include the effective path even when it came from a live texture binding.
 		add(0xff);
 		for (const auto* path : { &result.diffusePath, &result.normalPath, &result.propertiesPath, &result.heightPath, &result.emissionPath, &result.featurePath, &result.feature2Path,
@@ -621,13 +630,21 @@ namespace NativeMaterials
 			const auto& runtime = geometry->GetGeometryRuntimeData();
 			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
-			const float alpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
+			const float propertyAlpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
+			const float alpha = std::isfinite(propertyAlpha) ? std::clamp(propertyAlpha, 0.f, 1.f) : 1.f;
 			const auto& settings = globals::features::extendedTranslucency.settings;
 			result.blendCode = BlendCode(alphaProperty);
 			const bool decal = property->flags.any(Flag::kDecal, Flag::kDynamicDecal) ||
 				(!actorMaterial && property->flags.any(Flag::kSoftEffect));
-			const bool actorFade = actorMaterial && !decal && !result.blendCode && alpha < 0.999f;
-			if (actorFade) {
+			const bool uniformFade = !decal && !result.blendCode &&
+				((actorMaterial && (alpha < 0.999f || property->flags.any(Flag::kTempRefraction))) ||
+					property->flags.any(Flag::kScreendoorAlphaFade));
+			if (refractive && !result.blendCode && !uniformFade) {
+				// A refraction pass without hardware blending displaces the
+				// background. Albedo alpha can be a gloss or cutout mask.
+				result.translucency = 6u;
+				result.translucencyAlpha = 0u;
+			} else if (uniformFade) {
 				// Alpha-tested coverage is already resolved by any-hit. A uniform
 				// actor fade must not reinterpret skin or armor masks as opacity.
 				result.translucency = 6u;
