@@ -244,13 +244,18 @@ float2 UnpackUV(uint value)
     return float2(f16tof32(value & 65535u), f16tof32(value >> 16u));
 }
 
+bool NativeTextureReady(uint index)
+{
+    if (index >= DiffuseCount)
+        return false;
+    return DiffuseReady.Load(index * 4u) != 0u;
+}
+
 // The same authored UV transform and clamp convention applies to color and cutout coverage.
 bool SampleSourceDiffuseLevel(NativeGeometrySurface surface, float2 uv, float mip, out float4 sampleColor)
 {
     sampleColor = 0.0f;
-    if (surface.materialIndex >= DiffuseCount || !all(isfinite(uv)))
-        return false;
-    if (DiffuseReady.Load(surface.materialIndex * 4u) == 0u)
+    if (!all(isfinite(uv)) || !NativeTextureReady(surface.materialIndex))
         return false;
     const uint material = NonUniformResourceIndex(surface.materialIndex);
     uint width, height;

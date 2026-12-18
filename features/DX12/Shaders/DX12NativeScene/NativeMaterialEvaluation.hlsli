@@ -133,7 +133,7 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
 {
     materialMip = parallaxPixels = 0.0f;
     contact = 0.0f;
-    if (surface.heightIndex >= DiffuseCount || DiffuseReady.Load(surface.heightIndex * 4u) == 0u)
+    if (!NativeTextureReady(surface.heightIndex))
         return uv;
     float2 dx, dy;
     if (!cameraFootprint || !NativeParallaxFootprint(uvTriangle, position, dx, dy))
@@ -434,7 +434,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     // Derive the surface footprint from the same world edges as visibility.
     // The diffuse and height maps need not have the same resolution.
-    if (hasTriangle && s.materialIndex < DiffuseCount && DiffuseReady.Load(s.materialIndex * 4u) != 0u)
+    if (hasTriangle && NativeTextureReady(s.materialIndex))
     {
         float2 dx, dy;
         if (!primary || !NativeParallaxFootprint(uvTriangle, worldPosition, dx, dy))
