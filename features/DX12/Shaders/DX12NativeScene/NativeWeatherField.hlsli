@@ -18,8 +18,9 @@ uint WeatherProbeAddress(int3 cell)
     const int3 dims = WeatherDims();
     // Absolute cell identity survives camera movement, including negative cells
     // and the non-power-of-two medium quality grid.
-    const int3 base = WeatherCenter.xyz - int3(floor(float3(WeatherCenter.xyz) / float3(dims))) * dims;
-    const uint3 q = uint3((cell + base) % dims);
+    const uint3 base = (WeatherShape.yyy >> uint3(0, 8, 16)) & 255u;
+    const int3 index = cell + int3(base);
+    const uint3 q = uint3(index - int3(index >= dims) * dims);
     const uint n = WeatherShape.x;
     return 4u * (8u * n * n + q.x + n * (q.y + n * q.z));
 }
@@ -36,9 +37,17 @@ float WeatherHeight(int2 pixel, bool zenith)
     return asfloat(NativeWeatherField.Load(4u * uint(pixel.x + side * (pixel.y + (zenith ? side : 0)))));
 }
 
-float WeatherZenithGap(float3 relative)
+bool WeatherZenithGap(float3 relative, out float gap)
 {
-    return WeatherHeight(int2(floor(relative.xy * (2.0f / WeatherDirection.w) + float(WeatherShape.x))), true) - relative.z;
+    // Zenith is a separate, higher-resolution near-field capture. A missing
+    // texel outside its extent conveys no information about overhead cover.
+    const float3 offset = (WeatherOrigin() - WeatherOverhead.xyz) + relative;
+    gap = 0.0f;
+    if (any(abs(offset.xy) >= 0.5f * WeatherOverhead.w) || abs(offset.z) >= WeatherOverhead.w)
+        return false;
+    const float2 texel = (offset.xy / WeatherOverhead.w + 0.5f) * float(2u * WeatherShape.x);
+    gap = WeatherHeight(int2(floor(texel)), true) - offset.z;
+    return true;
 }
 
 #ifdef NATIVE_LIGHTING_COMPUTE
@@ -75,7 +84,9 @@ void UpdateNativeWeather(uint3 tid : SV_DispatchThreadID)
     // 4 pi * dot(Y00,Y00) + 4 pi * dot(Y1(direction),Y1(up)).
     const float projected = WeatherSkySample(relative) * (1.0f + 3.0f * WeatherDirection.z);
     const float mean = lerp(f16tof32(old & 65535u), projected, rcp(float(age)));
-    const uint openRoof = WeatherZenithGap(relative) <= 0.0f ? 1u : 0u;
+    float gap;
+    const bool known = WeatherZenithGap(relative, gap);
+    const uint openRoof = known && gap <= 0.0f ? 1u : 0u;
     NativeWeatherField.Store(address, f32tof16(mean) | (min(age, 255u) << 16u) | (openRoof << 24u));
 }
 #elif !defined(NATIVE_AMD_APPLY)
@@ -88,11 +99,12 @@ void WeatherDepthRayGen()
     const float3 dir = zenith ? float3(0, 0, 1) : WeatherDirection.xyz;
     const float3 u = WeatherRight(dir);
     const float3 v = cross(dir, u);
-    const float width = WeatherDirection.w * float(WeatherShape.x);
+    const float3 center = zenith ? WeatherOverhead.xyz : WeatherOrigin();
+    const float width = zenith ? WeatherOverhead.w : WeatherDirection.w * float(WeatherShape.x);
     // The full diagonal of the N x N x N/2 volume is 1.5 times its width.
     const float2 uv = (float2(pixel.x, pixel.y % side) + 0.5f) / float(side) - 0.5f;
     RayDesc ray;
-    ray.Origin = WeatherOrigin() + (u * uv.x + v * uv.y) * width * (zenith ? 1.0f : 1.5f) + dir * width;
+    ray.Origin = center + (u * uv.x + v * uv.y) * width * (zenith ? 1.0f : 1.5f) + dir * width;
     ray.Direction = -dir;
     ray.TMin = 0.0f;
     ray.TMax = 2.0f * width;
@@ -112,9 +124,11 @@ float NativeWinterExposure(float3 p, float3 normal)
     if (any(coord < 0) || any(coord > float3(dims))) return 1.0f;
     const int3 lower = int3(floor(coord - 0.5f));
     const float3 f = frac(coord - 0.5f);
-    const float bias = min(0.5f, 0.35355339f * length(normal.xy) / max(abs(normal.z), 1e-5f)) * cellSize;
-    const float gap = WeatherZenithGap(relative);
-    const bool roof = gap > bias && gap < (1.0f - f.z) * cellSize;
+    const float halfDiagonal = 0.35355339f * WeatherOverhead.w / float(WeatherShape.x);
+    const float bias = min(0.5f * cellSize, halfDiagonal * length(normal.xy) / max(abs(normal.z), 1e-5f));
+    float gap;
+    const bool known = WeatherZenithGap(relative, gap);
+    const bool roof = known && gap > bias && gap < (1.0f - f.z) * cellSize;
     float sum = 0, weights = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         const int3 corner = int3(i & 1, (i >> 1) & 1, i >> 2);

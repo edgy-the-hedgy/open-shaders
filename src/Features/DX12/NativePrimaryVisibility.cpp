@@ -2183,7 +2183,7 @@ namespace DX12Native
 						commands->ResourceBarrier(1, &ordered);
 						const auto n = field.shape[0];
 						if (field.center[3]) {
-							pipeline->Dispatch(commands, n * 2u, n * 4u, PrimaryPass::WeatherDepth);
+							pipeline->Dispatch(commands, n * 2u, n * 2u * uint32_t(field.center[3]), PrimaryPass::WeatherDepth);
 							commands->ResourceBarrier(1, &ordered);
 						}
 						if (field.shape[3]) {

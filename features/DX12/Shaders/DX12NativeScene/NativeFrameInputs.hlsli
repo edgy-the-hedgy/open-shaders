@@ -59,7 +59,7 @@ cbuffer PrimaryInputs : register(b0)
     float4 WinterFade, WinterGlint, WinterRoof, WinterMelt;
     float4 WinterFires[8];
     SharedData::WetnessEffectsSettings NativeWetness;
-	int4 WeatherCenter, WeatherShift;
-	uint4 WeatherShape;
-	float4 WeatherDirection;
+    int4 WeatherCenter, WeatherShift;
+    uint4 WeatherShape;
+    float4 WeatherDirection, WeatherOverhead;
 };

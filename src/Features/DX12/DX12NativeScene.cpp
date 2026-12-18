@@ -1566,17 +1566,6 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		wet.PuddleMinWetness = std::clamp(wet.PuddleMinWetness, 0.f, 0.99999f);
 		wet.RippleBreadth = std::max(wet.RippleBreadth, 0.001f);
 		std::memcpy(weatherInputs.wetness.data(), &rain, sizeof(rain));
-		const auto& probes = globals::features::skylighting.settings;
-		const bool wetSurfaces = wet.EnableWetnessEffects &&
-			std::max({ rain.Raining, rain.Wetness, rain.PuddleWetness, rain.CharacterImpactIntensity, rain.CharacterRetainedWetness }) > 0.f;
-		if (exterior && probes.EnableSkylighting &&
-			(wetSurfaces || lighting.winter.options[2] > 0.f || lighting.winter.options[3] > 0.f)) {
-			const auto dims = Skylighting::GetProbeArrayDims(probes.ProbeGridQuality);
-			lighting.weatherField = { dims[0], probes.EnableIncrementalProbeUpdates ? probes.StableSliceCount : dims[2],
-				probes.EnableReducedUpdateFrequency ? probes.OcclusionUpdateInterval : 1u,
-				probes.EnableReducedUpdateFrequency ? probes.ProbeUpdateInterval : 1u,
-				probes.ProbeArrayWorldSizeCells * Skylighting::Settings::kWorldCellSize, probes.MaxZenith };
-		}
 		weatherInputs.fade = nativeWinter.fade;
 		weatherInputs.glint = nativeWinter.glint;
 		weatherInputs.roof = { cover.settings.RooftopSnow, cover.settings.RooftopHeight, cover.settings.RooftopExposure, nativeWinter.objectFade };
@@ -1603,6 +1592,17 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.surfaceEnvironment[1] = std::clamp(nativeWeatherSnow * (overrideSnow ? snowValues[7].load(std::memory_order_relaxed) : 1.0f),
 				-SnowCoverMath::MaxWeatherAccumulation, SnowCoverMath::MaxWeatherAccumulation);
 			lighting.surfaceEnvironment[2] = weather ? Util::GetPrecipitationIntensity(weather) : 0.0f;
+		}
+		const auto& probes = globals::features::skylighting.settings;
+		const bool wetSurfaces = wet.EnableWetnessEffects &&
+			std::max({ rain.Raining, rain.Wetness, rain.PuddleWetness, rain.CharacterImpactIntensity, rain.CharacterRetainedWetness }) > 0.f;
+		if (exterior && probes.EnableSkylighting &&
+			(wetSurfaces || lighting.winter.options[2] > 0.f || (lighting.winter.options[3] > 0.f && lighting.surfaceEnvironment[1] != 0.f))) {
+			const auto dims = Skylighting::GetProbeArrayDims(probes.ProbeGridQuality);
+			lighting.weatherField = { dims[0], probes.EnableIncrementalProbeUpdates ? probes.StableSliceCount : dims[2],
+				probes.EnableReducedUpdateFrequency ? probes.OcclusionUpdateInterval : 1u,
+				probes.EnableReducedUpdateFrequency ? probes.ProbeUpdateInterval : 1u,
+				probes.ProbeArrayWorldSizeCells * Skylighting::Settings::kWorldCellSize, probes.MaxZenith };
 		}
 		if (manager) {
 			const auto& transform = manager->directionalAmbientTransform;
