@@ -37,6 +37,47 @@ void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
     Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
 }
 
+float StripEdge(float2 a, float2 b)
+{
+    return a.x * b.y - a.y * b.x;
+}
+
+// A perspective-correct strip uses two triangles with a shared diagonal.
+// The far cross-section belongs to the following segment only.
+bool StripTriangle(float2 p, float2 a, float2 b, float2 c, out float2 uv)
+{
+    const float area = StripEdge(b - a, c - a);
+    uv = 0.0f;
+    if (abs(area) < 1e-5f) return false;
+    uv = float2(StripEdge(p - a, c - a), StripEdge(b - a, p - a)) / area;
+    return all(uv >= 0.0f) && uv.x + uv.y <= 1.0f;
+}
+
+bool SampleStrip(uint address, float2 p, out float2 uv, out float depth, inout float4 tint, out float2 extent)
+{
+    const float4 a = asfloat(EffectTiles.Load4(address + 88u));
+    const float4 b = asfloat(EffectTiles.Load4(address + 104u));
+    const float4 z = asfloat(EffectTiles.Load4(address + 120u));
+    depth = 0.0f;
+    extent = 1.0f;
+    if (!StripTriangle(p, a.xy, a.zw, b.xy, uv))
+    {
+        if (!StripTriangle(p, b.zw, b.xy, a.zw, uv)) return false;
+        uv = 1.0f - uv;
+    }
+    if (uv.y >= 1.0f) return false;
+    const float diagonal = uv.x + uv.y - 1.0f;
+    const float4 weights = float4(max(-diagonal, 0.0f), min(uv.x, 1.0f - uv.y),
+        min(uv.y, 1.0f - uv.x), max(diagonal, 0.0f));
+    depth = dot(z, weights);
+    const float4 perspective = weights * asfloat(EffectTiles.Load4(address + 136u));
+    uv = (perspective.yz + perspective.w) / max(dot(perspective, float4(1, 1, 1, 1)), 1e-10f);
+    tint = lerp(tint, asfloat(EffectTiles.Load4(address + 152u)), uv.y);
+    extent = float2(lerp(length(a.zw - a.xy), length(b.zw - b.xy), uv.y),
+        0.5f * length(b.xy + b.zw - a.xy - a.zw));
+    return true;
+}
+
 // Particles have no persistent triangle identity. Composite them after native
 // reconstruction and publish coverage to the upscaler before exposure metering.
 [numthreads(8, 8, 1)]
@@ -58,14 +99,24 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
         const float4 rect = asfloat(EffectTiles.Load4(address));
         const uint4 params = EffectTiles.Load4(address + 72u);
         const float2 rotation = asfloat(params.xy);
-        const float2 delta = float2(pixel) + 0.5f - rect.xy;
-        const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
-        const float2 uv = (local / rect.zw) * 0.5f + 0.5f;
-        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
         const uint4 info = EffectTiles.Load4(address + 16u);
-        const float depth = asfloat(info.x);
-        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
         const uint2 palette = EffectTiles.Load2(address + 64u);
+        float4 tint = asfloat(EffectTiles.Load4(address + 32u));
+        float depth = asfloat(info.x);
+        float2 extent = 2.0f * rect.zw;
+        float2 uv;
+        if ((palette.y & 64u) != 0u)
+        {
+            if (!SampleStrip(address, float2(pixel) + 0.5f, uv, depth, tint, extent)) continue;
+        }
+        else
+        {
+            const float2 delta = float2(pixel) + 0.5f - rect.xy;
+            const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
+            uv = local / extent + 0.5f;
+            if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        }
+        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
         float4 texel = 1.0f;
         if ((palette.y & 16u) == 0u)
         {
@@ -76,11 +127,10 @@ void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
             if (!NativeTextureReady(surface.materialIndex)) continue;
             uint width, height;
             DiffuseTextures[NonUniformResourceIndex(info.z)].GetDimensions(width, height);
-            const float2 footprint = float2(width, height) * abs(transform.xy) / max(2.0f * rect.zw, 1.0f);
+            const float2 footprint = float2(width, height) * abs(transform.xy) / max(extent, 1.0f);
             const float mip = log2(max(1.0f, max(footprint.x, footprint.y)));
             if (!SampleSourceDiffuseLevel(surface, uv * transform.xy + transform.zw, mip, texel)) continue;
         }
-        const float4 tint = asfloat(EffectTiles.Load4(address + 32u));
         const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y & 3u);
         if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
         const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;

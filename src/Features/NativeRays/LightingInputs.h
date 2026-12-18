@@ -30,6 +30,18 @@ namespace NativeRays
 		float angle = 0.f;
 		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
 	};
+	// Render-thread snapshots. No Ni pointers survive particle capture.
+	struct ParticleStripPoint
+	{
+		std::array<float, 4> positionRadius{}, color{};
+		float along = 0.f;
+		std::array<float, 3> halfEdge{}; // Validated world-space cross-section, zero when unavailable.
+	};
+	struct ParticleStrip
+	{
+		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
+		std::vector<ParticleStripPoint> points;
+	};
 	struct ParticleEmitter
 	{
 		std::string texture, palette;
@@ -40,6 +52,7 @@ namespace NativeRays
 		bool textureless = false, distortion = false;
 		uint32_t blendCode = 0;
 		std::vector<Particle> particles;
+		std::vector<ParticleStrip> strips;
 	};
 	struct ParticleFrame
 	{

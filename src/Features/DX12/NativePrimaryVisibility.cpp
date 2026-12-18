@@ -15,6 +15,7 @@
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
 #include "../NativeComposite/ComputePasses.h"
+#include "../NativeComposite/ParticleStrips.h"
 
 #include <algorithm>
 #include <DirectXTex.h>
@@ -105,10 +106,12 @@ namespace DX12Native
 				uint32_t palette, flags;
 				float cosine, sine, softDepth;
 				uint32_t alphaTest;
-				float HalfWidth() const { return std::abs(cosine) * rx + std::abs(sine) * ry; }
-				float HalfHeight() const { return std::abs(sine) * rx + std::abs(cosine) * ry; }
+				uint32_t stripIndex = UINT32_MAX;  // CPU only
+				float HalfWidth() const { return stripIndex != UINT32_MAX ? rx : std::abs(cosine) * rx + std::abs(sine) * ry; }
+				float HalfHeight() const { return stripIndex != UINT32_MAX ? ry : std::abs(sine) * rx + std::abs(cosine) * ry; }
 			};
-			static_assert(sizeof(Sprite) == 88);
+			static_assert(offsetof(Sprite, stripIndex) == 88 && sizeof(Sprite) == 92);
+			std::vector<NativeComposite::StripQuad> quads;
 			float matrix[4][4];
 			static_assert(sizeof(matrix) == sizeof(c.viewProjection));
 			std::memcpy(matrix, &c.viewProjection, sizeof(matrix));
@@ -123,6 +126,24 @@ namespace DX12Native
 				if (!emitter.textureless && textures[i][0] >= c.diffuseCount) continue;
 				const uint32_t flags = (emitter.paletteFlags & 3u) | ((emitter.clampMode & 3u) << 2u) |
 					(emitter.textureless ? 16u : 0u) | (emitter.distortion && distortionReady ? 32u : 0u);
+				for (const auto& strip : emitter.strips) {
+					NativeComposite::ProjectStrip(strip, matrix, { c.positionAdjust.x, c.positionAdjust.y, c.positionAdjust.z },
+						float(c.width), float(c.height), sy, [&](const NativeComposite::StripQuad& quad, const auto& tint,
+							const auto& uv, const auto& side) {
+							const auto& a = quad.start;
+							const auto& b = quad.end;
+							const float left = std::min({ a[0], a[2], b[0], b[2] }), right = std::max({ a[0], a[2], b[0], b[2] });
+							const float top = std::min({ a[1], a[3], b[1], b[3] }), bottom = std::max({ a[1], a[3], b[1], b[3] });
+							if (!std::isfinite(left + right + top + bottom) || right < 0.f || bottom < 0.f ||
+								left >= c.width || top >= c.height || right <= left || bottom <= top)
+								return;
+							sprites.push_back({ (left + right) * 0.5f, (top + bottom) * 0.5f,
+								(right - left) * 0.5f, (bottom - top) * 0.5f, (quad.depth[0] + quad.depth[1] + quad.depth[2] + quad.depth[3]) * 0.25f,
+								0.f, textures[i][0], emitter.blendCode, tint, uv, textures[i][1], flags | 64u,
+								side[0], side[1], emitter.softDepth, emitter.alphaTest, uint32_t(quads.size()) });
+							quads.push_back(quad);
+						});
+				}
 				for (const auto& particle : emitter.particles) {
 					const auto& pos = particle.positionRadius;
 					const float x = pos[0] - c.positionAdjust.x, y = pos[1] - c.positionAdjust.y, z = pos[2] - c.positionAdjust.z;
@@ -142,6 +163,8 @@ namespace DX12Native
 						sprites.push_back(sprite);
 				}
 			}
+			TracyPlot("NativeComposite.StripSegments", int64_t(quads.size()));
+			TracyPlot("NativeComposite.Billboards", int64_t(sprites.size() - quads.size()));
 			if (sprites.empty()) return false;
 			const bool reverse = (c.guideFlags & 2u) != 0;
 			std::stable_sort(sprites.begin(), sprites.end(), [reverse](const Sprite& a, const Sprite& b) {
@@ -153,7 +176,11 @@ namespace DX12Native
 				const float hx = s.HalfWidth(), hy = s.HalfHeight();
 				const auto address = uint32_t(words.size() * 4);
 				const auto packed = std::bit_cast<std::array<uint32_t, sizeof(Sprite) / 4>>(s);
-				words.insert(words.end(), packed.begin(), packed.end());
+				words.insert(words.end(), packed.begin(), packed.end() - 1);
+				if (s.stripIndex != UINT32_MAX) {
+					const auto quad = std::bit_cast<std::array<uint32_t, sizeof(NativeComposite::StripQuad) / 4>>(quads[s.stripIndex]);
+					words.insert(words.end(), quad.begin(), quad.end());
+				}
 				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
 				for (auto y = tile(s.y - hy, c.height); y <= tile(s.y + hy, c.height); ++y)
 					for (auto x = tile(s.x - hx, c.width); x <= tile(s.x + hx, c.width); ++x) {

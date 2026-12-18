@@ -34,6 +34,9 @@
 #include "RE/N/NiDirectionalLight.h"
 #include "RE/N/NiParticleSystem.h"
 #include "RE/N/NiPSysData.h"
+#if __has_include("RE/B/BSStripPSysData.h")
+#	include "RE/B/BSStripPSysData.h"
+#endif
 #include "RE/B/BSSkyShaderProperty.h"
 #include "RE/S/Sky.h"
 #include "RE/S/Stars.h"
@@ -68,6 +71,7 @@
 #include <limits>
 #include <ranges>
 #include <tuple>
+#include <string_view>
 #include <unordered_map>
 
 namespace DX12Native
@@ -1626,6 +1630,12 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 
 namespace
 {
+	bool IsStripSystem(const RE::BSGeometry& geometry)
+	{
+		const auto* type = geometry.GetRTTI();
+		return type && type->GetName() && std::string_view(type->GetName()) == "BSStripParticleSystem";
+	}
+
 	// IndexedTexCoord in Effect.hlsl stores (uOffset,uScale,vOffset,vScale).
 	// A subtexture table alone cannot tell us the current animated frame.
 	template <class Data>
@@ -1633,18 +1643,18 @@ namespace
 	{
 		if (!stream.subtextureOffsets || !stream.subTextureOffsetsCount || stream.subTextureOffsetsCount > 256u)
 			return materialUV;
+		// BSPSysSubTexModifier writes a per-particle selector. A missing
+		// selector uses the first cell, never a guess from age or particle ID.
 		uint32_t frame = 0;
 		if (stream.subTextureOffsetsCount > 1u) {
-			if constexpr (requires { stream.subTextureIndices[i]; }) {
-				if (!stream.subTextureIndices) return materialUV;
-				frame = uint32_t(stream.subTextureIndices[i]);
+			if constexpr (requires { stream.textureIndices[i]; }) {
+				if (stream.textureIndices) frame = uint32_t(stream.textureIndices[i]);
+			} else if constexpr (requires { stream.subTextureIndices[i]; }) {
+				if (stream.subTextureIndices) frame = uint32_t(stream.subTextureIndices[i]);
 			} else if constexpr (requires { stream.subtextureIndices[i]; }) {
-				if (!stream.subtextureIndices) return materialUV;
-				frame = uint32_t(stream.subtextureIndices[i]);
-			} else {
-				return materialUV;
+				if (stream.subtextureIndices) frame = uint32_t(stream.subtextureIndices[i]);
 			}
-			if (frame >= stream.subTextureOffsetsCount) return materialUV;
+			if (frame >= stream.subTextureOffsetsCount) frame = 0;
 		}
 		const auto& offset = stream.subtextureOffsets[frame];
 		if (!std::isfinite(offset.red) || !std::isfinite(offset.green) ||
@@ -1659,14 +1669,15 @@ namespace
 void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 {
 	const auto scope = nativeSceneScope.load(std::memory_order_acquire);
-	if (!scope || geometry.GetAppCulled())
+	if (!scope || geometry.GetAppCulled() || !NativeMaterials::IsEffectProperty(geometry.GetGeometryRuntimeData().shaderProperty.get()))
 		return;
 	auto& system = static_cast<RE::NiParticleSystem&>(geometry);
 	auto data = system.GetParticlesRuntimeData().particleData;
 	if (!data || !data->maxNumVertices)
 		return;
 	auto& raw = data->GetParticlesRuntimeData();
-	if (!raw.radii || !raw.sizes || !raw.positions)
+	const bool strip = IsStripSystem(geometry);
+	if (!strip && (!raw.radii || !raw.sizes || !raw.positions))
 		return;
 	std::scoped_lock lock(particleMutex);
 	if (particleFrame.frame != frame || particleFrame.scope != scope) {
@@ -1675,8 +1686,8 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 		particleFrame.scope = scope;
 		capturedEmitters.clear();
 	}
-	if (particleFrame.count >= NativeRays::ParticleFrame::MaxParticles ||
-		!capturedEmitters.insert(reinterpret_cast<uintptr_t>(&geometry)).second)
+	const auto identity = reinterpret_cast<uintptr_t>(&geometry);
+	if (particleFrame.count >= NativeRays::ParticleFrame::MaxParticles || capturedEmitters.contains(identity))
 		return;
 	auto count = std::min({ uint32_t(data->GetActiveVertexCount()), uint32_t(data->maxNumVertices),
 		NativeRays::ParticleFrame::MaxParticles - particleFrame.count });
@@ -1709,6 +1720,90 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 	emitter.paletteFlags = material.features;
 	emitter.uvTransform = material.uvTransform;
 	emitter.blendCode = material.blendCode;
+	// Snapshot live trail points during the world pass, while the particle system
+	// still owns the current frame's modifier state and heap allocations.
+	if (strip) {
+#if __has_include("RE/B/BSStripPSysData.h")
+		const auto* type = data->GetRTTI();
+		if (!type || !type->GetName() || std::string_view(type->GetName()) != "BSStripPSysData")
+			return;
+		// CommonLib declares this single NiPSysData base private. Only use the
+		// typed accessor after checking both the system and payload types.
+		auto& runtimeData = reinterpret_cast<RE::BSStripPSysData*>(data.get())->GetStripPSysRuntimeData();
+		if (!runtimeData.stripData)
+			return;
+		constexpr uint32_t limit = NativeRays::ParticleFrame::MaxParticles;
+		uint32_t remaining = limit - particleFrame.count;
+		for (uint32_t i = 0; i < count && remaining; ++i) {
+			const auto& ring = runtimeData.stripData[i];
+			if (!ring.ptRingBuffer || ring.ptCapacity < 2 || ring.ptCapacity > 65536 ||
+				ring.headIndex < 0 || ring.headIndex >= ring.ptCapacity ||
+				ring.tailIndex < 0 || ring.tailIndex >= ring.ptCapacity ||
+				ring.pointCount < 2 || ring.pointCount > uint32_t(ring.ptCapacity))
+				continue;
+			const uint32_t capacity = uint32_t(ring.ptCapacity);
+			const uint32_t head = uint32_t(ring.headIndex), tail = uint32_t(ring.tailIndex);
+			const uint32_t n = ring.pointCount;
+			// Walk the live arc only. Accept an inclusive last point or the
+			// next insertion slot, including a completely full wrapped ring.
+			const auto fits = [=](uint32_t start, uint32_t end) {
+				return (start + n - 1u) % capacity == end || (start + n) % capacity == end;
+			};
+			const uint32_t start = fits(tail, head) ? tail : head;
+			if (!fits(start, start == tail ? head : tail))
+				continue;
+			const uint32_t used = std::min(n, remaining + 1u);
+			NativeRays::ParticleStrip trail;
+			trail.uvTransform = ParticleUV(raw, i, emitter.uvTransform);
+			trail.points.reserve(used);
+			// Bound traversal by the same budget as billboards, even for
+			// malformed strips. Keep the newest end when capacity is tight.
+			remaining -= used - 1u;
+			for (uint32_t j = n - used; j < n; ++j) {
+				const auto& point = ring.ptRingBuffer[(start + j) % capacity];
+				const auto p = point.ptCenter + origin;
+				const float radius = point.pointSize * point.pointRadius;
+				if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+					!std::isfinite(radius) || radius < 0.f)
+					break;
+				std::array<float, 4> color{ 1.f, 1.f, 1.f, 1.f };
+				if (raw.color)
+					color = { point.pointColor.red, point.pointColor.green, point.pointColor.blue, point.pointColor.alpha };
+				for (size_t channel = 0; channel < 3; ++channel)
+					color[channel] *= material.tint[channel] * material.pbr.scales[0];
+				color[3] *= float(material.translucencyAlpha) / 255.f;
+				if (!std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
+					break;
+				auto& knot = trail.points.emplace_back(NativeRays::ParticleStripPoint{
+					{ p.x, p.y, p.z, radius }, color, float(j) / float(n - 1u) });
+				// Engine strips can include adjacent-segment corners. Keep the
+				// best opposing pair actually centered on this live point.
+				float best = std::max(0.001f, radius * 0.02f);
+				for (size_t u = 0; u < std::size(point.verts); ++u) {
+					for (size_t v = u + 1; v < std::size(point.verts); ++v) {
+						const auto a = point.verts[u] - point.ptCenter;
+						const auto b = point.verts[v] - point.ptCenter;
+						const auto edge = (b - a) * 0.5f;
+						const float error = (a + b).Length(), width = edge.Length();
+						if (error < best && width > 0.001f && width <= radius * 4.f) {
+							knot.halfEdge = { edge.x, edge.y, edge.z };
+							best = error;
+						}
+					}
+				}
+			}
+			if (trail.points.size() == used) {
+				particleFrame.count += used - 1u;
+				emitter.strips.push_back(std::move(trail));
+			}
+		}
+		if (!emitter.strips.empty()) {
+			capturedEmitters.insert(identity);
+			particleFrame.emitters.push_back(std::move(emitter));
+		}
+#endif
+		return;
+	}
 	emitter.particles.reserve(count);
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto p = raw.positions[i] + origin;
@@ -1727,6 +1822,7 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 				ParticleUV(raw, i, emitter.uvTransform) });
 	}
 	if (!emitter.particles.empty()) {
+		capturedEmitters.insert(identity);
 		particleFrame.count += uint32_t(emitter.particles.size());
 		particleFrame.emitters.push_back(std::move(emitter));
 	}
@@ -1746,7 +1842,8 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get())
 		return nullptr;
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && (NativeMaterials::IsWaterProperty(pass->shaderProperty) || NativeMaterials::IsEffectProperty(pass->shaderProperty))) {
-		if (pass->geometry->GetRTTI() == globals::rtti::NiParticleSystemRTTI.get() && NativeMaterials::IsEffectProperty(pass->shaderProperty)) {
+		if (NativeMaterials::IsEffectProperty(pass->shaderProperty) &&
+			(pass->geometry->GetRTTI() == globals::rtti::NiParticleSystemRTTI.get() || IsStripSystem(*pass->geometry))) {
 			CaptureParticles(*pass->geometry, globals::game::graphicsState->GetFrameCount());
 			return nullptr;
 		}
