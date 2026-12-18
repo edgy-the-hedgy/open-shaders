@@ -150,8 +150,9 @@ void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, Prim
             (s.flags & kGeometryHeldWeapon) != 0u, worldDx, worldDy, bx, by);
     const float2 parallax = WetnessEffects::GetParallaxSampleOffset(offset, dx, dy, m.surfaceHeight.y);
     const float edge = puddles ? NativeHeightWidth(m, s, dx, dy) : 0.01f;
+    const float3 baseNormal = m.skinWetness > 0.0f ? m.film.normal : m.normal;
     WetnessEffects::SurfaceWetnessState film = WetnessEffects::GetSurfaceWetnessState(
-        relative, p, p, m.normal, vertexNormal, water - PositionAdjust.z, exposure, nearFactor,
+        relative, p, p, baseNormal, vertexNormal, water - PositionAdjust.z, exposure, nearFactor,
         overrideWet, 0.0f, puddles, detail && !skinned, worldDx, worldDy, worldDx, worldDy, edge,
         false, parallax, m.surfaceHeight, detail && !skinned);
     const float response = uncovered * m.skinResponse;

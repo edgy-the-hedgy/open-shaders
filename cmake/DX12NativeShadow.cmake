@@ -82,6 +82,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/Game.hlsli"
                 "${_native_source_dir}/NativeSnowMaterial.hlsli"
                 "${_native_source_dir}/NativeSkin.hlsli"
+                "${_native_common_dir}/SkinWetness.hlsli"
                 "${_native_common_dir}/Random.hlsli"
                 "${_native_common_dir}/Math.hlsli"
                 "${_native_common_dir}/BRDF.hlsli"
