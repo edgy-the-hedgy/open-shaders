@@ -18,6 +18,7 @@
 #include "Streamline.h"
 #include "Utils/D3D.h"
 #include "Utils/FileSystem.h"
+#include "Utils/TracyZones.h"
 
 /** @brief Drains queued presents before releasing Anti-Lag state, retaining it if draining fails. */
 DX12SwapChain::~DX12SwapChain()
@@ -943,6 +944,7 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	const bool presenting = !(Flags & DXGI_PRESENT_TEST);
 	if (!presenting && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
 		return swapChain->Present(SyncInterval, Flags);
+	ZoneNamedN(presentZone, "DX12SwapChain::PresentImpl", true);
 	const bool worldRendered = globals::state->worldRenderedThisFrame;
 	const bool loadingScreen = presenting && !worldRendered && ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
 	if (presenting && lastPresentWasLoadingScreen && worldRendered && ui) {
@@ -1002,8 +1004,10 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	// New frame, reset
 	if (frameFenceValues[frameIndex]) {
+		ZoneScopedN("DX12SwapChain::WaitForBackBuffer");
 		DWORD waitError = 0;
 		const auto outcome = interopFence.CpuWaitOutcome(frameFenceValues[frameIndex], kFrameFenceTimeoutMs, &waitError);
+		TracyPlot("DX12.Present.BackBufferTimeout", int64_t(outcome == SharedFence::WaitOutcome::kTimeout));
 		if (outcome == SharedFence::WaitOutcome::kTimeout) {
 			static bool timeoutLogged = false;
 			if (!std::exchange(timeoutLogged, true))
@@ -1042,6 +1046,14 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		if (menu)
 			upscaling.frameGenerationPrepared = false;
 	}
+#ifdef TRACY_ENABLE
+	if (presenting && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+		const auto& image = inFlightNativeScenes[frameIndex];
+		TracyPlot("DX12.Present.WorldRendered", int64_t(worldRendered));
+		TracyPlot("DX12.Present.SceneFrame", image && image->color ? int64_t(image->frame) : int64_t(-1));
+		TracyPlot("DX12.Present.FGPrepared", int64_t(upscaling.frameGenerationPrepared));
+	}
+#endif
 	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
 	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
 	ReleaseRetiredDLSSGInputCopies();
@@ -1114,6 +1126,7 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	} else {
 		if constexpr (WithAntiLag2)
 			PublishAntiLag2SwapChainData();
+		ZoneScopedN("DX12SwapChain::FidelityFXPresent");
 		upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR, convertFGUI);
 	}
 
@@ -1149,8 +1162,12 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		upscaling.streamlineDX12.EmitPCLMarker(sl::PCLMarker::ePresentStart);
 	}
 
-	// Present the frame
-	DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+	{
+		ZoneScopedN("DX12SwapChain::DXGIPresent");
+		const HRESULT result = swapChain->Present(SyncInterval, Flags);
+		TracyPlot("DX12.Present.Result", int64_t(result));
+		DX::ThrowIfFailed(result);
+	}
 	if (presenting)
 		lastPresentWasLoadingScreen = loadingScreen;
 

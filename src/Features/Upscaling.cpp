@@ -1,6 +1,7 @@
 #include "Upscaling.h"
 #include "GpuPass.h"
 #include "Utils/DebugSection.h"
+#include "Utils/TracyZones.h"
 
 #include "../I18n/I18n.h"
 #include "Deferred.h"
@@ -2785,8 +2786,11 @@ void Upscaling::FrameLimiter()
 		// Wait for the next frame presentation slot
 		// (bounded so a lost swapchain cannot block the render thread forever)
 		static constexpr DWORD kFrameLatencyWaitTimeoutMs = 1000;
-		if (waitableObject)
-			WaitForSingleObject(waitableObject, kFrameLatencyWaitTimeoutMs);
+		if (waitableObject) {
+			ZoneScopedN("DX12SwapChain::FrameLatencyWait");
+			[[maybe_unused]] const DWORD result = WaitForSingleObject(waitableObject, kFrameLatencyWaitTimeoutMs);
+			TracyPlot("DX12.Present.LatencyWaitResult", int64_t(result));
+		}
 
 		if (settings.frameLimitMode) {
 			static constexpr int64_t kNanosecondsPerSecond = 1000000000LL;
@@ -2807,8 +2811,10 @@ void Upscaling::FrameLimiter()
 
 			LARGE_INTEGER timeNow;
 			QueryPerformanceCounter(&timeNow);
-			if (timeNow.QuadPart < nextFrame)
+			if (timeNow.QuadPart < nextFrame) {
+				ZoneScopedN("DX12SwapChain::FrameLimitSleep");
 				TimerSleepQPC(nextFrame, qpf.QuadPart);
+			}
 			// Over a whole interval behind (hitch, limiter re-enabled): restart from now
 			nextFrame = timeNow.QuadPart < nextFrame + targetFrameTicks ? nextFrame + targetFrameTicks : timeNow.QuadPart + targetFrameTicks;
 		}
