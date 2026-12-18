@@ -73,15 +73,16 @@ namespace DX12Native
 		// Compact per-tile lists share the frame-owned raw light upload. Offsets
 		// are absolute bytes. A tile retains its nearest layers on overflow.
 		void AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
-			const std::vector<uint32_t>& textures)
+			const std::vector<std::array<uint32_t, 2>>& textures)
 		{
 			constexpr uint32_t tileSize = 32, maxLayers = 64;
 			struct Sprite {
 				float x, y, rx, ry, depth, radius;
 				uint32_t texture, additive;
-				std::array<float, 4> color;
+				std::array<float, 4> color, uvTransform;
+				uint32_t palette, flags;
 			};
-			static_assert(sizeof(Sprite) == 48);
+			static_assert(sizeof(Sprite) == 72);
 			float matrix[4][4];
 			static_assert(sizeof(matrix) == sizeof(c.viewProjection));
 			std::memcpy(matrix, &c.viewProjection, sizeof(matrix));
@@ -93,7 +94,7 @@ namespace DX12Native
 			sprites.reserve(frame.count);
 			for (size_t i = 0; i < frame.emitters.size(); ++i) {
 				const auto& emitter = frame.emitters[i];
-				if (textures[i] >= c.diffuseCount) continue;
+				if (textures[i][0] >= c.diffuseCount) continue;
 				for (const auto& particle : emitter.particles) {
 					const auto& pos = particle.positionRadius;
 					const float x = pos[0] - c.positionAdjust.x, y = pos[1] - c.positionAdjust.y, z = pos[2] - c.positionAdjust.z;
@@ -104,7 +105,10 @@ namespace DX12Native
 					const float rx = sx * pos[3] / w, ry = sy * pos[3] / w;
 					if (!std::isfinite(px + py + rx + ry) || rx < 0.25f || ry < 0.25f ||
 						px + rx < 0 || px - rx >= c.width || py + ry < 0 || py - ry >= c.height) continue;
-					sprites.push_back({ px, py, rx, ry, clip(2) / w, pos[3], textures[i], uint32_t(emitter.additive), particle.color });
+					const float depth = clip(2) / w;
+					if (depth >= 0.f && depth <= 1.f)
+						sprites.push_back({ px, py, rx, ry, depth, pos[3], textures[i][0], uint32_t(emitter.additive), particle.color,
+							emitter.uvTransform, textures[i][1], emitter.paletteFlags });
 				}
 			}
 			if (sprites.empty()) return;
@@ -117,7 +121,7 @@ namespace DX12Native
 			for (const auto& s : sprites) {
 				if (!(s.depth >= 0 && s.depth <= 1)) continue;
 				const auto address = uint32_t(words.size() * 4);
-				const auto packed = std::bit_cast<std::array<uint32_t, 12>>(s);
+				const auto packed = std::bit_cast<std::array<uint32_t, 18>>(s);
 				words.insert(words.end(), packed.begin(), packed.end());
 				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
 				for (auto y = tile(s.y - s.ry, c.height); y <= tile(s.y + s.ry, c.height); ++y)
@@ -977,11 +981,12 @@ namespace DX12Native
 					for (size_t i = 0; i < lighting.winter.textures.size(); ++i)
 						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
 				}
-				std::vector<uint32_t> particleTextures;
+				std::vector<std::array<uint32_t, 2>> particleTextures;
 				if (lighting.particles) {
 					dynamicBindings.textures.IndexExisting();
 					for (const auto& emitter : lighting.particles->emitters)
-						particleTextures.push_back(dynamicBindings.textures.Add(emitter.texture, false));
+						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0),
+							dynamicBindings.textures.Add(emitter.palette, false) });
 				}
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {

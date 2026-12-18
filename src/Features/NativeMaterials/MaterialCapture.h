@@ -54,6 +54,19 @@ namespace NativeMaterials
 		result.diffusePath = Util::NormalizeTexturePath(material->sourceTexturePath.c_str());
 		if (!Util::IsValidTexturePath(result.diffusePath))
 			result.diffusePath.clear();
+		using EffectFlag = RE::BSShaderProperty::EShaderPropertyFlag;
+		if (!material->greyscaleTexturePath.empty()) {
+			auto palette = Util::NormalizeTexturePath(material->greyscaleTexturePath.c_str());
+			if (Util::IsValidTexturePath(palette)) {
+				if (property->flags.any(EffectFlag::kGrayscaleToPaletteColor)) result.features |= 1u;
+				if (property->flags.any(EffectFlag::kGrayscaleToPaletteAlpha)) result.features |= 2u;
+				if (result.features) result.featurePath = std::move(palette);
+			}
+		}
+		result.uvTransform = { material->texCoordScale[0].x, material->texCoordScale[0].y,
+			material->texCoordOffset[0].x, material->texCoordOffset[0].y };
+		if (!std::ranges::all_of(result.uvTransform, [](float x) { return std::isfinite(x); }))
+			result.uvTransform = { 1.f, 1.f, 0.f, 0.f };
 		result.tint = { material->baseColor.red, material->baseColor.green, material->baseColor.blue };
 		if (auto emittance = effect->emittanceColor) {
 			result.tint[0] *= emittance->red;
@@ -81,6 +94,9 @@ namespace NativeMaterials
 		uint64_t hash = 14695981039346656037ull;
 		const auto add = [&](uint32_t value) { hash = (hash ^ value) * 1099511628211ull; };
 		for (unsigned char ch : result.diffusePath) add(ch);
+		for (unsigned char ch : result.featurePath) add(ch);
+		for (float uv : result.uvTransform) add(std::bit_cast<uint32_t>(uv));
+		add(result.features);
 		for (float tint : result.tint) add(std::bit_cast<uint32_t>(tint));
 		add(std::bit_cast<uint32_t>(result.pbr.scales[0]));
 		add(result.translucency);

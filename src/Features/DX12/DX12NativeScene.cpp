@@ -1331,6 +1331,9 @@ void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
 			geometry.worldBound.center : geometry.world.translate);
 	NativeRays::ParticleEmitter emitter;
 	emitter.texture = material.diffusePath;
+	emitter.palette = material.featurePath;
+	emitter.paletteFlags = material.features;
+	emitter.uvTransform = material.uvTransform;
 	emitter.additive = material.translucency == 5u;
 	emitter.particles.reserve(count);
 	for (uint32_t i = 0; i < count; ++i) {

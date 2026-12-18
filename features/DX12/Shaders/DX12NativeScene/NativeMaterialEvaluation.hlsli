@@ -383,8 +383,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         SampleSourceDiffuse(s, uv, texel);
         const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
             UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
-        m.emission = max(texel.rgb * vertex.rgb * UnpackRGBA(s.materialTint).rgb * s.pbrScales.x, 0.0f);
-        m.sheetOpacity = saturate(texel.a * vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
+        const float4 effectTint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb,
+            vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
+        const float4 shaded = NativeEffectColor(texel, effectTint, s.featureIndex, s.materialFeatures);
+        m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
+        m.sheetOpacity = saturate(shaded.a);
         m.additiveEffect = (s.translucency & 255u) == 5u;
         m.baseColor = 0.0f;
         m.specular = 0.0f;

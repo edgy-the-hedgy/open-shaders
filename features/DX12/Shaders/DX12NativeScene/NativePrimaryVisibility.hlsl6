@@ -260,6 +260,22 @@ bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sa
     return SampleSourceDiffuseLevel(surface, uv, 0.0f, sampleColor);
 }
 
+// Effect palette coordinates follow Effect.hlsl. A pending palette keeps
+// the original texture visible until both native descriptors are resident.
+float4 NativeEffectColor(float4 texel, float4 tint, uint palette, uint flags)
+{
+    float4 value = texel * tint;
+    if (flags == 0u || palette >= DiffuseCount) return value;
+    NativeGeometrySurface lookup = (NativeGeometrySurface)0;
+    lookup.materialIndex = palette;
+    float4 sampleValue;
+    if ((flags & 1u) != 0u && SampleSourceDiffuse(lookup, float2(texel.g, tint.r), sampleValue))
+        value.rgb = sampleValue.rgb;
+    if ((flags & 2u) != 0u && SampleSourceDiffuse(lookup, float2(texel.a, tint.a), sampleValue))
+        value.a = sampleValue.a;
+    return value;
+}
+
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
@@ -288,7 +304,10 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         return;
     const float vertexAlpha = part.vertexAlpha != 0u
         ? dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
-    if (texel.a * vertexAlpha * part.materialAlpha < part.alphaThreshold)
+    float coverage = texel.a * vertexAlpha * part.materialAlpha;
+    if (surface.materialKind == 11u && (surface.materialFeatures & 2u) != 0u)
+        coverage = NativeEffectColor(texel, float4(1, 1, 1, vertexAlpha * part.materialAlpha), surface.featureIndex, surface.materialFeatures).a;
+    if (coverage < part.alphaThreshold)
         IgnoreHit();
 }
 
@@ -621,15 +640,18 @@ void CompositeNativeParticles()
         NativeGeometrySurface surface = (NativeGeometrySurface)0;
         surface.materialIndex = info.z;
         float4 texel;
-        if (!SampleSourceDiffuse(surface, uv, texel)) continue;
+        const float4 transform = asfloat(LightGrid.Load4(address + 48u));
+        if (!SampleSourceDiffuse(surface, uv * transform.xy + transform.zw, texel)) continue;
         const float4 tint = asfloat(LightGrid.Load4(address + 32u));
-        const float4 point = mul(InverseProjection, float4(ndc, depth, 1.0f));
-        const float z = abs(point.z) / max(abs(point.w), 1e-6f);
+        const uint2 palette = LightGrid.Load2(address + 64u);
+        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y);
+        const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
+        const float z = abs(particleView.z) / max(abs(particleView.w), 1e-6f);
         const float fade = abs(scene.w) < 1e-6f ? 1.0f :
             saturate((abs(scene.z / scene.w) - z) / max(asfloat(info.y) * 0.25f, 0.01f));
-        const float alpha = saturate(texel.a * tint.a) * fade;
+        const float alpha = saturate(shaded.a) * fade;
         const float4 fog = NativeAtmosphere(z);
-        const float3 rgb = max(texel.rgb * tint.rgb, 0.0f) * fog.w;
+        const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
         if (info.w != 0u) color.rgb += rgb * alpha;
         else color.rgb = lerp(color.rgb, rgb + fog.rgb, alpha);
         coverage += (1.0f - coverage) * alpha;

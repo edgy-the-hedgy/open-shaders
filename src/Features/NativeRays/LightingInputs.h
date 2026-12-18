@@ -30,7 +30,9 @@ namespace NativeRays
 	};
 	struct ParticleEmitter
 	{
-		std::string texture;
+		std::string texture, palette;
+		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
+		uint32_t paletteFlags = 0;
 		bool additive = false;
 		std::vector<Particle> particles;
 	};

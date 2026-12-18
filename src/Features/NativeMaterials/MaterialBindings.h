@@ -34,7 +34,7 @@ namespace NativeMaterials
 
 		void Bind(NativeGeometry::SurfaceRecord& record, const NativeGeometry::MaterialSource& material)
 		{
-			record.materialIndex = Add(material.diffusePath, false);
+			record.materialIndex = Add(material.diffusePath, material.kind == Kind::Effect && material.features != 0u);
 			record.normalIndex = Add(material.normalPath, true);
 			record.propertiesIndex = Add(material.propertiesPath, true);
 			record.heightIndex = Add(material.heightPath, true);
@@ -43,7 +43,7 @@ namespace NativeMaterials
 			// Feature 0 contains color + linear alpha (coat/subsurface). Feature 1
 			// contains a linear coat normal/roughness or color + weight for fuzz.
 			const bool pbr = material.kind == Kind::PBR;
-			record.featureIndex = Add(material.featurePath, !pbr || !(material.features & (kSubsurface | kCoat)));
+			record.featureIndex = Add(material.featurePath, material.kind != Kind::Effect && (!pbr || !(material.features & (kSubsurface | kCoat))));
 			record.feature2Index = Add(material.feature2Path, !pbr || !(material.features & kFuzz));
 			record.pbrScales = material.pbr.scales;
 			record.pbrSubsurface = material.pbr.subsurface;
