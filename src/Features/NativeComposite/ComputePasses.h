@@ -10,16 +10,16 @@ namespace NativeComposite
 	// They never invoke traversal, update reconstruction history or train caches.
 	class ComputePasses
 	{
-		winrt::com_ptr<ID3D12PipelineState> lighting, particles, meter, apply;
+		winrt::com_ptr<ID3D12PipelineState> lighting, particles, meter, apply, skinHorizontal;
 
 	public:
-		static constexpr uint32_t Count = 4;
+		static constexpr uint32_t Count = 5;
 
 		void InitializePass(ID3D12Device* device, ID3D12RootSignature* signature, uint64_t rootHash, size_t limit, uint32_t index)
 		{
 			constexpr const char* files[]{ "CompositeNativeLighting.dxil", "CompositeNativeParticles.dxil",
-				"MeterNativeExposure.dxil", "ApplyNativeExposure.dxil" };
-			winrt::com_ptr<ID3D12PipelineState>* passes[]{ &lighting, &particles, &meter, &apply };
+				"MeterNativeExposure.dxil", "ApplyNativeExposure.dxil", "DiffuseNativeSkinHorizontal.dxil" };
+			winrt::com_ptr<ID3D12PipelineState>* passes[]{ &lighting, &particles, &meter, &apply, &skinHorizontal };
 			static_assert(std::size(files) == Count && std::size(passes) == Count);
 			if (index >= Count)
 				throw std::out_of_range("NativeComposite pass");
@@ -28,10 +28,15 @@ namespace NativeComposite
 
 		bool HasLighting() const { return bool(lighting); }
 
-		void ComposeLighting(ID3D12GraphicsCommandList* commands, uint32_t width, uint32_t height) const
+		void ComposeLighting(ID3D12GraphicsCommandList* commands, uint32_t width, uint32_t height, bool separable) const
 		{
 			const auto order = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 			commands->ResourceBarrier(1, &order);
+			if (separable) {
+				commands->SetPipelineState(skinHorizontal.get());
+				commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+				commands->ResourceBarrier(1, &order);
+			}
 			commands->SetPipelineState(lighting.get());
 			commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 		}

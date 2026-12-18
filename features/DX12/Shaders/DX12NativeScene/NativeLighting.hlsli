@@ -1140,6 +1140,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const bool reflectSurface = (result.sampleMask & 8u) != 0u && any(result.reflectedWeight > 0.0f);
     const uint reflectCount = reflectSurface ? ((NativeSignalLayout(3u) & 2u) != 0u ? 1u : NativeSamples(2u)) : 0u;
     const bool destination = !optical && NeedsDestination(m);
+    if (!destination && !optical && (GuideFlags & kNativeCompositeLighting) != 0u)
+        result.skinGuide = m.skinGuide;
     const uint samples = NativeSamples(3u);
     const bool refractSheet = destination && !emissionOnly && m.sheetRefraction > 0.0f && samples != 0u && !m.additiveEffect;
     const bool straight = destination && !refractSheet;

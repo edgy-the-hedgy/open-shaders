@@ -2,6 +2,7 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "../Skin.h"
+#include "../SubsurfaceScattering.h"
 #include "../HairSpecular.h"
 #include "Globals.h"
 #include "RE/B/BGSTextureSet.h"
@@ -25,6 +26,13 @@ namespace NativeMaterials
 	inline void CaptureSkin(NativeGeometry::MaterialSource& m, RE::BSTextureSet* set,
 		const RE::BSShaderProperty* property, RE::BSGeometry* geometry)
 	{
+		// Match the FaceGen mask. Unresolved owners use the base profile.
+		if (auto* keyword = globals::features::subsurfaceScattering.isBeastRaceKeyword; geometry && keyword) {
+			if (auto* owner = geometry->GetUserData())
+				if (auto* actor = owner->As<RE::Actor>())
+					if (auto* race = actor->GetRace(); race && !race->HasKeyword(keyword))
+						m.features |= kHumanDiffusion;
+		}
 		const auto profile = globals::features::skin.ResolveNativeProfile(geometry, property, m.diffusePath, m.normalPath);
 		if (!profile)
 			return;

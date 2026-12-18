@@ -15,6 +15,7 @@ RWTexture2D<float> UpscaleComposition : register(u5);
 RWByteAddressBuffer NativeExposure : register(u35);
 
 #include "NativeCompositionShared.hlsli"
+#include "NativeSkinDiffusion.hlsli"
 
 // Fold the current material, optical layers, emission and atmosphere into
 // filtered radiance before any particle reads the undistorted world image.
@@ -31,6 +32,14 @@ void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
     // follows the packed motion and weight block.
     const uint composition = RawRadiance.Load(address + kNativeCompositionOffset);
     DecodeNativeComposition(r, uint4(composition, RawRadiance.Load3(address + 20u)), RawRadiance.Load4(address + 32u));
+    [branch] if (IsDiffuseSkin(light))
+    {
+        r.transmitted = r.transmittedWeight = 0.0f;
+        r.direct = DiffuseNativeSkin(pixel, light);
+        r.directSpecular = UnpackRadiance(light.y);
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
+        return;
+    }
     r.direct = UnpackRadiance(light.x);
     r.indirect = UnpackRadiance(light.y);
     r.reflected = UnpackRadiance(light.z);

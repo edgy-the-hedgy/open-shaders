@@ -11,6 +11,7 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     ReconstructNativeLighting
     PackNativeRayRegeneration
     ClearNativeCaches
+    DiffuseNativeSkinHorizontal
     CompositeNativeLighting
     CompositeNativeParticles
     MeterNativeExposure

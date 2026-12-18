@@ -44,6 +44,7 @@
 #include "Features/SceneManager.h"
 #include "Features/SceneSelector.h"
 #include "Features/Skin.h"
+#include "Features/SubsurfaceScattering.h"
 #include "Features/SnowCover.h"
 #include "Features/HairSpecular.h"
 #include "Features/FurShells.h"
@@ -990,11 +991,13 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 						using namespace globals::features;
 						if (feature == &snowCover)
 							snowCover.LoadNativeHeightOffset(settings.value(feature->GetName(), json::object()));
-						else if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
+						else if (feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||
 							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
 							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {
 							auto values = settings.value(feature->GetName(), json::object());
 							feature->LoadSettings(values);
+							if (feature == &subsurfaceScattering)
+								subsurfaceScattering.nativeDiffusionEnabled = !disabledFeatures.contains(featureName) || !disabledFeatures[featureName];
 							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
 								if (feature == &skin) skin.settings.EnableSkin = false;
 								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;

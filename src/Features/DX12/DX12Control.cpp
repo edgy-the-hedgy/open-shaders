@@ -4,6 +4,7 @@
 #include "../NativeLLF/NativeLLF.h"
 #include "../NativeTextures/NativeTextures.h"
 #include "../Skin.h"
+#include "../SubsurfaceScattering.h"
 #include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
@@ -427,8 +428,10 @@ void DX12Control::DataLoaded()
 		return;
 	Lighting().DataLoaded();
 	Resources().DataLoaded();
-	if (GetNativeTextures())
+	if (GetNativeTextures()) {
 		globals::features::skin.DataLoaded();
+		globals::features::subsurfaceScattering.DataLoaded();
+	}
 }
 
 NativeComposite::Composite* DX12Control::GetComposite() const

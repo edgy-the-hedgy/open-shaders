@@ -43,7 +43,7 @@ struct MaterialSample
     bool hair, additiveEffect, skinProfile;
     float hairTransmission;
     float2 hairIndirect;
-    uint blendCode;
+    uint blendCode, skinGuide;
 };
 
 bool MaterialMapLevel(NativeGeometrySurface surface, uint index, float2 uv, float mip, out float4 texel)
@@ -1075,6 +1075,16 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, primary, projectionNormal, edge1, edge2);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
+    if (SkinDiffusionMode != 0u && m.kind == MaterialSkin && !furShell && primary)
+    {
+        const uint amount = uint(round(saturate(textureAlpha * (m.skinProfile ? s.pbrFuzz.w : 1.0f)) * 127.0f));
+        if (amount != 0u)
+        {
+            const uint3 rgb = uint3(round(saturate(m.baseColor) * 255.0f));
+            m.skinGuide = rgb.x | (rgb.y << 8u) | (rgb.z << 16u) | (amount << 24u) |
+                ((s.materialFeatures & (1u << 22u)) != 0u ? 0x80000000u : 0u);
+        }
+    }
     // Resolve the baseline fuzz layer once with the final normal and
     // coating weight. Legacy fuzz masks replace substrate specular.
     if (m.pbrSurface && !m.hair && m.fuzz > 0.0f)

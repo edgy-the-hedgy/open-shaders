@@ -120,7 +120,25 @@ struct NativeRadiance
     float diffuseDistance;
     uint indirectSampled, sampleMask, rrMaterial, blendCode;
     float blendOpacity;
+    uint skinGuide;
+    float skinDepth;
 };
+
+// RGB9E5 shared exponent, positive HDR signals without per-channel saturation.
+uint PackRadiance(float3 v)
+{
+    v = min(FiniteRadiance(v), 65408.0f);
+    const float peak = max(v.x, max(v.y, v.z));
+    uint exponent = uint(clamp(floor(log2(max(peak, exp2(-16.0f)))) + 16.0f, 0.0f, 31.0f));
+    float scale = exp2(24.0f - float(exponent));
+    if (round(peak * scale) >= 512.0f && exponent < 31u)
+    {
+        ++exponent;
+        scale *= 0.5f;
+    }
+    const uint3 q = uint3(min(round(v * scale), 511.0f));
+    return q.x | (q.y << 9u) | (q.z << 18u) | (exponent << 27u);
+}
 
 float3 UnpackRadiance(uint v)
 {

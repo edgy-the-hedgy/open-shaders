@@ -542,7 +542,7 @@ void PrimaryRayGen()
     if (RRSignalMask != 0u)
         PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
     if ((GuideFlags & kNativeReconstruct) != 0u)
-        StoreNativeRawRadiance(pixel, payload, radiance, guides);
+        StoreNativeRawRadiance(pixel, payload, radiance, guides, abs(rrDepth.x));
     else if ((GuideFlags & kNativeCacheOverlay) == 0u)
         Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
     if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;

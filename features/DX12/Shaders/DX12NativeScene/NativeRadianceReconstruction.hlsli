@@ -23,22 +23,6 @@ float2 UnpackHalf2(uint v)
     return float2(f16tof32(v & 65535u), f16tof32(v >> 16u));
 }
 
-// RGB9E5 shared exponent, positive HDR signals without per-channel saturation.
-uint PackRadiance(float3 v)
-{
-    v = min(FiniteRadiance(v), 65408.0f);
-    const float peak = max(v.x, max(v.y, v.z));
-    uint exponent = uint(clamp(floor(log2(max(peak, exp2(-16.0f)))) + 16.0f, 0.0f, 31.0f));
-    float scale = exp2(24.0f - float(exponent));
-    if (round(peak * scale) >= 512.0f && exponent < 31u)
-    {
-        ++exponent;
-        scale *= 0.5f;
-    }
-    const uint3 q = uint3(min(round(v * scale), 511.0f));
-    return q.x | (q.y << 9u) | (q.z << 18u) | (exponent << 27u);
-}
-
 uint PackNativeGuide(float3 normal, float roughness)
 {
     const uint3 q = uint3(round(saturate(normal * 0.5f + 0.5f) * 255.0f));
@@ -142,11 +126,20 @@ NativeRadianceSample LoadNativeRaw(uint2 pixel)
             SetNativeSignal(s.lighting, i, UnpackRadiance(RawRadiance.Load(NativeSignalAddress(pixel, i))));
     const uint composition = RawRadiance.Load(address + kNativeCompositionOffset);
     DecodeNativeComposition(s.lighting, uint4(composition, a.yzw), b);
+    // Only the current-frame record uses the skin tag. History retains
+    // the same four unfiltered lobes and never stores diffusion output.
+    if ((a.x & 0x4000u) != 0u)
+    {
+        s.lighting.skinGuide = a.y;
+        s.lighting.skinDepth = asfloat(b.z);
+        s.lighting.transmitted = 0.0f;
+        s.lighting.transmittedWeight = 0.0f;
+    }
     s.motion = UnpackHalf2(b.w);
     return s;
 }
 
-void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radiance, float3 guides)
+void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radiance, float3 guides, float viewDepth)
 {
     NativeRadianceSample s = (NativeRadianceSample)0;
     s.lighting = radiance;
@@ -166,9 +159,13 @@ void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radi
     }
     const uint address = NativeRadianceAddress(pixel);
     RawRadiance.Store4(address, uint4(PackNativeGuide(radiance.normal, radiance.roughness), s.identity, asuint(s.distance)));
-    RawRadiance.Store4(address + 16u, uint4(NativeSampleState(s), PackRadiance(radiance.transmitted), PackRadiance(radiance.emission), PackRadiance(radiance.atmosphere)));
+    // Opaque skin owns no destination ray. Its otherwise unused transmission
+    // lanes carry RGB8, diffusion amount and profile, plus linear view depth.
+    const bool skin = radiance.skinGuide != 0u && isfinite(viewDepth) && viewDepth > 0.0f;
+    RawRadiance.Store4(address + 16u, uint4(NativeSampleState(s) | (skin ? 0x4000u : 0u),
+        skin ? radiance.skinGuide : PackRadiance(radiance.transmitted), PackRadiance(radiance.emission), PackRadiance(radiance.atmosphere)));
     RawRadiance.Store4(address + 32u, uint4(PackRadiance(radiance.indirectWeight), PackRadiance(radiance.reflectedWeight),
-        PackRadiance(radiance.transmittedWeight), PackHalf2(s.motion)));
+        skin ? asuint(viewDepth) : PackRadiance(radiance.transmittedWeight), PackHalf2(s.motion)));
     RawRadiance.Store(address + kNativeCompositionOffset, f32tof16(radiance.transmittance) |
         (uint(round(saturate(radiance.blendOpacity) * 255.0f)) << 16u) | (radiance.blendCode << 24u));
     [unroll] for (uint i = 0u; i < 4u; ++i)
@@ -352,6 +349,14 @@ void PublishNativeLighting(uint2 pixel, NativeRadiance r, uint resolved)
     // The last visibility consumer reads only its own pixel. Neighbor
     // reconstruction reads RawRadiance, which stays immutable throughout.
     // Reuse the now-dead 16-byte visibility record until composition.
+    if (r.skinGuide != 0u)
+    {
+        // Resolve remodulation here, including any successful RR signals.
+        // Ordinary pixels use just the low four bits of word w.
+        Visibility[pixel.y * Size.x + pixel.x] = uint4(PackRadiance(r.direct + r.indirect * r.indirectWeight),
+            PackRadiance(r.directSpecular + r.reflected * r.reflectedWeight), asuint(r.skinDepth), r.skinGuide);
+        return;
+    }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(PackRadiance(r.direct + r.directSpecular),
         PackRadiance(r.indirect), PackRadiance(r.reflected), resolved);
 }

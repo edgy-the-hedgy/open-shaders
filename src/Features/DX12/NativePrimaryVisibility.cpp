@@ -6,6 +6,7 @@
 #include "../ExtendedMaterials.h"
 #include "../VanillaFresnel.h"
 #include "../FoliageLighting.h"
+#include "../SubsurfaceScattering.h"
 #include "TruePBR.h"
 #include "../Upscaling/DX12SwapChain.h"
 #include "NativeProjectionPolicy.h"
@@ -98,10 +99,12 @@ namespace DX12Native
 			std::array<float, 4> fresnelBase{}, fresnelEnvironment{};
 			std::array<uint32_t, 4> materialOptions{};
 			std::array<float, 4> materialLighting{};
+			SubsurfaceScattering::BlurCB diffusion{};
 		};
 		static_assert(offsetof(Constants, viewProjection) == 160);
 		static_assert(offsetof(Constants, unjitteredViewProjection) == 256);
-		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants));
+		static_assert(sizeof(SubsurfaceScattering::BlurCB) == 48 * 16);
+		static_assert(sizeof(Constants) == 960 + sizeof(EnvironmentConstants) + sizeof(SubsurfaceScattering::BlurCB));
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
@@ -648,7 +651,7 @@ namespace DX12Native
 			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
 			std::unique_ptr<NativeRays::AmdRadianceCache> amdCache;
 			std::unique_ptr<RayRegeneration> regeneration;
-			bool regenerationRequested = false, filterEnabled = true;
+			bool regenerationRequested = false, filterEnabled = true, diffusionRequested = false;
 			std::array<float, 4> rayTuning{};
 			std::array<float, 6> cacheTuning{};
 			std::array<float, 12> transportTuning{};
@@ -681,7 +684,9 @@ namespace DX12Native
 			// Native filtering owns a complete raw + dual-history set. If admission
 			// fails, keep full-density unfiltered lighting instead of filtering spatially.
 			// Inference without reconstruction only consumes raw signals.
-			const bool useRaw = filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
+			result->diffusionRequested = globals::features::subsurfaceScattering.nativeDiffusionEnabled;
+			const bool useRaw = result->diffusionRequested ||
+				filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
 			const bool admitted = filterEnabled ?
 				NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance) :
 				(rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes && tracked <= allowance && rawBytes <= allowance - tracked);
@@ -1721,6 +1726,7 @@ namespace DX12Native
 					if (retryHistory || !radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache ||
 						radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration ||
 						radiance->filterEnabled != lighting.nativeReconstruction ||
+						radiance->diffusionRequested != globals::features::subsurfaceScattering.nativeDiffusionEnabled ||
 						(amdMode && radiance->cacheTuning[3] != lighting.cacheTuning[3]) ||
 						(lighting.UsesSpatialCache() && radiance->requestedLogCapacity != lighting.cacheLogSize) ||
 						(lighting.radianceCache != NativeRays::RadianceCacheMode::Off && radiance->resetSerial != lighting.cacheReset &&
@@ -1939,6 +1945,29 @@ namespace DX12Native
 					constants.materialLighting = { pbr.EnableMicroShadows ? std::clamp(pbr.MicroShadowStrength, 0.f, 1.f) : 0.f,
 						float(foliage.EnableFoliageScattering), foliage.EnableFoliageAmbientBoost ? foliage.FoliageAmbientAmount : 0.f,
 						float(foliage.EnableFoliageAmbientFlip) };
+					auto& sss = globals::features::subsurfaceScattering;
+					if (sss.nativeDiffusionEnabled && (constants.guideFlags & kNativeCompositeLighting)) {
+						auto& cfg = sss.settings;
+						auto& cb = constants.diffusion;
+						// The DX11 blur pass is suppressed. Reuse its kernel generation
+						// without creating a raster shader, texture or constant buffer.
+						if (cfg.SSMode == 0) {
+							if (sss.updateKernels) {
+								sss.CalculateKernel(cfg.BaseProfile, sss.blurCBData.BaseKernel);
+								sss.CalculateKernel(cfg.HumanProfile, sss.blurCBData.HumanKernel);
+								sss.updateKernels = false;
+							}
+							cb.BaseKernel = sss.blurCBData.BaseKernel;
+							cb.HumanKernel = sss.blurCBData.HumanKernel;
+						}
+						cb.BaseProfile = float4{ cfg.BaseProfile.BlurRadius, cfg.BaseProfile.Thickness, 0, 0 };
+						cb.HumanProfile = float4{ cfg.HumanProfile.BlurRadius, cfg.HumanProfile.Thickness, 0, 0 };
+						cb.BurleySamples = std::clamp(uint32_t(cfg.BurleySamples), 1u, 64u);
+						cb.ScatterMode = cfg.SSMode == 0 ? uint32_t(std::clamp(cfg.ScatterMode, 0, 2)) : 1u;
+						cb.pad = cfg.SSMode == 0 ? 1u : 2u;  // 0 disabled, 1 separable, 2 Burley
+						cb.MeanFreePathBase = cfg.MeanFreePathBase;
+						cb.MeanFreePathHuman = cfg.MeanFreePathHuman;
+					}
 					constants.winterAngles = lighting.winter.angles;
 					constants.winterClimate = lighting.winter.climate;
 					constants.winterMap = lighting.winter.mapTransform;
@@ -2151,7 +2180,7 @@ namespace DX12Native
 					}
 					frame->gpu.Mark(commands, 5);
 					if (constants.guideFlags & kNativeCompositeLighting)
-						pipeline->composite.ComposeLighting(commands, constants.width, constants.height);
+						pipeline->composite.ComposeLighting(commands, constants.width, constants.height, constants.diffusion.pad == 1u);
 					// Lighting and reconstruction are complete. Reuse the root signature
 					// and replace only the grid SRV for screen-space effects.
 					if (constants.padding[2]) {
