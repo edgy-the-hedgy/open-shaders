@@ -379,7 +379,9 @@ namespace NativeMaterials
 		const auto feature = material->GetFeature();
 		using Feature = RE::BSShaderMaterial::Feature;
 		const bool terrain = IsTerrain(property);
-		result.weatherOccluder = !actorMaterial && property &&
+		// A prepared NIF can be captured before the scene graph has world bounds.
+		const bool unplaced = geometry && geometry->worldBound.radius == 0.f && !const_cast<RE::BSGeometry*>(geometry)->GetUserData();
+		result.weatherOccluder = !actorMaterial && property && (!geometry || unplaced || geometry->worldBound.radius > 32.f) &&
 			Skylighting::IsWeatherOccluder(*property, const_cast<RE::BSGeometry*>(geometry));
 		add(uint8_t(result.weatherOccluder));
 		const bool useVertexColor = IsLayeredTerrain(feature) || feature == Feature::kTreeAnim ||

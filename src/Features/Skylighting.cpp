@@ -730,7 +730,6 @@ bool Skylighting::IsWeatherOccluder(const RE::BSShaderProperty& property, RE::BS
 
 	// Prepared material records may have no live scene node.
 	if (!geometry) return true;
-	if (!(geometry->worldBound.radius > 32.0f)) return false;
 	if (geometry->GetUserData()) {
 		for (auto* parent = geometry->parent; parent; parent = parent->parent) {
 			if (auto* fadeNode = parent->AsFadeNode()) {
@@ -764,7 +763,7 @@ RE::BSShaderProperty::RenderPassArray* Skylighting::BSLightingShaderProperty_Get
 
 	precipitationOcclusionMapRenderPassList->Clear();
 	if (skylighting.inOcclusion) {
-		if (!Skylighting::IsWeatherOccluder(*property, geometry) ||
+		if (!(geometry->worldBound.radius > 32.0f) || !Skylighting::IsWeatherOccluder(*property, geometry) ||
 			geometry->worldBound.center.z + geometry->worldBound.radius < skylighting.probeGridBottomZ - OCCLUSION_BELOW_GRID_MARGIN)
 			return precipitationOcclusionMapRenderPassList;
 	} else if (property->flags.any(kSkinned, kMultiTextureLandscape, kNoLODLandBlend) ||

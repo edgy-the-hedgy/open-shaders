@@ -28,7 +28,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> buffer;
 		uint64_t bytes = 0;
 		uint32_t capacity = 0, scope = 0, sequence = 0, slice = 0;
-		uint32_t lastCapture = 0, lastUpdate = 0;
+		uint32_t lastCapture = 0, lastUpdate = 0, warmup = 0;
 		float zenith = 0;
 		WeatherFieldConstants previous{};
 		std::optional<NativeComposite::FrameIdentity> identity;
@@ -71,8 +71,8 @@ namespace DX12Native
 			const float cell = config.width / float(n);
 			const auto& p = camera.entry.posAdjust;
 			field.shape[0] = n;
-			field.center = { int32_t(std::floor(p.x / cell)), int32_t(std::floor(p.y / cell)),
-				int32_t(std::floor(p.z / cell)), 0 };
+			field.center = { int32_t(std::round(p.x / cell)), int32_t(std::round(p.y / cell)),
+				int32_t(std::round(p.z / cell)), 0 };
 			const bool reset = !identity || scope != sceneScope || identity->generation != camera.identity.generation ||
 				camera.identity.frame - identity->frame > 1u || (!camera.historyValid && *identity != camera.identity) ||
 				previous.shape[0] != n || previous.direction[3] != cell || zenith != config.maxZenith;
@@ -82,8 +82,12 @@ namespace DX12Native
 				moved |= field.shift[i] != 0;
 			}
 			field.shift[3] = reset;
-			if (reset) slice = sequence = 0;
-			const bool capture = reset || moved || frame - lastCapture >= config.captureInterval;
+			if (reset) {
+				slice = sequence = 0;
+				warmup = 15u; // Same confidence ramp as the visibility sampler.
+			}
+			const bool full = moved || warmup != 0u;
+			const bool capture = full || frame - lastCapture >= config.captureInterval;
 			field.center[3] = capture;
 			field.direction = previous.direction;
 			if (capture) {
@@ -94,9 +98,10 @@ namespace DX12Native
 					std::sqrt(std::max(0.f, 1.f - radius * radius)), cell };
 				lastCapture = frame;
 			}
-			if (reset || moved || frame - lastUpdate >= config.updateInterval) {
-				field.shape[2] = reset || moved ? 0u : slice;
-				field.shape[3] = reset || moved ? depth : std::clamp(config.slices, 1u, depth);
+			if (capture && (full || config.slices < depth || frame - lastUpdate >= config.updateInterval)) {
+				if (warmup) --warmup;
+				field.shape[2] = full ? 0u : slice;
+				field.shape[3] = full ? depth : std::clamp(config.slices, 1u, depth - slice);
 				slice = (field.shape[2] + field.shape[3]) % depth;
 				lastUpdate = frame;
 			}
