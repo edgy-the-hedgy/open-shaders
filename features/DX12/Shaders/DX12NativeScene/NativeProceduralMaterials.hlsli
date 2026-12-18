@@ -67,7 +67,6 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     const float cone = max(1e-6f, scale * distance * 2.0f / max(float(Size.y), 1.0f));
     const uint colorMap = s.landProperties[4], normalMap = s.landNormal[4];
     float3 color = 0.0f, gradient = 0.0f;
-    const uint dominant = weights.x > max(weights.y, weights.z) ? 0u : (weights.y > weights.z ? 1u : 2u);
     s.clampMode = 3u;
     [loop] for (uint i = 0u; i < 3u; ++i)
     {
@@ -98,13 +97,8 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     m.subsurfaceShare *= 1.0f - coverage;
     m.treeWeight *= 1.0f - coverage;
     m.glintWeight *= 1.0f - coverage;
-    if (primary)
-    {
-        const float4 glints = asfloat(uint4(s.landProperties[0], s.landProperties[1], s.landProperties[2], s.landProperties[3]));
-        const float2 dx = preciseFootprint ? NativeProjectionPlane(worldDx, dominant) : float2(cone, 0);
-        const float2 dy = preciseFootprint ? NativeProjectionPlane(worldDy, dominant) : float2(0, cone);
-        PrepareNativeGlints(glints, NativeProjectionPlane(coord, dominant), dx, dy, coverage, m);
-    }
+    const float4 glints = asfloat(uint4(s.landProperties[0], s.landProperties[1], s.landProperties[2], s.landProperties[3]));
+    SetNativeGlints(glints, coverage, m);
 }
 
 void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary,

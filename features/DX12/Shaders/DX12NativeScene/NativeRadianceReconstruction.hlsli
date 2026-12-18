@@ -200,7 +200,7 @@ void RecoverAmdPixel(uint2 pixel)
     if (hit.distance < 0.0f || !BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin)) return;
     const float3 p = ray.Origin + ray.Direction * hit.distance;
-    const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, true);
+    const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, true, pixel);
     float distance;
     MarkCachePixel(pixel, float3(1.0f, 0.04f, 0.02f));
     RawRadiance.Store(NativeSignalAddress(pixel, 2u), PackRadiance(SampleDiffuse(m, p, pixel, distance, false)));
@@ -474,7 +474,7 @@ void ReconstructNativeLighting(uint3 id : SV_DispatchThreadID)
             PositionAdjust, ProjectionMode, ray, origin))
         {
             const float3 p = ray.Origin + ray.Direction * hit.distance;
-            const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, false, false);
+            const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, false, pixel);
             if ((missing & 3u) != 0u)
             {
                 float3 diffuse;

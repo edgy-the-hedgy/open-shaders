@@ -40,6 +40,7 @@ RWTexture2D<float4> RRDiffuse[2] : register(u25);
 RWTexture2D<float4> RRInput[4] : register(u27);
 RWTexture2D<float4> RROutput[4] : register(u31);
 RWByteAddressBuffer NativeExposure : register(u35);
+RWByteAddressBuffer NativeGlintNoise : register(u36);
 cbuffer RRDispatch : register(b1) { uint RRSignalMask; };
 
 #include "NativeFrameInputs.hlsli"
@@ -676,7 +677,7 @@ void DiagnosticRayGen()
             RayDesc probe = ray;
             [loop] for (uint n = 0u; n <= limit; ++n)
             {
-                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false);
+                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false, pixel);
                 if (DiagnosticMode == kPrimaryDiagnosticOpacity)
                 {
                     color = m.sheetOpacity.xxx;

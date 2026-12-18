@@ -228,24 +228,12 @@ float3 NativeHairBRDF(MaterialSample m, float3 view, float3 light, out float3 di
     return max(0.0f, scattering * m.hairSpecular * fiberCos) + diffuseLobe;
 }
 
-// Approximate the baseline binomial glint distribution for traced hits.
-// The probability of seeing a facet comes from the projected footprint.
-// A lower bound limits hot pixels, and normalization preserves the GGX mean.
 float NativeGlintDistribution(MaterialSample m, float3 halfVector, float ggx, float peak)
 {
-    const float chance = saturate(m.glintRoughness * ggx / max(peak, 1e-6f));
-    const float expected = m.glintCount * chance;
-    if (expected >= 8.0f || dot(m.tangent, m.tangent) < 0.5f) return ggx;
-    const float probability = clamp(1.0f - exp(-expected), 0.0625f, 1.0f);
-    const float2 slope = float2(dot(halfVector, m.tangent), dot(halfVector, cross(m.normal, m.tangent))) / m.glintRoughness;
-    const int2 cell = int2(floor(slope));
-    const float2 f = frac(slope);
-    const uint seed = m.glintSeed + uint(cell.x) + 257u * uint(cell.y);
-    const float4 samples = float4(NativeGlintUniform(seed), NativeGlintUniform(seed + 1u),
-        NativeGlintUniform(seed + 257u), NativeGlintUniform(seed + 258u));
-    const float4 visible = step(samples, probability);
-    const float2 rows = lerp(visible.xz, visible.yw, f.x);
-    return ggx * lerp(1.0f, lerp(rows.x, rows.y, f.y) / probability, m.glintWeight);
+    const float3 h = float3(dot(halfVector, m.tangent), dot(halfVector, m.glintBitangent), dot(halfVector, m.normal));
+    const float4 p = m.glintProfile;
+    const float ndf = Glints::SampleGlints2023NDF(m.glintNoise, p.y, p.z, p.w, m.glintCache, h, ggx, peak).x;
+    return isfinite(ndf) && ndf >= 0.0f ? lerp(ggx, ndf, m.glintWeight) : ggx;
 }
 
 float3 NativeDiffuseAlbedo(MaterialSample m)
@@ -944,7 +932,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
             break;
         }
         const float3 q = ray.Origin + direction * hit.distance;
-        const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
+        const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows, pixel);
         float3 local = m.emission;
         if (m.kind != MaterialEffect)
         {
@@ -1088,7 +1076,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const float3 view = -ray.Direction;
-    const MaterialSample m = EvaluateMaterial(hit, view, p, true, true);
+    const MaterialSample m = EvaluateMaterial(hit, view, p, true, true, pixel);
     result.emission = m.emission;
     result.normal = m.normal;
     result.roughness = NativeReflectionRoughness(m);

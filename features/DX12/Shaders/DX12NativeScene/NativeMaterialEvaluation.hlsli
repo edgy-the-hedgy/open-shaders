@@ -5,6 +5,9 @@
 #include "Common/PBRMath.hlsli"
 #undef PBR_NO_LIGHT_DISK
 #include "Common/Shading.hlsli"
+#define NATIVE_GLINT_TABLE
+#include "Common/Glints/Glints2023.hlsli"
+#undef NATIVE_GLINT_TABLE
 
 // Matches NativeMaterials::Kind. The underlying authored maps remain immutable.
 static const uint MaterialPBR = 1u;
@@ -34,8 +37,10 @@ struct MaterialSample
     float3 waterShallow;
     float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
     uint reliefIndex, reliefClamp, reliefAlpha;
-    uint glintSeed;
-    float glintCount, glintRoughness, glintWeight;
+    Glints::GlintCachedVars glintCache;
+    float4 glintProfile;
+    float3 glintBitangent;
+    float glintNoise, glintWeight;
     float2 reliefUv;
     float reliefHeight, reliefScale, reliefMip;
     float3 reliefTangent, reliefBitangent;
@@ -245,34 +250,37 @@ float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTria
     return displaced;
 }
 
-uint NativeGlintHash(uint bits)
+// Native capture already stores physical log density. The inverse encoding
+// used by the raster constant buffer must not be applied a second time.
+void SetNativeGlints(float4 profile, float weight, inout MaterialSample m)
 {
-    bits ^= bits >> 16u;
-    bits *= 0x7feb352du;
-    bits ^= bits >> 15u;
-    bits *= 0x846ca68bu;
-    return bits ^ (bits >> 16u);
-}
-
-float NativeGlintUniform(uint bits)
-{
-    return (float(NativeGlintHash(bits) >> 9u) + 0.5f) / 8388608.0f;
-}
-
-// Match the baseline's authored units. DXR supplies ray differentials
-// instead of pixel derivatives and derives noise from the surface coordinates.
-void PrepareNativeGlints(float4 profile, float2 uv, float2 dx, float2 dy, float weight, inout MaterialSample m)
-{
-    const float area = abs(dx.x * dy.y - dx.y * dy.x) * profile.x * profile.x;
-    if (profile.y <= 1.1f || weight <= 0.0f || area < 1e-14f || !isfinite(area)) return;
-    const float lod = clamp(floor(log2(area) * 0.5f), -20.0f, 16.0f);
-    const uint2 cell = asuint(floor(uv * exp2(-lod)));
-    const uint seed = NativeGlintHash(cell.x ^ NativeGlintHash(cell.y) ^ asuint(lod));
-    const float variation = sqrt(-2.0f * log(NativeGlintUniform(seed))) * cos(6.2831853f * NativeGlintUniform(seed + 1u));
-    m.glintSeed = seed;
-    m.glintCount = max(1.0f, area * exp(clamp(profile.y + profile.w * variation, 0.0f, 50.0f)));
-    m.glintRoughness = clamp(profile.z, 0.005f, 0.3f);
+    if (profile.y <= 1.1f || weight <= 0.0f || !all(isfinite(profile))) return;
+    m.glintProfile = float4(max(1.0f, profile.x),
+        clamp(profile.y, PBR::Constants::MinGlintDensity, PBR::Constants::MaxGlintDensity),
+        clamp(profile.z, PBR::Constants::MinGlintRoughness, PBR::Constants::MaxGlintRoughness),
+        clamp(profile.w, PBR::Constants::MinGlintDensityRandomization, PBR::Constants::MaxGlintDensityRandomization));
     m.glintWeight = saturate(weight);
+}
+
+void PrepareNativeGlints(uint2 pixel, float2 uv, float2 dx, float2 dy, float3 bitangent, inout MaterialSample m)
+{
+    // Reject singular charts before the ellipse calculation inverts the
+    // Jacobian. A failed footprint leaves the ordinary GGX distribution.
+    const float area = abs(dx.x * dy.y - dx.y * dy.x);
+    const float major2 = max(dot(dx, dx), dot(dy, dy));
+    if (!all(isfinite(float4(dx, dy))) || !all(isfinite(uv)) ||
+        area <= max(1e-14f, major2 * 1e-3f) || dot(m.tangent, m.tangent) < 0.5f || dot(bitangent, bitangent) < 0.5f)
+    {
+        m.glintWeight = 0.0f;
+        return;
+    }
+    const float seed = float(Random::pcg2d(pixel).x) / 4294967296.0f;
+    const float rnd = Random::R1Modified(float(GuidePadding.x), seed);
+    Glints::PrecomputeGlints(rnd, uv, dx, dy, m.glintProfile.x, m.glintCache);
+    if (!all(isfinite(m.glintCache.uv)) || !isfinite(m.glintCache.footprintArea) || m.glintCache.footprintArea <= 0.0f)
+        m.glintWeight = 0.0f;
+    m.glintNoise = Random::InterleavedGradientNoise(float2(pixel) + 0.5f, GuidePadding.x);
+    m.glintBitangent = bitangent;
 }
 
 bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
@@ -344,7 +352,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         float4 color;
         if (!MaterialMapLevel(s, diffuseIndex, layerUv, NativeMapMip(diffuseIndex, layerDx, layerDy), color))
             continue;
-        if (primary && scales.w > 1.0f)
+        if (scales.w > 1.0f)
         {
             const uint packedGlint = uint(scales.w);
             glints += weight * float4(1.0f + float(packedGlint & 15u) * (2.0f / 15.0f),
@@ -392,7 +400,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     if (total <= 0.001f)
         return true;
     if (glintWeight > 0.001f)
-        PrepareNativeGlints(glints / glintWeight, uv, layerDx, layerDy, glintWeight / total, m);
+        SetNativeGlints(glints / glintWeight, glintWeight / total, m);
     m.baseColor = diffuse / total;
     m.roughness = clamp(roughness / total, 0.045f, 1.0f);
     m.metallic = metallic / total;
@@ -545,7 +553,7 @@ void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 
 
 #include "NativeSkin.hlsli"
 
-MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax)
+MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax, uint2 pixel)
 {
     MaterialSample m = (MaterialSample)0;
     m.baseColor = 0.5f;
@@ -666,7 +674,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         (m.kind == MaterialComplex ? MaterialOptions.x != 0u :
             (MaterialOptions.y != 0u && (m.kind == MaterialParallax || m.kind == MaterialPBR)));
     const bool missingFrame = dot(tangent, tangent) < 0.5f &&
-        (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape || m.kind == MaterialHair || m.kind == MaterialSkin);
+        (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape || m.kind == MaterialHair || m.kind == MaterialSkin ||
+         m.kind == MaterialPBR || (s.flags & kGeometryHasProjection) != 0u);
     float materialMip = 0.0f;
     NativeUvTriangle uvTriangle = (NativeUvTriangle)0;
     const bool terrainRelief = allowParallax && m.kind == MaterialLandscape &&
@@ -764,8 +773,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         pbrTint /= max(max(pbrTint.r, max(pbrTint.g, pbrTint.b)), 1e-6f);
     if (m.pbrSurface)
     {
-        if (primary && m.kind == MaterialPBR && s.landPbrScales[3].y > 1.1f)
-            PrepareNativeGlints(s.landPbrScales[3], originalUv, dx, dy, 1.0f, m);
+        if (m.kind == MaterialPBR && s.landPbrScales[3].y > 1.1f)
+            SetNativeGlints(s.landPbrScales[3], 1.0f, m);
         const float3 linearVertex = pow(abs(vertexColor), 2.2f);
         pbrTint = PBR::ApplyVertexAOStrength(linearVertex, saturate(m.kind == MaterialLandscape ? s.pbrExtra.y : s.landPbrScales[2].w));
     }
@@ -1075,6 +1084,10 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, primary, projectionNormal, edge1, edge2);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
+    // The baseline uses the original, pre-displacement UV chart for glints
+    // on all layers. Secondary rays use the same chart with a cone footprint.
+    [branch] if (m.glintWeight > 0.0f)
+        PrepareNativeGlints(pixel, originalUv, dx, dy, bitangent, m);
     if (SkinDiffusionMode != 0u && m.kind == MaterialSkin && !furShell && primary)
     {
         const uint amount = uint(round(saturate(textureAlpha * (m.skinProfile ? s.pbrFuzz.w : 1.0f)) * 127.0f));

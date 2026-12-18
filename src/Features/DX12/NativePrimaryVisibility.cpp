@@ -242,7 +242,9 @@ namespace DX12Native
 		{
 			winrt::com_ptr<ID3D12RootSignature> root;
 			winrt::com_ptr<ID3D12StateObject> state;
-			winrt::com_ptr<ID3D12Resource> table;
+			winrt::com_ptr<ID3D12Resource> table, glintNoise;
+			mutable std::atomic<bool> glintNoiseReady{ false };
+			static constexpr uint32_t kGlintSide = 128;
 
 			std::shared_ptr<Pipeline> amdApply;
 			NativeComposite::ComputePasses composite;
@@ -267,7 +269,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
 				if (options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
 					throw std::runtime_error("Native primary visibility requires resource binding tier 2 or higher");
-				D3D12_ROOT_PARAMETER params[24]{};
+				D3D12_ROOT_PARAMETER params[25]{};
 				params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 				params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 				params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -295,6 +297,8 @@ namespace DX12Native
 				params[22].Constants = { 1, 0, 1 };
 				params[23].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 				params[23].Descriptor.ShaderRegister = 35;
+				params[24].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+				params[24].Descriptor.ShaderRegister = 36;
 				D3D12_STATIC_SAMPLER_DESC sampler{};
 				sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -314,6 +318,10 @@ namespace DX12Native
 				rootHash = PipelineFingerprint(serialized->GetBufferPointer(), serialized->GetBufferSize());
 				DX::ThrowIfFailed(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(root.put())));
 
+				if (!staticOnly)
+					glintNoise = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT,
+						CD3DX12_RESOURCE_DESC::Buffer(kGlintSide * kGlintSide * 16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeMaterials::GlintNoise");
 				CreateRayProgram(device, staticOnly, false);
 			}
 
@@ -1833,6 +1841,7 @@ namespace DX12Native
 					}
 				}
 				frame->pipeline = traversal ? pipeline : nullptr;
+				const bool seedGlints = traversal && !pipeline->glintNoiseReady.load(std::memory_order_acquire);
 				DX::ThrowIfFailed(frame->allocator->Reset());
 				DX::ThrowIfFailed(frame->commands->Reset(frame->allocator.get(), nullptr));
 				auto* commands = frame->commands.get();
@@ -2076,6 +2085,7 @@ namespace DX12Native
 						commands->SetComputeRootUnorderedAccessView(2, frame->visibility->GetGPUVirtualAddress());
 						commands->SetComputeRootDescriptorTable(3, gpu);
 						const auto fallback = frame->visibility->GetGPUVirtualAddress();
+						commands->SetComputeRootUnorderedAccessView(24, pipeline->glintNoise->GetGPUVirtualAddress());
 						commands->SetComputeRootUnorderedAccessView(23, frame->exposure ? frame->exposure->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(11, history && history->scratch ? history->scratch->GetGPUVirtualAddress() : fallback);
 						commands->SetComputeRootUnorderedAccessView(12, history && history->history[0] ? history->history[history->current ^ 1u]->GetGPUVirtualAddress() : fallback);
@@ -2089,6 +2099,15 @@ namespace DX12Native
 					};
 					bindRays();
 					auto* rr = history && history->regeneration ? history->regeneration.get() : nullptr;
+					// Queue ordering publishes one immutable 128x128 table to all
+					// ray, diagnostic, reconstruction and cache-recovery dispatches.
+					if (seedGlints) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(pipeline->glintNoise.get());
+						commands->ResourceBarrier(1, &ordered);
+						commands->SetComputeRoot32BitConstant(22, 8u, 0);
+						Pipeline::Compute(commands, pipeline->clearCaches.get(), Pipeline::kGlintSide, Pipeline::kGlintSide);
+						commands->ResourceBarrier(1, &ordered);
+					}
 					const uint32_t rrMask = rr ? rr->ActiveMask() : 0u;
 					commands->SetComputeRoot32BitConstant(22, rrMask, 0);
 					amdRayRegenerationMask.store(0, std::memory_order_relaxed);
@@ -2251,6 +2270,7 @@ namespace DX12Native
 				backend.commandQueue->ExecuteCommandLists(1, lists);
 				DX::ThrowIfFailed(backend.commandQueue->Signal(frame->ready.fence12.get(), ready));
 				frame->readyValue = ready;
+				if (seedGlints) pipeline->glintNoiseReady.store(true, std::memory_order_release);
 				if (frame->exposure) exposureIdentity = camera.identity;
 				if (frame->radiance) {
 					frame->radiance->valid = true;

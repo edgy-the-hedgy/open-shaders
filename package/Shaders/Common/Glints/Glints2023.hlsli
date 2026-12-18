@@ -1,10 +1,14 @@
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
+#ifndef NATIVE_GLINT_TABLE
 #include "Common/SharedData.hlsli"
+#endif
 
 namespace Glints
 {
+#ifndef NATIVE_GLINT_TABLE
 	Texture2D<float4> Glint2023NoiseMap : register(t20);
+#endif
 
 	//=======================================================================================
 	// TOOLS
@@ -227,7 +231,11 @@ namespace Glints
 		slopeLerp = frac(slope2);
 		uint2 slopeCoord = uint2(floor(slope2)) % size;
 
+#ifdef NATIVE_GLINT_TABLE
+		float4 packedRead = asfloat(NativeGlintNoise.Load4((slopeCoord.x + slopeCoord.y * size.x) * 16u));
+#else
 		float4 packedRead = Glint2023NoiseMap[slopeCoord];
+#endif
 		UnpackFloatParallel4(packedRead, outUniform, outGaussian);
 	}
 

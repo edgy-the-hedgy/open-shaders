@@ -7,12 +7,20 @@ uint NativeCacheCapacity()
 }
 
 #ifdef NATIVE_LIGHTING_COMPUTE
+#include "Common/Glints/GlintNoise.hlsli"
 // A full clear dispatches 256 columns. Counter-only clears submit one
 // workgroup. The same b1 word is reset to the RR mask before traversal.
 [numthreads(8, 8, 1)]
 void ClearNativeCaches(uint3 id : SV_DispatchThreadID)
 {
     const uint flags = RRSignalMask;
+    if ((flags & 8u) != 0u)
+    {
+        const uint2 size = uint2(128u, 128u);
+        if (all(id.xy < size))
+            NativeGlintNoise.Store4((id.y * size.x + id.x) * 16u, asuint(GlintNoise::GeneratePackedNoise(id.xy, size)));
+        return;
+    }
     const uint entry = id.x + id.y * 256u;
     if (entry == 0u)
     {
