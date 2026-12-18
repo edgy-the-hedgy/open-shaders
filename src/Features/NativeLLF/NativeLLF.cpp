@@ -1,4 +1,5 @@
 #include "NativeLLF.h"
+#include "../NativeRays/LightPublication.h"
 
 #include "../../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "CSEditor/EditorWindow.h"
@@ -1565,6 +1566,13 @@ namespace NativeLLF
 			if (Canceled()) {
 				Cancel();
 				return;
+			}
+			if (!observation->legacyShadows && !frame->rasterDelivery) {
+				// Final world-space inputs are ready on the LLF worker. Publish the
+				// inventory and its clusters together, without another queue dependency.
+				ZoneScopedN("NativeRays::PrepareWorldLightGrid");
+				frame->nativeGrid = NativeRays::BuildLightPublication(*frame, previous.get());
+				TracyPlot("NativeRays.ReusedLightGrid", int64_t(previous && previous->nativeGrid == frame->nativeGrid));
 			}
 			TracyPlot("NativeLLF.inputLights", int64_t(frame->inputCount));
 			TracyPlot("NativeLLF.publishedLights", int64_t(frame->sources.size()));

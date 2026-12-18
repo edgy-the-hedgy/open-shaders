@@ -808,6 +808,7 @@ namespace DX12Native
 			NativeTextures::DiffuseSnapshot diffuseTextures;
 			std::vector<uint8_t> linearTextures;
 			uint64_t lightGridSerial = 0, gridAllocation = 0, effectAllocation = 0;
+			std::array<float, 3> shadowPolicy{};
 			uint32_t skyMeshStart = 0;
 			std::array<NativeRays::SkyDome::Mesh, 33> skyMeshes{};
 			winrt::com_ptr<ID3D12Resource> cacheReadback;
@@ -821,7 +822,7 @@ namespace DX12Native
 		// the analytic fallback. The grid retains its entire 16-word header even
 		// with no local lights, so sky evaluation never depends on LLF activity.
 		void UploadLightGrid(Frame& frame, ID3D12Device* device, uint64_t tracked,
-			const NativeRays::LightGrid& grid, uint64_t serial, const NativeRays::EnvironmentInputs& source,
+			const NativeRays::LightGrid& grid, uint64_t serial, const std::array<float, 3>& policy, const NativeRays::EnvironmentInputs& source,
 			EnvironmentConstants& environment)
 		{
 			struct Projector
@@ -900,12 +901,17 @@ namespace DX12Native
 
 			const bool newGrid = !serial || frame.lightGridSerial != serial;
 			const bool newMeshes = meshCount && (meshStart != frame.skyMeshStart || frame.skyMeshes != meshes);
-			if (!newGrid && !meshCount && !frame.skyMeshStart) return;
+			const bool newPolicy = newGrid || frame.shadowPolicy != policy;
+			if (!newPolicy && !meshCount && !frame.skyMeshStart) return;
 			Util::NativeUploadMapping mapping(frame.lightingGrid.get());
 			if (newGrid) {
 				mapping.Write(0, grid.words.data(), gridBytes);
 				TracyPlot("NativeRays.ClusteredLights", int64_t(grid.lights));
 				TracyPlot("NativeRays.ClusterOverflow", int64_t(grid.overflow));
+			}
+			if (newPolicy) {
+				mapping.Write(12 * sizeof(uint32_t), policy.data(), 3 * sizeof(float));
+				frame.shadowPolicy = policy;
 			}
 			mapping.Write(60, &stars, sizeof(stars));
 			if (projectorCount)
@@ -1372,12 +1378,10 @@ namespace DX12Native
 		std::atomic<uint64_t> duplicateOffers{ 0 };
 		std::shared_ptr<const CharacterCasterFrame> temporalCurrent, temporalPrevious;
 		std::optional<NativeComposite::FrameIdentity> temporalIdentity;
-		std::weak_ptr<const NativeLLF::Frame> lightInventory;
-		NativeRays::LightGrid lightGrid;
+		std::shared_ptr<const NativeRays::LightGrid> lightGrid;
 		uint64_t lightGridSerial = 0;
-		std::array<float, 3> gridShadowPolicy{};
 		std::atomic<uint32_t> clusteredLights{ 0 }, clusterOverflow{ 0 }, overfullCells{ 0 };
-		bool lightInventoryPresent = false, previousCacheOverlay = false;
+		bool previousCacheOverlay = false;
 		std::atomic<bool> busy{ false }, retired{ false }, prefetchQueued{ false };
 		std::condition_variable completion;
 		std::optional<NativeComposite::FrameIdentity> offered;
@@ -1869,20 +1873,17 @@ namespace DX12Native
 					constants.winterAltTint = lighting.winter.altTint;
 					constants.winterOptions = lighting.winter.options;
 					constants.winterTextureIndices = winterIndices;
-					if (!lightGridSerial || gridShadowPolicy != lighting.shadowPolicy || lightInventoryPresent != bool(lighting.inventory) || lightInventory.lock() != lighting.inventory) {
-						lightGrid = NativeRays::BuildLightPublication(lighting);
-						gridShadowPolicy = lighting.shadowPolicy;
-						lightGrid.words[12] = std::bit_cast<uint32_t>(gridShadowPolicy[0]);
-						lightGrid.words[13] = std::bit_cast<uint32_t>(gridShadowPolicy[1]);
-						lightGrid.words[14] = std::bit_cast<uint32_t>(gridShadowPolicy[2]);
-						clusteredLights.store(lightGrid.lights, std::memory_order_relaxed);
-						clusterOverflow.store(lightGrid.overflow, std::memory_order_relaxed);
-						overfullCells.store(lightGrid.overfullCells, std::memory_order_relaxed);
-						TracyPlot("NativeRays.ClusterReplacements", int64_t(lightGrid.replacements));
-						lightInventory = lighting.inventory;
-						lightInventoryPresent = bool(lighting.inventory);
+					const auto publishedGrid = lighting.inventory ? lighting.inventory->nativeGrid : nullptr;
+					if (!lightGridSerial || lightGrid != publishedGrid) {
+						lightGrid = publishedGrid;
 						++lightGridSerial;
 					}
+					static const auto emptyGrid = NativeRays::BuildLightGrid({});
+					const auto& grid = lightGrid ? *lightGrid : emptyGrid;
+					clusteredLights.store(grid.lights, std::memory_order_relaxed);
+					clusterOverflow.store(grid.overflow, std::memory_order_relaxed);
+					overfullCells.store(grid.overfullCells, std::memory_order_relaxed);
+					TracyPlot("NativeRays.ClusterReplacements", int64_t(grid.replacements));
 					bool copyDistortion = false;
 					if (!particleTextures.empty()) {
 						std::vector<uint32_t> effectWords;
@@ -1945,7 +1946,7 @@ namespace DX12Native
 						}
 						TracyPlot("NativeComposite.EffectUploadDeferred", int64_t(!effectWords.empty() && !constants.padding[2]));
 					}
-					UploadLightGrid(*frame, device, TrackedBytes(), lightGrid, lightGridSerial, lighting.environment, constants.environment);
+					UploadLightGrid(*frame, device, TrackedBytes(), grid, lightGridSerial, lighting.shadowPolicy, lighting.environment, constants.environment);
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					const auto history = frame->radiance;
 					auto* amd = history && history->amdCache && !history->amdCache->failed ? history->amdCache.get() : nullptr;

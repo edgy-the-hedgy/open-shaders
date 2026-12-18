@@ -19,6 +19,8 @@
 #include <unordered_set>
 #include <vector>
 
+namespace NativeRays { struct LightGrid; }
+
 namespace NativeLLF
 {
 	struct LightAttenuation
@@ -96,6 +98,7 @@ namespace NativeLLF
 		bool particleDetectionEnabled = false;
 		std::vector<ClusteredLighting::LightData> raster;
 		std::vector<Source> sources;
+		std::shared_ptr<const NativeRays::LightGrid> nativeGrid;
 		// Compact surface indices refer to the full lighting inventory.
 		std::vector<DX12::PreparedLight> shadowLights;
 		std::vector<DX12Native::PackedNativeLight> shadowEmitters;

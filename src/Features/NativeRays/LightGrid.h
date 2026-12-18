@@ -20,6 +20,7 @@ namespace NativeRays
 		// Metadata travels with each cell index. The GPU light payload remains four float4s.
 		uint32_t shadowPriority = 0;
 		float emitterRadius = 0.0f;
+		bool operator==(const LightRecord&) const = default;
 	};
 
 	struct LightGrid
