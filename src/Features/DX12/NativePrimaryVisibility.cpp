@@ -574,6 +574,18 @@ namespace DX12Native
 							record.landWeightOffset = record.attributeOffset + uint32_t(part.attributes->VertexBytes());
 						}
 						result.textures.Bind(record, part.material);
+						if (part.material.kind == NativeMaterials::Kind::Eye && source.kind != CharacterSurface::Kind::RigidMover) {
+							// Posed vertex positions are already in world space.
+							const auto toWorld = [&](std::array<float, 4>& center) {
+								const auto local = center;
+								for (uint32_t row = 0; row < 3; ++row) {
+									const auto* r = part.sourcePose.data() + row * 4;
+									center[row] = r[0]*local[0] + r[1]*local[1] + r[2]*local[2] + r[3];
+								}
+							};
+							toWorld(record.pbrSubsurface);
+							toWorld(record.pbrCoat);
+						}
 						if (record.materialIndex != UINT32_MAX && part.alphaTest && (record.flags & kGeometryHasUV)) {
 							entry.alphaTest = 1u | (part.alphaComparison << 1u);
 							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;

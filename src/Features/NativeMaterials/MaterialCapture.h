@@ -14,6 +14,7 @@
 #include "RE/B/BSLightingShaderMaterialParallax.h"
 #include "RE/B/BSLightingShaderMaterialParallaxOcc.h"
 #include "RE/B/BSLightingShaderMaterialEnvmap.h"
+#include "RE/B/BSLightingShaderMaterialEye.h"
 #include "RE/B/BSLightingShaderMaterialMultiLayerParallax.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSLightingShaderMaterialFacegenTint.h"
@@ -302,6 +303,10 @@ namespace NativeMaterials
 			if (!environmentMask.empty()) {
 				result.propertiesPath = std::move(environmentMask);
 				result.kind = Kind::Complex;
+				if (feature == Feature::kEnvironmentMap) {
+					const auto scale = static_cast<const RE::BSLightingShaderMaterialEnvmap*>(material)->envMapScale;
+					result.pbr.extra[0] = std::isfinite(scale) ? std::max(scale, 0.f) : 1.f;
+				}
 			}
 			if (result.kind == Kind::Complex && result.heightPath.empty() && validSource(result.propertiesPath)) {
 				result.heightPath = result.propertiesPath;
@@ -313,8 +318,15 @@ namespace NativeMaterials
 				result.kind = Kind::Skin;
 			else if (feature == Feature::kHairTint)
 				result.kind = Kind::Hair;
-			else if (feature == Feature::kEye)
+			else if (feature == Feature::kEye) {
 				result.kind = Kind::Eye;
+				const auto& eye = *static_cast<const RE::BSLightingShaderMaterialEye*>(material);
+				const auto& left = eye.eyeCenter[0];
+				const auto& right = eye.eyeCenter[1];
+				result.pbr.subsurface = { left.x, left.y, left.z, 1.f };
+				result.pbr.coat = { right.x, right.y, right.z, 1.f };
+				result.pbr.scales[0] = std::isfinite(eye.envMapScale) ? std::max(eye.envMapScale, 0.f) : 1.f;
+			}
 		}
 		if (feature == Feature::kFaceGenRGBTint) {
 			const auto& color = static_cast<const RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;

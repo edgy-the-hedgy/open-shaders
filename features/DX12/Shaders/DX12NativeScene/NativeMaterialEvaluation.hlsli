@@ -86,29 +86,6 @@ struct NativeUvTriangle
     float3 e1, e2;
 };
 
-bool ReadUvTriangle(PrimaryPayload hit, NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c,
-    out NativeUvTriangle uvTriangle)
-{
-    uvTriangle = (NativeUvTriangle)0;
-    if ((surface.flags & kGeometryAlphaBaked) != 0u)
-        return false;
-    uvTriangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
-    uvTriangle.uv2 = (UnpackUV(c.x) - UnpackUV(a.x)) * surface.uvTransform.xy;
-    NativeGeometrySurface triangleSurface;
-    uint3 indices;
-    uint firstVertex;
-    if (!ReadTriangle(hit, 0u, triangleSurface, indices, firstVertex))
-        return false;
-    const uint buffer = NonUniformResourceIndex(triangleSurface.bufferIndex);
-    const float3 p0 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.x * 12u));
-    const float3 p1 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.y * 12u));
-    const float3 p2 = asfloat(GeometryBuffers[buffer].Load3(triangleSurface.vertexOffset + indices.z * 12u));
-    uvTriangle.e1 = TransformEdge(triangleSurface, p1 - p0);
-    uvTriangle.e2 = TransformEdge(triangleSurface, p2 - p0);
-    return all(isfinite(uvTriangle.e1)) && all(isfinite(uvTriangle.e2)) &&
-        all(isfinite(uvTriangle.uv1)) && all(isfinite(uvTriangle.uv2));
-}
-
 bool DeriveUvFrame(NativeUvTriangle uvTriangle, float3 normal, out float3 tangent, out float3 bitangent)
 {
     tangent = bitangent = 0.0f;
@@ -336,8 +313,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.subsurfaceBalance = 1.0f;
     m.coatColor = 1.0f;
     m.scatterColor = 0.5f;
-    float3 geometric;
-    m.geometricNormal = GeometricNormal(hit, geometric) ? geometric : view;
+    float3 geometric, edge1, edge2;
+    const bool validTriangle = GeometricFrame(hit, geometric, edge1, edge2);
+    m.geometricNormal = validTriangle ? geometric : view;
     if (dot(m.geometricNormal, view) < 0.0f)
         m.geometricNormal = -m.geometricNormal;
     m.normal = m.geometricNormal;
@@ -421,7 +399,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float materialMip = 0.0f;
     NativeUvTriangle uvTriangle = (NativeUvTriangle)0;
     const bool terrainRelief = allowParallax && m.kind == MaterialLandscape;
-    const bool hasTriangle = (parallax || missingFrame || terrainRelief || m.kind == MaterialSkin || m.kind == MaterialHair) && ReadUvTriangle(hit, s, a, b, c, uvTriangle);
+    uvTriangle.e1 = edge1;
+    uvTriangle.e2 = edge2;
+    uvTriangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * s.uvTransform.xy;
+    uvTriangle.uv2 = (UnpackUV(c.x) - UnpackUV(a.x)) * s.uvTransform.xy;
+    const bool hasTriangle = validTriangle && (s.flags & kGeometryAlphaBaked) == 0u &&
+        all(isfinite(uvTriangle.uv1)) && all(isfinite(uvTriangle.uv2));
     if (hasTriangle)
     {
         if (missingFrame && !DeriveUvFrame(uvTriangle, m.normal, tangent, bitangent))
@@ -448,6 +431,21 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.reliefAlpha = s.materialFeatures & MaterialHeightAlpha;
             }
         }
+    }
+    // Derive the surface footprint from the same world edges as visibility.
+    // The diffuse and height maps need not have the same resolution.
+    if (hasTriangle && s.materialIndex < DiffuseCount && DiffuseReady.Load(s.materialIndex * 4u) != 0u)
+    {
+        float2 dx, dy;
+        if (!primary || !NativeParallaxFootprint(uvTriangle, worldPosition, dx, dy))
+        {
+            const float cone = max(hit.distance, 1.0f) / max(float(Size.y), 1.0f);
+            dx = uvTriangle.uv1 * cone / max(length(edge1), 1e-4f);
+            dy = uvTriangle.uv2 * cone / max(length(edge2), 1e-4f);
+        }
+        uint width, height;
+        DiffuseTextures[NonUniformResourceIndex(s.materialIndex)].GetDimensions(width, height);
+        materialMip = NativeParallaxMip(dx, dy, float2(width, height));
     }
     m.tangent = tangent;
     float4 texel;
@@ -500,7 +498,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         {
             // Red is reflection strength. Green and blue are meaningful only
             // on a verified complex material, not on ordinary grayscale masks.
-            m.specular = lerp(0.04f, 0.45f, saturate(texel.r));
+            m.specular = lerp(m.specular, 0.45f, saturate(texel.r * s.pbrExtra.x));
             float4 coarse;
             if (MaterialMapLevel(s, s.propertiesIndex, uv, 15.0f, coarse) &&
                 IsNativeComplexMask(coarse) && texel.g > NativeHeightMaskEpsilon)
@@ -682,8 +680,14 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     else if (m.kind == MaterialEye)
     {
+        const float3 left = float3(dot(s.row0, s.pbrSubsurface), dot(s.row1, s.pbrSubsurface), dot(s.row2, s.pbrSubsurface));
+        const float3 right = float3(dot(s.row0, s.pbrCoat), dot(s.row1, s.pbrCoat), dot(s.row2, s.pbrCoat));
+        const float3 deltaL = worldPosition - left, deltaR = worldPosition - right;
+        const float3 eyeNormal = SafeNormal(dot(deltaL, deltaL) < dot(deltaR, deltaR) ? deltaL : deltaR, m.normal);
+        if (dot(eyeNormal, m.geometricNormal) > 0.0f)
+            m.normal = eyeNormal;
         m.roughness = 0.1f;
-        m.specular = 0.08f;
+        m.specular = saturate(0.08f * s.pbrScales.x);
     }
     else if (m.kind == MaterialFoliage)
         m.transmission = 0.35f;
