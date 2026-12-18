@@ -362,7 +362,7 @@ void ReconstructRayGen()
     NativeRadianceSample center = LoadNativeRaw(pixel);
     if (center.isEffect || (GuideFlags & kNativeFilterEnabled) == 0u)
     {
-        if (center.effect && (GuideFlags & kNativeFilterEnabled) != 0u)
+        if (center.isEffect && (GuideFlags & kNativeFilterEnabled) != 0u)
             StoreNativeHistory(CurrentRadiance, NativeHistoryAddress(pixel), center);
         Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
         return;
