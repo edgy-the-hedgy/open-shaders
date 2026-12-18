@@ -39,50 +39,10 @@ uint PackRadiance(float3 v)
     return q.x | (q.y << 9u) | (q.z << 18u) | (exponent << 27u);
 }
 
-float2 NativeOctNormal(float3 normal)
+uint PackNativeGuide(float3 normal, float roughness)
 {
-    normal = SafeNormal(normal, float3(0, 0, 1));
-    float2 oct = normal.xy / max(dot(abs(normal), 1.0f.xxx), 1e-6f);
-    if (normal.z < 0.0f)
-        oct = (1.0f - abs(oct.yx)) * float2(oct.x >= 0.0f ? 1.0f : -1.0f, oct.y >= 0.0f ? 1.0f : -1.0f);
-    return oct * 0.5f + 0.5f;
-}
-
-// Share one 16-byte guide across the raw and both history buffers. Preserve
-// all 64 identity bits so unrelated materials cannot share temporal samples.
-uint4 PackNativeGuide(NativeRadianceSample s)
-{
-    const uint2 oct = uint2(round(saturate(NativeOctNormal(s.lighting.normal)) * 255.0f));
-    const uint roughness = uint(round(saturate(s.lighting.roughness) * 63.0f));
-    // Keep unavailable and sky distinct. Log distance supports long water
-    // reflections beyond FP16 range while retaining sub-unit near precision.
-    const float d = s.lighting.reflectionDistance;
-    const uint reflected = d < 0.0f ? (d == -1.0f ? 1u : 0u) :
-        2u + uint(round(saturate(log2(1.0f + max(d, 0.0f)) / 20.0f) * 1021.0f));
-    const uint shape = oct.x | (oct.y << 8u) | (roughness << 16u) | (reflected << 22u);
-    // Keep the sign, exponent and 11 high mantissa bits of primary distance.
-    const uint flags = (asuint(s.distance) & 0xfffff000u) | min(s.age, 63u) |
-        ((s.lighting.sampleMask & 15u) << 6u) | (s.temporalEligible ? 1024u : 0u) | (s.isEffect ? 2048u : 0u);
-    return uint4(shape, s.identity, flags);
-}
-
-void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide)
-{
-    const float2 xy = float2(guide.x & 255u, (guide.x >> 8u) & 255u) / 127.5f - 1.0f;
-    float3 n = float3(xy, 1.0f - abs(xy.x) - abs(xy.y));
-    if (n.z < 0.0f)
-        n.xy = (1.0f - abs(n.yx)) * float2(xy.x >= 0.0f ? 1.0f : -1.0f, xy.y >= 0.0f ? 1.0f : -1.0f);
-    s.lighting.normal = SafeNormal(n, float3(0, 0, 1));
-    s.lighting.roughness = float((guide.x >> 16u) & 63u) / 63.0f;
-    const uint reflected = guide.x >> 22u;
-    s.lighting.reflectionDistance = reflected < 2u ? float(reflected) - 2.0f :
-        exp2((float(reflected) - 2.0f) * (20.0f / 1021.0f)) - 1.0f;
-    s.identity = guide.yz;
-    s.distance = asfloat(guide.w & 0xfffff000u);
-    s.age = guide.w & 63u;
-    s.lighting.sampleMask = (guide.w >> 6u) & 15u;
-    s.temporalEligible = (guide.w & 1024u) != 0u;
-    s.isEffect = (guide.w & 2048u) != 0u;
+    const uint3 q = uint3(round(saturate(normal * 0.5f + 0.5f) * 255.0f));
+    return q.x | (q.y << 8u) | (q.z << 16u) | (uint(round(saturate(roughness) * 255.0f)) << 24u);
 }
 
 float3 GetNativeSignal(NativeRadiance r, uint signal)
@@ -101,12 +61,30 @@ void SetNativeSignal(inout NativeRadiance r, uint signal, float3 value)
     else r.reflected = value;
 }
 
+uint NativeSampleState(NativeRadianceSample s)
+{
+    return (f32tof16(s.lighting.reflectionDistance) << 16u) | (s.lighting.sampleMask << 8u) | (s.temporalEligible ? 4096u : 0u) | (s.isEffect ? 8192u : 0u) | s.age;
+}
+
+void DecodeNativeGuide(inout NativeRadianceSample s, uint4 guide, uint state)
+{
+    s.lighting.normal = SafeNormal(float3(guide.x & 255u, (guide.x >> 8u) & 255u, (guide.x >> 16u) & 255u) / 127.5f - 1.0f, 0.0f);
+    s.lighting.roughness = float(guide.x >> 24u) / 255.0f;
+    s.identity = guide.yz;
+    s.distance = asfloat(guide.w);
+    s.age = state & 255u;
+    s.temporalEligible = (state & 4096u) != 0u;
+    s.isEffect = (state & 8192u) != 0u;
+    s.lighting.sampleMask = (state >> 8u) & 15u;
+    s.lighting.reflectionDistance = f16tof32(state >> 16u);
+}
+
 void StoreNativeHistory(RWByteAddressBuffer target, uint address, NativeRadianceSample s)
 {
-    if ((GuideFlags & kNativeWriteHistory) == 0u) return;
     target.Store4(address, uint4(PackRadiance(s.lighting.direct), PackRadiance(s.lighting.directSpecular),
         PackRadiance(s.lighting.indirect), PackRadiance(s.lighting.reflected)));
-    target.Store4(address + 16u, PackNativeGuide(s));
+    target.Store4(address + 16u, uint4(PackNativeGuide(s.lighting.normal, s.lighting.roughness), s.identity, asuint(s.distance)));
+    target.Store(address + 32u, NativeSampleState(s));
 }
 
 NativeRadianceSample LoadNativeHistory(RWByteAddressBuffer source, uint address)
@@ -114,7 +92,7 @@ NativeRadianceSample LoadNativeHistory(RWByteAddressBuffer source, uint address)
     const uint4 a = source.Load4(address);
     NativeRadianceSample s = (NativeRadianceSample)0;
     [unroll] for (uint i = 0u; i < 4u; ++i) SetNativeSignal(s.lighting, i, UnpackRadiance(a[i]));
-    DecodeNativeGuide(s, source.Load4(address + 16u));
+    DecodeNativeGuide(s, source.Load4(address + 16u), source.Load(address + 32u));
     return s;
 }
 
@@ -158,11 +136,12 @@ NativeRadianceSample LoadNativeRaw(uint2 pixel)
     NativeRadianceSample s = (NativeRadianceSample)0;
     const uint4 a = RawRadiance.Load4(address + 16u);
     const uint4 b = RawRadiance.Load4(address + 32u);
-    DecodeNativeGuide(s, RawRadiance.Load4(address));
+    DecodeNativeGuide(s, RawRadiance.Load4(address), a.x);
     [unroll] for (uint i = 0u; i < 4u; ++i)
         if ((s.lighting.sampleMask & (1u << i)) != 0u)
             SetNativeSignal(s.lighting, i, UnpackRadiance(RawRadiance.Load(NativeSignalAddress(pixel, i))));
-    DecodeNativeComposition(s.lighting, a, b);
+    const uint composition = RawRadiance.Load(address + kNativeCompositionOffset);
+    DecodeNativeComposition(s.lighting, uint4(composition, a.yzw), b);
     s.motion = UnpackHalf2(b.w);
     return s;
 }
@@ -186,12 +165,12 @@ void StoreNativeRawRadiance(uint2 pixel, PrimaryPayload hit, NativeRadiance radi
         s.temporalEligible = !s.isEffect && guides.z < 0.5f;
     }
     const uint address = NativeRadianceAddress(pixel);
-    RawRadiance.Store4(address, PackNativeGuide(s));
-    const uint composition = f32tof16(radiance.transmittance) |
-        (uint(round(saturate(radiance.blendOpacity) * 255.0f)) << 16u) | (radiance.blendCode << 24u);
-    RawRadiance.Store4(address + 16u, uint4(composition, PackRadiance(radiance.transmitted), PackRadiance(radiance.emission), PackRadiance(radiance.atmosphere)));
+    RawRadiance.Store4(address, uint4(PackNativeGuide(radiance.normal, radiance.roughness), s.identity, asuint(s.distance)));
+    RawRadiance.Store4(address + 16u, uint4(NativeSampleState(s), PackRadiance(radiance.transmitted), PackRadiance(radiance.emission), PackRadiance(radiance.atmosphere)));
     RawRadiance.Store4(address + 32u, uint4(PackRadiance(radiance.indirectWeight), PackRadiance(radiance.reflectedWeight),
         PackRadiance(radiance.transmittedWeight), PackHalf2(s.motion)));
+    RawRadiance.Store(address + kNativeCompositionOffset, f32tof16(radiance.transmittance) |
+        (uint(round(saturate(radiance.blendOpacity) * 255.0f)) << 16u) | (radiance.blendCode << 24u));
     [unroll] for (uint i = 0u; i < 4u; ++i)
         if ((radiance.sampleMask & (1u << i)) != 0u)
             RawRadiance.Store(NativeSignalAddress(pixel, i), PackRadiance(GetNativeSignal(radiance, i)));
@@ -266,6 +245,15 @@ void RecoverAmdCacheRayGen()
 uint RRGroup(uint signal) { return (NativeSignalLayout(signal) >> 1u) & 1u; }
 uint2 RRPhase() { return uint2(GuidePadding.x & 1u, (GuidePadding.x >> 1u) & 1u); }
 
+float2 RROctNormal(float3 normal)
+{
+    normal = SafeNormal(normal, float3(0, 0, 1));
+    float2 oct = normal.xy / max(dot(abs(normal), 1.0f.xxx), 1e-6f);
+    if (normal.z < 0.0f)
+        oct = (1.0f - abs(oct.yx)) * float2(oct.x >= 0.0f ? 1.0f : -1.0f, oct.y >= 0.0f ? 1.0f : -1.0f);
+    return oct * 0.5f + 0.5f;
+}
+
 uint2 RRInputPixel(uint2 pixel, uint signal)
 {
     if (RRGroup(signal) != 0u) pixel >>= 1u;
@@ -284,7 +272,7 @@ void PublishRayRegenerationGuides(uint2 pixel, NativeRadiance r, float3 guides, 
         const uint2 p = pixel >> group;
         RRDepth[group][p] = depth.x;
         RRMotion[group][p] = float4(guides.xy, depth.y, 0.0f);
-        RRNormals[group][p] = float4(NativeOctNormal(r.normal), r.roughness, float(r.rrMaterial) / 3.0f);
+        RRNormals[group][p] = float4(RROctNormal(r.normal), r.roughness, float(r.rrMaterial) / 3.0f);
         RRSpecular[group][p] = float4(r.rrSpecularAlbedo, 1.0f);
         RRDiffuse[group][p] = float4(r.rrDiffuseAlbedo, 1.0f);
     }
@@ -351,25 +339,6 @@ bool ReadRayRegeneration(uint2 pixel, NativeRadianceSample center, uint signal, 
     if (total <= 0.0f) return false;
     result = value / total;
     return true;
-}
-
-float NativeLuminance(float3 color)
-{
-    return dot(color, float3(0.2126f, 0.7152f, 0.0722f));
-}
-
-// Use the same identity/depth gate for all lobes. Direct shadows and glossy
-// highlights need tighter boundaries than noisy diffuse bounce lighting.
-bool CompatibleLobe(NativeRadianceSample a, NativeRadianceSample b, uint signal, float depthLimit)
-{
-    if (!CompatibleNativeSamples(a, b, depthLimit) || a.temporalEligible != b.temporalEligible)
-        return false;
-    if (signal == 2u) return true;
-    const float alignment = dot(a.lighting.normal, b.lighting.normal);
-    if (signal == 0u) return alignment > 0.92f;
-    const float rough = a.lighting.roughness;
-    return alignment > lerp(0.998f, 0.90f, rough) &&
-        abs(rough - b.lighting.roughness) <= lerp(0.025f, 0.12f, rough);
 }
 
 void PublishNativeLighting(uint2 pixel, NativeRadiance r, uint resolved)
@@ -445,86 +414,45 @@ void ReconstructRayGen()
             }
             const bool sampled = (center.lighting.sampleMask & bit) != 0u;
             const uint layout = NativeSignalLayout(signal);
-            const bool direct = signal < 2u;
-            const bool glossy = (signal & 1u) != 0u;
-            const float rough = center.lighting.roughness;
-            // Do not blur fully sampled mirror reflections or sharp specular peaks.
-            if (sampled && glossy && rough < 0.10f) continue;
-            if ((signal == 2u && NativeSamples(1u) == 0u) || (signal == 3u && NativeSamples(2u) == 0u)) continue;
+            if (layout == 0u && signal < 2u) continue;
             const float3 value = GetNativeSignal(center.lighting, signal);
-            const float valueY = NativeLuminance(value);
             float3 sum = sampled ? value : 0.0f;
-            float3 second = sum * sum;
-            float sumY2 = sampled ? valueY * valueY : 0.0f;
+            float3 low = value, high = value;
             float total = sampled ? 1.0f : 0.0f;
             const int radius = layout == 3u ? 3 : ((layout & 2u) != 0u ? 2 : 1);
+            const float filter = signal == 3u && sampled ? smoothstep(0.15f, 0.55f, center.lighting.roughness) : 1.0f;
             [loop] for (int y = -radius; y <= radius; ++y)
             [loop] for (int x = -radius; x <= radius; ++x)
             {
-                if ((x == 0 && y == 0) || (direct && layout == 0u && x != 0 && y != 0)) continue;
+                if ((x == 0 && y == 0) || filter <= 0.0f) continue;
                 const int2 pos = int2(pixel) + int2(x, y);
                 if (any(pos < 0) || any(pos >= int2(Size))) continue;
-                if (!NativeSignalActive(uint2(pos), signal)) continue;
-                // Fetch only the 16-byte guide before accepting this tap. Other
-                // signals, composition payload and motion never enter the kernel.
-                NativeRadianceSample n = (NativeRadianceSample)0;
-                DecodeNativeGuide(n, RawRadiance.Load4(NativeRadianceAddress(uint2(pos))));
-                if ((n.lighting.sampleMask & bit) == 0u || !CompatibleLobe(center, n, signal, RayTuning.y)) continue;
+                const NativeRadianceSample n = LoadNativeRaw(uint2(pos));
+                if ((n.lighting.sampleMask & bit) == 0u || !CompatibleNativeSamples(center, n, RayTuning.y)) continue;
                 if (signal == 3u && total > 0.0f && !CompatibleReflection(center, n)) continue;
                 if (signal == 3u && total == 0.0f) center.lighting.reflectionDistance = n.lighting.reflectionDistance;
-                const float3 v = UnpackRadiance(RawRadiance.Load(NativeSignalAddress(uint2(pos), signal)));
-                const float l = NativeLuminance(v);
-                const float dz = abs(n.distance - center.distance) / max(2.0f, center.distance * RayTuning.y);
-                const float agreement = saturate(dot(center.lighting.normal, n.lighting.normal));
-                float weight = agreement * agreement * saturate(1.0f - dz) / (1.0f + float(x * x + y * y));
-                if (direct && sampled)
-                    weight *= 1.0f - saturate(abs(l - valueY) / max(0.015f, max(l, valueY)));
-                if (weight <= 0.0f) continue;
+                const float3 v = GetNativeSignal(n.lighting, signal);
+                low = total > 0.0f ? min(low, v) : v;
+                high = total > 0.0f ? max(high, v) : v;
+                const float weight = filter * 0.5f * saturate(dot(center.lighting.normal, n.lighting.normal)) / max(1.0f, length(float2(x,y)));
                 sum += v * weight;
-                second += v * v * weight;
-                sumY2 += l * l * weight;
                 total += weight;
             }
-            const float inv = rcp(max(total, 1e-6f));
-            const float3 mean = sum * inv;
-            const float meanY = NativeLuminance(mean);
-            const float sigmaY = sqrt(max(0.0f, sumY2 * inv - meanY * meanY));
-            const float relativeNoise = saturate(sigmaY / max(meanY, 0.015f));
-            const float spread = glossy ? smoothstep(0.1f, 0.6f, rough) : 1.0f;
-            // Direct contrast is often a real shadow edge. Diffuse bounce noise
-            // benefits from a wider estimate at the same relative variance.
-            const float spatial = direct ? 0.35f * (1.0f - relativeNoise) : lerp(0.35f, 1.0f, relativeNoise);
             if (total > 0.0f)
             {
-                SetNativeSignal(center.lighting, signal, sampled ? lerp(value, mean, spatial * spread) : mean);
+                SetNativeSignal(center.lighting, signal, sum / total);
                 center.lighting.sampleMask |= bit;
             }
-            if (historyValid && center.age > 1u && (history.lighting.sampleMask & bit) != 0u &&
-                CompatibleLobe(center, history, signal, RayTuning.z) &&
+            if (historyValid && (history.lighting.sampleMask & bit) != 0u &&
                 (signal != 3u || total == 0.0f || CompatibleReflection(center, history)))
             {
                 const float3 old = GetNativeSignal(history.lighting, signal);
-                if (total > 0.0f)
-                {
-                    const float3 sigma = sqrt(max(0.0f, second * inv - mean * mean));
-                    const float3 pad = sigma * (direct ? 1.0f : 1.75f) + max(0.005f, meanY * 0.025f);
-                    const float3 clipped = clamp(old, max(mean - pad, 0.0f), mean + pad);
-                    const float deviation = abs(NativeLuminance(old) - meanY);
-                    const float tolerance = 2.0f * sigmaY + max(0.0125f, meanY * 0.15f);
-                    const float confidence = 1.0f - smoothstep(tolerance, tolerance * 3.0f, deviation);
-                    const float motionPixels = length(center.motion * float2(Size));
-                    const float stability = rcp(1.0f + motionPixels * (glossy ? 0.05f : 0.01f));
-                    const float ageWeight = float(center.age - 1u) / float(center.age);
-                    const float cap = signal == 0u ? 0.65f : (signal == 1u ? 0.45f : (signal == 2u ? 0.95f : 0.80f));
-                    const float historyWeight = min(ageWeight, cap) * confidence * stability * spread;
-                    SetNativeSignal(center.lighting, signal, lerp(GetNativeSignal(center.lighting, signal), clipped, historyWeight));
-                }
-                else
-                {
-                    SetNativeSignal(center.lighting, signal, old);
-                    if (signal == 3u) center.lighting.reflectionDistance = history.lighting.reflectionDistance;
-                }
+                const float3 pad = max((high - low) * 0.25f, 0.02f);
+                const float weight = float(center.age - 1u) / float(center.age) * filter;
+                SetNativeSignal(center.lighting, signal, total > 0.0f ?
+                    lerp(GetNativeSignal(center.lighting, signal), clamp(old, max(low - pad, 0.0f), high + pad), weight) : old);
                 center.lighting.sampleMask |= bit;
+                if (signal == 3u && total == 0.0f) center.lighting.reflectionDistance = history.lighting.reflectionDistance;
             }
         }
     }

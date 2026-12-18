@@ -1958,8 +1958,10 @@ TEST_CASE("Native radiance history admits bounded consecutive frames", "[dx12][g
 	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 2, false));
 	constexpr auto raw = DX12Native::kNativeRadianceRecordBytes;
 	constexpr auto history = DX12Native::kNativeRadianceHistoryRecordBytes;
-	CHECK(raw == 64u);
-	CHECK(history == 32u);
+	CHECK(DX12Native::kNativeCompositionOffset == 48u);
+	CHECK(DX12Native::kNativeRawGuideBytes == 52u);
+	CHECK(raw == 68u);
+	CHECK(history == 36u);
 	CHECK(AdmitRadianceHistory(2560ull * 1440 * raw, 2560ull * 1440 * history, 0, UINT64_MAX));
 	CHECK_FALSE(AdmitRadianceHistory(3840ull * 2160 * raw, 3840ull * 2160 * history, 0, UINT64_MAX));
 }

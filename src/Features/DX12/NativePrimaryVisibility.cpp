@@ -444,22 +444,24 @@ namespace DX12Native
 			result->filterEnabled = filterEnabled;
 			result->rayTuning = rayTuning;
 			result->cacheTuning = cacheTuning;
-			// Spatial reconstruction and cache inference only require the raw signal buffer.
-			// Never bind a partially allocated history pair after an allocation failure.
+			// Native filtering owns a complete raw + dual-history set. If admission
+			// fails, keep full-density unfiltered lighting instead of filtering spatially.
+			// Inference without reconstruction only consumes raw signals.
 			const bool useRaw = filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
-			if (useRaw && rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes &&
-				tracked <= allowance && rawBytes <= allowance - tracked) {
+			const bool admitted = filterEnabled ?
+				NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance) :
+				(rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes && tracked <= allowance && rawBytes <= allowance - tracked);
+			if (useRaw && admitted) {
 				try {
 					result->scratch = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, rawDesc,
 						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RawRadiance");
-					result->bytes = rawBytes;
-					if (filterEnabled && NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance)) {
+					if (filterEnabled)
 						for (auto& buffer : result->history)
 							buffer = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, historyDesc,
 								D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RadianceHistory");
-						result->bytes += historyBytes * 2;
-					}
+					result->bytes = rawBytes + (filterEnabled ? historyBytes * 2 : 0);
 				} catch (const std::exception&) {
+					result->scratch = nullptr;
 					result->history = {};
 				}
 			}
@@ -1569,11 +1571,8 @@ namespace DX12Native
 								constants.guideFlags |= kNativeFilterEnabled;
 							constants.guidePadding[2] = lighting.sampling.PackLayout();
 							activeSamplingLayout.store(constants.guidePadding[2], std::memory_order_relaxed);
-							if (frame->radiance->history[0]) {
-								constants.guideFlags |= kNativeWriteHistory;
-								if (frame->radiance->previousValid && camera.historyValid)
-									constants.guideFlags |= kNativeRadianceHistoryValid;
-							}
+							if (frame->radiance->history[0] && frame->radiance->previousValid && camera.historyValid)
+								constants.guideFlags |= kNativeRadianceHistoryValid;
 						}
 						if (auto* amd = frame->radiance->amdCache.get(); amd && !amd->failed) {
 							amd->SetOrigin(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z,

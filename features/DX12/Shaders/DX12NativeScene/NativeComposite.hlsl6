@@ -27,7 +27,10 @@ void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
     const uint4 light = ReconstructedLighting[index];
     const uint address = index * kNativeRawGuideBytes;
     NativeRadiance r = (NativeRadiance)0;
-    DecodeNativeComposition(r, RawRadiance.Load4(address + 16u), RawRadiance.Load4(address + 32u));
+    // The guide state occupies byte 16. The separate composition word
+    // follows the packed motion and weight block.
+    const uint composition = RawRadiance.Load(address + kNativeCompositionOffset);
+    DecodeNativeComposition(r, uint4(composition, RawRadiance.Load3(address + 20u)), RawRadiance.Load4(address + 32u));
     r.direct = UnpackRadiance(light.x);
     r.indirect = UnpackRadiance(light.y);
     r.reflected = UnpackRadiance(light.z);

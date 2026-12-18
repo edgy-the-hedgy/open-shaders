@@ -63,6 +63,8 @@ namespace NativeRays
 
 		constexpr uint64_t RawBytes(uint32_t width, uint32_t height) const
 		{
+			// Keep the full-resolution 52-byte guide and composition payload even
+			// when individual lighting planes use sparse sampling.
 			uint64_t bytes = uint64_t(width) * height * DX12Native::kNativeRawGuideBytes;
 			for (std::size_t i = 0; i < quarter.size(); ++i) {
 				uint64_t w = width, h = height;
