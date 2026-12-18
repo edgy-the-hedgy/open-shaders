@@ -1,4 +1,7 @@
 #include "NativePrimaryVisibility.h"
+#include "NativePipelineStartup.h"
+#include "../Upscaling.h"
+#include "../Upscaling/DX12SwapChain.h"
 #include "NativeProjectionPolicy.h"
 #include "../NativeRays/LightPublication.h"
 #include "../NativeRays/RadianceHistoryPolicy.h"
@@ -300,7 +303,10 @@ namespace DX12Native
 					{ D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig }
 				};
 				const D3D12_STATE_OBJECT_DESC description{ D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, subobjects };
-				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
+				{
+					ZoneScopedN("FullNative::CreateDXRStateObject");
+					DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
+				}
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
 				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
@@ -314,9 +320,6 @@ namespace DX12Native
 				table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
 					CD3DX12_RESOURCE_DESC::Buffer(records.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
 				Util::WriteNativeUpload(table.get(), records.data(), records.size());
-				if (!staticOnly)
-					for (uint32_t index = 0; index < NativeComposite::ComputePasses::Count; ++index)
-						composite.InitializePass(device, root.get(), rootHash, kMaxBytecodeBytes, index);
 			}
 
 			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, PrimaryPass pass = PrimaryPass::Visibility) const
@@ -334,11 +337,123 @@ namespace DX12Native
 			}
 		};
 
+		// Only immutable programs survive scene resets. The staged set is
+		// private to a single compilation generation until the last task succeeds.
+		struct Programs
+		{
+			winrt::com_ptr<ID3D12Device> device;
+			std::shared_ptr<Pipeline> visibility, early;
+			SkinningPipeline skinning;
+		};
+
+		struct ProgramStore
+		{
+			std::mutex mutex;
+			uint64_t generation = 1;
+			std::shared_ptr<Programs> staging;
+			std::atomic<std::shared_ptr<const Programs>> ready;
+		};
+
+		// The shader cache is shut down explicitly by the plugin. Keep the
+		// synchronization object alive through late singleton destructors.
+		ProgramStore& ProgramCache()
+		{
+			static auto* const store = new ProgramStore;
+			return *store;
+		}
+		constexpr uint32_t kStartupPassCount = 3 + NativeComposite::ComputePasses::Count;
+	}
+
+	uint32_t StartupPipelineTaskCount()
+	{
+		auto device = globals::features::upscaling.dx12SwapChain.d3d12Device;
+		if (!device || GpuDeviceRemoved(device.get()))
+			return 0;
+		auto& cache = ProgramCache();
+		std::scoped_lock lock(cache.mutex);
+		if (!cache.staging || cache.staging->device.get() != device.get()) {
+			cache.staging = std::make_shared<Programs>();
+			cache.staging->device = std::move(device);
+		}
+		return kStartupPassCount;
+	}
+
+	void InvalidateStartupPipelines(uint64_t generation)
+	{
+		auto& cache = ProgramCache();
+		std::shared_ptr<Programs> pending;
+		std::shared_ptr<const Programs> active;
+		{
+			std::scoped_lock lock(cache.mutex);
+			if (generation <= cache.generation)
+				return;
+			cache.generation = generation;
+			pending = std::move(cache.staging);
+			active = cache.ready.exchange({}, std::memory_order_acq_rel);
+		}
+		// Never take the driver-creation path under a lifecycle lock. Frame,
+		// pose and early traversal leases keep referenced programs fence-safe.
+	}
+
+	SkinningPipeline AcquireNativeSkinning(ID3D12Device* device)
+	{
+		const auto active = ProgramCache().ready.load(std::memory_order_acquire);
+		return active && active->device.get() == device ? active->skinning : SkinningPipeline{};
+	}
+
+	bool PrepareStartupPipeline(uint32_t index, uint64_t generation)
+	{
+		ZoneScopedN("FullNative::PrepareStartupPipeline");
+		auto& cache = ProgramCache();
+		std::shared_ptr<Programs> programs;
+		{
+			std::scoped_lock lock(cache.mutex);
+			if (generation != cache.generation || !cache.staging || index >= kStartupPassCount)
+				return false;
+			programs = cache.staging;
+		}
+		try {
+			auto device = programs->device.as<ID3D12Device5>();
+			if (GpuDeviceRemoved(device.get()))
+				throw std::runtime_error("Native pipeline device removed");
+			if (index == 0) {
+				programs->visibility = std::make_shared<Pipeline>(device.get());
+			} else if (index == 1) {
+				try {
+					programs->early = std::make_shared<Pipeline>(device.get(), true);
+				} catch (const std::exception& e) {
+					logger::warn("[Full Native] Static overlap unavailable: {}", e.what());
+				}
+			} else if (index == 2) {
+				programs->skinning = NativeCharacterCasters::CreateSkinning(device.get(), true);
+			} else {
+				auto& main = *programs->visibility;
+				main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 3);
+			}
+			std::scoped_lock lock(cache.mutex);
+			if (generation != cache.generation || programs != cache.staging)
+				return false;
+			if (index + 1 == kStartupPassCount) {
+				cache.ready.store(programs, std::memory_order_release);
+				cache.staging.reset();
+			}
+			return true;
+		} catch (const std::exception& error) {
+			logger::error("[Full Native] Pipeline task {} failed: {}", index + 1, error.what());
+			std::scoped_lock lock(cache.mutex);
+			if (programs == cache.staging)
+				cache.staging.reset();
+			return false;
+		}
+	}
+
+	namespace
+	{
 		// Independent recording ownership lets the final command list use the
 		// same visibility allocation immediately, without resetting a live allocator.
 		struct StaticTraversal
 		{
-			Pipeline rays;
+			std::shared_ptr<const Pipeline> rays;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 			winrt::com_ptr<ID3D12Resource> constants, target;
@@ -349,7 +464,7 @@ namespace DX12Native
 			NativeComposite::Extent extent{};
 			bool failed = false;
 
-			StaticTraversal(ID3D12Device5* device, D3D12_COMMAND_LIST_TYPE type) : rays(device, true)
+			StaticTraversal(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std::shared_ptr<const Pipeline> program) : rays(std::move(program))
 			{
 				DX::ThrowIfFailed(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.put())));
 				DX::ThrowIfFailed(device->CreateCommandList(0, type, allocator.get(), nullptr, IID_PPV_ARGS(commands.put())));
@@ -387,11 +502,11 @@ namespace DX12Native
 				Util::WriteNativeUpload(constants.get(), &data, sizeof(data));
 				DX::ThrowIfFailed(allocator->Reset());
 				DX::ThrowIfFailed(commands->Reset(allocator.get(), nullptr));
-				commands->SetComputeRootSignature(rays.root.get());
+				commands->SetComputeRootSignature(rays->root.get());
 				commands->SetComputeRootConstantBufferView(0, constants->GetGPUVirtualAddress());
 				commands->SetComputeRootShaderResourceView(1, scene->acceleration->GetGPUVirtualAddress());
 				commands->SetComputeRootUnorderedAccessView(2, target->GetGPUVirtualAddress());
-				rays.Dispatch(commands.get(), extent.width, extent.height);
+				rays->Dispatch(commands.get(), extent.width, extent.height);
 				const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(target.get());
 				commands->ResourceBarrier(1, &ordered);
 				DX::ThrowIfFailed(commands->Close());
@@ -1156,7 +1271,8 @@ namespace DX12Native
 	struct PrimaryVisibility::State
 	{
 		GraphicsBackend backend;
-		std::shared_ptr<Pipeline> pipeline;
+		std::shared_ptr<const Programs> programs;
+		std::shared_ptr<const Pipeline> pipeline;
 		std::shared_ptr<StaticTraversal> early;
 		std::atomic<uint64_t> staticOffers{ 0 }, staticReuses{ 0 }, staticSkips{ 0 };
 		std::shared_ptr<RadianceHistory> radiance;
@@ -1177,7 +1293,7 @@ namespace DX12Native
 		std::atomic<uint32_t> clusteredLights{ 0 }, clusterOverflow{ 0 }, overfullCells{ 0 };
 		bool lightInventoryPresent = false, previousCacheOverlay = false;
 		std::atomic<bool> busy{ false };
-		bool warned = false, pipelineUnavailable = false, retrySlot = false;
+		bool warned = false, earlyUnavailable = false, retrySlot = false;
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
@@ -1189,7 +1305,8 @@ namespace DX12Native
 		std::atomic<bool> amdFrozen{ false };
 		std::array<std::atomic<uint32_t>, 4> cacheCounters{};
 
-		explicit State(const GraphicsBackend& value) : backend(value) {}
+		State(const GraphicsBackend& value, std::shared_ptr<const Programs> compiled) :
+			backend(value), programs(std::move(compiled)), pipeline(programs->visibility) {}
 		~State()
 		{
 			if (early && early->readyValue && !GpuFenceRetired(early->fence.get(), early->readyValue)) {
@@ -1252,7 +1369,7 @@ namespace DX12Native
 					characters->surfaces.empty() || (scene && characters->scope != scene->scope)))
 					characters.reset();
 				// Missing scene data is an explicit native diagnostic image, not raster fallback.
-				const bool traversal = requestedTraversal && !pipelineUnavailable && (scene || characters);
+				const bool traversal = requestedTraversal && pipeline && (scene || characters);
 				if (requestedTraversal && !traversal)
 					++unavailable;
 				std::shared_ptr<Frame>* available = nullptr;
@@ -1326,19 +1443,12 @@ namespace DX12Native
 						return;
 					}
 				}
-				if (traversal && !pipeline) {
+				if (traversal && !early && !earlyUnavailable && programs->early) {
 					try {
-						winrt::com_ptr<ID3D12Device5> dxr;
-						DX::ThrowIfFailed(device->QueryInterface(IID_PPV_ARGS(dxr.put())));
-						pipeline = std::make_shared<Pipeline>(dxr.get());
-						try {
-							early = std::make_shared<StaticTraversal>(dxr.get(), backend.commandQueue->GetDesc().Type);
-						} catch (const std::exception& e) {
-							logger::warn("[NativeVisibility] Static overlap disabled: {}", e.what());
-						}
-					} catch (...) {
-						pipelineUnavailable = true; // Retry only after explicit diagnostic/session reset.
-						throw;
+						early = std::make_shared<StaticTraversal>(device, backend.commandQueue->GetDesc().Type, programs->early);
+					} catch (const std::exception& e) {
+						earlyUnavailable = true;
+						logger::warn("[NativeVisibility] Static traversal allocator unavailable: {}", e.what());
 					}
 				}
 				frame->readyValue = 0; // Slot ownership and prior producer completion were checked above.
@@ -1971,7 +2081,7 @@ namespace DX12Native
 		// Never queue speculative work behind a previous recording or reserve
 		// another full-resolution image. Startup and saturation use the normal path.
 		const auto current = state.load(std::memory_order_acquire);
-		if (!current || !scene || !scene->acceleration || !scene->producerFence || !scene->inputs ||
+		if (!current || current->programs != ProgramCache().ready.load(std::memory_order_acquire) || !scene || !scene->acceleration || !scene->producerFence || !scene->inputs ||
 			!camera.renderExtent.Valid() || format == DXGI_FORMAT_UNKNOWN || globals::game::quitGame ||
 			!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue) ||
 			current->busy.exchange(true, std::memory_order_acq_rel))
@@ -2019,8 +2129,11 @@ namespace DX12Native
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		auto current = state.load(std::memory_order_acquire);
-		if (!current) {
-			current = std::make_shared<State>(backend);
+		const auto programs = ProgramCache().ready.load(std::memory_order_acquire);
+		if (!programs || programs->device.get() != backend.d3d12Device.get())
+			return;
+		if (!current || current->programs != programs || current->backend.commandQueue.get() != backend.commandQueue.get()) {
+			current = std::make_shared<State>(backend, programs);
 			state.store(current, std::memory_order_release);
 		}
 		// The pre-upscale owner freezes a single immutable scene per frame.

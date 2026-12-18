@@ -319,6 +319,7 @@ bool OverlayRenderer::ShouldSkipRendering()
 #endif
 
 	return !(shaderCache->IsCompiling() ||
+			 (!hide && shaderCache->GetNativePipelineProgress().failed) ||
 			 s_featureShadersPending ||
 			 Menu::GetSingleton()->IsOpen() ||
 			 Menu::GetSingleton()->openFade > 0.0f ||
@@ -415,6 +416,8 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 	const float scale = Util::GetUIScale();
 	const float pos = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * scale;
 
+	const auto native = shaderCache->GetNativePipelineProgress();
+	const bool showFailure = !hide && (failed || native.failed);
 	uint64_t totalShaders = shaderCache->GetTotalTasks();
 	uint64_t compiledShaders = shaderCache->GetCompletedTasks();
 
@@ -431,7 +434,7 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 	uint32_t effectFailed = 0;
 #endif
 
-	const ImVec4 accent = (failed && !hide) || effectFailed ? themeSettings.StatusPalette.Error :
+	const ImVec4 accent = showFailure || effectFailed ? themeSettings.StatusPalette.Error :
 	                      renderDocAvailable                ? themeSettings.StatusPalette.Warning :
 	                                                          themeSettings.StatusPalette.InfoColor;
 
@@ -439,13 +442,13 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 	const bool showFeatureProgress = s_featureShadersPending && !(globals::game::isVR && shaderCache->backgroundCompilation &&
 																	Menu::GetSingleton()->GetSettings().HideCompilationHUDInVR);
 
-	if (shaderCache->IsCompiling()) {
+	if (shaderCache->IsFXCCompiling() || native.compiling) {
 		// VR immersion: suppress only the routine background-compile readout; the
 		// blocking-compile path and anything exceptional still show below.
 		const bool hideRoutineHud = globals::game::isVR && shaderCache->backgroundCompilation &&
 		                            Menu::GetSingleton()->GetSettings().HideCompilationHUDInVR;
 		const bool hasExceptionalInfo = shaderCache->IsDiskCacheHeld() || shaderCache->HasFeatureSetChanges() || FeatureIssues::CountLoadFailures() > 0 ||
-		                                (failed && !hide) || effectFailed || renderDocAvailable || state->IsDeveloperMode();
+		                                showFailure || effectFailed || renderDocAvailable || state->IsDeveloperMode();
 		if (hideRoutineHud && !hasExceptionalInfo)
 			return;
 
@@ -454,7 +457,12 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 			return;
 		}
 		const float barWidth = ImGui::CalcItemWidth();
-		if (!hideRoutineHud) {
+		if (native.compiling && native.total > 0) {
+			const float percent = static_cast<float>(native.completed) / static_cast<float>(native.total);
+			const auto progress = fmt::format("{}/{} ({:2.1f}%)", native.completed, native.total, 100 * percent);
+			ImGui::TextUnformatted(T("overlay.compiling_dx12", "Compiling DX12 pipelines"));
+			DrawShaderProgressBar(percent, barWidth, progress.c_str());
+		} else if (!hideRoutineHud) {
 			std::string compilePrefix = shaderCache->backgroundCompilation ? T("overlay.background_prefix", "Background ") : "";
 			std::string shaderStats = shaderCache->GetShaderStatsString(!state->IsDeveloperMode());
 			auto progressTitle = std::vformat(T("overlay.compiling_shaders", "{}Compiling Shaders: {}"),
@@ -516,7 +524,7 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 				ImGui::Text(T("overlay.slow_shaders", "Slow shaders: %llu (very slow: %llu)"), slow, verySlow);
 			}
 		}
-		if (!shaderCache->backgroundCompilation && shaderCache->menuLoaded) {
+		if (!native.compiling && !shaderCache->backgroundCompilation && shaderCache->menuLoaded) {
 			const char* skipKeyName = keyIdToString(Menu::GetSingleton()->GetSettings().SkipCompilationKey);
 			auto skipShadersText = std::vformat(
 				T("overlay.skip_compilation", "Press {} to proceed without completing shader compilation. "),
@@ -537,7 +545,7 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 		return;
 	}
 
-	if ((failed && !hide) || effectFailed) {
+	if (showFailure || effectFailed) {
 		if (!BeginShaderStatusCard(ImVec2(pos, pos))) {
 			EndShaderStatusCard(accent);
 			return;
@@ -545,7 +553,11 @@ void OverlayRenderer::RenderShaderCompilationStatus(const std::function<const ch
 
 		if (showFeatureProgress)
 			DrawFeatureShaderProgress();
-		DrawShaderCompilationFailures(failed, themeSettings);
+		if (native.failed && !hide)
+			ImGui::TextColored(themeSettings.StatusPalette.Error, "%s",
+				T("overlay.dx12_pipeline_failed", "DX12 pipeline preparation failed. Check OpenShaders.log and reload shaders."));
+		if (failed && !hide)
+			DrawShaderCompilationFailures(failed, themeSettings);
 #if defined(ENABLE_EFFECTS11)
 		DrawEffects11Errors(themeSettings);
 #endif

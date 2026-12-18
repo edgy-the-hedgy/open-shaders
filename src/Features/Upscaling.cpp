@@ -5,6 +5,7 @@
 #include "../I18n/I18n.h"
 #include "Deferred.h"
 #include "Features/DX12/DX12Control.h"
+#include "ShaderCache.h"
 #include "Features/NativeComposite/NativeComposite.h"
 #include "HDRDisplay.h"
 #include "Hooks.h"
@@ -1747,6 +1748,11 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 
 bool Upscaling::IsNativeCompatibilityView() const
 {
+	// Keep live menu/compatibility output until this shader generation has
+	// finished. The first world frame never compiles a pipeline on demand.
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative &&
+		(!globals::shaderCache || !globals::shaderCache->IsNativePipelineReady()))
+		return true;
 	const auto* state = globals::state;
 	return !state || state->IsMainOrLoadingMenuOpen() || State::IsNativePreviewOpen() || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
 }

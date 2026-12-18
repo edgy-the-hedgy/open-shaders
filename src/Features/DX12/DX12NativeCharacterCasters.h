@@ -11,6 +11,8 @@
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
 #include "GraphicsBackend.h"
+#include "NativePipelineStartup.h"
+#include "NativePipelineCache.h"
 #include "GraphicsInterop.h"
 #include "NativeCasterBounds.h"
 #include "NativeGeometryPolicy.h"
@@ -1159,44 +1161,65 @@ namespace DX12Native
 			TracyPlot("DX12.Characters.StagedBytes", int64_t(stagedBytes));
 		}
 
-		void Initialize(const GraphicsBackend& backend)
+	public:
+		static SkinningPipeline CreateSkinning(ID3D12Device* device, bool native)
 		{
-			if (pipeline) {
-				if (owner.d3d12Device.get() != backend.d3d12Device.get() ||
-					owner.commandQueue.get() != backend.commandQueue.get())
-					throw std::runtime_error("Character caster device changed");
-				return;
-			}
-			auto* device = backend.d3d12Device.get();
-			const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" /
-				(renderingMetadata ? "CharacterSkinningNative.dxil" : "CharacterSkinning.dxil"), 16 * VideoMemoryBudget::kMiB);
 			CD3DX12_ROOT_PARAMETER params[6];
 			params[0].InitAsShaderResourceView(0);
 			params[1].InitAsShaderResourceView(1);
 			params[2].InitAsUnorderedAccessView(0);
 			params[3].InitAsConstants(1, 0);
-			if (renderingMetadata) {
+			if (native) {
 				params[4].InitAsShaderResourceView(2);
 				params[5].InitAsUnorderedAccessView(1);
 			}
-			const CD3DX12_ROOT_SIGNATURE_DESC desc(renderingMetadata ? 6u : 4u, params);
+			const CD3DX12_ROOT_SIGNATURE_DESC desc(native ? 6u : 4u, params);
 			winrt::com_ptr<ID3DBlob> blob, errors;
-			winrt::com_ptr<ID3D12RootSignature> newRoot;
-			winrt::com_ptr<ID3D12PipelineState> newPipeline;
-			winrt::com_ptr<ID3D12Fence> newFence, newMoverFence;
+			SkinningPipeline result;
 			DX::ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()));
-			DX::ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(newRoot.put())));
-			D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-			pso.pRootSignature = newRoot.get();
-			pso.CS = { shader.data(), shader.size() };
-			DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(newPipeline.put())));
+			DX::ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(result.root.put())));
+			if (native) {
+				result.state = LoadNativeCompute(device, result.root.get(), PipelineFingerprint(blob->GetBufferPointer(), blob->GetBufferSize()),
+					"CharacterSkinningNative.dxil", 16 * VideoMemoryBudget::kMiB);
+			} else {
+				const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" /
+					"CharacterSkinning.dxil", 16 * VideoMemoryBudget::kMiB);
+				D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+				pso.pRootSignature = result.root.get();
+				pso.CS = { shader.data(), shader.size() };
+				DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(result.state.put())));
+			}
+			return result;
+		}
+
+	private:
+		bool Initialize(const GraphicsBackend& backend)
+		{
+			auto* device = backend.d3d12Device.get();
+			if (pipeline && (owner.d3d12Device.get() != device || owner.commandQueue.get() != backend.commandQueue.get()))
+				throw std::runtime_error("Character caster device changed");
+			if (pipeline && !renderingMetadata)
+				return true;
+			auto program = renderingMetadata ? AcquireNativeSkinning(device) : CreateSkinning(device, false);
+			if (!program.state)
+				return false;
+			if (pipeline) {
+				// In-flight poses retain the previous revision with their own fence.
+				if (pipeline.get() != program.state.get()) {
+					root = std::move(program.root);
+					pipeline = std::move(program.state);
+				}
+				return true;
+			}
+			winrt::com_ptr<ID3D12Fence> newFence, newMoverFence;
 			DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(newFence.put())));
 			DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(newMoverFence.put())));
 			owner = backend;
-			root = std::move(newRoot);
-			pipeline = std::move(newPipeline);
+			root = std::move(program.root);
+			pipeline = std::move(program.state);
 			completion = std::move(newFence);
 			moverCompletion = std::move(newMoverFence);
+			return true;
 		}
 
 	public:
@@ -1656,7 +1679,8 @@ namespace DX12Native
 			input.attempted = true;
 			input.interval = interval;
 			try {
-				Initialize(backend);
+				if (!Initialize(backend))
+					return;
 				if (completion->GetCompletedValue() == UINT64_MAX)
 					return;
 				auto& slots = actorSlots[group];
@@ -2258,7 +2282,8 @@ namespace DX12Native
 				return;
 			std::shared_ptr<CharacterCasterFrame>* attempted = nullptr;
 			try {
-				Initialize(backend);
+				if (!Initialize(backend))
+					return;
 				auto device = backend.d3d12Device.try_as<ID3D12Device5>();
 				if (!device || moverCompletion->GetCompletedValue() == UINT64_MAX)
 					return;

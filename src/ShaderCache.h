@@ -6,6 +6,7 @@
 #include <efsw/efsw.hpp>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -630,6 +631,17 @@ namespace SIE
 
 		/** @brief Returns true if any shader compilation tasks are in progress. */
 		bool IsCompiling();
+		bool IsFXCCompiling();
+		struct NativePipelineProgress
+		{
+			uint32_t completed = 0, total = 0;
+			bool failed = false, compiling = false;
+		};
+		void BeginNativePipelineStartup();
+		void RequestNativePipelinePreparation();
+		bool IsNativePipelineReady() const;
+		NativePipelineProgress GetNativePipelineProgress() const;
+		void RequestNativeShaderReload() { pendingNativeReload.store(true, std::memory_order_release); }
 		// Read-only telemetry; the native executor never participates in shader admission.
 		uint32_t GetDispatchedCompilationCount() const { return compilationSet.dispatchedTasksInFlight.load(std::memory_order_relaxed); }
 		/** @brief True if a_taskGeneration is set and predates the live generation -- mirrors
@@ -1477,6 +1489,22 @@ namespace SIE
 		bool useFileWatcher = false;
 		// Set by RequestClear() (file-watcher thread), drained by ProcessPendingClear() (render thread).
 		std::atomic<bool> pendingClear{ false };
+
+		enum class NativePhase : uint8_t { Inactive, Waiting, Compiling, Ready, Failed, Cancelled, Stopped };
+		struct NativeStartup
+		{
+			mutable std::mutex mutex;
+			std::atomic<NativePhase> phase{ NativePhase::Inactive };
+			uint64_t generation = 1;
+			uint32_t completed = 0, total = 0;
+			int64_t start = 0, fxcFinished = 0;
+			const void* device = nullptr;  // Render thread identity only.
+		};
+		NativeStartup nativeStartup;
+		std::atomic<bool> pendingNativeReload{ false };
+		void AdvanceNativePipelineStartup();
+		void InvalidateNativePipelineStartup(NativePhase next);
+		std::optional<int> CompileNativePipeline(uint64_t generation);
 
 		std::stop_source ssource;
 		std::mutex vertexShadersMutex;

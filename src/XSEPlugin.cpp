@@ -1,6 +1,7 @@
 #include "BuildInfo.h"
 #include "Compatibility.h"
 #include "Deferred.h"
+#include "Features/DX12/DX12Control.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
@@ -155,8 +156,12 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 
 				auto shaderCache = globals::shaderCache;
 				shaderCache->menuLoaded = true;
+				if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+					shaderCache->BeginNativePipelineStartup();
 
-				while (shaderCache->IsCompiling() && !shaderCache->backgroundCompilation && !globals::game::quitGame) {
+				// Keep drawing the main menu while the driver works. A cached FXC
+				// startup may not have had its first presentation yet.
+				while (shaderCache->IsFXCCompiling() && !shaderCache->backgroundCompilation && !globals::game::quitGame) {
 					std::this_thread::sleep_for(100ms);
 				}
 
