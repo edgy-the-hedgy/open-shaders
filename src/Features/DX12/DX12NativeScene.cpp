@@ -1728,6 +1728,20 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (fullNative && (NativeMaterials::IsWaterProperty(geometryRuntime.shaderProperty.get()) || NativeMaterials::IsEffectProperty(geometryRuntime.shaderProperty.get()))) {
 		const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 		if (scope && !geometry.GetAppCulled()) {
+			if (NativeMaterials::IsEffectProperty(geometryRuntime.shaderProperty.get())) {
+				// An attached weapon effect is captured with its rig. Publishing it
+				// as an unmasked world mover can expose a hidden third-person clone.
+				bool read = false;
+				auto* reference = Util::FindSceneOwner(&geometry, false, &read, NativeGeometry::kSceneOwnerDepth, true);
+				const auto* player = globals::game::player;
+				if ((read && reference && reference->IsActor() && NativeGeometry::IsUnderRoot(&geometry, reference->Get3D(false))) ||
+					(player && (NativeGeometry::IsUnderRoot(&geometry, player->Get3D(true)) ||
+						NativeGeometry::IsUnderRoot(&geometry, player->Get3D(false))))) {
+					if (characterCasters)
+						characterCasters->ExcludeRigidMover(geometry, frame, scope);
+					return;
+				}
+			}
 			if (!characterCasters)
 				characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(true);
 			const DX12Native::GeometryParticipation translucent{ true, false, DX12Native::GeometryRejection::None };

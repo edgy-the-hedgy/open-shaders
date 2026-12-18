@@ -475,7 +475,7 @@ float NextLayerT(float t)
     return asfloat(asuint(t) + 1u);
 }
 
-float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float distance)
+float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool cameraContinuation, out float distance)
 {
     const float3 direction = ray.Direction;
     // Only transparent hits need deferred evaluation. RGB blend factors
@@ -491,7 +491,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     const uint layerLimit = clamp(uint(TransportTuning.y), 1u, 16u);
     [loop] for (uint layer = 0u; layer <= layerLimit; ++layer)
     {
-        const uint receiverMask = kDynamicReceiver | (startDistance > 0.0f ? kDynamicViewModel : kDynamicWorldBody);
+        const uint receiverMask = kDynamicReceiver | (cameraContinuation ? kDynamicViewModel : kDynamicWorldBody);
         const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false);
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
         if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface) break;
@@ -545,12 +545,12 @@ float3 ContinueCameraRay(RayDesc ray, float startDistance)
     ray.TMin = NextLayerT(startDistance);
     if (ray.TMin >= ray.TMax) return SkyRadiance(ray.Direction);
     float distance;
-    return LayeredRadiance(ray, true, startDistance, distance);
+    return LayeredRadiance(ray, true, startDistance, true, distance);
 }
 
 float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
 {
-    return LayeredRadiance(SecondaryRay(p, normal, direction, reach), shadows, 0.0f, distance);
+    return LayeredRadiance(SecondaryRay(p, normal, direction, reach), shadows, 0.0f, false, distance);
 }
 
 float2 PixelRandom(uint2 pixel, uint sampleIndex)

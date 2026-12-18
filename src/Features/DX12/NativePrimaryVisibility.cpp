@@ -578,6 +578,35 @@ namespace DX12Native
 			std::vector<uint32_t> alphaPaths;
 		};
 
+		// A shared actor object may be present in several disjoint ray domains.
+		// Shell layers share the same source object but have distinct motion.
+		struct ActorHistoryKey
+		{
+			uintptr_t object;
+			uint32_t actor, slot, shell;
+			CharacterSurface::Kind domain;
+
+			bool operator==(const ActorHistoryKey&) const = default;
+			uint64_t Hash() const
+			{
+				uint64_t key = (uint64_t(object) ^ (uint64_t(actor) << 32)) * 0x9e3779b97f4a7c15ull;
+				key = (key ^ slot) * 0xd6e8feb86659fd93ull;
+				return (key ^ (uint64_t(shell) << 8u) ^ uint64_t(domain)) * 0x9e3779b97f4a7c15ull;
+			}
+			static ActorHistoryKey From(const CharacterSurface& surface, const auto& mesh)
+			{
+				ActorHistoryKey key{ mesh.objectIdentity, mesh.actorIdentity, mesh.equipmentSlot, 0u, surface.kind };
+				if constexpr (requires { mesh.shellIndex; })
+					key.shell = mesh.shellIndex;
+				return key;
+			}
+		};
+
+		struct ActorHistoryHash
+		{
+			size_t operator()(const ActorHistoryKey& key) const noexcept { return size_t(key.Hash()); }
+		};
+
 		struct RenderedActorPart
 		{
 			const CharacterSurface* surface = nullptr;
@@ -589,7 +618,7 @@ namespace DX12Native
 					mesh.localTopology && mesh.localTopology == part->localTopology &&
 					mesh.actorIdentity && mesh.actorIdentity == part->actorIdentity &&
 					mesh.equipmentSlot == part->equipmentSlot && mesh.nameIdentity == part->nameIdentity &&
-					mesh.sourceVertices == part->sourceVertices && mesh.bindPose == part->bindPose &&
+					mesh.HistorySource() == part->HistorySource() && mesh.bindPose == part->bindPose &&
 					mesh.primitiveCount == part->primitiveCount && mesh.vertexCount == part->vertexCount &&
 					NativeGeometry::ValidDynamicRange(part->firstVertex, part->vertexCount, surface->vertexCount);
 			}
@@ -619,7 +648,7 @@ namespace DX12Native
 			// Match against the preceding rendered publication, not an earlier
 			// same-frame TLAS. Index once instead of scanning for every mover.
 			std::unordered_map<uintptr_t, const CharacterSurface*> previousMovers;
-			std::unordered_map<uintptr_t, RenderedActorPart> previousParts;
+			std::unordered_map<ActorHistoryKey, RenderedActorPart, ActorHistoryHash> previousParts;
 			if (previous && previous->scope == characters->scope) {
 				for (const auto& candidate : previous->surfaces) {
 					if (candidate.kind == CharacterSurface::Kind::RigidMover) {
@@ -633,7 +662,7 @@ namespace DX12Native
 					for (const auto& part : *candidate.partRecords) {
 						if (!part.objectIdentity || !part.localTopology)
 							continue;
-						const auto [found, unique] = previousParts.try_emplace(part.objectIdentity, RenderedActorPart{ &candidate, &part });
+						const auto [found, unique] = previousParts.try_emplace(ActorHistoryKey::From(candidate, part), RenderedActorPart{ &candidate, &part });
 						if (!unique)
 							found->second = {}; // Ambiguous ownership cannot supply motion.
 					}
@@ -682,8 +711,9 @@ namespace DX12Native
 					record.triangleCount = part.primitiveCount;
 					record.vertexCount = source.vertexCount;
 					record.flags = kGeometryHasTriangles;
+					const auto historyKey = ActorHistoryKey::From(source, part);
 					if (source.kind != CharacterSurface::Kind::RigidMover) {
-						const auto candidate = previousParts.find(part.objectIdentity);
+						const auto candidate = previousParts.find(historyKey);
 						if (candidate != previousParts.end() && candidate->second.Matches(source, part)) {
 							record.previousPositionBuffer = bufferIndex(candidate->second.surface->renderPositions.get());
 							record.previousFirstVertex = candidate->second.part->firstVertex;
@@ -697,10 +727,9 @@ namespace DX12Native
 						record.flags |= kGeometryHasPreviousPositions;
 					}
 					// A recycled geometry address must not inherit history from a different mesh.
-					const auto identity = uint64_t(part.objectIdentity) ^ (uint64_t(part.sourceVertices) * 0x9e3779b97f4a7c15ull) ^
+					const auto identity = historyKey.Hash() ^ (uint64_t(part.HistorySource()) * 0x9e3779b97f4a7c15ull) ^
 						(uint64_t(part.vertexCount) << 32) ^ uint64_t(part.primitiveCount) ^
-						(part.localTopology * 0xd6e8feb86659fd93ull) ^ source.deformationTopology ^
-						(uint64_t(part.actorIdentity) << 32) ^ uint64_t(part.equipmentSlot);
+						(part.localTopology * 0xd6e8feb86659fd93ull) ^ source.deformationTopology;
 					record.stableIdentityLow = uint32_t(identity);
 					record.stableIdentityHigh = uint32_t(identity >> 32);
 					record.transform = source.transform;

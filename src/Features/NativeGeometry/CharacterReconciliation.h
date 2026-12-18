@@ -119,12 +119,20 @@ namespace NativeGeometry
 				a.sourceVertices && a.sourceVertices == b.sourceVertices && a.sourcePose == b.sourcePose &&
 				(a.material.diffusePath == b.material.diffusePath || a.material.diffusePath.empty() || b.material.diffusePath.empty());
 			if (a.objectIdentity == b.objectIdentity || samePlacement) {
-				const auto rank = [](const auto& p) { return unsigned(p.activeEquipment) * 4u +
-					unsigned(bool(p.attributes)) * 2u + unsigned(!p.material.diffusePath.empty()); };
+				// For equivalent geometry, favor available authored data. Slot
+				// ownership alone must not replace a textured mesh with a dud.
+				if (!a.material.diffusePath.empty() && !b.material.diffusePath.empty() &&
+					a.objectIdentity != b.objectIdentity && a.activeEquipment == b.activeEquipment) {
+					if constexpr (requires { a.material.identity; })
+						if (a.material.identity != b.material.identity)
+							return false; // Preserve intentional layered materials.
+				}
+				const auto rank = [](const auto& p) { return unsigned(!p.material.diffusePath.empty()) * 4u +
+					unsigned(bool(p.attributes)) * 2u + unsigned(p.activeEquipment); };
 				return rank(a) < rank(b) || (rank(a) == rank(b) && j < i);
 			}
 			return !a.activeEquipment && b.activeEquipment && a.nameIdentity && a.nameIdentity == b.nameIdentity &&
-				(!b.material.diffusePath.empty() || a.material.diffusePath.empty());
+				(a.material.diffusePath.empty() || a.material.diffusePath == b.material.diffusePath);
 		});
 	}
 
