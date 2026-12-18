@@ -668,7 +668,7 @@ namespace DX12Native
 			NativeRays::RadianceCacheMode cacheRequested = NativeRays::RadianceCacheMode::Off;
 			std::unique_ptr<NativeRays::AmdRadianceCache> amdCache;
 			std::unique_ptr<RayRegeneration> regeneration;
-			bool regenerationRequested = false, filterEnabled = true, diffusionRequested = false;
+			bool regenerationRequested = false, filterEnabled = true;
 			std::array<float, 4> rayTuning{};
 			std::array<float, 6> cacheTuning{};
 			std::array<float, 12> transportTuning{};
@@ -700,10 +700,8 @@ namespace DX12Native
 			result->cacheTuning = cacheTuning;
 			// Native filtering owns a complete raw + dual-history set. If admission
 			// fails, keep full-density unfiltered lighting instead of filtering spatially.
-			// Inference without reconstruction only consumes raw signals.
-			result->diffusionRequested = globals::features::subsurfaceScattering.nativeDiffusionEnabled;
-			const bool useRaw = result->diffusionRequested ||
-				filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
+			// Skin diffusion alone reuses the primary visibility record.
+			const bool useRaw = filterEnabled || regenerationRequested || cacheRequested == NativeRays::RadianceCacheMode::AmdFsr;
 			const bool admitted = filterEnabled ?
 				NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, tracked, allowance) :
 				(rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes && tracked <= allowance && rawBytes <= allowance - tracked);
@@ -1753,7 +1751,6 @@ namespace DX12Native
 					if (retryHistory || !radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache ||
 						radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration ||
 						radiance->filterEnabled != lighting.nativeReconstruction ||
-						radiance->diffusionRequested != globals::features::subsurfaceScattering.nativeDiffusionEnabled ||
 						(amdMode && radiance->cacheTuning[3] != lighting.cacheTuning[3]) ||
 						(lighting.UsesSpatialCache() && radiance->requestedLogCapacity != lighting.cacheLogSize) ||
 						(lighting.radianceCache != NativeRays::RadianceCacheMode::Off && radiance->resetSerial != lighting.cacheReset &&
@@ -1978,6 +1975,10 @@ namespace DX12Native
 						float(foliage.EnableFoliageScattering), foliage.EnableFoliageAmbientBoost ? foliage.FoliageAmbientAmount : 0.f,
 						float(foliage.EnableFoliageAmbientFlip) };
 					auto& sss = globals::features::subsurfaceScattering;
+					// With no raw signals the primary pass still shades every pixel.
+					// Hand only opaque skin to the existing diffusion and composition passes.
+					if (sss.nativeDiffusionEnabled && mode == kPrimaryRendered && !cacheOverlay && pipeline->composite.HasLighting())
+						constants.guideFlags |= kNativeCompositeLighting;
 					if (sss.nativeDiffusionEnabled && (constants.guideFlags & kNativeCompositeLighting)) {
 						auto& cfg = sss.settings;
 						auto& cb = constants.diffusion;

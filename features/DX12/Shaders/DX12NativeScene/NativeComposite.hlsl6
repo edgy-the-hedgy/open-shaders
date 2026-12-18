@@ -6,7 +6,7 @@ Texture2D<float4> DiffuseTextures[] : register(t0, space1);
 SamplerState DiffuseSampler : register(s0);
 ByteAddressBuffer DiffuseReady : register(t0, space2);
 ByteAddressBuffer EffectTiles : register(t0, space4);
-RWStructuredBuffer<uint4> ReconstructedLighting : register(u0);
+RWByteAddressBuffer ReconstructedLighting : register(u0);
 RWByteAddressBuffer RawRadiance : register(u6);
 RWTexture2D<float4> Diagnostic : register(u1);
 RWTexture2D<float> UpscaleDepth : register(u2);
@@ -25,7 +25,18 @@ void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
     const uint2 pixel = threadID.xy;
     if (any(pixel >= Size)) return;
     const uint index = pixel.y * Size.x + pixel.x;
-    const uint4 light = ReconstructedLighting[index];
+    [branch] if (CompactSkinPass())
+    {
+        float3 view;
+        const uint4 center = CompactSkinRecord(pixel, view);
+        if (!IsDiffuseSkin(center)) return;
+        const float3 diffuse = DiffuseNativeSkin(pixel, center);
+        const float4 fog = CompactSkinAtmosphere(pixel, view);
+        const float3 color = (diffuse + UnpackRadiance(center.y)) * saturate(fog.w) + fog.rgb;
+        if (all(isfinite(color))) Diagnostic[pixel] = float4(FiniteRadiance(color), 1.0f);
+        return;
+    }
+    const uint4 light = ReconstructedLighting.Load4(index * kPrimaryVisibilityRecordBytes);
     const uint address = index * kNativeRawGuideBytes;
     NativeRadiance r = (NativeRadiance)0;
     // The guide state occupies byte 16. The separate composition word

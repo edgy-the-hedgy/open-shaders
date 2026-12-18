@@ -511,8 +511,9 @@ PrimaryPayload TracePrimaryPixel(uint2 pixel, out RayDesc ray)
         else
             payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
     }
-    Visibility[pixel.y * Size.x + pixel.x] = uint4(
-        payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
+    if (!CompactSkinPass())
+        Visibility[pixel.y * Size.x + pixel.x] = uint4(
+            payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
     return payload;
 }
 
@@ -556,7 +557,24 @@ void PrimaryRayGen()
     if ((GuideFlags & kNativeReconstruct) != 0u)
         StoreNativeRawRadiance(pixel, payload, radiance, guides, abs(rrDepth.x));
     else if ((GuideFlags & kNativeCacheOverlay) == 0u)
+    {
+        if (CompactSkinPass())
+        {
+            // Clear the tag even on a miss. A prefetched hit or previous frame
+            // must never participate in a neighboring skin sample.
+            uint4 record = 0u;
+            if (radiance.skinGuide != 0u && isfinite(rrDepth.x) && abs(rrDepth.x) > 0.0f)
+            {
+                const float3 diffuse = radiance.direct + radiance.indirect * radiance.indirectWeight;
+                const float3 sharp = radiance.directSpecular + radiance.reflected * radiance.reflectedWeight + radiance.emission;
+                record = uint4(PackRadiance(diffuse), PackRadiance(sharp),
+                    PackNativeGuide(radiance.normal, radiance.roughness), radiance.skinGuide);
+            }
+            Visibility[pixel.y * Size.x + pixel.x] = record;
+        }
+        // Also supplies a local result if depth cannot be unprojected.
         Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
+    }
     if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;
 }
 

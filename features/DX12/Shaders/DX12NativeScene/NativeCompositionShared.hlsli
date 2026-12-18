@@ -124,6 +124,13 @@ struct NativeRadiance
     float skinDepth;
 };
 
+// Without reconstruction, primary visibility is dead after the last
+// per-pixel hit read. Composite can reuse its 16 bytes without raw signals.
+bool CompactSkinPass()
+{
+    return (GuideFlags & (kNativeReconstruct | kNativeCompositeLighting)) == kNativeCompositeLighting;
+}
+
 // RGB9E5 shared exponent, positive HDR signals without per-channel saturation.
 uint PackRadiance(float3 v)
 {

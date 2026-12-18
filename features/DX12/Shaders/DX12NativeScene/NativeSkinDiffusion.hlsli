@@ -70,7 +70,46 @@ float3 SkinIrradiance(uint4 record)
 }
 
 uint SkinAddress(uint2 pixel) { return (pixel.y * Size.x + pixel.x) * kNativeRawGuideBytes; }
-uint4 SkinRecord(uint2 pixel) { return ReconstructedLighting[pixel.y * Size.x + pixel.x]; }
+uint SkinVisibilityAddress(uint2 pixel) { return (pixel.y * Size.x + pixel.x) * kPrimaryVisibilityRecordBytes; }
+
+float2 SkinNDC(uint2 pixel)
+{
+    return (float2(pixel) + 0.5f) * float2(2, -2) / float2(Size) + float2(-1, 1);
+}
+
+uint4 CompactSkinRecord(uint2 pixel, out float3 view)
+{
+    view = 0.0f;
+    const uint address = SkinVisibilityAddress(pixel);
+    const uint guide = ReconstructedLighting.Load(address + 12u);
+    if ((guide & 0x7f000000u) == 0u) return 0u;
+    const float4 q = mul(InverseProjection, float4(SkinNDC(pixel), UpscaleDepth[pixel], 1));
+    if (!all(isfinite(q)) || abs(q.w) < 1e-8f) return 0u;
+    view = q.xyz / q.w;
+    if (!all(isfinite(view)) || abs(view.z) <= 0.0f) return 0u;
+    // Do not load word 2 here. Horizontal taps read adjacent records
+    // concurrently with writes to that word by other threads.
+    return uint4(ReconstructedLighting.Load2(address), asuint(abs(view.z)), guide);
+}
+
+uint4 SkinRecord(uint2 pixel)
+{
+    float3 view;
+    [branch] if (CompactSkinPass()) return CompactSkinRecord(pixel, view);
+    return ReconstructedLighting.Load4(SkinVisibilityAddress(pixel));
+}
+
+float4 CompactSkinAtmosphere(uint2 pixel, float3 view)
+{
+    const float nearDepth = (GuideFlags & 2u) != 0u ? 1.0f : 0.0f;
+    const float4 q = mul(InverseProjection, float4(SkinNDC(pixel), nearDepth, 1));
+    if (!all(isfinite(q)) || abs(q.w) < 1e-8f) return float4(0, 0, 0, 1);
+    // Primary rays start at the near plane, including for reverse Z.
+    const float3 segment = mul(InverseView, float4(view - q.xyz / q.w, 0)).xyz;
+    const float distance = length(segment);
+    return NativeAtmosphere(distance, segment.z / max(distance, 1e-6f));
+}
+
 uint2 SkinTap(uint2 pixel, float2 uvOffset)
 {
     return uint2(clamp(float2(pixel) + 0.5f + uvOffset * float2(Size), 0.0f, float2(Size - 1u)));
@@ -88,15 +127,23 @@ float SkinProjection()
 
 float3 SkinNormal(uint2 pixel)
 {
-    const uint n = RawRadiance.Load(SkinAddress(pixel));
+    uint n;
+    [branch] if (CompactSkinPass()) n = ReconstructedLighting.Load(SkinVisibilityAddress(pixel) + 8u);
+    else n = RawRadiance.Load(SkinAddress(pixel));
     return normalize(float3(n & 255u, (n >> 8u) & 255u, (n >> 16u) & 255u) / 127.5f - 1.0f);
 }
 
 // During composition the previous pixel motion at +44 is dead. The
-// horizontal and vertical dispatches are ordered by a UAV barrier.
+// compact path reuses the normal instead. Only Burley reads normals.
+// Both layouts order horizontal and vertical dispatches with a UAV barrier.
 float3 SkinSeparableInput(uint2 pixel, uint4 record, bool vertical)
 {
-    if (vertical) return UnpackRadiance(RawRadiance.Load(SkinAddress(pixel) + 44u));
+    if (vertical)
+    {
+        [branch] if (CompactSkinPass())
+            return UnpackRadiance(ReconstructedLighting.Load(SkinVisibilityAddress(pixel) + 8u));
+        return UnpackRadiance(RawRadiance.Load(SkinAddress(pixel) + 44u));
+    }
     return SkinIrradiance(record);
 }
 
@@ -132,8 +179,12 @@ void DiffuseNativeSkinHorizontal(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= Size)) return;
     const uint4 center = SkinRecord(id.xy);
-    if (IsDiffuseSkin(center))
-        RawRadiance.Store(SkinAddress(id.xy) + 44u, PackRadiance(SkinSeparable(id.xy, center, false)));
+    if (!IsDiffuseSkin(center)) return;
+    const uint horizontal = PackRadiance(SkinSeparable(id.xy, center, false));
+    [branch] if (CompactSkinPass())
+        ReconstructedLighting.Store(SkinVisibilityAddress(id.xy) + 8u, horizontal);
+    else
+        RawRadiance.Store(SkinAddress(id.xy) + 44u, horizontal);
 }
 
 // Christensen and Burley normalized diffusion in the native linear space.
