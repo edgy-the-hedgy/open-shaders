@@ -77,6 +77,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/Random.hlsli"
                 "${_native_common_dir}/Math.hlsli"
                 "${_native_common_dir}/BRDF.hlsli"
+                "${_native_common_dir}/PBRMath.hlsli"
                 "${_native_common_dir}/Shading.hlsli"
                 "${_native_source_dir}/NativeRadianceReconstruction.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"

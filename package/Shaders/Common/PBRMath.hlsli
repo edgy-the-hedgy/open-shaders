@@ -2,7 +2,11 @@
 #define __PBR_MATH_HLSL__
 
 #include "Common/BRDF.hlsli"
+// Ray generation already samples the light direction. Keep the disk
+// integration overloads and their raster constant buffers optional.
+#ifndef PBR_NO_LIGHT_DISK
 #include "Common/LightDisk.hlsli"
+#endif
 #include "Common/Math.hlsli"
 
 namespace PBR
@@ -235,6 +239,7 @@ namespace PBR
 		return 1.0f - saturate(4.0f * dot(faceNormal, L));
 	}
 
+#ifndef PBR_NO_LIGHT_DISK
 	// The squared denominator preserves lobe energy as wrap broadens the terminator.
 	float2 GetThinSurfaceDiffuseCosines(float NdotL, float wrap, float2 lightDisk)
 	{
@@ -269,6 +274,8 @@ namespace PBR
 			NdotL, wrap, reflectionShadow, transmissionShadows.y, reflection, transmission, lightDisk);
 		transmission += frontTransmissionAlbedo * LightDisk::DiffuseCosine(NdotL, lightDisk) * irradiance * transmissionShadows.x;
 	}
+
+#endif
 
 	// Normal-variance filtering from Tokuyoshi and Kaplanyan (2019).
 	float FilterFoliageRoughness(float roughness, float3 normalDx, float3 normalDy)
@@ -386,6 +393,7 @@ namespace PBR
 		return max(wo.z, 0.0) * Math::INV_PI * scale * scale;
 	}
 
+#ifndef PBR_NO_LIGHT_DISK
 	float FuzzLobe(float3 L, FuzzLTC ltc, float2 disk)
 	{
 		if (disk.x <= 0.0)
@@ -406,6 +414,8 @@ namespace PBR
 	{
 		return FuzzLobe(reflect(L, ltc.N), ltc, disk);
 	}
+
+#endif
 
 	/// @brief Calculate index of refraction for hair using Marschner model
 	/// @return Effective IOR for hair (approximately 1.55)

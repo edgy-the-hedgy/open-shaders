@@ -213,6 +213,7 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     m.coat *= 1.0f - coverage;
     m.fuzz *= 1.0f - coverage;
     m.glintWeight *= 1.0f - coverage;
+    m.thinSpecular = lerp(m.thinSpecular, 1.0f, coverage);
     m.transmission *= 1.0f - coverage;
     m.subsurfaceShare *= 1.0f - coverage;
     m.treeWeight *= 1.0f - coverage;

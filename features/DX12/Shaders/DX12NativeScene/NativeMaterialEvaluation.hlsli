@@ -1,7 +1,9 @@
 #ifndef NATIVE_MATERIAL_EVALUATION_HLSLI
 #define NATIVE_MATERIAL_EVALUATION_HLSLI
 
-#include "Common/BRDF.hlsli"
+#define PBR_NO_LIGHT_DISK
+#include "Common/PBRMath.hlsli"
+#undef PBR_NO_LIGHT_DISK
 #include "Common/Shading.hlsli"
 
 // Matches NativeMaterials::Kind. The underlying authored maps remain immutable.
@@ -25,6 +27,7 @@ struct MaterialSample
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
     float coatSpecular, fuzzRoughness, subsurfaceBalance, subsurfaceShare, treeWeight;
     bool thinSurface, pbrSurface, coloredCoat;
+    float thinSpecular, fuzzAlbedo, fuzzSpecularLoss;
     float skinSecondaryRoughness, skinSecondaryWeight;
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
@@ -553,6 +556,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.ao = 1.0f;
     m.specular = 0.04f;
     m.ior = 1.0f;
+    m.thinSpecular = 1.0f;
     m.sheetOpacity = 1.0f;
     m.coatRoughness = 0.25f;
     m.coatSpecular = 0.04f;
@@ -763,9 +767,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         if (primary && m.kind == MaterialPBR && s.landPbrScales[3].y > 1.1f)
             PrepareNativeGlints(s.landPbrScales[3], originalUv, dx, dy, 1.0f, m);
         const float3 linearVertex = pow(abs(vertexColor), 2.2f);
-        const float vertexAO = max(linearVertex.r, max(linearVertex.g, linearVertex.b));
-        const float3 vertexTint = vertexAO > 0.0f ? linearVertex / max(vertexAO, 1e-6f) : 1.0f;
-        pbrTint = vertexTint * lerp(1.0f, vertexAO, saturate(m.kind == MaterialLandscape ? s.pbrExtra.y : s.landPbrScales[2].w));
+        pbrTint = PBR::ApplyVertexAOStrength(linearVertex, saturate(m.kind == MaterialLandscape ? s.pbrExtra.y : s.landPbrScales[2].w));
     }
     if ((s.materialFeatures & 524288u) != 0u && m.kind == MaterialSkin)
     {
@@ -902,7 +904,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         {
             const float4 thin = s.landPbrScales[2];
             const bool backFace = validTriangle && dot(geometric, view) < 0.0f;
-            m.specular *= saturate(backFace ? thin.y : thin.x);
+            m.thinSpecular = saturate(backFace ? thin.y : thin.x);
             if (backFace) m.roughness = clamp(m.roughness * thin.z, 0.045f, 1.0f);
         }
         if ((flags & 1u) != 0u)
@@ -1073,6 +1075,17 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, primary, projectionNormal, edge1, edge2);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
         ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
+    // Resolve the baseline fuzz layer once with the final normal and
+    // coating weight. Legacy fuzz masks replace substrate specular.
+    if (m.pbrSurface && !m.hair && m.fuzz > 0.0f)
+    {
+        m.fuzzRoughness = clamp(m.fuzzRoughness, 0.01f, 1.0f);
+        m.fuzzColor = saturate(m.fuzzColor);
+        const float nv = saturate(abs(dot(m.normal, view)));
+        m.fuzzAlbedo = saturate(saturate(m.fuzz) * PBR::FuzzDirectionalAlbedo(nv, m.fuzzRoughness));
+        m.fuzzSpecularLoss = s.pbrExtra.y < 0.0f && (s.materialFeatures & 32768u) == 0u ?
+            saturate(m.fuzz) : m.fuzzAlbedo;
+    }
     return m;
 }
 #endif

@@ -139,7 +139,8 @@ float3 NativeIndirectSpecular(MaterialSample m, float3 view)
             const float coat = saturate((m.coatSpecular * coatAB.x + coatAB.y) * m.coat);
             reflected = lerp(reflected, 1.0f, coat);
         }
-        reflected *= SpecularOcclusion(nv, rough * rough, m.ao);
+        reflected *= SpecularOcclusion(nv, rough * rough, m.ao) * (1.0f - m.fuzzSpecularLoss);
+        if (m.thinSurface) reflected *= m.thinSpecular;
     }
     return saturate(reflected);
 }
@@ -178,8 +179,7 @@ float3 NativeSkinBRDF(MaterialSample m, float3 view, float3 light, out float3 di
 
 float NativeLongitudinal(float theta, float center, float width)
 {
-    const float x = (theta - center) / max(width, 0.025f);
-    return exp(-0.5f * x * x) / (2.506628f * max(width, 0.025f));
+    return PBR::HairGaussian(max(width, 0.025f), theta - center);
 }
 
 // Strand-local reflective / transmission / internally reflected lobes.
@@ -257,7 +257,8 @@ float3 NativeDiffuseAlbedo(MaterialSample m)
         albedo += m.scatterColor * (m.subsurfaceShare / NativePi);
     if (m.coloredCoat) albedo += m.coatColor * m.coat;
     const float3 ao = MultiBounceAO(m.baseColor, m.ao);
-    return albedo * m.hairIndirect.x * (m.skinProfile ? ao.yyy : ao) + m.baseColor * (m.treeWeight * MaterialLighting.z);
+    albedo = albedo * m.hairIndirect.x * (m.skinProfile ? ao.yyy : ao) + m.baseColor * (m.treeWeight * MaterialLighting.z);
+    return lerp(albedo, m.fuzzColor * m.ao, m.fuzzAlbedo);
 }
 
 float3 NativeMaterialScattering(MaterialSample m, float3 view, float3 light, float3 f)
@@ -271,9 +272,13 @@ float3 NativeMaterialScattering(MaterialSample m, float3 view, float3 light, flo
         {
             // PBRMath splits the incident energy into reflection, front
             // scattering and light exiting the back of the sheet.
-            const float3 front = m.scatterColor * ((1.0f - m.subsurfaceBalance) * m.subsurfaceShare);
-            const float3 back = saturate((m.baseColor * (1.0f - m.metallic) + m.scatterColor * m.subsurfaceBalance) * m.subsurfaceShare);
-            const float visibility = 1.0f - saturate(4.0f * dot(m.geometricNormal, light));
+            const float3 base = m.baseColor * (1.0f - m.metallic);
+            float reflectionWeight;
+            float3 front, back;
+            PBR::GetThinSurfaceSubsurfaceAlbedos(base, m.scatterColor, 1.0f - m.subsurfaceShare,
+                m.subsurfaceBalance, reflectionWeight, front, back);
+            back = saturate(back + base * (1.0f - reflectionWeight));
+            const float visibility = PBR::GetThinSurfaceBackTransmissionVisibility(m.geometricNormal, light);
             scatter = front * saturate(cosine) + back * (visibility * saturate(-cosine));
         }
         else
@@ -298,39 +303,70 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
         return NativeSkinBRDF(m, view, light, diffuseLobe);
     if (m.hair && m.hairGloss > 0.0f && dot(m.tangent, m.tangent) > 0.5f)
         return NativeHairBRDF(m, view, light, diffuseLobe);
-    const float nv = max(dot(m.normal, view), 1e-4f);
+    const float3 specNormal = m.thinSurface ? PBR::GetThinSurfaceNormal(m.normal, view) : m.normal;
+    const float nv = clamp(abs(dot(specNormal, view)), EPSILON_DOT_CLAMP, 1.0f);
     const float nl = saturate(dot(m.normal, light));
-    const float3 halfVector = SafeNormal(view + light, m.normal);
-    const float nh = saturate(dot(m.normal, halfVector));
+    const float specNL = saturate(dot(specNormal, light));
+    const float3 halfVector = SafeNormal(view + light, specNormal);
+    const float nh = saturate(dot(specNormal, halfVector));
     const float vh = saturate(dot(view, halfVector));
-    const float a = m.roughness * m.roughness;
-    const float a2 = a * a;
-    const float d = (1.0f - nh * nh) + nh * nh * a2;
-    float distribution = a2 / max(NativePi * d * d, 1e-12f);
-    [branch] if (m.glintWeight > 0.0f && nl > 0.0f)
-        distribution = NativeGlintDistribution(m, halfVector, distribution, rcp(max(NativePi * a2, 1e-12f)));
-    const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
-    const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
+    const float rough = clamp(m.roughness, PBR::Constants::MinRoughness, 1.0f);
+    float distribution = BRDF::D_GGX(rough, nh);
+    [branch] if (m.glintWeight > 0.0f && specNL > 0.0f)
+        distribution = NativeGlintDistribution(m, halfVector, distribution, BRDF::D_GGX(rough, 1.0f));
+
+    const float3 f0 = lerp(m.specular * m.specularTint, m.baseColor, m.metallic);
     const float3 f = NativeMaterialFresnel(m, vh);
-    float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
+    const float visibility = m.thinSurface ? BRDF::Vis_SmithJoint(rough, nv, max(specNL, EPSILON_DOT_CLAMP)) :
+        BRDF::Vis_SmithJointApprox(rough, nv, specNL);
+    float3 specular = distribution * visibility * f * specNL;
+    float3 reflected = f;
+    if (m.pbrSurface)
+    {
+        reflected = any(f0 > 0.0f) ? saturate(PBR::SpecularDirectionalAlbedo(f0, rough, nv)) : 0.0f;
+        if (m.thinSurface)
+        {
+            reflected *= m.thinSpecular;
+            specular *= m.thinSpecular;
+        }
+        else
+            specular *= BRDF::GGXEnergyCompensation(rough, nv, f0);
+    }
     const float reflectedShare = m.thinSurface ? 1.0f - m.subsurfaceShare : 1.0f;
-    const float3 diffuse = (1.0f - f) * (1.0f - m.metallic) * (1.0f - m.transmission) * reflectedShare * m.baseColor / NativePi;
-    const float3 back = NativeMaterialScattering(m, view, light, f);
-    const float coatA = m.coatRoughness * m.coatRoughness;
-    const float coatA2 = coatA * coatA;
-    const float coatNh = saturate(dot(m.coatNormal, halfVector));
-    const float coatNv = max(dot(m.coatNormal, view), 1e-4f);
-    const float coatNl = saturate(dot(m.coatNormal, light));
-    const float coatD = (1.0f - coatNh * coatNh) + coatNh * coatNh * coatA2;
-    const float coatK = (m.coatRoughness + 1.0f) * (m.coatRoughness + 1.0f) * 0.125f;
-    const float coatGeometry = (coatNv / lerp(coatNv, 1.0f, coatK)) * (coatNl / max(lerp(coatNl, 1.0f, coatK), 1e-5f));
-    const float3 coatF = Fresnel(m.coatSpecular.xxx, vh) * m.coatColor * m.coat;
-    const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * coatGeometry / max(4.0f * coatNv * coatNl, 1e-4f);
-    const float3 fuzzLobe = m.fuzzColor * m.fuzz * pow(1.0f - nv, lerp(6.0f, 1.0f, saturate(m.fuzzRoughness))) / NativePi;
+    diffuseLobe = (1.0f - reflected) * (1.0f - m.metallic) * (1.0f - m.transmission) *
+        reflectedShare * m.baseColor * BRDF::Diffuse_Lambert() * nl;
+    diffuseLobe += NativeMaterialScattering(m, view, light, reflected);
+
+    [branch] if (m.coat > 0.0f)
+    {
+        const float coatNv = clamp(abs(dot(m.coatNormal, view)), EPSILON_DOT_CLAMP, 1.0f);
+        const float coatNl = saturate(dot(m.coatNormal, light));
+        const float coatNh = saturate(dot(m.coatNormal, halfVector));
+        float3 coatF;
+        const float3 coat = PBR::SpecularMicrofacet(m.coatRoughness, m.coatSpecular.xxx,
+            max(coatNl, EPSILON_DOT_CLAMP), coatNv, coatNh, vh, coatF);
+        const float3 retained = 1.0f - coatF * m.coat;
+        diffuseLobe *= retained;
+        specular = specular * retained + coat * (coatNl * m.coat);
+        if (m.coloredCoat)
+            diffuseLobe += m.coatColor * (m.coat * coatNl * BRDF::Diffuse_Lambert());
+    }
+
+    specular *= 1.0f - m.fuzzSpecularLoss;
+    [branch] if (m.fuzzAlbedo > 0.0f)
+    {
+        const PBR::FuzzLTC ltc = PBR::CreateFuzzLTC(view, PBR::GetThinSurfaceNormal(m.normal, view), nv, m.fuzzRoughness);
+        float3 sheen = PBR::FuzzLobe(light, ltc);
+        if (m.thinSurface && m.subsurfaceShare > 0.0f)
+            sheen += m.scatterColor * (m.subsurfaceShare * m.subsurfaceBalance *
+                PBR::GetThinSurfaceBackTransmissionVisibility(m.geometricNormal, light) * PBR::FuzzLobe(reflect(light, ltc.N), ltc));
+        diffuseLobe *= 1.0f - m.fuzzAlbedo;
+        specular += sheen * m.fuzzColor * m.fuzzAlbedo;
+    }
     const float microShadow = m.pbrSurface ?
         lerp(1.0f, ApproximateDirectOcculusion(saturate(m.ao), nl), MaterialLighting.x) : 1.0f;
-    diffuseLobe = (diffuse * (1.0f - coatF) + fuzzLobe) * (nl * microShadow) + back;
-    return diffuseLobe + (specular * (1.0f - coatF) * nl + coatLobe * coatNl) * microShadow;
+    diffuseLobe *= microShadow;
+    return diffuseLobe + specular * microShadow;
 }
 
 float3 EnvironmentIrradiance(float3 direction)
