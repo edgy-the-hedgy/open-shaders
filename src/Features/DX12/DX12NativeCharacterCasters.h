@@ -533,19 +533,34 @@ namespace DX12Native
 			if (!slice)
 				return false;
 			const size_t count = counts.vertexCount, indexCount = slice->second;
-			if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || stride < 16 || stride > 256 ||
+			auto* dynamic = rendering ? geometry.AsDynamicTriShape() : nullptr;
+			if ((!dynamic && (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || stride < 16)) || !stride || stride > 256 ||
 				!count || !indexCount || count > 65535 || out.vertices.size() + count > kMaxVertices ||
 				out.indices.size() + indexCount > kMaxIndices)
 				return false;
 			const auto transform = Rows(geometry.world);
 			if (!Finite(transform))
 				return false;
+			std::vector<std::array<float, 3>> deformed;
+			if (dynamic) {
+				deformed.resize(count);
+				auto& data = dynamic->GetDynamicTrishapeRuntimeData();
+				RE::BSSpinLockGuard lock(data.lock);
+				if (!data.dynamicData || data.dataSize < count * 16u)
+					return false;
+				const auto* src = static_cast<const uint8_t*>(data.dynamicData);
+				for (size_t i = 0; i < count; ++i)
+					std::memcpy(deformed[i].data(), src + i * 16u, sizeof(deformed[i]));
+			}
 			std::vector<Vertex> vertices;
 			vertices.reserve(count);
 			const uint32_t bone = uint32_t(out.bones.size()), base = uint32_t(out.vertices.size());
 			for (size_t i = 0; i < count; ++i) {
 				Vertex v{ {}, { bone, bone, bone, bone }, { 1, 0, 0, 0 } };
-				std::memcpy(v.position.data(), runtime.rendererData->rawVertexData + i * stride, sizeof(v.position));
+				if (dynamic)
+					v.position = deformed[i];
+				else
+					std::memcpy(v.position.data(), runtime.rendererData->rawVertexData + i * stride, sizeof(v.position));
 				if (!Finite(v.position))
 					return false;
 				vertices.push_back(v);
@@ -604,7 +619,7 @@ namespace DX12Native
 			if (property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kTreeAnim))
 				return false;
 			if (!runtime.skinInstance)
-				return !geometry->AsDynamicTriShape() && CaptureRigid(*geometry, out, !mover, rendering, skinTextures, !mover);
+				return (rendering || !geometry->AsDynamicTriShape()) && CaptureRigid(*geometry, out, !mover, rendering, skinTextures, !mover);
 			const auto* skin = runtime.skinInstance.get();
 			const auto* partitions = skin->skinPartition.get();
 			auto* skinData = skin->skinData.get();
@@ -1109,7 +1124,7 @@ namespace DX12Native
 				return;
 			auto* tri = geometry.AsTriShape();
 			const auto& runtime = geometry.GetGeometryRuntimeData();
-			if (!tri || geometry.AsDynamicTriShape() || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) ||
+			if (!tri || (!renderingMetadata && geometry.AsDynamicTriShape()) || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) ||
 				!runtime.rendererData || !runtime.rendererData->rawVertexData || !runtime.rendererData->rawIndexData)
 				return;
 			const auto counts = tri->GetTrishapeRuntimeData();
@@ -1126,8 +1141,10 @@ namespace DX12Native
 			if (!Finite(transform))
 				return;
 			auto found = moverMeshes.find(key);
-			if (found == moverMeshes.end()) {
-				if (!observed || moverMeshes.size() >= MoverCapacity() || newMoverMeshes >= NewMoverLimit())
+			const bool refreshPositions = renderingMetadata && geometry.AsDynamicTriShape() &&
+				found != moverMeshes.end() && found->second->lastFrame != frame;
+			if (found == moverMeshes.end() || refreshPositions) {
+				if (!observed || (found == moverMeshes.end() && moverMeshes.size() >= MoverCapacity()) || newMoverMeshes >= NewMoverLimit())
 					return;
 				Snapshot snapshot;
 				const auto* property = runtime.shaderProperty.get();
@@ -1145,7 +1162,7 @@ namespace DX12Native
 				mesh->triangleCount = uint32_t(mesh->indices.size() / 3);
 				if (renderingMetadata)
 					mesh->partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
-				found = moverMeshes.emplace(key, std::move(mesh)).first;
+				found = moverMeshes.insert_or_assign(key, std::move(mesh)).first;
 				++newMoverMeshes;
 			}
 			auto& mesh = *found->second;
@@ -1161,7 +1178,7 @@ namespace DX12Native
 				}
 			}
 			if (observed) {
-				mesh.refreshableOwner = knownLiveOwner;
+				mesh.refreshableOwner = knownLiveOwner && !geometry.AsDynamicTriShape();
 				mesh.lastFrame = frame;
 				mesh.lastOwnerValidation = frame;
 				mesh.ownerEpoch = DX12::WorkloadBudget().ObservationEpoch();
@@ -1216,7 +1233,7 @@ namespace DX12Native
 				return false;
 			auto* tri = geometry.AsTriShape();
 			const auto& runtime = geometry.GetGeometryRuntimeData();
-			if (!tri || !runtime.rendererData || runtime.skinInstance || (!renderingMetadata && runtime.alphaProperty) || geometry.AsDynamicTriShape())
+			if (!tri || !runtime.rendererData || runtime.skinInstance || (!renderingMetadata && (runtime.alphaProperty || geometry.AsDynamicTriShape())))
 				return false;
 			const auto counts = tri->GetTrishapeRuntimeData();
 			const auto slice = RigidIndexSlice(geometry, counts.triangleCount, renderingMetadata);

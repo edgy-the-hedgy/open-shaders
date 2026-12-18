@@ -69,6 +69,10 @@ namespace DX12Native
 		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		// Native decals are depth-tested receiver sheets. Do not retain them
+		// in the opaque classification cache or cast a rectangular shadow.
+		if (nativeTransparency && property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect))
+			return { true, actor, GeometryRejection::None };
 		// Opaque verified material classification persists; visibility and ancestor validity remain live.
 		if constexpr (requires { static_cast<uint64_t>(property->flags.underlying()); }) {
 			if (verifiedLightingProperty && frame != UINT32_MAX && !allowAlphaBake && !actor && !runtime.alphaProperty) {

@@ -354,7 +354,8 @@ namespace NativeMaterials
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
 			const float alpha = static_cast<const RE::BSLightingShaderProperty*>(property)->alpha;
 			const auto& settings = globals::features::extendedTranslucency.settings;
-			if (alpha < 0.999f || (alphaProperty && alphaProperty->GetAlphaBlending())) {
+			const bool decal = property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect);
+			if (decal || alpha < 0.999f || (alphaProperty && alphaProperty->GetAlphaBlending())) {
 				uint32_t model = (!settings.SkinnedOnly || runtime.skinInstance) ? settings.AlphaMode : 0u;
 				if (const auto* data = const_cast<RE::BSGeometry*>(geometry)->GetExtraData(ExtendedTranslucency::NiExtraDataName_AnisotropicAlphaMaterial))
 					model = data->GetRTTI() == globals::rtti::NiIntegerExtraDataRTTI.get() ?
@@ -368,7 +369,7 @@ namespace NativeMaterials
 					result.translucency = model | (pack(settings.AlphaReduction) << 8u) |
 						(pack(settings.AlphaSoftness) << 16u) | (pack(settings.AlphaStrength) << 24u);
 					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
-				} else if (alphaProperty && alphaProperty->GetAlphaBlending()) {
+				} else if (decal || (alphaProperty && alphaProperty->GetAlphaBlending())) {
 					// Standard source-over coverage is separate from the optional anisotropic model.
 					result.translucency = 4u;
 					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);

@@ -1343,7 +1343,7 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t frame, const RE::BSShaderProperty* verifiedProperty)
 {
 	auto* tri = geometry.AsTriShape();
-	if (!tri || geometry.AsDynamicTriShape()) {
+	if (!tri || (geometry.AsDynamicTriShape() && !globals::features::dx12Control.GetExecutionPolicy().fullNative)) {
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		return;
 	}
@@ -1405,7 +1405,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	// A prepared source at the exact live transform already has static ownership,
 	// including ownerless terrain. Never submit that same source to the mover TLAS.
-	if (fullNative && CasterInTlas(geometry, true)) {
+	if (fullNative && !geometry.AsDynamicTriShape() && CasterInTlas(geometry, true)) {
 		if (globals::state && globals::state->IsDeveloperMode())
 			placementObservations[size_t(NativeGeometry::Placement::Fixed)].fetch_add(1, std::memory_order_relaxed);
 		if (characterCasters)
@@ -1421,7 +1421,10 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
 	// Blended material state and transforms stay live even on fixed references.
-	if (fullNative && geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending())
+	using ShaderFlag = RE::BSShaderProperty::EShaderPropertyFlag;
+	if (fullNative && (geometry.AsDynamicTriShape() ||
+		geometryRuntime.shaderProperty->flags.any(ShaderFlag::kDecal, ShaderFlag::kDynamicDecal, ShaderFlag::kSoftEffect) ||
+		(geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending())))
 		placement = NativeGeometry::Placement::Live;
 	if (placement == NativeGeometry::Placement::Fixed) {
 		constexpr uint32_t kMaxOwnerDepth = NativeGeometry::kSceneOwnerDepth;
