@@ -19,7 +19,7 @@ namespace NativeRays
 		};
 		static constexpr std::array<const char*, 4> labels{
 			"Direct local shadow rays", "Indirect rays per sampled pixel",
-			"Reflection rays per pixel", "Transmission rays per rough interface"
+			"Reflection rays per pixel", "Optical transmission rays per rough interface"
 		};
 		std::array<int, 4> counts = defaults;
 		static constexpr std::array<const char*, 4> signalNames{ "DirectDiffuse", "DirectSpecular", "IndirectDiffuse", "IndirectSpecular" };

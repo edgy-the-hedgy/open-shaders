@@ -377,7 +377,9 @@ float3 NativeBlend(float3 src, float3 dst, float alpha, uint code)
 // shifts the background laterally at grazing angles, especially through hair.
 float NextLayerT(float t)
 {
-    return max(t + NativeRayBias, asfloat(asuint(t) + 1u));
+    // T is absolute on a fixed ray. A world-space shadow bias can skip
+    // adjacent clothing and hair cards. Step one representable distance.
+    return asfloat(asuint(t) + 1u);
 }
 
 float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float distance)
@@ -391,7 +393,9 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     float traveled = startDistance;
     float3 background = SkyRadiance(direction);
     distance = -1.0f;
-    [loop] for (uint layer = 0u; layer < min(16u, uint(TransportTuning.y)); ++layer)
+    // Reserve a terminal destination hit after the last stored sheet.
+    const uint layerLimit = clamp(uint(TransportTuning.y), 1u, 16u);
+    [loop] for (uint layer = 0u; layer <= layerLimit; ++layer)
     {
         const uint receiverMask = kDynamicReceiver | (startDistance > 0.0f ? kDynamicViewModel : 0u);
         const PrimaryPayload hit = TraceNative(ray, kStaticReceivers, receiverMask, false);
@@ -404,7 +408,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
         traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
-        if (NativeSamples(3u) == 0u || (code == 0x77u && opacity >= 0.999f))
+        if (layer == layerLimit || code == 0x11u || (code == 0x77u && opacity >= 1.0f))
         {
             background = local;
             break;
@@ -429,6 +433,15 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, out float
     }
     const float4 firstFog = NativeAtmosphere(startDistance);
     return (background * farFog.w + max(farFog.rgb - firstFog.rgb, 0.0f)) / max(firstFog.w, 1e-5f);
+}
+
+bool NeedsDestination(MaterialSample m)
+{
+    // NiAlpha ONE/ZERO overwrites its destination. Default coverage and
+    // SRC_ALPHA/INV_SRC_ALPHA overwrite only when fully opaque.
+    if (m.blendCode == 0x11u) return false;
+    if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f;
+    return true;
 }
 
 float3 ContinueCameraRay(RayDesc ray, float startDistance)
@@ -618,7 +631,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         result.emission = m.emission;
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;
-        if (NativeSamples(3u) != 0u)
+        if (NeedsDestination(m))
         {
             result.transmitted = ContinueCameraRay(ray, hit.distance);
             result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
@@ -712,8 +725,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Alpha blended fabric is a thin sheet, not a refractive dielectric.
     // Continue the viewing ray once; retain directional opacity for the front layer.
-    const bool customBlend = m.blendCode != 0u && m.blendCode != 0x77u;
-    if (NativeSamples(3u) != 0u && (customBlend || m.sheetOpacity < 1.0f) && !optical)
+    if (!optical && NeedsDestination(m))
     {
         result.transmitted = ContinueCameraRay(ray, hit.distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;

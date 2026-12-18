@@ -1040,7 +1040,7 @@ namespace DX12Native
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
-					if (mode == kPrimaryRendered)
+					if (mode >= kPrimaryRendered)
 						diffuse = resolveDiffuse(dynamicBindings.textures.paths, scope);
 					else if (mode == kPrimaryDiagnosticTextured) {
 						auto paths = dynamicBindings.textures.paths;
@@ -1483,7 +1483,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 		DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse, bool required, NativeRays::LightingInputs lighting)
 	{
-		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryRendered || format == DXGI_FORMAT_UNKNOWN ||
+		if (!camera || !camera->renderExtent.Valid() || mode == kPrimaryDiagnosticOff || mode > kPrimaryDiagnosticLayers || format == DXGI_FORMAT_UNKNOWN ||
 			!backend.commandQueue || !backend.d3d12Device || !backend.d3d11Device)
 			return;
 		if (!required && mode != kPrimaryDiagnosticClear && !scene && !characters)

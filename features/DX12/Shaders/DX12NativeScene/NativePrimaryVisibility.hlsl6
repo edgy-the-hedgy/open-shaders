@@ -617,6 +617,41 @@ void PrimaryRayGen()
                 }
             }
         }
+        else if (DiagnosticMode >= kPrimaryDiagnosticOpacity && DiagnosticMode <= kPrimaryDiagnosticLayers)
+        {
+            PrimaryPayload current = payload;
+            const uint limit = clamp(uint(TransportTuning.y), 1u, 16u);
+            uint layers = 0u;
+            RayDesc probe = ray;
+            [loop] for (uint n = 0u; n <= limit; ++n)
+            {
+                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false);
+                if (DiagnosticMode == kPrimaryDiagnosticOpacity)
+                {
+                    color = m.sheetOpacity.xxx;
+                    break;
+                }
+                if (!NeedsDestination(m) || m.ior > 1.0f) break;
+                ++layers;
+                probe.TMin = NextLayerT(current.distance);
+                if (probe.TMin >= probe.TMax || n == limit) break;
+                current = TraceNative(probe, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
+                if (current.distance < 0.0f || current.surface == kPrimaryUnavailableSurface) break;
+                if (DiagnosticMode == kPrimaryDiagnosticDestination)
+                {
+                    NativeGeometrySurface target;
+                    uint primitive, firstVertex, indexBuffer;
+                    if (ResolveSurface(current, target, primitive, firstVertex, indexBuffer))
+                    {
+                        const uint key = (target.stableIdentityLow ^ target.stableIdentityHigh) * 0x9e3779b9u;
+                        color = float3(key & 255u, (key >> 8u) & 255u, (key >> 16u) & 255u) / 255.0f;
+                    }
+                    break;
+                }
+            }
+            if (DiagnosticMode == kPrimaryDiagnosticLayers)
+                color = layers > limit ? float3(1, 0, 0) : float3(0, float(layers) / float(limit), layers > 0u ? 0.3f : 0.0f);
+        }
         else if (DiagnosticMode == kPrimaryDiagnosticDomain)
             color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);
         else if (DiagnosticMode == kPrimaryDiagnosticDistance)

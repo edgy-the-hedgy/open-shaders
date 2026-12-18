@@ -280,6 +280,7 @@ void DX12NativeScene::DrawRaySettings()
 		if (ImGui::SliderInt(SamplingPolicy::labels[i], &count, SamplingPolicy::minimum[i], SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
 			nativeSamples[i].store(count, std::memory_order_relaxed);
 	}
+	ImGui::TextDisabled("Zero transmission disables refraction. Alpha coverage and mesh effects remain active.");
 	DrawTuning(rayControls[0], rayTuning[0], true);
 	for (size_t i = 0; i < 3; ++i)
 		DrawTuning(transportControls[i], transportTuning[i], i == 1);
@@ -371,7 +372,7 @@ void DX12NativeScene::DrawDevSettings()
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
 	if (control.GetExecutionPolicy().fullNative) {
-		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness", "DXR world-space tangents", "DXR rendered lighting" };
+		const char* views[]{ "Off", "DX12 clear color", "DXR hit / miss", "DXR surface identity", "DXR hit distance", "DXR projected depth", "DXR static / dynamic", "DXR geometric normals", "DXR interpolated normals", "DXR UV", "DXR vertex color", "DXR unlit textured", "DXR material identity", "DXR tangent handedness", "DXR world-space tangents", "DXR rendered lighting", "Material opacity", "Alpha destination identity", "Transparent layers" };
 		int mode = int(primaryDiagnosticMode);
 		if (ImGui::Combo("Full Native diagnostic image", &mode, views, IM_ARRAYSIZE(views))) {
 			primaryDiagnosticMode = uint32_t(mode);
@@ -393,7 +394,10 @@ void DX12NativeScene::DrawDevSettings()
 			"Hashed colors = authored material identities.",
 			"Green = positive tangent handedness; orange = negative handedness.",
 			"RGB = interpolated world-space tangent, mapped from [-1, 1] to [0, 1].",
-			"Native materials, clustered lights, shadows and secondary rays."
+			"Native materials, clustered lights, shadows and secondary rays.",
+			"White is opaque. Darker pixels have lower authored sheet opacity. Optical refraction is separate.",
+			"Hashed surface identity directly behind a blending surface. Black means no destination geometry was needed or found.",
+			"Blue-green marks transparent sheets. Green increases with depth. Red marks paths exceeding the configured layer budget."
 		};
 		ImGui::TextWrapped("%s", descriptions[primaryDiagnosticMode < IM_ARRAYSIZE(descriptions) ? primaryDiagnosticMode : 0u]);
 		if (primaryDiagnosticMode >= DX12Native::kPrimaryDiagnosticNormals)
