@@ -367,12 +367,12 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
             return accumulated + throughput * SkyRadiance(direction);
         const float3 q = ray.Origin + direction * hit.distance;
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
-        const float3 local = m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
+        const float3 local = m.kind == MaterialEffect ? m.emission : m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
             (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, q, -direction, shadows);
         const float4 atmosphere = NativeAtmosphere(hit.distance);
         const float opacity = NativeSamples(3u) == 0u ? 1.0f : saturate(m.sheetOpacity);
         accumulated += throughput * (local * opacity * atmosphere.w + atmosphere.rgb);
-        throughput *= (1.0f - opacity) * atmosphere.w;
+        throughput *= (m.additiveEffect && NativeSamples(3u) != 0u ? 1.0f : 1.0f - opacity) * atmosphere.w;
         if (throughput <= 0.002f) return accumulated;
         const float remaining = ray.TMax - hit.distance - NativeRayBias;
         if (remaining <= NativeRayBias) break;
@@ -544,6 +544,20 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
     [unroll] for (uint signal = 0u; signal < 4u; ++signal)
         if (NativeSignalActive(pixel, signal)) result.sampleMask |= 1u << signal;
+    if (m.kind == MaterialEffect)
+    {
+        result.emission = m.emission * m.sheetOpacity;
+        if (NativeSamples(3u) != 0u)
+        {
+            float distance;
+            result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);
+            result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
+        }
+        const float4 fog = NativeAtmosphere(hit.distance);
+        result.transmittance = fog.w;
+        result.atmosphere = fog.rgb;
+        return result;
+    }
     if ((result.sampleMask & 3u) != 0u)
     {
         const float3 total = DirectLightingLobes(m, p, view, true, result.direct, result.sampleMask & 3u);

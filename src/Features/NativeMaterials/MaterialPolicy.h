@@ -6,7 +6,7 @@
 
 namespace NativeMaterials
 {
-	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
+	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant, Effect };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u, kFaceTint = 32u, kHairTint = 64u, kModelSpaceNormal = 128u;
 	inline constexpr uint32_t kHeightAlpha = 256u;
 	inline constexpr uint32_t kCoatNormal = 4096u, kColoredCoat = 8192u, kInterlayer = 16384u, kFuzzRoughnessMap = 32768u;

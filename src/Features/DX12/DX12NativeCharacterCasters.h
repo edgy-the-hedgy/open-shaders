@@ -479,7 +479,7 @@ namespace DX12Native
 		{
 			const auto* material = property ? property->material : nullptr;
 			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial, skinGeometry, geometry);
-			if (part.material.kind == NativeMaterials::Kind::Water)
+			if (part.material.kind == NativeMaterials::Kind::Water || part.material.kind == NativeMaterials::Kind::Effect)
 				return; // Transmissive receiver, never binary alpha coverage.
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 				return;
@@ -1140,6 +1140,16 @@ namespace DX12Native
 				++newMoverMeshes;
 			}
 			auto& mesh = *found->second;
+			if (renderingMetadata && observed && mesh.lastFrame != frame && mesh.partRecords && !mesh.partRecords->empty() &&
+				mesh.partRecords->front().material.kind == NativeMaterials::Kind::Effect && NativeMaterials::IsEffectProperty(runtime.shaderProperty.get())) {
+				auto material = NativeMaterials::CaptureEffectMaterial(runtime.shaderProperty.get(), &geometry);
+				if (material.identity != mesh.partRecords->front().material.identity) {
+					auto edited = std::make_shared<std::vector<CharacterPart>>(*mesh.partRecords);
+					edited->front().material = std::move(material);
+					mesh.partRecords = std::move(edited);
+					++moverRevision;
+				}
+			}
 			if (observed) {
 				mesh.refreshableOwner = knownLiveOwner;
 				mesh.lastFrame = frame;

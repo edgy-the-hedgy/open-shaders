@@ -1247,7 +1247,7 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 	// Auxiliary or replacement shader passes are not evidence of an opaque lighting surface.
 	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get())
 		return nullptr;
-	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && NativeMaterials::IsWaterProperty(pass->shaderProperty)) {
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && (NativeMaterials::IsWaterProperty(pass->shaderProperty) || NativeMaterials::IsEffectProperty(pass->shaderProperty))) {
 		// Ownerless water planes are live render observations. Do not retain them
 		// in the static world cache or treat them as opaque shadow casters.
 		ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
@@ -1275,14 +1275,14 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	}
 	const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
-	if (fullNative && NativeMaterials::IsWaterProperty(geometryRuntime.shaderProperty.get())) {
+	if (fullNative && (NativeMaterials::IsWaterProperty(geometryRuntime.shaderProperty.get()) || NativeMaterials::IsEffectProperty(geometryRuntime.shaderProperty.get()))) {
 		const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 		if (scope && !geometry.GetAppCulled()) {
 			if (!characterCasters)
 				characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(true);
-			const DX12Native::GeometryParticipation water{ true, false, DX12Native::GeometryRejection::None };
-			if (!characterCasters->SkipRepeatedMoverObservation(geometry, frame, scope, water))
-				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &water);
+			const DX12Native::GeometryParticipation translucent{ true, false, DX12Native::GeometryRejection::None };
+			if (!characterCasters->SkipRepeatedMoverObservation(geometry, frame, scope, translucent))
+				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &translucent);
 		}
 		return;
 	}

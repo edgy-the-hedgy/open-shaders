@@ -4,6 +4,8 @@
 #include "CharacterMaterialCapture.h"
 #include "../ExtendedTranslucency.h"
 #include "RE/B/BSLightingShaderProperty.h"
+#include "RE/B/BSEffectShaderProperty.h"
+#include "RE/B/BSEffectShaderMaterial.h"
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiIntegerExtraData.h"
 #include "../NativeTextures/TextureSourcePolicy.h"
@@ -35,11 +37,56 @@ namespace NativeMaterials
 		return rtti && rtti->GetName() && std::string_view(rtti->GetName()) == "BSWaterShaderProperty";
 	}
 
+	inline bool IsEffectProperty(const RE::BSShaderProperty* property)
+	{
+		return property && property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get();
+	}
+
+	// Capture the original effect asset and authored tint, rather than a DX11 render target.
+	inline NativeGeometry::MaterialSource CaptureEffectMaterial(const RE::BSShaderProperty* property, const RE::BSGeometry* geometry)
+	{
+		NativeGeometry::MaterialSource result;
+		result.kind = Kind::Effect;
+		const auto* effect = static_cast<const RE::BSEffectShaderProperty*>(property);
+		auto material = const_cast<RE::BSEffectShaderProperty*>(effect)->GetMaterial();
+		if (!material)
+			return result;
+		result.diffusePath = Util::NormalizeTexturePath(material->sourceTexturePath.c_str());
+		if (!Util::IsValidTexturePath(result.diffusePath))
+			result.diffusePath.clear();
+		result.tint = { material->baseColor.red, material->baseColor.green, material->baseColor.blue };
+		if (auto emittance = effect->emittanceColor) {
+			result.tint[0] *= emittance->red;
+			result.tint[1] *= emittance->green;
+			result.tint[2] *= emittance->blue;
+		}
+		result.pbr.scales[0] = std::isfinite(material->baseColorScale) ? std::max(material->baseColorScale, 0.f) : 1.f;
+		result.translucencyAlpha = uint32_t(std::clamp(std::isfinite(material->baseColor.alpha) ? material->baseColor.alpha : 1.f, 0.f, 1.f) * 255.f + 0.5f);
+		result.translucency = 4u;
+		if (geometry) {
+			const auto& runtime = geometry->GetGeometryRuntimeData();
+			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending() &&
+				runtime.alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
+				result.translucency = 5u;
+		}
+		uint64_t hash = 14695981039346656037ull;
+		const auto add = [&](uint32_t value) { hash = (hash ^ value) * 1099511628211ull; };
+		for (unsigned char ch : result.diffusePath) add(ch);
+		for (float tint : result.tint) add(std::bit_cast<uint32_t>(tint));
+		add(std::bit_cast<uint32_t>(result.pbr.scales[0]));
+		add(result.translucency);
+		add(result.translucencyAlpha);
+		result.identity = hash;
+		return result;
+	}
+
 	// Capture authored material inputs while the engine owns the shader property.
 	inline NativeGeometry::MaterialSource CaptureMaterial(const RE::BSShaderMaterial* material, std::string_view alphaDiffusePath = {},
 		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, bool skinGeometry = false, const RE::BSGeometry* geometry = nullptr)
 	{
 		NativeGeometry::MaterialSource result;
+		if (IsEffectProperty(property))
+			return CaptureEffectMaterial(property, geometry);
 		if (IsWaterProperty(property)) {
 			result.kind = Kind::Water;
 			// Optical defaults are independent of texture residency. The water property

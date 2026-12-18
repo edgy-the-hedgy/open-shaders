@@ -12,6 +12,7 @@ static const uint MaterialFoliage = 7u;
 static const uint MaterialWater = 8u;
 static const uint MaterialLandscape = 9u;
 static const uint MaterialDistant = 10u;
+static const uint MaterialEffect = 11u;
 
 struct MaterialSample
 {
@@ -28,7 +29,7 @@ struct MaterialSample
     float reliefHeight, reliefScale, reliefMip;
     float3 reliefTangent, reliefBitangent;
     uint kind;
-    bool hair;
+    bool hair, additiveEffect;
 };
 
 bool MaterialMapLevel(NativeGeometrySurface surface, uint index, float2 uv, float mip, out float4 texel)
@@ -349,6 +350,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             m.kind = s.materialKind;
             if (m.kind == MaterialWater)
                 ApplyWaterMaterial(m, worldPosition, hit.distance);
+            else if (m.kind == MaterialEffect)
+                m.sheetOpacity = 0.0f;
             else
                 ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary);
         }
@@ -371,6 +374,19 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     if ((s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
+    if (m.kind == MaterialEffect)
+    {
+        float4 texel = 0.0f;
+        SampleSourceDiffuse(s, uv, texel);
+        const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
+            UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
+        m.emission = max(texel.rgb * vertex.rgb * UnpackRGBA(s.materialTint).rgb * s.pbrScales.x, 0.0f);
+        m.sheetOpacity = saturate(texel.a * vertex.a * float(s.translucencyAlpha & 255u) / 255.0f);
+        m.additiveEffect = (s.translucency & 255u) == 5u;
+        m.baseColor = 0.0f;
+        m.specular = 0.0f;
+        return m;
+    }
     const bool tangentValid = (s.flags & (kGeometryHasTangent | kGeometryHasHandedness)) == (kGeometryHasTangent | kGeometryHasHandedness) &&
         all(((uint3(a.z, b.z, c.z) >> 24u) == 0u) | ((uint3(a.z, b.z, c.z) >> 24u) == 255u));
     float3 tangent = 0.0f, bitangent = 0.0f;
