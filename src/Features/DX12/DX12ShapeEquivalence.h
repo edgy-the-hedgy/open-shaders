@@ -65,7 +65,7 @@ namespace DX12
 							continue;
 						for (const auto& shape : tile->shapes)
 							if (shape && (!shape->identity || seen.insert(shape->identity).second) &&
-								shape->primaryReceiver && shape->casterSource.ValidNativeSource())
+								!shape->alphaBaked && shape->primaryReceiver && shape->casterSource.ValidNativeSource())
 								built.emplace(shape->casterSource.geometry, shape.get());
 					}
 					sources = std::move(built);

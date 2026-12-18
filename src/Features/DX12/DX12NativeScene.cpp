@@ -1,4 +1,5 @@
 #include "DX12NativeScene.h"
+#include "AlphaBakeCapture.h"
 #include "../Upscaling.h"
 #include "../SnowCoverMath.h"
 #include "../NativeGeometry/NativeGeometry.h"
@@ -1580,6 +1581,17 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		return;
 	}
+	// A prepared source at the exact live transform already has static ownership,
+	// including ownerless terrain. Never submit that same source to the mover TLAS.
+	if (fullNative && !geometry.AsDynamicTriShape() && CasterInTlas(geometry, true)) {
+		if (globals::state && globals::state->IsDeveloperMode())
+			placementObservations[size_t(NativeGeometry::Placement::Fixed)].fetch_add(1, std::memory_order_relaxed);
+		if (characterCasters)
+			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
+		if (participation.receiver)
+			residentGeometry = &geometry;
+		return;
+	}
 	// Full Native validates ownership before accepting a pose cache hit.
 	const auto counts = tri->GetTrishapeRuntimeData();
 	uint32_t firstIndex = 0, triangleCount = counts.triangleCount;
@@ -1610,17 +1622,6 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (!fullNative && characterCasters && characterCasters->SkipRepeatedMoverObservation(geometry, frame,
 								nativeSceneScope.load(std::memory_order_acquire), participation))
 		return;
-	// A prepared source at the exact live transform already has static ownership,
-	// including ownerless terrain. Never submit that same source to the mover TLAS.
-	if (fullNative && !geometry.AsDynamicTriShape() && CasterInTlas(geometry, true)) {
-		if (globals::state && globals::state->IsDeveloperMode())
-			placementObservations[size_t(NativeGeometry::Placement::Fixed)].fetch_add(1, std::memory_order_relaxed);
-		if (characterCasters)
-			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
-		if (participation.receiver)
-			residentGeometry = &geometry;
-		return;
-	}
 	bool ancestryRead = false;
 	auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead,
 		fullNative ? NativeGeometry::kSceneOwnerDepth : 16u, fullNative);
@@ -1864,13 +1865,22 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 		return false;
 	const auto* tri = geometry.AsTriShape();
 	const auto& rt = geometry.GetGeometryRuntimeData();
-	if (!tri || !rt.rendererData || rt.skinInstance || rt.alphaProperty || geometry.AsDynamicTriShape())
+	if (!tri || !rt.rendererData || rt.skinInstance || (!preparedReceiver && rt.alphaProperty) || geometry.AsDynamicTriShape())
 		return false;
 	const auto counts = tri->GetTrishapeRuntimeData();
 	auto desc = rt.vertexDesc;
+	uint32_t firstIndex = 0, indexCount = uint32_t(counts.triangleCount) * 3u;
+	if (preparedReceiver && geometry.GetType() == RE::BSGeometry::Type::kMeshLODTriShape) {
+		const auto& lod = static_cast<const RE::BSMeshLODTriShape&>(geometry).GetMeshLODTriShapeRuntimeData().lodTriangleCounts;
+		const auto slice = DX12::ResolveMeshLODSlice(geometry.GetLODMode(), lod, counts.triangleCount);
+		if (!slice)
+			return false;
+		firstIndex = slice->first;
+		indexCount = slice->second;
+	}
 	const DX12::CasterSource live{ reinterpret_cast<uintptr_t>(&geometry),
 		reinterpret_cast<uintptr_t>(rt.rendererData->rawVertexData), reinterpret_cast<uintptr_t>(rt.rendererData->rawIndexData),
-		counts.vertexCount, uint32_t(counts.triangleCount) * 3u, desc.GetSize(), 0 };
+		counts.vertexCount, indexCount, desc.GetSize(), firstIndex };
 	std::array<float, 12> transform{};
 	for (uint32_t row = 0; row < 3; ++row)
 		for (uint32_t col = 0; col < 3; ++col)
@@ -1881,9 +1891,32 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 	const auto [first, last] = scene->inputs->casterSources.equal_range(live.geometry);
 	for (auto it = first; it != last; ++it) {
 		const auto& shape = scene->inputs->geometry[it->second];
-		if ((preparedReceiver ? !shape->runtimeObjectKey && shape->primaryReceiver : shape->shadowCaster) &&
-			DX12::SameCasterSource(shape->casterSource, live, shape->transform, transform))
+		if (preparedReceiver ? (shape->runtimeObjectKey != 0 || !shape->primaryReceiver) : !shape->shadowCaster)
+			continue;
+		const bool sameSource = DX12::SameCasterSource(shape->casterSource, live, shape->transform, transform, preparedReceiver);
+		if (!preparedReceiver) {
+			if (sameSource)
+				return true;
+			continue;
+		}
+		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		const bool dynamicCoverage = rt.shaderProperty && rt.shaderProperty->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect);
+		bool coverageMatches = !shape->alphaBaked && (!rt.alphaProperty ||
+			(!rt.alphaProperty->GetAlphaTesting() && !rt.alphaProperty->GetAlphaBlending()));
+		if (sameSource && shape->bakedCoverage && rt.alphaProperty && !rt.alphaProperty->GetAlphaBlending() &&
+			!rt.alphaProperty->GetControllers() && rt.shaderProperty && !rt.shaderProperty->GetControllers()) {
+			const auto* material = rt.shaderProperty->material;
+			if (material && material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
+				const auto current = DX12::CaptureAlphaBakeMaterial(*rt.alphaProperty,
+					*static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true);
+				coverageMatches = current && *current == *shape->bakedCoverage;
+			}
+		}
+		if (sameSource && coverageMatches && !dynamicCoverage && !NativeGeometry::HasPlacementController(geometry))
 			return true;
+		// Changed pose, LOD, source streams or coverage invalidate this specific
+		// capture. A fresh mover/runtime observation now owns the replacement.
+		globals::features::dx12Resources().RejectPrepared(shape);
 	}
 	return false;
 }

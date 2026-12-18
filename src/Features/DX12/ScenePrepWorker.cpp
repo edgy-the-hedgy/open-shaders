@@ -159,8 +159,9 @@ namespace DX12
 			a_out.shadowCaster = participation.caster;
 			const auto* property = runtime.shaderProperty.get();
 			const bool fullNative = globals::features::dx12Control.GetExecutionPolicy().fullNative;
-			if (fullNative && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending())
-				return GeometryInspectResult::SkippedNonShadow; // Live blended coverage belongs to the dynamic TLAS.
+			if (fullNative && runtime.alphaProperty && (runtime.alphaProperty->GetAlphaBlending() ||
+				runtime.alphaProperty->GetControllers() || runtime.shaderProperty->GetControllers()))
+				return GeometryInspectResult::SkippedNonShadow; // Blended and controller-driven coverage stays on the dynamic TLAS.
 			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
 				if (!property->material ||
 					property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
@@ -323,7 +324,13 @@ namespace DX12
 					a_request.captureBudgetExceeded = true;
 					return;
 				}
-				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source });
+				CasterSource source{};
+				if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+					source = { reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
+						reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
+						extracted.stride, extracted.firstIndex };
+				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
+					std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source, source });
 				return;
 			}
 			a_request.attachedShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,

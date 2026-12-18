@@ -59,6 +59,7 @@ namespace
 	bool nativeWorldDrawHooksInstalled = false;
 	thread_local bool suppressNativeWorldDraw = false;
 	thread_local uint32_t nativeResidentBypasses = 0;
+	thread_local uint32_t nativeCutoutBypasses = 0;
 	thread_local Hooks::NativeAuxiliaryRasterPass nativeAuxiliaryRasterPass = Hooks::NativeAuxiliaryRasterPass::None;
 
 	bool CanSuppressNativeRaster()
@@ -76,9 +77,13 @@ namespace
 		template <class Pass>
 		bool BypassResident(const Pass* pass, bool alphaTest) const
 		{
-			if (!suppressNativeWorldDraw || alphaTest || nativeAuxiliaryRasterPass != Hooks::NativeAuxiliaryRasterPass::None ||
-				!pass || !pass->geometry || DX12NativeScene::residentGeometry != pass->geometry ||
-				pass->geometry->GetGeometryRuntimeData().alphaProperty)
+			if (!suppressNativeWorldDraw || nativeAuxiliaryRasterPass != Hooks::NativeAuxiliaryRasterPass::None ||
+				!pass || !pass->geometry || DX12NativeScene::residentGeometry != pass->geometry)
+				return false;
+			const auto* alpha = pass->geometry->GetGeometryRuntimeData().alphaProperty.get();
+			// Only the exact prepared-source match can mark a cutout resident.
+			// Blending, unknown coverage and alpha-to-coverage overrides retain engine setup.
+			if ((alphaTest && !alpha) || (alpha && (!alpha->GetAlphaTesting() || alpha->GetAlphaBlending())))
 				return false;
 			if constexpr (requires { pass->shader->shaderType.get(); }) {
 				if (!pass->shader || pass->shader->shaderType.get() != RE::BSShader::Type::Lighting)
@@ -89,6 +94,8 @@ namespace
 			if (!globals::features::dx12NativeScene().GetPublishedScene())
 				return false;
 			++nativeResidentBypasses;
+			if (alpha)
+				++nativeCutoutBypasses;
 			return true;
 		}
 		~NativeWorldDrawScope() { suppressNativeWorldDraw = previous; }
@@ -99,7 +106,7 @@ namespace
 		static bool ShouldSuppress(const RE::BSRenderPass* pass)
 		{
 			const auto* state = globals::state;
-			if (!state || !CanSuppressNativeRaster())
+			if (!state || !pass || !pass->geometry || !pass->shaderProperty)
 				return false;
 			const auto flags = state->permutationData.ExtraShaderDescriptor;
 			const bool reflection = (flags & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
@@ -109,9 +116,8 @@ namespace
 				(reflection && nativeAuxiliaryRasterPass == Pass::WaterReflection)))
 				return false;
 			// Utility, UI, image-space, unknown and unclassified reflection passes fail open.
-			return pass && pass->geometry && pass->shaderProperty &&
-				pass->shaderProperty == pass->geometry->GetGeometryRuntimeData().shaderProperty.get() &&
-				pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get();
+			return pass->shaderProperty == pass->geometry->GetGeometryRuntimeData().shaderProperty.get() &&
+				pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() && CanSuppressNativeRaster();
 		}
 		bool previous;
 	};
@@ -417,9 +423,11 @@ namespace LightingExtensions
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
-			globals::state->UpdateLightingShaderPermutation(pass);
+			if (!suppressNativeWorldDraw)
+				globals::state->UpdateLightingShaderPermutation(pass);
 			func(shader, pass, renderFlags);
-			globals::deferred->BindForwardHairMasks();
+			if (!suppressNativeWorldDraw)
+				globals::deferred->BindForwardHairMasks();
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -799,6 +807,8 @@ struct IDXGISwapChain_Present
 		if (nativeWorldDrawHooksInstalled) {
 			TracyPlot("DX12.Geometry.ResidentPassBypasses", int64_t(nativeResidentBypasses));
 			nativeResidentBypasses = 0;
+			TracyPlot("DX12.Geometry.ResidentCutoutBypasses", int64_t(nativeCutoutBypasses));
+			nativeCutoutBypasses = 0;
 		}
 		TracyZones::PlotAndResetCounters();
 

@@ -484,7 +484,8 @@ namespace DX12
 						}
 					}
 					const uint64_t bytes = uint64_t(mesh->positions.size()) * sizeof(float3) + uint64_t(mesh->indices.size()) * sizeof(uint32_t) +
-						(mesh->attributes ? mesh->attributes->Bytes() : 0u) + (mesh->provenance ? mesh->provenance->Bytes() : 0u) + input.renderingMaterial.Bytes();
+						(mesh->attributes ? mesh->attributes->Bytes() : 0u) + (mesh->provenance ? mesh->provenance->Bytes() : 0u) + input.renderingMaterial.Bytes() +
+						(input.casterSource.ValidNativeSource() ? sizeof(AlphaBakeMaterial) + input.material.path.size() : 0u);
 					PreparationMemoryReservation memory(bytes + sizeof(Shape) + sizeof(std::shared_ptr<const Shape>));
 					if (!memory)
 						throw PreparationMemoryDeferred{};
@@ -495,6 +496,10 @@ namespace DX12
 					shape->indices = mesh->indices;
 					shape->mesh = mesh->key;
 					shape->alphaBaked = true;
+					if (input.casterSource.ValidNativeSource()) {
+						shape->casterSource = input.casterSource;
+						shape->bakedCoverage = std::make_shared<const AlphaBakeMaterial>(input.material);
+					}
 					shape->attributes = mesh->attributes;
 					shape->alphaProvenance = mesh->provenance;
 					shape->material = input.renderingMaterial;

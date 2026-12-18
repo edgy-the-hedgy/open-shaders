@@ -301,6 +301,18 @@ void State::Draw(bool a_isCompute, bool a_skipRasterPreparation)
 	if (globals::features::sceneManager.loaded)
 		globals::features::sceneManager.Update();
 
+	// Suppression is scoped by the render-pass hook after live asset capture.
+	// Keep engine state transitions and feature observers, skip raster-only
+	// bindings and debug bookkeeping for draws that never reach the GPU.
+	if (a_skipRasterPreparation && !a_isCompute) {
+		if (globals::shaderCache->IsEnabled()) {
+			if (currentShader)
+				Feature::ApplyDrawHooks();
+			updateShader = false;
+		}
+		return;
+	}
+
 	auto shaderCache = globals::shaderCache;
 	auto& terrainBlending = globals::features::terrainBlending;
 	auto& terrainHelper = globals::features::terrainHelper;

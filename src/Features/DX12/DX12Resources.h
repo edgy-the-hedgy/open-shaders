@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unordered_set>
 
 namespace DX12
 {
@@ -63,7 +64,8 @@ namespace DX12
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		std::shared_ptr<const NativeGeometry::AlphaProvenance> alphaProvenance;
 		NativeGeometry::MaterialSource material;
-		uint64_t ShadingBytes() const { return (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + material.Bytes(); }
+		std::shared_ptr<const AlphaBakeMaterial> bakedCoverage;
+		uint64_t ShadingBytes() const { return (bakedCoverage ? sizeof(AlphaBakeMaterial) + bakedCoverage->path.size() : 0u) + (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + material.Bytes(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 		ReferencePlacement source;
@@ -201,6 +203,7 @@ namespace DX12
 		bool RemoveRuntimeShape(uintptr_t object, uint32_t scope, uint64_t expectedPreparedRevision = 0);
 		// Drops prepared shapes captured from these placements; draw-time observation recaptures any still visible.
 		void EvictPrepared(std::span<const ReferencePlacement> stale);
+		void RejectPrepared(const std::shared_ptr<const Shape>& shape);
 		// Retains an immutable render-consumer snapshot.
 		std::shared_ptr<const Grid> Snapshot() const { return snapshot.load(std::memory_order_acquire); }
 
@@ -209,6 +212,7 @@ namespace DX12
 		std::atomic<std::shared_ptr<const Grid>> snapshot{ std::make_shared<const Grid>() };
 		void PublishSnapshot(std::shared_ptr<Grid> next);
 		std::vector<SubcellKey> pending;
+		std::unordered_set<std::shared_ptr<const Shape>> invalidPrepared;
 		std::deque<std::shared_ptr<const Tile>> recentTiles;
 		double previousX = 0, previousY = 0, movementX = 0, movementY = 0;
 		uint32_t previousScope = 0, previousSize = 0;
@@ -242,6 +246,11 @@ struct DX12Resources final : private RE::BSTEventSink<RE::PositionPlayerEvent>, 
 	void OnRuntimeDisabled();
 	// Returns current geometry residency without traversing engine objects.
 	std::shared_ptr<const DX12::Grid> GetGrid() const { return grid ? grid->Snapshot() : nullptr; }
+	void RejectPrepared(const std::shared_ptr<const DX12::Shape>& shape)
+	{
+		if (grid)
+			grid->RejectPrepared(shape);
+	}
 	// Accepts a bounded, static renderer observation for native geometry (never for raster suppression).
 	DX12::RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const DX12::Shape> shape, uint32_t expectedScope = 0)
 	{

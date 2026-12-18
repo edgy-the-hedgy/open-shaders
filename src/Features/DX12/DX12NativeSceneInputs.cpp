@@ -25,7 +25,7 @@ namespace DX12Native
 				++inputs->duplicateShapes;
 				return;
 			}
-			if (shape->casterSource.Valid())
+			if (shape->casterSource.Valid() || (shape->material.identity && shape->casterSource.ValidNativeSource()))
 				inputs->casterSources.emplace(shape->casterSource.geometry, inputs->geometry.size());
 			inputs->triangles += shape->indices.size() / 3;
 			inputs->geometry.push_back(shape);

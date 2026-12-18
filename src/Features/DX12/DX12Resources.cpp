@@ -539,6 +539,7 @@ namespace DX12
 	void ResourceGrid::Clear()
 	{
 		std::scoped_lock lock(mutex);
+		invalidPrepared.clear();
 		pending.clear();
 		recentTiles.clear();
 		previousScope = previousSize = 0;
@@ -626,13 +627,29 @@ namespace DX12
 		return true;
 	}
 
+	void ResourceGrid::RejectPrepared(const std::shared_ptr<const Shape>& shape)
+	{
+		// Defer grid copying to the next preparation boundary. Hold the exact
+		// immutable publication so pointer reuse cannot invalidate a replacement.
+		std::scoped_lock lock(mutex);
+		try {
+			invalidPrepared.insert(shape);
+		} catch (const std::bad_alloc&) {
+			// A later observation may retry. Never unwind through the engine draw callback.
+		}
+	}
+
 	void ResourceGrid::EvictPrepared(std::span<const ReferencePlacement> stale)
 	{
-		if (stale.empty())
-			return;
 		std::scoped_lock lock(mutex);
+		if (stale.empty() && invalidPrepared.empty())
+			return;
 		auto next = std::make_shared<Grid>(*snapshot.load(std::memory_order_acquire));
-		const auto isStale = [&](const auto& shape) { return shape && shape->source.formID && std::ranges::contains(stale, shape->source); };
+		const auto isStale = [&](const auto& shape) {
+			return shape && ((!invalidPrepared.empty() && invalidPrepared.contains(shape)) ||
+				(shape->source.formID && std::ranges::contains(stale, shape->source)));
+		};
+		std::erase_if(recentTiles, [&](const auto& tile) { return tile && std::ranges::any_of(tile->shapes, isStale); });
 		const auto evict = [&](auto& tiles) {
 			bool changed = false;
 			for (auto& tile : tiles) {
@@ -659,7 +676,9 @@ namespace DX12
 			return changed;
 		};
 		const bool residentChanged = evict(next->resident);
-		if (!evict(next->predictiveResident) && !residentChanged)
+		const bool predictiveChanged = evict(next->predictiveResident);
+		invalidPrepared.clear();
+		if (!predictiveChanged && !residentChanged)
 			return;
 		if (residentChanged)
 			next->geometryRevision = NextGeometryRevision();
@@ -1958,11 +1977,11 @@ void DX12Resources::EvictStalePlacements()
 			if (reference && (reference->IsDisabled() || reference->IsDeleted() || DX12::ReadPlacement(*reference) != placement))
 				stale.push_back(placement);
 		});
-	if (stale.empty())
-		return;
-	for (const auto& observed : current->runtimeShapes)
-		if (observed.shape && std::ranges::contains(stale, observed.shape->source))
-			globals::features::dx12NativeScene().RejectRuntimeGeometry(observed.shape->casterSource.geometry);
+	if (!stale.empty()) {
+		for (const auto& observed : current->runtimeShapes)
+			if (observed.shape && std::ranges::contains(stale, observed.shape->source))
+				globals::features::dx12NativeScene().RejectRuntimeGeometry(observed.shape->casterSource.geometry);
+	}
 	grid->EvictPrepared(stale);
 }
 
