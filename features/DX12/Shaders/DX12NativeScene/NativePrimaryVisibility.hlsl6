@@ -593,4 +593,52 @@ void PrimaryRayGen()
     WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }
 
+// Particles have no persistent triangle identity. Composite them after native
+// reconstruction and publish coverage to the upscaler before exposure metering.
+[shader("raygeneration")]
+void CompositeNativeParticles()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size) || Padding.z == 0u) return;
+    const uint2 tile = pixel / Padding.z;
+    const uint2 list = LightGrid.Load2(Padding.x + (tile.y * Padding.y + tile.x) * 8u);
+    if (list.y == 0u) return;
+    float4 color = Diagnostic[pixel];
+    const float sceneDepth = UpscaleDepth[pixel];
+    const float2 ndc = ((float2(pixel) + 0.5f) / float2(Size)) * float2(2, -2) + float2(-1, 1);
+    const float4 scene = mul(InverseProjection, float4(ndc, sceneDepth, 1.0f));
+    float coverage = 0.0f;
+    [loop] for (uint i = 0u; i < list.y; ++i)
+    {
+        const uint address = LightGrid.Load(list.x + 4u * i);
+        const float4 rect = asfloat(LightGrid.Load4(address));
+        const float2 uv = ((float2(pixel) + 0.5f - rect.xy) / rect.zw) * 0.5f + 0.5f;
+        if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        const uint4 info = LightGrid.Load4(address + 16u);
+        const float depth = asfloat(info.x);
+        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
+        NativeGeometrySurface surface = (NativeGeometrySurface)0;
+        surface.materialIndex = info.z;
+        float4 texel;
+        if (!SampleSourceDiffuse(surface, uv, texel)) continue;
+        const float4 tint = asfloat(LightGrid.Load4(address + 32u));
+        const float4 point = mul(InverseProjection, float4(ndc, depth, 1.0f));
+        const float z = abs(point.z) / max(abs(point.w), 1e-6f);
+        const float fade = abs(scene.w) < 1e-6f ? 1.0f :
+            saturate((abs(scene.z / scene.w) - z) / max(asfloat(info.y) * 0.25f, 0.01f));
+        const float alpha = saturate(texel.a * tint.a) * fade;
+        const float4 fog = NativeAtmosphere(z);
+        const float3 rgb = max(texel.rgb * tint.rgb, 0.0f) * fog.w;
+        if (info.w != 0u) color.rgb += rgb * alpha;
+        else color.rgb = lerp(color.rgb, rgb + fog.rgb, alpha);
+        coverage += (1.0f - coverage) * alpha;
+    }
+    if (coverage > 0.0f)
+    {
+        Diagnostic[pixel] = float4(FiniteRadiance(color.rgb), color.a);
+        UpscaleReactive[pixel] = max(UpscaleReactive[pixel], coverage);
+        UpscaleComposition[pixel] = max(UpscaleComposition[pixel], coverage);
+    }
+}
+
 #include "NativeCompositeExposure.hlsli"

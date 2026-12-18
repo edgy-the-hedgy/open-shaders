@@ -18,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include "../NativeRays/LightingInputs.h"
 #include <vector>
 
 
@@ -98,6 +100,10 @@ private:
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
 	NativeRays::WinterInputs nativeWinter;
+	std::mutex particleMutex;
+	NativeRays::ParticleFrame particleFrame;
+	std::unordered_set<uintptr_t> capturedEmitters;
+	void CaptureParticles(RE::BSGeometry& geometry, uint32_t frame);
 	uint32_t primaryDiagnosticMode = 0;
 	uint32_t EffectivePrimaryMode() const;
 	bool EnsureGeometryBackend();

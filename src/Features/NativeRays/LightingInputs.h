@@ -2,6 +2,8 @@
 
 #include <array>
 #include <string>
+#include <vector>
+#include <cstdint>
 #include <memory>
 #include "SamplingPolicy.h"
 #include "RadianceCachePolicy.h"
@@ -22,9 +24,27 @@ namespace NativeRays
 		unsigned summerMonth = 6, winterMonth = 0;
 	};
 
+	struct Particle
+	{
+		std::array<float, 4> positionRadius{}, color{};
+	};
+	struct ParticleEmitter
+	{
+		std::string texture;
+		bool additive = false;
+		std::vector<Particle> particles;
+	};
+	struct ParticleFrame
+	{
+		static constexpr uint32_t MaxParticles = 8192;
+		uint32_t frame = UINT32_MAX, scope = 0, count = 0;
+		std::vector<ParticleEmitter> emitters;
+	};
+
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
+		std::shared_ptr<const ParticleFrame> particles;
 		std::array<float, 4> sunDirection{ 0, 0, 1, 0 };
 		std::array<float, 4> sunColor{};
 		std::array<float, 4> ambient{ 0.035f, 0.035f, 0.035f, 0 };

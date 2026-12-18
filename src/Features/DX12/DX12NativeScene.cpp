@@ -29,6 +29,8 @@
 #include "GpuPass.h"
 #include "RE/M/MainMenu.h"
 #include "RE/N/NiDirectionalLight.h"
+#include "RE/N/NiParticleSystem.h"
+#include "RE/N/NiPSysData.h"
 #include "RE/B/BSSkyShaderProperty.h"
 #include "RE/S/Sky.h"
 #include "RE/T/TESWeather.h"
@@ -864,6 +866,11 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (lighting.sampling.counts[1] == 0)
 		lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
 	if (mode == DX12Native::kPrimaryRendered) {
+		if (required) {
+			std::scoped_lock lock(particleMutex);
+			if (particleFrame.frame == camera->identity.frame && particleFrame.scope == scope && particleFrame.count)
+				lighting.particles = std::make_shared<const NativeRays::ParticleFrame>(particleFrame);
+		}
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
 			lighting.inventory.reset();
@@ -1244,6 +1251,64 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 #endif
 }
 
+void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
+{
+	const auto scope = nativeSceneScope.load(std::memory_order_acquire);
+	if (!scope || geometry.GetAppCulled())
+		return;
+	auto& system = static_cast<RE::NiParticleSystem&>(geometry);
+	auto data = system.GetParticlesRuntimeData().particleData;
+	if (!data || !data->maxNumVertices)
+		return;
+	auto& raw = data->GetParticlesRuntimeData();
+	if (!raw.radii || !raw.sizes || !raw.positions)
+		return;
+	std::scoped_lock lock(particleMutex);
+	if (particleFrame.frame != frame || particleFrame.scope != scope) {
+		particleFrame = {};
+		particleFrame.frame = frame;
+		particleFrame.scope = scope;
+		capturedEmitters.clear();
+	}
+	if (particleFrame.count >= NativeRays::ParticleFrame::MaxParticles ||
+		!capturedEmitters.insert(reinterpret_cast<uintptr_t>(&geometry)).second)
+		return;
+	auto count = std::min({ uint32_t(data->GetActiveVertexCount()), uint32_t(data->maxNumVertices),
+		NativeRays::ParticleFrame::MaxParticles - particleFrame.count });
+	if (raw.numVertices)
+		count = std::min(count, uint32_t(raw.numVertices));
+	if (!count)
+		return;
+	const auto material = NativeMaterials::CaptureEffectMaterial(geometry.GetGeometryRuntimeData().shaderProperty.get(), &geometry);
+	if (material.diffusePath.empty())
+		return;
+	const auto origin = system.GetParticleSystemRuntimeData().isWorldspace ? RE::NiPoint3{} :
+		(geometry.GetModelData().modelBound.radius * geometry.world.scale != geometry.worldBound.radius ?
+			geometry.worldBound.center : geometry.world.translate);
+	NativeRays::ParticleEmitter emitter;
+	emitter.texture = material.diffusePath;
+	emitter.additive = material.translucency == 5u;
+	emitter.particles.reserve(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto p = raw.positions[i] + origin;
+		const float r = raw.radii[i] * raw.sizes[i];
+		if (!(r > 0.f) || !std::isfinite(r) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+			continue;
+		std::array<float, 4> color{ 1, 1, 1, 1 };
+		if (raw.color)
+			color = { raw.color[i].red, raw.color[i].green, raw.color[i].blue, raw.color[i].alpha };
+		for (size_t j = 0; j < 3; ++j)
+			color[j] *= material.tint[j] * material.pbr.scales[0];
+		color[3] *= float(material.translucencyAlpha) / 255.f;
+		if (color[3] > 0.f && std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
+			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color });
+	}
+	if (!emitter.particles.empty()) {
+		particleFrame.count += uint32_t(emitter.particles.size());
+		particleFrame.emitters.push_back(std::move(emitter));
+	}
+}
+
 std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass* pass)
 {
 	// Observe visible static geometry already drawn by the existing opaque render path. This does not change render-pass state or DX11 draw behavior.
@@ -1258,6 +1323,10 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get())
 		return nullptr;
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && (NativeMaterials::IsWaterProperty(pass->shaderProperty) || NativeMaterials::IsEffectProperty(pass->shaderProperty))) {
+		if (pass->geometry->GetRTTI() == globals::rtti::NiParticleSystemRTTI.get() && NativeMaterials::IsEffectProperty(pass->shaderProperty)) {
+			CaptureParticles(*pass->geometry, globals::game::graphicsState->GetFrameCount());
+			return nullptr;
+		}
 		// Ownerless water planes are live render observations. Do not retain them
 		// in the static world cache or treat them as opaque shadow casters.
 		ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);

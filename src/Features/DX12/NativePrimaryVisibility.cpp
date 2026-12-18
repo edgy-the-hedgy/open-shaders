@@ -21,6 +21,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <cmath>
+#include <bit>
 #include <directx/d3dx12.h>
 #include <mutex>
 #include <chrono>
@@ -65,7 +67,76 @@ namespace DX12Native
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8, MeterExposure = 9, ApplyExposure = 10 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8, MeterExposure = 9, ApplyExposure = 10, Particles = 11 };
+
+		// Compact per-tile lists share the frame-owned raw light upload. Offsets
+		// are absolute bytes. A tile retains its nearest layers on overflow.
+		void AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
+			const std::vector<uint32_t>& textures)
+		{
+			constexpr uint32_t tileSize = 32, maxLayers = 64;
+			struct Sprite {
+				float x, y, rx, ry, depth, radius;
+				uint32_t texture, additive;
+				std::array<float, 4> color;
+			};
+			static_assert(sizeof(Sprite) == 48);
+			float matrix[4][4];
+			static_assert(sizeof(matrix) == sizeof(c.viewProjection));
+			std::memcpy(matrix, &c.viewProjection, sizeof(matrix));
+			const auto axisScale = [&](unsigned i) {
+				return std::sqrt(matrix[i][0] * matrix[i][0] + matrix[i][1] * matrix[i][1] + matrix[i][2] * matrix[i][2]);
+			};
+			const float sx = 0.5f * c.width * axisScale(0), sy = 0.5f * c.height * axisScale(1);
+			std::vector<Sprite> sprites;
+			sprites.reserve(frame.count);
+			for (size_t i = 0; i < frame.emitters.size(); ++i) {
+				const auto& emitter = frame.emitters[i];
+				if (textures[i] >= c.diffuseCount) continue;
+				for (const auto& particle : emitter.particles) {
+					const auto& pos = particle.positionRadius;
+					const float x = pos[0] - c.positionAdjust.x, y = pos[1] - c.positionAdjust.y, z = pos[2] - c.positionAdjust.z;
+					const auto clip = [&](unsigned j) { return matrix[j][0]*x + matrix[j][1]*y + matrix[j][2]*z + matrix[j][3]; };
+					const float w = clip(3);
+					if (!(w > 0.001f)) continue;
+					const float px = (0.5f + 0.5f * clip(0) / w) * c.width, py = (0.5f - 0.5f * clip(1) / w) * c.height;
+					const float rx = sx * pos[3] / w, ry = sy * pos[3] / w;
+					if (!std::isfinite(px + py + rx + ry) || rx < 0.25f || ry < 0.25f ||
+						px + rx < 0 || px - rx >= c.width || py + ry < 0 || py - ry >= c.height) continue;
+					sprites.push_back({ px, py, rx, ry, clip(2) / w, pos[3], textures[i], uint32_t(emitter.additive), particle.color });
+				}
+			}
+			if (sprites.empty()) return;
+			const bool reverse = (c.guideFlags & 2u) != 0;
+			std::stable_sort(sprites.begin(), sprites.end(), [reverse](const Sprite& a, const Sprite& b) {
+				return reverse ? a.depth > b.depth : a.depth < b.depth;
+			});
+			const uint32_t cols = (c.width + tileSize - 1) / tileSize, rows = (c.height + tileSize - 1) / tileSize;
+			std::vector<std::vector<uint32_t>> tiles(size_t(cols) * rows);
+			for (const auto& s : sprites) {
+				if (!(s.depth >= 0 && s.depth <= 1)) continue;
+				const auto address = uint32_t(words.size() * 4);
+				const auto packed = std::bit_cast<std::array<uint32_t, 12>>(s);
+				words.insert(words.end(), packed.begin(), packed.end());
+				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
+				for (auto y = tile(s.y - s.ry, c.height); y <= tile(s.y + s.ry, c.height); ++y)
+					for (auto x = tile(s.x - s.rx, c.width); x <= tile(s.x + s.rx, c.width); ++x) {
+						auto& list = tiles[y * cols + x];
+						if (list.size() < maxLayers) list.push_back(address);
+					}
+			}
+			const size_t table = words.size();
+			words.resize(table + tiles.size() * 2);
+			c.padding[0] = uint32_t(table * 4);
+			c.padding[1] = cols;
+			c.padding[2] = tileSize;
+			for (size_t i = 0; i < tiles.size(); ++i) {
+				const auto& list = tiles[i];
+				words[table + i*2] = uint32_t(words.size() * 4);
+				words[table + i*2 + 1] = uint32_t(list.size());
+				words.insert(words.end(), list.rbegin(), list.rend());
+			}
+		}
 
 		struct Pipeline
 		{
@@ -141,7 +212,8 @@ namespace DX12Native
 					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"MeterNativeExposureRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ApplyNativeExposureRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"ApplyNativeExposureRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"CompositeNativeParticles", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -163,7 +235,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen", L"MeterNativeExposureRayGen", L"ApplyNativeExposureRayGen" };
+				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen", L"MeterNativeExposureRayGen", L"ApplyNativeExposureRayGen", L"CompositeNativeParticles" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < std::size(names); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -903,6 +975,12 @@ namespace DX12Native
 					for (size_t i = 0; i < lighting.winter.textures.size(); ++i)
 						winterIndices[i] = dynamicBindings.textures.Add(lighting.winter.textures[i], i != 0 && i != 3);
 				}
+				std::vector<uint32_t> particleTextures;
+				if (lighting.particles) {
+					dynamicBindings.textures.IndexExisting();
+					for (const auto& emitter : lighting.particles->emitters)
+						particleTextures.push_back(dynamicBindings.textures.Add(emitter.texture, false));
+				}
 				NativeTextures::DiffuseSnapshot diffuse;
 				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
@@ -1081,12 +1159,18 @@ namespace DX12Native
 						lightInventoryPresent = bool(lighting.inventory);
 						++lightGridSerial;
 					}
-					if (frame->lightGridSerial != lightGridSerial) {
-						const auto lightBytes = uint64_t(lightGrid.words.size()) * sizeof(uint32_t);
+					if (frame->lightGridSerial != lightGridSerial || lighting.particles) {
+						std::vector<uint32_t> compositeWords;
+						if (lighting.particles) {
+							compositeWords = lightGrid.words;
+							AppendParticles(compositeWords, constants, *lighting.particles, particleTextures);
+						}
+						const auto& words = lighting.particles ? compositeWords : lightGrid.words;
+						const auto lightBytes = uint64_t(words.size()) * sizeof(uint32_t);
 						if (!frame->lightingGrid || frame->lightingGrid->GetDesc().Width < lightBytes)
 							frame->lightingGrid = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
 								CD3DX12_RESOURCE_DESC::Buffer(lightBytes), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeRays::LightGrid");
-						Util::WriteNativeUpload(frame->lightingGrid.get(), lightGrid.words.data(), size_t(lightBytes));
+						Util::WriteNativeUpload(frame->lightingGrid.get(), words.data(), size_t(lightBytes));
 						frame->lightGridSerial = lightGridSerial;
 						TracyPlot("NativeRays.ClusteredLights", int64_t(lightGrid.lights));
 						TracyPlot("NativeRays.ClusterOverflow", int64_t(lightGrid.overflow));
@@ -1196,6 +1280,11 @@ namespace DX12Native
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
 						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
+					}
+					if (constants.padding[2]) {
+						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+						commands->ResourceBarrier(1, &ordered);
+						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Particles);
 					}
 					if (frame->exposure) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
@@ -1351,6 +1440,7 @@ namespace DX12Native
 					current->mailbox->extent, camera->identity, camera->revision, camera->renderExtent) &&
 				current->mailbox->format == format &&
 				current->offeredLightRevision == (lighting.inventory ? lighting.inventory->revision : 0) &&
+				current->offeredLighting.particles == lighting.particles &&
 				current->offeredLighting.nativeReconstruction == lighting.nativeReconstruction &&
 				current->offeredLighting.sampling.Pack() == lighting.sampling.Pack() &&
 				current->offeredLighting.sampling.PackLayout() == lighting.sampling.PackLayout() &&
