@@ -110,9 +110,8 @@ namespace DX12Native
 			return { false, false, GeometryRejection::Billboard };
 		const bool alphaTest = runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting();
 		const bool alphaBlend = runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending();
-		if (nativeTransparency && alphaBlend && !alphaTest && runtime.alphaProperty->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne &&
-			!HasBillboardAncestor(geometry.parent, frame))
-			return { true, actor, GeometryRejection::None }; // Live source-over receiver; no opaque world shadow.
+		if (nativeTransparency && alphaBlend && !HasBillboardAncestor(geometry.parent, frame))
+			return { true, actor || (alphaTest && property->flags.any(Flag::kCastShadows)), GeometryRejection::None };
 		if (alphaBlend && (!alphaTest || actor || runtime.alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne))
 			return { false, false, GeometryRejection::Blended };
 		if (alphaTest && !allowAlphaBake && !(actor && runtime.skinInstance && !alphaBlend))

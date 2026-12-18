@@ -1342,7 +1342,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		return;
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
 	// Blended material state and transforms stay live even on fixed references.
-	if (fullNative && geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending() && !geometryRuntime.alphaProperty->GetAlphaTesting())
+	if (fullNative && geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending())
 		placement = NativeGeometry::Placement::Live;
 	if (placement == NativeGeometry::Placement::Fixed) {
 		constexpr uint32_t kMaxOwnerDepth = NativeGeometry::kSceneOwnerDepth;
@@ -1404,8 +1404,17 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (fullNative && placement == NativeGeometry::Placement::Fixed) {
 		if (characterCasters)
 			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
-		if (geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting())
+		if (geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting()) {
+			// A prepared cutout was already accepted by CasterInTlas above.
+			// Keep uncovered cutouts visible while static alpha baking is pending.
+			const auto scope = nativeSceneScope.load(std::memory_order_acquire);
+			if (scope) {
+				if (!characterCasters)
+					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(true);
+				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &participation);
+			}
 			return;
+		}
 		heldKey.owner = reinterpret_cast<uintptr_t>(reference);
 		heldKey.material = reinterpret_cast<uintptr_t>(geometryRuntime.shaderProperty ? geometryRuntime.shaderProperty->material : nullptr);
 		if (grid && runtime->geometryCapture.Holds(heldKey, *grid)) {

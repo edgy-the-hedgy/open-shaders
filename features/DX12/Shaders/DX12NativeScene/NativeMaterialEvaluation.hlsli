@@ -682,7 +682,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     const float vertexAlpha = (s.flags & kGeometryHasColor) != 0u ?
         dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), w) : 1.0f;
     const uint model = s.translucency & 255u;
-    if (model == 4u)
+    m.additiveEffect = model == 5u;
+    if (model == 4u || model == 5u)
         m.sheetOpacity = saturate(textureAlpha * vertexAlpha * (float(s.translucencyAlpha & 255u) / 255.0f));
     else if (model >= 1u && model <= 3u)
     {

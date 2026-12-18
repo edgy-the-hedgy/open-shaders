@@ -571,7 +571,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (NativeSamples(1u) == 0u)
+        {
+        result.indirectWeight = 0.0f;
         result.indirectSampled = 1u;
+        result.sampleMask |= 4u;
+    }
     else if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
@@ -586,7 +590,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
     // Keep rough surfaces' energy rather than discontinuously dropping the lobe at a threshold.
-    result.reflectedWeight = f;
+    result.reflectedWeight = NativeSamples(2u) != 0u ? f : 0.0f;
+    if (NativeSamples(2u) == 0u) result.sampleMask |= 8u;
     if (NativeSamples(2u) != 0u && (result.sampleMask & 8u) != 0u && any(f > 0.0f))
     {
         const uint count = NativeSignalLayout(3u) & 2u ? 1u : max(NativeSamples(2u), 1u);
@@ -637,11 +642,11 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     // Alpha blended fabric is a thin sheet, not a refractive dielectric.
     // Continue the viewing ray once; retain directional opacity for the front layer.
-    if (NativeSamples(3u) != 0u && m.sheetOpacity < 0.999f && !optical)
+    if (NativeSamples(3u) != 0u && (m.additiveEffect || m.sheetOpacity < 0.999f) && !optical)
     {
         float distance;
         result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);
-        result.transmittedWeight = 1.0f - m.sheetOpacity;
+        result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         result.direct *= m.sheetOpacity;
         result.directSpecular *= m.sheetOpacity;
         result.indirectWeight *= m.sheetOpacity;

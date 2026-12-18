@@ -479,8 +479,17 @@ namespace DX12Native
 		{
 			const auto* material = property ? property->material : nullptr;
 			part.material = NativeGeometry::CaptureMaterial(material, {}, property, skinTextures, actorMaterial, skinGeometry, geometry);
-			if (part.material.kind == NativeMaterials::Kind::Water || part.material.kind == NativeMaterials::Kind::Effect)
-				return; // Transmissive receiver, never binary alpha coverage.
+			if (part.material.kind == NativeMaterials::Kind::Water)
+				return;
+			if (part.material.kind == NativeMaterials::Kind::Effect) {
+				if (alpha && alpha->GetAlphaTesting() && part.attributes && (part.attributes->flags & NativeGeometry::kGeometryHasUV)) {
+					part.alphaTest = true;
+					part.alphaThreshold = float(alpha->alphaThreshold) / 255.f;
+					part.vertexAlpha = (part.attributes->flags & NativeGeometry::kGeometryHasColor) != 0;
+					part.materialAlpha = float(part.material.translucencyAlpha) / 255.f;
+				}
+				return;
+			}
 			if (!alpha || !material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 				return;
 			const auto coverage = DX12::CaptureAlphaBakeMaterial(*alpha,
@@ -1145,6 +1154,7 @@ namespace DX12Native
 				auto material = NativeMaterials::CaptureEffectMaterial(runtime.shaderProperty.get(), &geometry);
 				if (material.identity != mesh.partRecords->front().material.identity) {
 					auto edited = std::make_shared<std::vector<CharacterPart>>(*mesh.partRecords);
+					edited->front().materialAlpha = float(material.translucencyAlpha) / 255.f;
 					edited->front().material = std::move(material);
 					mesh.partRecords = std::move(edited);
 					++moverRevision;

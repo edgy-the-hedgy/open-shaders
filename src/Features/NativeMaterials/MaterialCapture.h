@@ -360,12 +360,15 @@ namespace NativeMaterials
 					model = data->GetRTTI() == globals::rtti::NiIntegerExtraDataRTTI.get() ?
 						uint32_t(static_cast<const RE::NiIntegerExtraData*>(data)->value) & 7u : 0u;
 				const auto pack = [](float v) { return uint32_t(std::clamp(std::isfinite(v) ? v : 0.f, 0.f, 1.f) * 255.f + 0.5f); };
-				if (model >= 1u && model <= 3u) {
+				if (alphaProperty && alphaProperty->GetAlphaBlending() &&
+					alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne) {
+					result.translucency = 5u;
+					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
+				} else if (model >= 1u && model <= 3u) {
 					result.translucency = model | (pack(settings.AlphaReduction) << 8u) |
 						(pack(settings.AlphaSoftness) << 16u) | (pack(settings.AlphaStrength) << 24u);
-					result.translucencyAlpha = pack(alpha);
-				} else if (alphaProperty && alphaProperty->GetAlphaBlending() && !alphaProperty->GetAlphaTesting() &&
-					alphaProperty->GetDestBlendMode() != RE::NiAlphaProperty::AlphaFunction::kOne) {
+					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
+				} else if (alphaProperty && alphaProperty->GetAlphaBlending()) {
 					// Standard source-over coverage is separate from the optional anisotropic model.
 					result.translucency = 4u;
 					result.translucencyAlpha = pack(alpha * lighting.materialAlpha);
