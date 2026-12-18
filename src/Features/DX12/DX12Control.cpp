@@ -1,4 +1,5 @@
 #include "DX12Control.h"
+#include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "../NativeComposite/NativeComposite.h"
 #include "../NativeLLF/NativeLLF.h"
 #include "../NativeTextures/NativeTextures.h"
@@ -483,6 +484,11 @@ void DX12Control::OnPreUpscale()
 			PublishNativeCamera(true);
 		const auto* nativeCamera = GetNativeCamera();
 		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
+		if (diagnostic && view && Scene().EffectivePrimaryMode() == DX12Native::kPrimaryRendered) {
+			const auto* cell = Util::GetPlayerCell();
+			upscaling.dx12SwapChain.SetNativeWorldContext(view->identity.frame, view->identity.generation,
+				cell ? cell->GetFormID() : 0u, view->historyValid);
+		}
 		if (!diagnostic)
 			Scene().ResetPrimaryDiagnostic();
 		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&

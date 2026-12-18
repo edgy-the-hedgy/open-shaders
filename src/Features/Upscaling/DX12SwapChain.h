@@ -142,9 +142,10 @@ public:
 	bool HasNativeScenePresentation() const { return HasNativeUIComposition() && nativeScenePipeline && nativeSceneSrvHeap; }
 	void BeginNativeSceneFrame(uint32_t frame);
 	void CancelNativeSceneFrame();
+	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous);
 	bool IsNativeSceneFramePending(uint32_t frame) const;
 	bool PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
-		std::shared_ptr<const void> lease = {});
+		std::shared_ptr<const void> lease = {}, bool validWorld = true);
 
 	/** @brief DLSS-G inputs, in tag order: depth, motion vectors, HUD-less colour, UI colour and alpha. */
 	enum DLSSGInput : uint32_t
@@ -200,7 +201,7 @@ public:
 private:
 	bool lastPresentWasLoadingScreen = false;
 	winrt::com_ptr<ID3D12RootSignature> nativeUiRoot;
-	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline, nativeScenePipeline;
+	winrt::com_ptr<ID3D12PipelineState> nativeUiPipeline, nativeScenePipeline, nativeMenuPipeline;
 	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap, nativeSceneSrvHeap;
 	struct NativeSceneImage
 	{
@@ -209,14 +210,23 @@ private:
 		winrt::com_ptr<ID3D12Fence> ready;
 		uint64_t value = 0;
 		std::shared_ptr<const void> lease;
+		uint64_t generation = 0;
+		uint32_t cell = 0;
+		bool continuous = false;
 	};
+	// Independent of the DXR output slots. Only the presentation queue reads or writes this image.
+	winrt::com_ptr<ID3D12Resource> nativeLastWorld;
+	uint64_t lastWorldGeneration = 0;
+	uint32_t lastWorldCell = 0, lastWorldFrame = 0, worldReplays = 0;
+	bool lastWorldHDR = false;
+	bool CanReplayWorld(const NativeSceneImage& image) const;
 	std::optional<NativeSceneImage> pendingNativeScene;
 	std::array<std::optional<NativeSceneImage>, kMaxBackBuffers> inFlightNativeScenes;
 	void DrawNativeFullscreen(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline,
 		ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv);
 	void RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void CreateNativeUIComposition(DXGI_FORMAT format);
-	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target);
+	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, bool menu = false);
 	std::unique_ptr<AMD::AntiLag2DX12::Context> antiLag2Context;
 	bool antiLag2Enabled = false;
 	bool antiLag2UpdateFailureLogged = false;

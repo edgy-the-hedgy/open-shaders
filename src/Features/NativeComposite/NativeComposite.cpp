@@ -293,7 +293,7 @@ namespace NativeComposite
 					if (slot->semantic == Semantic::SceneColor && slot->composition == Composition::Replace &&
 						slot->extent == engineInputs->extent && slot->format == engineInputs->color.format &&
 						swapChain.PublishNativeScene(identity.frame, slot->nativeColor.get(), slot->nativeReady.get(),
-						slot->fenceValue, slot->lifetime)) {
+						slot->fenceValue, slot->lifetime, nativeGuides)) {
 						if (captureFrameGeneration && nativeGuides)
 							frameGenerationFrame = *slot;
 						if (preferNativeUpscale && nativeGuides)

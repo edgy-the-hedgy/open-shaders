@@ -20,6 +20,16 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0
 	return uiTexture.Load(int3(int2(position.xy), 0));
 }
 
+// Compatibility frames come from the engine's menu model and image-space target.
+// Scaleform has a separate premultiplied surface, already in display coordinates.
+Texture2D<float4> menuTexture : register(t1);
+float4 MenuPS(float4 position : SV_Position) : SV_Target0
+{
+	const int3 pixel = int3(int2(position.xy), 0);
+	const float4 overlay = uiTexture.Load(pixel);
+	return float4(overlay.rgb + menuTexture.Load(pixel).rgb * (1.0f - overlay.a), 1.0f);
+}
+
 // Presentation only: normalized coordinate mapping and swap-chain format conversion.
 // No tone mapping, exposure adjustment, sharpening or scene post-processing.
 float4 ScenePS(FullscreenVertex vertex) : SV_Target0

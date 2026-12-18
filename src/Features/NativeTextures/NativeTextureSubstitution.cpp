@@ -95,7 +95,7 @@ namespace NativeTextures
 		{
 			const auto normalized = Util::NormalizeMeshPath(path);
 			for (const auto prefix : { "meshes\\interface\\", "meshes\\menus\\", "meshes\\loadscreen\\",
-				 "meshes\\loadscreenart\\", "meshes\\loadscreens\\", "meshes\\mainmenu\\" })
+				 "meshes\\inventoryart\\", "meshes\\bookart\\", "meshes\\loadscreenart\\", "meshes\\loadscreens\\", "meshes\\mainmenu\\" })
 				if (normalized.starts_with(prefix))
 					return true;
 			return normalized.find("worldmap") != std::string::npos || normalized.find("mapmenu") != std::string::npos ||
@@ -175,7 +175,7 @@ namespace NativeTextures
 			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
 				// Loading-screen models can reference ordinary world texture paths. Preserve
 				// these requests even without a recognisable menu model path.
-				(globals::state && globals::state->IsMainOrLoadingMenuOpen() && !landscapeLoad) ||
+				(State::IsNativePreviewOpen() && !landscapeLoad) ||
 				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true) ||
 				PreserveSkinSource(path, slot) || (slot <= kNormalSlot && loadContext.material &&
 					(loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||
@@ -212,7 +212,7 @@ namespace NativeTextures
 					}
 					// Height-map requests and specialized material requests are no longer
 					// limited to the two base material fields.
-					const bool menuDirect = globals::state && globals::state->IsMainOrLoadingMenuOpen() && !material && !landscapeLoad;
+					const bool menuDirect = State::IsNativePreviewOpen() && !material && !landscapeLoad;
 					if (!menuDirect && (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
 						(isHeightMap && material && WorldDDS(normalized)))) {
 						if (auto dummy = TrySource(normalized, slot, !authored)) {

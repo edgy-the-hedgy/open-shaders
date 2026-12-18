@@ -1,4 +1,11 @@
 #include "State.h"
+#include "RE/B/BarterMenu.h"
+#include "RE/B/BookMenu.h"
+#include "RE/C/ContainerMenu.h"
+#include "RE/C/CraftingMenu.h"
+#include "RE/I/InventoryMenu.h"
+#include "RE/M/MagicMenu.h"
+#include "RE/R/RaceSexMenu.h"
 #include <algorithm>
 
 #include <codecvt>
@@ -84,11 +91,31 @@ static thread_local std::vector<bool> s_perfEventEmitted;
 
 namespace
 {
+	// Workers can request ordinary world textures while a preview model is loading.
+	// Keep a mask so closing a child book or inventory does not expose its parent.
+	constexpr std::array<std::string_view, 11> nativePreviewMenus{
+		RE::MainMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME, RE::MapMenu::MENU_NAME, RE::StatsMenu::MENU_NAME,
+		RE::InventoryMenu::MENU_NAME, RE::MagicMenu::MENU_NAME, RE::BookMenu::MENU_NAME,
+		RE::RaceSexMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME, RE::CraftingMenu::MENU_NAME, RE::BarterMenu::MENU_NAME
+	};
+	std::atomic<uint32_t> nativePreviewMask{ 0 };
+
 	class LoadingMenuEvents final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
+			if (event && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+				for (size_t i = 0; i < nativePreviewMenus.size(); ++i) {
+					if (event->menuName != nativePreviewMenus[i])
+						continue;
+					if (event->opening)
+						nativePreviewMask.fetch_or(1u << i, std::memory_order_release);
+					else
+						nativePreviewMask.fetch_and(~(1u << i), std::memory_order_release);
+					break;
+				}
+			}
 			if (event && event->menuName == RE::LoadingMenu::MENU_NAME) {
 				{
 					std::scoped_lock lock(mutex);
@@ -113,11 +140,21 @@ namespace
 	LoadingMenuEvents loadingMenuEvents;
 }
 
+bool State::IsNativePreviewOpen()
+{
+	return nativePreviewMask.load(std::memory_order_acquire) != 0;
+}
+
 void State::RegisterSceneTransitions()
 {
-	if (auto* ui = globals::game::ui)
+	if (auto* ui = globals::game::ui) {
 		ui->AddEventSink<RE::MenuOpenCloseEvent>(&loadingMenuEvents);
-	else
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+			for (size_t i = 0; i < nativePreviewMenus.size(); ++i)
+				if (ui->IsMenuOpen(nativePreviewMenus[i]))
+					nativePreviewMask.fetch_or(1u << i, std::memory_order_release);
+		}
+	} else
 		logger::error("Cannot register scene transitions: UI event source not found");
 }
 

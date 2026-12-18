@@ -1748,7 +1748,7 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 bool Upscaling::IsNativeCompatibilityView() const
 {
 	const auto* state = globals::state;
-	return !state || state->IsMainOrLoadingMenuOpen() || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
+	return !state || state->IsMainOrLoadingMenuOpen() || State::IsNativePreviewOpen() || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
 }
 
 bool Upscaling::UseNativeWorldPresentation() const

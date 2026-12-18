@@ -76,6 +76,7 @@ struct DX12NativeScene final
 	void OnWorldCameraPublished();
 	void OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Native::NativeCameraSnapshot>& camera, DXGI_FORMAT format, bool required = false);
 	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
+	uint32_t EffectivePrimaryMode() const;
 	bool WantsPrimaryDiagnostic() const;
 	void ResetPrimaryDiagnostic() { primaryVisibility.Reset(); }
 	// Frame-wide policy established before SCM scheduling.
@@ -105,7 +106,6 @@ private:
 	std::unordered_set<uintptr_t> capturedEmitters;
 	void CaptureParticles(RE::BSGeometry& geometry, uint32_t frame);
 	uint32_t primaryDiagnosticMode = 0;
-	uint32_t EffectivePrimaryMode() const;
 	bool EnsureGeometryBackend();
 	bool EnsureShadowBackend();
 	bool CanPrepareNativeFrame() const;
