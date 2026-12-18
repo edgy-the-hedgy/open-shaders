@@ -19,12 +19,12 @@ namespace DX12Native
 	{
 	public:
 		// Opportunistic nonblocking static visibility. Only Offer may publish an image.
-		void PrefetchStatic(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format);
+		void PrefetchStatic(std::shared_ptr<const NativeCameraSnapshot> camera, std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format);
 		void Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {}, NativeRays::LightingInputs lighting = {});
 		std::optional<NativeComposite::Output> Take(const NativeCameraSnapshot& camera, uint32_t mode);
-		void Reset() { state.store({}, std::memory_order_release); }
+		void Reset();
 		nlohmann::json GetStatus() const;
 
 	private:

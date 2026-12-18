@@ -31,7 +31,7 @@
 #include <directx/d3dx12.h>
 #include <mutex>
 #include <chrono>
-#include <thread>
+#include <condition_variable>
 #include <stdexcept>
 #include <utility>
 #include <unordered_map>
@@ -1292,8 +1292,21 @@ namespace DX12Native
 		std::array<float, 3> gridShadowPolicy{};
 		std::atomic<uint32_t> clusteredLights{ 0 }, clusterOverflow{ 0 }, overfullCells{ 0 };
 		bool lightInventoryPresent = false, previousCacheOverlay = false;
-		std::atomic<bool> busy{ false };
-		bool warned = false, earlyUnavailable = false, retrySlot = false;
+		std::atomic<bool> busy{ false }, retired{ false }, prefetchQueued{ false };
+		std::condition_variable completion;
+		std::optional<NativeComposite::FrameIdentity> offered;
+		uint64_t offeredRevision = 0;
+		std::atomic<uint64_t> timeouts{ 0 };
+		bool warned = false, earlyUnavailable = false;
+
+		void Complete()
+		{
+			{
+				std::scoped_lock lock(mutex);
+				busy.store(false, std::memory_order_release);
+			}
+			completion.notify_all();
+		}
 		std::atomic<uint64_t> dispatched{ 0 }, clears{ 0 }, published{ 0 }, consumed{ 0 }, stale{ 0 }, busySkipped{ 0 }, rejected{ 0 }, unavailable{ 0 }, slotDeferred{ 0 }, failures{ 0 }, deviceMismatch{ 0 }, lateDiagnostic{ 0 };
 		std::atomic<uint64_t> lastRevision{ 0 }, lastBytes{ 0 }, budgetAvailable{ 0 };
 		std::atomic<uint32_t> lastWidth{ 0 }, lastHeight{ 0 }, lastDomains{ 0 };
@@ -1343,10 +1356,11 @@ namespace DX12Native
 		{
 			ZoneScopedN("NativeVisibility::Record");
 			struct Finish {
-				std::atomic<bool>& flag;
-				~Finish() { flag.store(false, std::memory_order_release); flag.notify_all(); }
-			} finish{ busy };
-			retrySlot = false;
+				State* owner;
+				~Finish() { owner->Complete(); }
+			} finish{ this };
+			if (retired.load(std::memory_order_acquire) || programs != ProgramCache().ready.load(std::memory_order_acquire))
+				return;
 			std::shared_ptr<Frame>* attempted = nullptr;
 			try {
 				const bool requestedTraversal = mode != kPrimaryDiagnosticClear;
@@ -1427,7 +1441,6 @@ namespace DX12Native
 					}
 				}
 				if (!available) {
-					retrySlot = true;
 					++slotDeferred;
 					return;
 				}
@@ -2075,50 +2088,67 @@ namespace DX12Native
 		}
 	};
 
-	void PrimaryVisibility::PrefetchStatic(const NativeCameraSnapshot& camera,
+	void PrimaryVisibility::Reset()
+	{
+		if (auto previous = state.exchange({}, std::memory_order_acq_rel)) {
+			previous->retired.store(true, std::memory_order_release);
+			previous->completion.notify_all();
+		}
+	}
+
+	void PrimaryVisibility::PrefetchStatic(std::shared_ptr<const NativeCameraSnapshot> snapshot,
 		std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format)
 	{
-		// Never queue speculative work behind a previous recording or reserve
-		// another full-resolution image. Startup and saturation use the normal path.
 		const auto current = state.load(std::memory_order_acquire);
-		if (!current || current->programs != ProgramCache().ready.load(std::memory_order_acquire) || !scene || !scene->acceleration || !scene->producerFence || !scene->inputs ||
-			!camera.renderExtent.Valid() || format == DXGI_FORMAT_UNKNOWN || globals::game::quitGame ||
-			!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue) ||
-			current->busy.exchange(true, std::memory_order_acq_rel))
+		if (!current || !snapshot || !scene || !scene->acceleration || !scene->producerFence || !scene->inputs ||
+			!snapshot->renderExtent.Valid() || format == DXGI_FORMAT_UNKNOWN || globals::game::quitGame ||
+			current->busy.load(std::memory_order_acquire) || current->prefetchQueued.exchange(true, std::memory_order_acq_rel))
 			return;
-		struct Finish {
-			std::atomic<bool>& flag;
-			~Finish() { flag.store(false, std::memory_order_release); flag.notify_all(); }
-		} finish{ current->busy };
-		auto& early = current->early;
-		if (!early || early->failed || current->submittedIdentity == camera.identity ||
-			(early->readyValue && early->identity == camera.identity) ||
-			!GpuFenceRetired(early->fence.get(), early->readyValue))
-			return;
-		early->target = nullptr;
-		early->scene.reset();
-		if (GpuDeviceRemoved(current->backend.d3d12Device.get()) ||
-			!SameDevice(scene->acceleration.get(), current->backend.d3d12Device.get()))
-			return;
-		ZoneScopedN("NativeVisibility::PrefetchStatic");
-		for (const auto& slot : current->slots) {
-			if (!slot || !slot->traversal || !slot->visibility || slot->format != format ||
-				slot->extent != camera.renderExtent || !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))
-				continue;
-			// A presentation lease reads color and guides only. The previous DXR
-			// producer must have retired and the final pass must own this slot.
-			if (slot.use_count() != 1)
-				continue;
-			try {
-				early->Submit(current->backend.commandQueue.get(), camera, std::move(scene), slot->visibility);
-				++current->staticOffers;
-			} catch (const std::exception& e) {
-				early->failed = true;
-				logger::warn("[NativeVisibility] Static overlap failed, retaining full traversal: {}", e.what());
+		const auto scheduler = DX12::PeekTaskScheduler();
+		auto task = [current, snapshot = std::move(snapshot), scene = std::move(scene), format]() mutable {
+			struct Finish {
+				std::atomic<bool>& queued;
+				~Finish() { queued.store(false, std::memory_order_release); }
+			} finish{ current->prefetchQueued };
+			if (current->retired.load(std::memory_order_acquire) || current->busy.load(std::memory_order_acquire) ||
+				current->programs != ProgramCache().ready.load(std::memory_order_acquire) ||
+				!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue))
+				return;
+			const auto& camera = *snapshot;
+			auto& early = current->early;
+			if (!early || early->failed || current->submittedIdentity == camera.identity ||
+				(early->readyValue && early->identity == camera.identity) ||
+				!GpuFenceRetired(early->fence.get(), early->readyValue))
+				return;
+			early->target = nullptr;
+			early->scene.reset();
+			if (GpuDeviceRemoved(current->backend.d3d12Device.get()) ||
+				!SameDevice(scene->acceleration.get(), current->backend.d3d12Device.get()))
+				return;
+			ZoneScopedN("NativeVisibility::PrefetchStatic");
+			for (const auto& slot : current->slots) {
+				if (!slot || !slot->traversal || !slot->visibility || slot->format != format ||
+					slot->extent != camera.renderExtent || !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))
+					continue;
+				// A presentation lease reads color and guides only. The previous DXR
+				// producer must have retired and the final pass must own this slot.
+				if (slot.use_count() != 1)
+					continue;
+				try {
+					early->Submit(current->backend.commandQueue.get(), camera, std::move(scene), slot->visibility);
+					++current->staticOffers;
+				} catch (const std::exception& e) {
+					early->failed = true;
+					logger::warn("[NativeVisibility] Static overlap failed, retaining full traversal: {}", e.what());
+				}
+				return;
 			}
-			return;
+			++current->staticSkips;
+		};
+		if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, std::move(task))) {
+			current->prefetchQueued.store(false, std::memory_order_release);
+			++current->rejected;
 		}
-		++current->staticSkips;
 	}
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
@@ -2134,40 +2164,38 @@ namespace DX12Native
 			return;
 		if (!current || current->programs != programs || current->backend.commandQueue.get() != backend.commandQueue.get()) {
 			current = std::make_shared<State>(backend, programs);
-			state.store(current, std::memory_order_release);
+			if (auto old = state.exchange(current, std::memory_order_acq_rel)) {
+				old->retired.store(true, std::memory_order_release);
+				old->completion.notify_all();
+			}
 		}
-		// The pre-upscale owner freezes a single immutable scene per frame.
-		// Once published, even Take() cannot reopen the frame for training.
-		constexpr unsigned maxSlotRetries = 2;
-		for (unsigned attempt = 0;;) {
-			current->busy.wait(true, std::memory_order_acquire);
-			if (globals::game::quitGame || GpuDeviceRemoved(backend.d3d12Device.get()) || state.load(std::memory_order_acquire) != current)
+		// At most one final recording can own history. Rejection never executes
+		// the record path on the render thread, including during shutdown.
+		if (globals::game::quitGame)
+			return;
+		{
+			std::scoped_lock lock(current->mutex);
+			if (current->submittedIdentity == camera->identity) {
+				++current->duplicateOffers;
 				return;
-			{
-				std::scoped_lock lock(current->mutex);
-				if (current->submittedIdentity == camera->identity) {
-					++current->duplicateOffers;
-					return;
-				}
-				if (current->busy.exchange(true, std::memory_order_acq_rel))
-					continue;
-				current->mailbox.reset();
 			}
-			auto task = [current, camera, scene, characters, format, mode, diffuse, lighting] {
-				current->Run(*camera, scene, characters, format, mode, diffuse, lighting);
-			};
-			const auto scheduler = DX12::GetTaskScheduler();
-			if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, task)) {
-				++current->rejected;
-				task();
-			}
-			current->busy.wait(true, std::memory_order_acquire);
-			// A slot miss is detected before recording. Never retry a dispatch.
-			if (!current->retrySlot || attempt++ >= maxSlotRetries)
+			if (current->busy.exchange(true, std::memory_order_acq_rel)) {
+				++current->busySkipped;
 				return;
-			if (backend.d3d11Context)
-				backend.d3d11Context->Flush();
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			current->offered = camera->identity;
+			current->offeredRevision = camera->revision;
+			current->mailbox.reset();
+		}
+		auto task = [current, camera = std::move(camera), scene = std::move(scene), characters = std::move(characters),
+						format, mode, diffuse = std::move(diffuse), lighting = std::move(lighting)]() mutable {
+			current->Run(*camera, std::move(scene), std::move(characters), format, mode, diffuse, lighting);
+		};
+		const auto scheduler = DX12::GetTaskScheduler();
+		if (!scheduler || !scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, std::move(task))) {
+			++current->rejected;
+			TracyPlot("NativeVisibility.rejected", int64_t(current->rejected.load()));
+			current->Complete();
 		}
 	}
 
@@ -2176,7 +2204,22 @@ namespace DX12Native
 		const auto current = state.load(std::memory_order_acquire);
 		if (!current)
 			return {};
-		std::scoped_lock lock(current->mutex);
+		std::unique_lock lock(current->mutex);
+		if (current->busy.load(std::memory_order_acquire) && current->offered == camera.identity &&
+			current->offeredRevision == camera.revision) {
+			ZoneScopedN("NativeComposite::AwaitCurrentPublication");
+			const auto start = std::chrono::steady_clock::now();
+			const bool completed = current->completion.wait_for(lock, std::chrono::milliseconds(250), [&] {
+				return !current->busy.load(std::memory_order_acquire) || current->retired.load(std::memory_order_acquire);
+			});
+			TracyPlot("NativeComposite.PublicationWaitUs", (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count()));
+			if (!completed) {
+				++current->timeouts;
+				return {};
+			}
+		}
+		if (current->retired.load(std::memory_order_acquire) || current->programs != ProgramCache().ready.load(std::memory_order_acquire))
+			return {};
 		auto result = std::exchange(current->mailbox, std::nullopt);
 		if (!result)
 			return {};
@@ -2197,7 +2240,7 @@ namespace DX12Native
 		return { { "active", true }, { "busy", current->busy.load() }, { "dispatches", current->dispatched.load() }, { "duplicateOffers", current->duplicateOffers.load() },
 			{ "staticOffers", current->staticOffers.load() }, { "staticReuses", current->staticReuses.load() }, { "staticSlotMisses", current->staticSkips.load() },
 			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
-			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
+			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "consumerTimeouts", current->timeouts.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },
 			{ "deviceMismatch", current->deviceMismatch.load() }, { "lateDiagnostic", current->lateDiagnostic.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },

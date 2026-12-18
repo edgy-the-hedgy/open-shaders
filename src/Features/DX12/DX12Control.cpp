@@ -489,6 +489,10 @@ void DX12Control::OnPreUpscale()
 			upscaling.dx12SwapChain.SetNativeWorldContext(view->identity.frame, view->identity.generation,
 				cell ? cell->GetFormID() : 0u, view->historyValid);
 		}
+		// Resolve frame-generation eligibility while the visibility worker records.
+		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
+			!upscaling.dx12SwapChain.useDLSSG;
+		const bool nativeUpscale = upscaling.ShouldUseNativeFsrInputRoute();
 		if (!diagnostic)
 			Scene().ResetPrimaryDiagnostic();
 		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&
@@ -496,17 +500,14 @@ void DX12Control::OnPreUpscale()
 			Scene().PublishPrimaryDiagnostic(*view, *composite);
 		// NC owns both temporal consumers. FG is independent of the FSR setting;
 		// unsupported providers and menu frames never consume baseline world guides.
-		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
-			!upscaling.dx12SwapChain.useDLSSG;
-		if (!composite->Execute(view ? view->revision : 0, diagnostic,
-			upscaling.ShouldUseNativeFsrInputRoute(), prepareFG))
+		if (!composite->Execute(view ? view->revision : 0, diagnostic, nativeUpscale, prepareFG))
 			return;
 		upscaling.frameGenerationPrepared = false;
 		if (prepareFG && view) {
 			if (auto frame = composite->TakeFrameGenerationFrame(view->identity.frame))
 				upscaling.frameGenerationPrepared = upscaling.fidelityFX.PrepareNativeFrameGeneration(*frame);
 		}
-		if (upscaling.ShouldUseNativeFsrInputRoute() && !composite->RunRuntimeUpscaling(false))
+		if (nativeUpscale && !composite->RunRuntimeUpscaling(false))
 			upscaling.frameGenerationPrepared = false;
 		if (auto* camera = GetNativeCamera()) {
 			const auto snapshot = camera->Get();

@@ -10,6 +10,7 @@
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
+#include <utility>
 #include "DX12ShapeEquivalence.h"
 #include "Features/ReverseZ.h"
 #include "NativeGeometryPolicy.h"
@@ -1194,7 +1195,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	if (!required) {
 		if (scene && overlapStatic.load(std::memory_order_relaxed) && IsNativeFrameReady() &&
 			EffectivePrimaryMode() == DX12Native::kPrimaryRendered)
-			primaryVisibility.PrefetchStatic(*camera, std::move(scene), format);
+			primaryVisibility.PrefetchStatic(camera, std::move(scene), format);
 		return;
 	}
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
@@ -1242,7 +1243,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		{
 			std::scoped_lock lock(particleMutex);
 			if (particleFrame.frame == camera->identity.frame && particleFrame.scope == scope && particleFrame.count)
-				lighting.particles = std::make_shared<const NativeRays::ParticleFrame>(particleFrame);
+				lighting.particles = std::make_shared<const NativeRays::ParticleFrame>(std::exchange(particleFrame, NativeRays::ParticleFrame{}));
 		}
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
