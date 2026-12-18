@@ -691,18 +691,13 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
     const uint count = min(LightGrid.Load(offset), stride - 1u);
     const float3 shadowPolicy = asfloat(LightGrid.Load3(48u));
     float strongest = 0.0f;
-    const uint shadowBudget = NativeSamples(0u);
+    const uint shadowBudget = shadows ? NativeSamples(0u) : 0u;
     float4 shadowRays[NativeLocalShadowBudget];
     float3 shadowContributions[NativeLocalShadowBudget], shadowDiffuse[NativeLocalShadowBudget];
     float shadowScores[NativeLocalShadowBudget], shadowRadius[NativeLocalShadowBudget];
-    [loop] for (uint slot = 0u; slot < NativeLocalShadowBudget; ++slot)
-    {
-        shadowRays[slot] = 0.0f;
-        shadowContributions[slot] = 0.0f;
-        shadowDiffuse[slot] = 0.0f;
-        shadowScores[slot] = 0.0f;
-        shadowRadius[slot] = 0.0f;
-    }
+    // Only the admitted prefix is live. Avoid clearing all eight candidates
+    // for every receiver, particularly on secondary paths without shadows.
+    uint selected = 0u;
     [loop] for (uint i = 0; i < count; ++i)
     {
         const uint rankedLight = LightGrid.Load(offset + 4u * (i + 1u));
@@ -740,38 +735,43 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
         result += contribution;
         const float3 diffuseContribution = (activeLobes & 1u) != 0u ? diffuse * color.rgb * color.w * falloff : 0.0f;
         diffuseResult += diffuseContribution;
-        if (shadows && shadowBudget > 0u)
+        if (shadowBudget > 0u)
         {
             // Rank the complete BRDF so checkerboarding either lobe cannot
             // rotate the shadow budget between two identical surface samples.
             const float priority = float((rankedLight >> 12u) & 3u) * 0.5f;
             const float score = dot(total * color.rgb, float3(0.2126f, 0.7152f, 0.0722f)) *
                 color.w * falloff * (1.0f + priority * shadowPolicy.y);
+            if (!(score > 0.0f)) continue;
             strongest = max(strongest, score);
-            uint weakest = 0u;
-            [loop] for (uint slot = 1u; slot < shadowBudget; ++slot)
-                if (shadowScores[slot] < shadowScores[weakest])
-                    weakest = slot;
-            if (score > shadowScores[weakest])
+            uint target = selected;
+            if (selected < shadowBudget)
+                ++selected;
+            else
             {
-                shadowScores[weakest] = score;
-                shadowRadius[weakest] = asfloat(rankedLight & 0xffff0000u) * shadowPolicy.z;
-                shadowRays[weakest] = float4(l, distance);
-                shadowContributions[weakest] = contribution;
-                shadowDiffuse[weakest] = diffuseContribution;
+                target = 0u;
+                [loop] for (uint slot = 1u; slot < selected; ++slot)
+                    if (shadowScores[slot] < shadowScores[target])
+                        target = slot;
+                if (score <= shadowScores[target]) continue;
             }
+            shadowScores[target] = score;
+            shadowRadius[target] = asfloat(rankedLight & 0xffff0000u) * shadowPolicy.z;
+            shadowRays[target] = float4(l, distance);
+            shadowContributions[target] = contribution;
+            shadowDiffuse[target] = diffuseContribution;
         }
     }
     // Preserve all light contributions, but spend traversal on the strongest local lobes.
-    if (shadows)
+    if (selected != 0u)
     {
         // Reserve one ray per admitted light. Spend spare rays on the
         // strongest angular emitter, never exceeding the user's budget.
         uint used = 0u, areaSlot = NativeLocalShadowBudget;
         float largest = 0.0f;
-        [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
+        [loop] for (uint slot = 0u; slot < selected; ++slot)
         {
-            if (shadowScores[slot] <= 0.0f || shadowScores[slot] < strongest * shadowPolicy.x) continue;
+            if (shadowScores[slot] < strongest * shadowPolicy.x) continue;
             ++used;
             if (shadowRadius[slot] <= NativeRayBias) continue;
             const float impact = shadowScores[slot] * saturate(shadowRadius[slot] / max(shadowRays[slot].w, 0.001f));
@@ -781,8 +781,8 @@ float3 DirectLightingLobes(MaterialSample m, float3 p, float3 view, bool shadows
                 areaSlot = slot;
             }
         }
-        [loop] for (uint slot = 0u; slot < shadowBudget; ++slot)
-            if (shadowScores[slot] > 0.0f && shadowScores[slot] >= strongest * shadowPolicy.x)
+        [loop] for (uint slot = 0u; slot < selected; ++slot)
+            if (shadowScores[slot] >= strongest * shadowPolicy.x)
             {
                 const uint samples = 1u + (slot == areaSlot ? shadowBudget - used : 0u);
                 const float occluded = 1.0f - NativeEmitterVisibility(p, m.geometricNormal, shadowRays[slot], shadowRadius[slot], samples);
