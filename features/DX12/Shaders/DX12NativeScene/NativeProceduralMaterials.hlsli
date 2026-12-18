@@ -274,8 +274,9 @@ float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplit
 // A cell contains 64x64 flow vectors. Decode each vector before filtering
 // so opposing currents cannot cancel or make the UV footprint collapse.
 // World Y grows north while DDS rows grow south.
-bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, out float2 slope, out float strength)
+bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, out float2 slope, out float strength, out float3 rainFlow)
 {
+    rainFlow = 0.0f;
     slope = 0.0f;
     strength = 0.0f;
     if (FlowGrid.z == 0.0f || (s.materialFeatures & 2u) == 0u || !all(isfinite(position)))
@@ -323,12 +324,16 @@ bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, 
         if (!MaterialMapLevel(s, normalMap, uv, max(0.0f, mip + log2(frequency)), texel)) continue;
         slope += weight * (0.5f - texel.xy);
         strength += weight * flow.b;
+        // Match Water.hlsl's world-space flow direction. Alpha controls
+        // travel speed, whereas blue scales the surface wave amplitude.
+        rainFlow += weight * float3(-scrollPosition * frequency * rotation, flow.a);
         total += weight;
         energy += weight * weight;
     }
     if (total < 1e-4f) return false;
     slope /= max(sqrt(energy), 1e-4f);
     strength = saturate(strength / total);
+    rainFlow /= total;
     return true;
 }
 
@@ -365,7 +370,8 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     if (textured) slope = slope * 0.25f + clamp(detail, -0.5f, 0.5f) * lerp(0.25f, 1.0f, fade);
     float2 river;
     float current;
-    if (fade > 0.0f && NativeRiverSlope(s, p.xy, distance, river, current))
+    float3 rainFlow = 0.0f;
+    if (fade > 0.0f && NativeRiverSlope(s, p.xy, distance, river, current, rainFlow))
     {
         const float blend = (s.materialFeatures & 4u) != 0u ? current : 1.0f;
         slope = lerp(slope, river, fade * blend);
@@ -376,17 +382,22 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         m.waterFoam = fade * smoothstep(0.08f, 0.32f, length(detail) * clamp(WaterMotion[0].w, 0.5f, 2.0f));
     const float3 gradient = objectUV ? tangent * slope.x + bitangent * slope.y : float3(slope, 0.0f);
     m.normal = NativeProceduralNormal(m.geometricNormal, gradient);
-    if (NativeWetness.EnableWetnessEffects && NativeWetness.EnableRaindropFx &&
-        NativeWetness.Raining > 0.0f && SurfaceEnvironment.w > 0.5f &&
-        (NativeWetness.EnableSplashes || NativeWetness.EnableRipples) &&
-        distance < NativeWetness.RaindropFxRange && m.geometricNormal.z > 0.0f)
+    const float3 relative = p - PositionAdjust.xyz;
+    const float rainDistance2 = dot(relative, relative);
+    const float range2 = 3.0f * NativeWetness.RaindropFxRange * NativeWetness.RaindropFxRange;
+    if (NativeWetness.EnableWetnessEffects && NativeWetness.EnableRaindropFx && NativeWetness.EnableRipples &&
+        NativeWetness.Raining > 0.0f && SurfaceEnvironment.w > 0.5f && rainDistance2 < range2 && m.normal.z > 0.0f)
     {
-        if (NativeExposureAtHit(p, m) > 0.5f)
+        const float exposure = NativeExposureAtHit(p, m);
+        if (exposure > 0.05f)
         {
-            const float4 drops = WetnessEffects::GetRainDrops(p, NativeWetness.Time, float3(0, 0, 1),
-                1.0f, 0.0f.xx, NativeWetness.EnableRipples, NativeWetness.EnableSplashes);
-            const float rainFade = 1.0f - smoothstep(0.0f, NativeWetness.RaindropFxRange, distance);
-            m.normal = SafeNormal(lerp(m.normal, ReorientNormal(drops.xyz, m.normal), rainFade), m.normal);
+            const float strength = exposure * exposure * saturate(3.0f * (1.0f - rainDistance2 / range2));
+            const float2 offset = WetnessEffects::GetFlowAwareRippleOffset(rainFlow.xy, rainFlow.z, FlowGrid.w);
+            // Splash intensity is a raster debug output. Only the ripple
+            // normal contributes to the baseline water surface.
+            const float4 drops = WetnessEffects::GetRainDrops(p + m.normal * 16.0f, NativeWetness.Time,
+                m.normal, strength, offset, true, false);
+            m.normal = SafeNormal(ReorientNormal(SafeNormal(drops.xyz, float3(0, 0, 1)), m.normal), m.normal);
         }
     }
     m.ior = 1.333f;

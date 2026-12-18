@@ -1564,8 +1564,6 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		wet.PuddleMaxAngle = std::clamp(wet.PuddleMaxAngle, 0.001f, 0.99999f);
 		wet.PuddleMinWetness = std::clamp(wet.PuddleMinWetness, 0.f, 0.99999f);
 		wet.RippleBreadth = std::max(wet.RippleBreadth, 0.001f);
-		if (!std::isfinite(wet.RaindropGridSize) || !std::isfinite(wet.RaindropInterval) || !std::isfinite(wet.RippleLifetime))
-			wet.EnableRaindropFx = 0;
 		std::memcpy(weatherInputs.wetness.data(), &rain, sizeof(rain));
 		weatherInputs.fade = nativeWinter.fade;
 		weatherInputs.glint = nativeWinter.glint;

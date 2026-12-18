@@ -1120,9 +1120,25 @@ WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData(RainAnalysis* rainA
 	SanitizeWallRainSettings(data.settings);
 	data.settings.MaxShoreWetness = settings.EnableWetnessEffects ? settings.MaxShoreWetness : 0.0f;
 	data.settings.RaindropChance *= data.Raining * data.Raining;
-	data.settings.RaindropGridSize = 1.0f / settings.RaindropGridSize;
-	data.settings.RaindropInterval = 1.0f / settings.RaindropInterval;
-	data.settings.RippleLifetime = settings.RaindropInterval / settings.RippleLifetime;
+	// Zero lifetime is a valid slider endpoint. Disable only that effect
+	// and keep the reciprocal fields finite for both shader consumers.
+	const auto positive = [](float value) { return std::isfinite(value) && value > 0.0f; };
+	const auto reciprocal = [&positive](float value) { return positive(value) ? 1.0f / value : 0.0f; };
+	data.settings.RaindropGridSize = reciprocal(settings.RaindropGridSize);
+	data.settings.RaindropInterval = reciprocal(settings.RaindropInterval);
+	data.settings.RippleLifetime = positive(settings.RippleLifetime) ? settings.RaindropInterval / settings.RippleLifetime : 0.0f;
+	if (!positive(data.settings.RaindropGridSize) || !positive(data.settings.RaindropInterval)) {
+		data.settings.EnableRaindropFx = 0;
+		data.settings.RaindropGridSize = data.settings.RaindropInterval = 1.0f;
+	}
+	if (!positive(data.settings.RippleLifetime)) {
+		data.settings.EnableRipples = 0;
+		data.settings.RippleLifetime = 1.0f;
+	}
+	if (!positive(settings.SplashesLifetime)) {
+		data.settings.EnableSplashes = 0;
+		data.settings.SplashesLifetime = 1.0f;
+	}
 	UpdateCharacterRainData(data);
 
 	return data;
@@ -1213,7 +1229,6 @@ void WetnessEffects::LoadSurfaceSettings(const json& o_json)
 
 	// Auto-detect which preset matches the loaded settings
 	DetectCurrentPreset();
-
 
 	if (o_json.contains("DebugSettings")) {
 		debugSettings = o_json["DebugSettings"].get<DebugSettings>();

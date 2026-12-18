@@ -120,6 +120,14 @@ void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, Prim
     const float water = NativeWaterHeight(p.xy);
     const bool shore = water > WATER_HEIGHT_NO_TILE_SENTINEL && p.z < water + NativeWetness.ShoreRange;
     if (!weather && !shore && !coat && m.skinWetness <= 0.0f) return;
+    // TREE_ANIM takes the simple wetness path even on PBR tree materials.
+    if ((s.materialFeatures & 2097152u) != 0u)
+    {
+        const float wet = saturate(NativeWetness.Wetness * NativeWetness.MaxRainWetness) * (1.0f - m.snowCoverage);
+        m.roughness = lerp(m.roughness, max(m.roughness * 0.85f, 0.04f), wet);
+        m.baseColor *= 1.0f - 0.1f * wet;
+        return;
+    }
     const float3 relative = p - PositionAdjust.xyz;
     const float viewDepth = abs(mul(ViewProjection, float4(relative, 1.0f)).w);
     const float nearFactor = 1.0f - smoothstep(0.0f, 10240.0f, viewDepth);
@@ -127,14 +135,6 @@ void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, Prim
     const float exposure = exterior && (weather || coat) ? NativeExposureAtHit(p, m) : 1.0f;
     if (exposure <= 0.0f && !shore && !coat && m.skinWetness <= 0.0f) return;
     const float uncovered = 1.0f - m.snowCoverage;
-
-    if (m.treeWeight > 0.0f && m.kind == MaterialDistant)
-    {
-        const float wet = saturate(NativeWetness.Wetness * NativeWetness.MaxRainWetness) * exposure * uncovered;
-        m.roughness = lerp(m.roughness, max(m.roughness * 0.85f, 0.04f), wet);
-        m.baseColor *= 1.0f - 0.1f * wet;
-        return;
-    }
 
     const bool skinned = (s.flags & kGeometryPosedAttributes) != 0u;
     const bool hair = m.hair || m.kind == MaterialHair;
