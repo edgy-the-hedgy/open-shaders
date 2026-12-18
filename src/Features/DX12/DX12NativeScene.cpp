@@ -495,6 +495,16 @@ void DX12NativeScene::DrawNativeStatistics() const
 	} else {
 		ImGui::Text(T("menu.dx12.native_stats.frame", "Last submission %u  |  Scope %08X  |  %u x %u"),
 			frame.value("submittedFrame", 0u), scope, frame.value("width", 0u), frame.value("height", 0u));
+		if (frame.value("filterRequested", false)) {
+			const auto required = frame.value("historyRequired", 0ull);
+			const auto limit = frame.value("historyLimit", 0ull);
+			if (frame.value("filterActive", false))
+				ImGui::Text(T("menu.dx12.native_stats.filter", "Reconstruction active  |  Raw signals and history %.1f MiB"), mib(required));
+			else if (required > limit)
+				ImGui::Text(T("menu.dx12.native_stats.filter_limit", "Unfiltered  |  History needs %.1f MiB  |  Limit %.1f MiB"), mib(required), mib(limit));
+			else
+				ImGui::TextDisabled("%s", T("menu.dx12.native_stats.filter_deferred", "Unfiltered  |  History allocation unavailable"));
+		}
 		const auto instances = frame.value("staticInstances", 0u);
 		const auto dynamic = frame.value("dynamicInstances", 0u);
 		const auto movers = frame.value("rigidInstances", 0u);
@@ -584,6 +594,11 @@ void DX12NativeScene::DrawNativeStatistics() const
 	ImGui::Text(T("menu.dx12.native_stats.engine", "Pre-FG interval %.2f  |  Engine pre-shadow %.2f  |  Opaque %.2f  |  Pre-upscale %.2f"),
 		stats::frameMs.load(), stats::captureMs.load(), stats::opaqueMs.load(), stats::preUpscaleMs.load());
 	ImGui::Text(T("menu.dx12.native_stats.camera", "Camera publication %.2f (included in calling stage)"), stats::publishMs.load());
+	ImGui::Text(T("menu.dx12.native_stats.handoff", "Last publication wait %.2f ms  |  Timeouts %llu  |  Busy %llu  |  No free slot %llu  |  Rejected %llu"),
+		frame.value("publicationWaitMs", 0.0), frame.value("consumerTimeouts", 0ull), frame.value("busySkipped", 0ull),
+		frame.value("slotDeferred", 0ull), frame.value("schedulerRejected", 0ull));
+	ImGui::Text(T("menu.dx12.native_stats.fences", "GPU waits queued %llu  |  Previous and current pose fence gaps %llu / %llu"),
+		frame.value("queueWaitCount", 0ull), frame.value("previousFenceGap", 0ull), frame.value("currentFenceGap", 0ull));
 	if (frame.value("gpuTimingValid", false)) {
 		ImGui::Text(T("menu.dx12.native_stats.gpu", "Retired GPU frame %u  |  Visibility command list %.2f  |  Primary rays %.2f"),
 			frame.value("timedFrame", 0u), frame.value("commandListMs", 0.0), frame.value("primaryMs", 0.0));

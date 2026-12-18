@@ -646,7 +646,8 @@ namespace DX12Native
 			std::array<float, 6> cacheTuning{};
 			std::array<float, 12> transportTuning{};
 			bool valid = false, previousValid = false;
-			uint64_t bytes = 0, cacheBytes = 0;
+			uint64_t bytes = 0, cacheBytes = 0, requestedHistoryBytes = 0;
+			int64_t retryAfter = 0;
 		};
 
 		std::shared_ptr<RadianceHistory> CreateRadianceHistory(ID3D12Device* device, NativeComposite::Extent extent, uint64_t tracked, NativeRays::RadianceCacheMode cacheRequested, const NativeRays::SamplingPolicy& sampling, bool regenerationRequested, bool filterEnabled,
@@ -662,6 +663,8 @@ namespace DX12Native
 			const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
 			auto result = std::make_shared<RadianceHistory>();
 			result->extent = extent;
+			if (filterEnabled && historyBytes <= (UINT64_MAX - rawBytes) / 2)
+				result->requestedHistoryBytes = rawBytes + historyBytes * 2;
 			result->cacheRequested = cacheRequested;
 			result->layoutKey = sampling.PackLayout();
 			result->regenerationRequested = regenerationRequested;
@@ -780,7 +783,14 @@ namespace DX12Native
 					logger::warn("[NativeRays] AMD radiance cache unavailable: {}", e.what());
 				}
 			}
-			return result->bytes ? result : nullptr;
+			// Remember empty and over-cap configurations. Repeating device queries
+			// every frame cannot change the fixed history limit. Temporary pressure
+			// gets a throttled retry once the sampled budget has recovered.
+			if (useRaw && !result->scratch &&
+				(filterEnabled ? NativeRays::AdmitRadianceHistory(rawBytes, historyBytes, 0, UINT64_MAX) :
+					rawBytes && rawBytes <= NativeRays::kMaxRadianceHistoryBytes))
+				result->retryAfter = Util::QpcDeadlineAfterMs(Util::GetQpcTicks(), Util::GetQpcFrequency(), 2000);
+			return result;
 		}
 
 		struct Frame
@@ -1403,7 +1413,9 @@ namespace DX12Native
 		std::atomic<double> lastGpuMs{}, listMs{}, rayMs{}, reconstructionMs{}, compositeMs{}, cacheMs{};
 		std::atomic<uint32_t> timedFrame{}, submittedFrame{}, submittedScope{}, staticInstances{}, staticBlas{}, dynamicInstances{}, rigidInstances{};
 		std::atomic<uint64_t> staticBytes{}, topBytes{}, staticTriangles{}, actorTriangles{}, prepared{}, observed{}, duplicates{};
-		std::atomic<bool> filterActive{ false };
+		std::atomic<bool> filterActive{ false }, filterRequested{ false };
+		std::atomic<uint64_t> historyRequired{ 0 };
+		std::atomic<double> publicationWaitMs{ 0 };
 		std::atomic<uint64_t> currentFenceGap{}, previousFenceGap{}, queueWaitCount{};
 		std::atomic<bool> timingValid{ false }, amdCacheActive{ false };
 		std::atomic<uint32_t> activeSamplingLayout{ 0 }, amdRayRegenerationMask{ 0 };
@@ -1658,32 +1670,12 @@ namespace DX12Native
 					layer.uv[3] = float(alphaMode(layer.textures[0]) | (alphaMode(layer.textures[1]) << 3u));
 				}
 				frame->radiance.reset();
-				frame->exposure = nullptr;
-				const bool requestedExposure = traversal && mode == kPrimaryRendered && lighting.eyeAdaptation && !lighting.cacheOverlay && pipeline->composite.HasExposure();
-				if (requestedExposure) {
-					D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
-					if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
-						(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) {
-						try {
-							if (!exposure) {
-								exposure = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT,
-									CD3DX12_RESOURCE_DESC::Buffer(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-									D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeComposite::EyeAdaptation");
-								exposureIdentity.reset();
-							}
-							frame->exposure = exposure;
-						} catch (const std::exception&) {
-							exposureIdentity.reset();
-						}
-					}
-				}
-				if (!frame->exposure) exposureIdentity.reset();
-				const bool repeatExposure = frame->exposure && exposureIdentity && *exposureIdentity == camera.identity;
-				const bool exposureContinuous = frame->exposure && exposureIdentity && camera.historyValid &&
-					exposureIdentity->generation == camera.identity.generation && camera.identity.frame - exposureIdentity->frame == 1u;
 				if (traversal && mode == kPrimaryRendered) {
 					const bool amdMode = lighting.radianceCache == NativeRays::RadianceCacheMode::AmdFsr;
-					if (!radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache ||
+					const bool retryHistory = radiance && radiance->retryAfter &&
+						!Util::QpcDeadlinePending(Util::GetQpcTicks(), radiance->retryAfter) &&
+						Stats::availableBytes.load(std::memory_order_relaxed) >= radiance->requestedHistoryBytes;
+					if (retryHistory || !radiance || radiance->extent != camera.renderExtent || radiance->cacheRequested != lighting.radianceCache ||
 						radiance->layoutKey != lighting.sampling.PackLayout() || radiance->regenerationRequested != lighting.amdRayRegeneration ||
 						radiance->filterEnabled != lighting.nativeReconstruction ||
 						(amdMode && radiance->cacheTuning[3] != lighting.cacheTuning[3]) ||
@@ -1726,7 +1718,8 @@ namespace DX12Native
 							}
 						}
 					}
-					frame->radiance = radiance;
+					if (radiance && radiance->bytes)
+						frame->radiance = radiance;
 					if (radiance && (!radiance->identity || *radiance->identity != camera.identity)) {
 						const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope && radiance->transportTuning == lighting.transportTuning &&
@@ -1751,6 +1744,31 @@ namespace DX12Native
 				} else if (radiance) {
 					radiance->valid = radiance->previousValid = radiance->cachePreviousValid = false;
 				}
+				const bool cacheOverlay = lighting.cacheOverlay && frame->radiance &&
+					(frame->radiance->cache[0] || (frame->radiance->amdCache && !frame->radiance->amdCache->failed));
+				frame->exposure = nullptr;
+				const bool requestedExposure = traversal && mode == kPrimaryRendered && lighting.eyeAdaptation && !cacheOverlay && pipeline->composite.HasExposure();
+				if (requestedExposure) {
+					D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
+					if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+						(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) {
+						try {
+							if (!exposure) {
+								exposure = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT,
+									CD3DX12_RESOURCE_DESC::Buffer(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+									D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeComposite::EyeAdaptation");
+								exposureIdentity.reset();
+							}
+							frame->exposure = exposure;
+						} catch (const std::exception&) {
+							exposureIdentity.reset();
+						}
+					}
+				}
+				if (!frame->exposure) exposureIdentity.reset();
+				const bool repeatExposure = frame->exposure && exposureIdentity && *exposureIdentity == camera.identity;
+				const bool exposureContinuous = frame->exposure && exposureIdentity && camera.historyValid &&
+					exposureIdentity->generation == camera.identity.generation && camera.identity.frame - exposureIdentity->frame == 1u;
 				if (traversal) {
 					auto handle = frame->descriptors->GetCPUDescriptorHandleForHeapStart();
 					const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1810,7 +1828,7 @@ namespace DX12Native
 					if (frame->radiance) {
 						if (frame->radiance->scratch) {
 							constants.guideFlags |= kNativeReconstruct;
-							if (!lighting.cacheOverlay && pipeline->composite.HasLighting())
+							if (!cacheOverlay && pipeline->composite.HasLighting())
 								constants.guideFlags |= kNativeCompositeLighting;
 							if (lighting.nativeReconstruction)
 								constants.guideFlags |= kNativeFilterEnabled;
@@ -1837,7 +1855,7 @@ namespace DX12Native
 						}
 					}
 					frame->pendingCacheMode = 0;
-					if (lighting.cacheOverlay && mode == kPrimaryRendered)
+					if (cacheOverlay)
 						constants.guideFlags |= kNativeCacheOverlay;
 					if (lighting.measureCache && (constants.guideFlags & (kNativeCacheEnabled | kNativeAmdCacheEnabled)) &&
 						camera.identity.frame % 30u == 0u) {
@@ -1887,7 +1905,7 @@ namespace DX12Native
 					bool copyDistortion = false;
 					if (!particleTextures.empty()) {
 						std::vector<uint32_t> effectWords;
-						const bool distortion = !lighting.cacheOverlay && std::ranges::any_of(lighting.particles->emitters,
+						const bool distortion = !cacheOverlay && std::ranges::any_of(lighting.particles->emitters,
 							[](const auto& emitter) { return emitter.distortion; });
 						if (distortion && !frame->distortionSource) {
 							const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, constants.width, constants.height, 1, 1);
@@ -2180,7 +2198,9 @@ namespace DX12Native
 				dynamicInstances = moving ? uint32_t(moving->surfaces.size()) : 0u;
 				rigidInstances = moving ? moving->rigidInstances : 0u;
 				actorTriangles = moving ? moving->triangles : 0u;
+				filterRequested = traversal && mode == kPrimaryRendered && lighting.nativeReconstruction;
 				filterActive = traversal && frame->radiance && frame->radiance->filterEnabled && frame->radiance->history[0];
+				historyRequired = radiance && mode == kPrimaryRendered ? radiance->requestedHistoryBytes : 0;
 				if (!traversal) {
 					clusteredLights = 0;
 					clusterOverflow = 0;
@@ -2222,8 +2242,8 @@ namespace DX12Native
 					for (size_t i = 0; i < frame->guides.size(); ++i)
 						inputs.resources[i + 1] = frame->guides[i];
 					inputs.ready = frame->ready.fence12;
-					inputs.resetHistory = !camera.historyValid || previousCacheOverlay != lighting.cacheOverlay;
-					previousCacheOverlay = lighting.cacheOverlay;
+					inputs.resetHistory = !camera.historyValid || previousCacheOverlay != cacheOverlay;
+					previousCacheOverlay = cacheOverlay;
 					inputs.temporal = camera.temporal;
 					inputs.eyeAdapted = bool(frame->exposure);
 					if (inputs.eyeAdapted) inputs.temporal.preExposure = 1.f;
@@ -2382,6 +2402,7 @@ namespace DX12Native
 		if (!current)
 			return {};
 		std::unique_lock lock(current->mutex);
+		current->publicationWaitMs.store(0.0, std::memory_order_relaxed);
 		if (current->busy.load(std::memory_order_acquire) && current->offered == camera.identity &&
 			current->offeredRevision == camera.revision) {
 			ZoneScopedN("NativeComposite::AwaitCurrentPublication");
@@ -2389,7 +2410,9 @@ namespace DX12Native
 			const bool completed = current->completion.wait_for(lock, std::chrono::milliseconds(250), [&] {
 				return !current->busy.load(std::memory_order_acquire) || current->retired.load(std::memory_order_acquire);
 			});
-			TracyPlot("NativeComposite.PublicationWaitUs", (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count()));
+			const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+			current->publicationWaitMs.store(us / 1000.0, std::memory_order_relaxed);
+			TracyPlot("NativeComposite.PublicationWaitUs", us);
 			if (!completed) {
 				++current->timeouts;
 				return {};
@@ -2429,7 +2452,9 @@ namespace DX12Native
 			{ "timedFrame", current->timedFrame.load() }, { "commandListMs", current->listMs.load() },
 			{ "primaryMs", current->rayMs.load() }, { "cacheMs", current->cacheMs.load() },
 			{ "reconstructionMs", current->reconstructionMs.load() }, { "compositeMs", current->compositeMs.load() },
-			{ "filterActive", current->filterActive.load() }, { "queueWaitCount", current->queueWaitCount.load() },
+			{ "filterActive", current->filterActive.load() }, { "filterRequested", current->filterRequested.load() },
+			{ "historyRequired", current->historyRequired.load() }, { "historyLimit", NativeRays::kMaxRadianceHistoryBytes },
+			{ "publicationWaitMs", current->publicationWaitMs.load() }, { "queueWaitCount", current->queueWaitCount.load() },
 			{ "previousFenceGap", current->previousFenceGap.load() }, { "currentFenceGap", current->currentFenceGap.load() },
 			{ "cameraRevision", current->lastRevision.load() }, { "width", current->lastWidth.load() }, { "height", current->lastHeight.load() },
 			{ "clusteredLights", current->clusteredLights.load() }, { "clusterOverflow", current->clusterOverflow.load() }, { "overfullCells", current->overfullCells.load() },
