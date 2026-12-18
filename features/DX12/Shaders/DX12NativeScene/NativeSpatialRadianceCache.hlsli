@@ -6,6 +6,28 @@ uint NativeCacheCapacity()
     return 1u << ((GuideFlags >> kNativeCacheLogShift) & 31u);
 }
 
+#ifdef NATIVE_LIGHTING_COMPUTE
+// A full clear dispatches 256 columns. Counter-only clears submit one
+// workgroup. The same b1 word is reset to the RR mask before traversal.
+[numthreads(8, 8, 1)]
+void ClearNativeCaches(uint3 id : SV_DispatchThreadID)
+{
+    const uint flags = RRSignalMask;
+    const uint entry = id.x + id.y * 256u;
+    if (entry == 0u)
+    {
+        if ((flags & 4u) != 0u)
+            AmdSampleCounters.Store2(0u, uint2(0, 0));
+        if ((flags & 3u) != 0u && (GuideFlags & kNativeCacheMeasure) != 0u)
+            CurrentSpatialCache.Store4(NativeCacheCapacity() * kNativeCacheRecordBytes, uint4(0u, 0u, 0u, 0u));
+    }
+    if ((flags & 1u) == 0u || entry >= NativeCacheCapacity())
+        return;
+    const uint address = entry * kNativeCacheRecordBytes;
+    PreviousSpatialCache.Store4(address, uint4(0u, 0u, 0u, 0u));
+    CurrentSpatialCache.Store4(address, uint4(0u, 0u, 0u, 0u));
+}
+#else
 void CountCacheEvent(uint counter)
 {
     if ((GuideFlags & kNativeCacheMeasure) != 0u)
@@ -13,20 +35,6 @@ void CountCacheEvent(uint counter)
         uint ignored;
         CurrentSpatialCache.InterlockedAdd(NativeCacheCapacity() * kNativeCacheRecordBytes + counter * 4u, 1u, ignored);
     }
-}
-
-[shader("raygeneration")]
-void ClearSpatialCacheRayGen()
-{
-    const uint2 pixel = DispatchRaysIndex().xy;
-    const uint entry = pixel.x + pixel.y * DispatchRaysDimensions().x;
-    if (entry == 0u && (GuideFlags & kNativeCacheMeasure) != 0u)
-        CurrentSpatialCache.Store4(NativeCacheCapacity() * kNativeCacheRecordBytes, uint4(0u, 0u, 0u, 0u));
-    if (entry >= NativeCacheCapacity() || DispatchRaysDimensions().x == 1u)
-        return;
-    const uint address = entry * kNativeCacheRecordBytes;
-    PreviousSpatialCache.Store4(address, uint4(0u, 0u, 0u, 0u));
-    CurrentSpatialCache.Store4(address, uint4(0u, 0u, 0u, 0u));
 }
 
 uint NativeCacheHash(uint x)
@@ -85,28 +93,28 @@ bool CacheMatch(uint4 record, uint2 key, uint stamp)
         (record.w >> 24u) == (stamp >> 24u) && (record.w & 0xff00u) != 0u;
 }
 
-float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2 pixel, out uint sampled)
+// A single diffuse gather serves direct sampling, spatial misses and AMD.
+// Keep the hit distance live only for consumers which requested it.
+float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2 pixel, out uint sampled, out float hitDistance)
 {
-    uint2 key;
-    uint address;
+    hitDistance = -1.0f;
+    uint2 key = 0u;
+    uint address = 0u;
     sampled = 1u;
     // Rotate one of four 2x2 phases. Without reconstruction trace every pixel
     // that cannot reuse a cache value, preserving raw-mode lighting.
     // A sparse layout has already selected this pixel. Never subsample a second time.
     const bool trace = NativeSignalLayout(2u) != 0u || CacheTuning.y < 1.0f || AmdTuning.w < 0.5f || (GuideFlags & kNativeFilterEnabled) == 0u || (GuideFlags & kNativeCacheEnabled) == 0u ||
         ((pixel.x & 1u) | ((pixel.y & 1u) << 1u)) == (GuidePadding.x & 3u);
-    if (!NativeCacheKey(hit, m, p, key, address))
-    {
-        // Ineligible surfaces, including actors, must not inherit the sparse cache phase.
-        return SampleDiffuse(m, p, pixel);
-    }
+    const bool providerOwnsGather = (GuideFlags & kNativeAmdCacheEnabled) != 0u || (RRSignalMask & 4u) != 0u;
+    const bool cacheable = !providerOwnsGather && NativeCacheKey(hit, m, p, key, address);
     const uint stamp = GuidePadding.x + 1u;
     float3 value = 0.0f;
     uint age = 0u;
     // Each aligned pair of records is a two-way set. Prefer the last slot
     // owned by this key, then try the neighboring record on contention.
     uint4 previous = 0u;
-    if ((GuideFlags & kNativeCachePreviousValid) != 0u && stamp > 1u)
+    if (cacheable && (GuideFlags & kNativeCachePreviousValid) != 0u && stamp > 1u)
     {
         previous = PreviousSpatialCache.Load4(address);
         if (!CacheMatch(previous, key, stamp - 1u))
@@ -119,14 +127,17 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     }
     const uint previousAge = previous.w & 255u;
     const uint previousSamples = min((previous.w >> 8u) & 255u, 4u);
-    const bool match = stamp > 1u && CacheMatch(previous, key, stamp - 1u);
+    const bool match = cacheable && stamp > 1u && CacheMatch(previous, key, stamp - 1u);
     const float3 estimate = match ? asfloat(PreviousSpatialCache.Load3(address + 16u)) : 0.0f;
     const bool usable = match && all(isfinite(estimate));
     const bool reuse = usable && previousAge < uint(CacheTuning.y) &&
         (!trace || (NativeCacheHash(pixel.x ^ NativeCacheHash(pixel.y) ^ stamp) % max(uint(CacheTuning.z), 1u)) != 0u);
-    CountCacheEvent(reuse ? 0u : (usable && trace ? 2u : 1u));
-    MarkCachePixel(pixel, reuse ? float3(0.05f, 0.9f, 0.12f) :
-        (trace ? float3(0.06f, 0.35f, 1.0f) : float3(1.0f, 0.65f, 0.0f)));
+    if (cacheable)
+    {
+        CountCacheEvent(reuse ? 0u : (usable && trace ? 2u : 1u));
+        MarkCachePixel(pixel, reuse ? float3(0.05f, 0.9f, 0.12f) :
+            (trace ? float3(0.06f, 0.35f, 1.0f) : float3(1.0f, 0.65f, 0.0f)));
+    }
     uint samples = 1u;
     if (reuse)
     {
@@ -136,12 +147,14 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     }
     else
     {
-        if (!trace)
+        if (cacheable && !trace)
         {
             sampled = 0u;
             return EnvironmentIrradiance(m.normal);
         }
-        value = SampleDiffuse(m, p, pixel);
+        // Ineligible surfaces, including actors, must not inherit a sparse cache phase.
+        value = SampleDiffuse(m, p, pixel, hitDistance);
+        if (!cacheable) return value;
         if (usable && previousAge < uint(CacheTuning.y))
         {
             value = lerp(value, estimate, SpatialTuning.w);
@@ -164,4 +177,5 @@ float3 NativeCachedDiffuse(PrimaryPayload hit, MaterialSample m, float3 p, uint2
     CurrentSpatialCache.Store4(address + 16u, uint4(asuint(max(value, 0.0f)), 0u));
     return value;
 }
+#endif
 #endif

@@ -50,9 +50,15 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
             )
-        elseif(_name STREQUAL "NativePrimaryVisibility")
-            set(_profile lib_6_5)
-            set(_entry)
+        elseif(_name MATCHES "^(NativePrimaryVisibility|ReconstructNativeLighting|PackNativeRayRegeneration|ClearNativeCaches)$")
+            set(_source_name "NativePrimaryVisibility")
+            if(_name STREQUAL "NativePrimaryVisibility")
+                set(_profile lib_6_5)
+                set(_entry)
+            else()
+                set(_entry -E ${_name})
+                set(_defines -D NATIVE_LIGHTING_COMPUTE=1)
+            endif()
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
                 "${_native_source_dir}/NativeFrameInputs.hlsli"

@@ -70,7 +70,7 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     float3 color = 0.0f, gradient = 0.0f;
     const uint dominant = weights.x > max(weights.y, weights.z) ? 0u : (weights.y > weights.z ? 1u : 2u);
     s.clampMode = 3u;
-    [unroll] for (uint i = 0u; i < 3u; ++i)
+    [loop] for (uint i = 0u; i < 3u; ++i)
     {
         if (weights[i] <= 0.0f) continue;
         const float2 uv = NativeProjectionPlane(coord, i);
@@ -215,7 +215,7 @@ bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, 
     const float footprint = max(1e-6f, distance / (32.0f * max(1.0f, float(Size.y))));
     const float mip = NativeMapMip(normalMap, float2(footprint, 0), float2(0, footprint));
     float total = 0.0f, energy = 0.0f;
-    [unroll] for (uint tap = 0u; tap < 4u; ++tap)
+    [loop] for (uint tap = 0u; tap < 4u; ++tap)
     {
         const int2 neighbor = int2(tap & 1u, tap >> 1u);
         const int2 pointXY = first + neighbor;
@@ -270,7 +270,7 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     float2 detail = 0.0f;
     bool textured = false;
     s.clampMode = 3u;
-    [unroll] for (uint layer = 0u; layer < 3u; ++layer)
+    [loop] for (uint layer = 0u; layer < 3u; ++layer)
     {
         if (maps[layer] >= DiffuseCount || s.pbrExtra[layer] <= 0.0f) continue;
         const float scale = clamp(s.pbrFuzz[layer], 0.01f, 256.0f);

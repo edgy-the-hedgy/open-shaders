@@ -52,6 +52,7 @@ struct PrimaryPayload
     float distance;
 };
 
+#ifndef NATIVE_LIGHTING_COMPUTE
 [shader("miss")]
 void PrimaryMiss(inout PrimaryPayload payload)
 {
@@ -72,6 +73,7 @@ void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersection
     payload.barycentrics = barycentrics.x | (barycentrics.y << 16u);
     payload.distance = RayTCurrent();
 }
+#endif
 
 float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
 {
@@ -245,6 +247,7 @@ bool NativeFurCovered(NativeGeometrySurface surface, float2 uv)
     return float(seed >> 8u) * (1.0f / 16777216.0f) < layer.y;
 }
 
+#ifndef NATIVE_LIGHTING_COMPUTE
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
@@ -296,6 +299,7 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
     if (!NativeAlphaPass(coverage, part.alphaThreshold, part.alphaTest >> 1u))
         IgnoreHit();
 }
+#endif
 
 bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c, float3 weights, out float3 normal)
 {
@@ -322,6 +326,8 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
 #include "NativeMaterialEvaluation.hlsli"
 #include "NativeLighting.hlsli"
 #include "NativeRadianceReconstruction.hlsli"
+
+#ifndef NATIVE_LIGHTING_COMPUTE
 
 // FSR wants current device depth and previous-minus-current motion in normalized
 // screen UV. Reconstruct both from the same primary hit that supplied scene color.
@@ -441,15 +447,11 @@ void StaticPrimaryRayGen()
     Visibility[pixel.y * Size.x + pixel.x] = uint4(hit.surface, hit.primitive, hit.barycentrics, asuint(hit.distance));
 }
 
-[shader("raygeneration")]
-void PrimaryRayGen()
+// Both ray generators share the traversal contract. The production entry
+// never references opacity probes, material ID coloring or debug layers.
+PrimaryPayload TracePrimaryPixel(uint2 pixel, out RayDesc ray)
 {
-    const uint2 pixel = DispatchRaysIndex().xy;
-    if (any(pixel >= Size))
-        return;
-
     PrimaryPayload payload = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
-    RayDesc ray;
     float3 origin;
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin))
@@ -467,40 +469,54 @@ void PrimaryRayGen()
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
+    return payload;
+}
 
-    float3 color = 0.0f;
-    if (DiagnosticMode == kPrimaryRendered)
+[shader("raygeneration")]
+void PrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    RayDesc ray;
+    const PrimaryPayload payload = TracePrimaryPixel(pixel, ray);
+    if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
+        AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
+    MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
+    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
+    float2 rrDepth;
+    float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
+    if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
     {
-        if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
-            AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
-        MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
-        const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
-        float2 rrDepth;
-        float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
-        if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
-        {
-            // Primary depth cannot describe the refracted background.
-            guides.z = 1.0f;
-            UpscaleReactive[pixel] = 1.0f;
-            UpscaleComposition[pixel] = saturate(max(radiance.opticalTransmission, max(radiance.transmittedWeight.x, max(radiance.transmittedWeight.y, radiance.transmittedWeight.z))));
-        }
-        // Geometry motion alone does not describe the displaced material UV under camera motion.
-        if (radiance.parallaxPixels > 0.0f && guides.z < 1.0f)
-        {
-            const float reactive = 0.35f * smoothstep(0.5f, 4.0f, radiance.parallaxPixels) *
-                smoothstep(0.15f, 2.0f, length(guides.xy * float2(Size)));
-            UpscaleReactive[pixel] = max(guides.z, reactive);
-        }
-        if (RRSignalMask != 0u)
-            PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
-        if ((GuideFlags & kNativeReconstruct) != 0u)
-            StoreNativeRawRadiance(pixel, payload, radiance, guides);
-        else if ((GuideFlags & kNativeCacheOverlay) == 0u)
-            Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
-        if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;
-        return;
+        // Primary depth cannot describe the refracted background.
+        guides.z = 1.0f;
+        UpscaleReactive[pixel] = 1.0f;
+        UpscaleComposition[pixel] = saturate(max(radiance.opticalTransmission, max(radiance.transmittedWeight.x, max(radiance.transmittedWeight.y, radiance.transmittedWeight.z))));
     }
-    else if (payload.surface == kPrimaryUnavailableSurface)
+    // Geometry motion alone does not describe the displaced material UV under camera motion.
+    if (radiance.parallaxPixels > 0.0f && guides.z < 1.0f)
+    {
+        const float reactive = 0.35f * smoothstep(0.5f, 4.0f, radiance.parallaxPixels) *
+            smoothstep(0.15f, 2.0f, length(guides.xy * float2(Size)));
+        UpscaleReactive[pixel] = max(guides.z, reactive);
+    }
+    if (RRSignalMask != 0u)
+        PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
+    if ((GuideFlags & kNativeReconstruct) != 0u)
+        StoreNativeRawRadiance(pixel, payload, radiance, guides);
+    else if ((GuideFlags & kNativeCacheOverlay) == 0u)
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
+    if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;
+}
+
+[shader("raygeneration")]
+void DiagnosticRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    RayDesc ray;
+    const PrimaryPayload payload = TracePrimaryPixel(pixel, ray);
+    float3 color = 0.0f;
+    if (payload.surface == kPrimaryUnavailableSurface)
         color = float3(1.0f, 0.0f, 1.0f);
     else if (payload.surface != kPrimaryMissSurface)
     {
@@ -668,3 +684,4 @@ void PrimaryRayGen()
     float2 unusedRRDepth;
     WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
 }
+#endif

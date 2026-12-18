@@ -193,16 +193,9 @@ bool CompatibleReflection(NativeRadianceSample a, NativeRadianceSample b)
     return abs(da - db) < max(4.0f, da * 0.15f);
 }
 
-[shader("raygeneration")]
-void ClearAmdCacheRayGen()
-{
-    AmdSampleCounters.Store2(0u, uint2(0, 0));
-}
-
+#ifndef NATIVE_LIGHTING_COMPUTE
 void RecoverAmdPixel(uint2 pixel)
 {
-    if (any(pixel >= Size) || AmdPixelMapping.Load((pixel.x + pixel.y * Size.x) * 20u) == 0xffffffffu)
-        return;
     const uint4 visibility = Visibility[pixel.x + pixel.y * Size.x];
     PrimaryPayload hit = { visibility.x, visibility.y, visibility.z, asfloat(visibility.w) };
     RayDesc ray;
@@ -223,11 +216,20 @@ void ApplyAmdCacheRayGen()
     if (any(pixel >= Size)) return;
     const uint address = (pixel.x + pixel.y * Size.x) * 20u;
     const uint4 mapping = AmdPixelMapping.Load4(address);
-    if (mapping.x == 0xffffffffu || mapping.x >= Size.x * Size.y) return;
-    const float3 estimate = asfloat(AmdPredictionOutput.Load3(mapping.x * 12u));
+    if (mapping.x == 0xffffffffu) return;
+    const bool hasPrediction = RRSignalMask != 0u && mapping.x < Size.x * Size.y;
+    // Root word b1 contains prediction validity only during this pass.
+    // Failed inference and a bad per-pixel estimate use one DXR recovery site.
+    float3 estimate = 0.0f;
     const float3 original = asfloat(mapping.yzw);
     const float weight = asfloat(AmdPixelMapping.Load(address + 16u));
-    if (!all(isfinite(estimate)) || any(estimate < 0.0f) || !isfinite(weight)) { RecoverAmdPixel(pixel); return; }
+    [branch] if (hasPrediction)
+        estimate = asfloat(AmdPredictionOutput.Load3(mapping.x * 12u));
+    if (!hasPrediction || !all(isfinite(estimate)) || any(estimate < 0.0f) || !isfinite(weight))
+    {
+        RecoverAmdPixel(pixel);
+        return;
+    }
     const uint raw = NativeSignalAddress(pixel, 2u);
     const float3 current = UnpackRadiance(RawRadiance.Load(raw));
     // Replace just the queried secondary sample and keep its existing path throughput.
@@ -236,11 +238,7 @@ void ApplyAmdCacheRayGen()
     RawRadiance.Store(raw, PackRadiance(max(current + delta, 0.0f)));
 }
 
-[shader("raygeneration")]
-void RecoverAmdCacheRayGen()
-{
-    RecoverAmdPixel(DispatchRaysIndex().xy);
-}
+#endif
 
 uint RRGroup(uint signal) { return (NativeSignalLayout(signal) >> 1u) & 1u; }
 uint2 RRPhase() { return uint2(GuidePadding.x & 1u, (GuidePadding.x >> 1u) & 1u); }
@@ -261,6 +259,7 @@ uint2 RRInputPixel(uint2 pixel, uint signal)
     return pixel;
 }
 
+#ifndef NATIVE_LIGHTING_COMPUTE
 void PublishRayRegenerationGuides(uint2 pixel, NativeRadiance r, float3 guides, float2 depth)
 {
     uint groups = 0u;
@@ -287,10 +286,11 @@ void PublishRayRegenerationGuides(uint2 pixel, NativeRadiance r, float3 guides, 
     }
 }
 
-[shader("raygeneration")]
-void PackRayRegenerationRayGen()
+#else
+[numthreads(8, 8, 1)]
+void PackNativeRayRegeneration(uint3 id : SV_DispatchThreadID)
 {
-    const uint2 pixel = DispatchRaysIndex().xy;
+    const uint2 pixel = id.xy;
     if (any(pixel >= Size)) return;
     const NativeRadianceSample s = LoadNativeRaw(pixel);
     [unroll] for (uint signal = 0u; signal < 4u; ++signal)
@@ -356,10 +356,10 @@ void PublishNativeLighting(uint2 pixel, NativeRadiance r, uint resolved)
         PackRadiance(r.indirect), PackRadiance(r.reflected), resolved);
 }
 
-[shader("raygeneration")]
-void ReconstructRayGen()
+[numthreads(8, 8, 1)]
+void ReconstructNativeLighting(uint3 id : SV_DispatchThreadID)
 {
-    const uint2 pixel = DispatchRaysIndex().xy;
+    const uint2 pixel = id.xy;
     if (any(pixel >= Size))
         return;
     NativeRadianceSample center = LoadNativeRaw(pixel);
@@ -490,4 +490,5 @@ void ReconstructRayGen()
         }
     PublishNativeLighting(pixel, center.lighting, rrResolved);
 }
+#endif
 #endif

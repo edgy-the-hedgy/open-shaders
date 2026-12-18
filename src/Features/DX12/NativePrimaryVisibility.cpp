@@ -95,7 +95,7 @@ namespace DX12Native
 		constexpr auto kConstantBytes = (sizeof(Constants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
-		enum class PrimaryPass : uint32_t { Visibility = 0, Reconstruction = 3, CacheClear = 4, AmdCacheClear = 5, AmdCacheApply = 6, AmdCacheRecover = 7, RayRegenerationPack = 8 };
+		enum class PrimaryPass : uint32_t { Visibility = 0, Diagnostic = 3, AmdCacheApply = 4 };
 
 		// Per-tile lists have a separate frame-owned upload from the light inventory. Offsets
 		// are absolute bytes. A tile retains its nearest layers on overflow.
@@ -213,6 +213,13 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> table;
 
 			NativeComposite::ComputePasses composite;
+			winrt::com_ptr<ID3D12PipelineState> reconstruct, clearCaches, packRR;
+
+			static void Compute(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pass, uint32_t width, uint32_t height)
+			{
+				commands->SetPipelineState(pass);
+				commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
+			}
 			uint64_t rootHash = 0;
 
 			explicit Pipeline(ID3D12Device5* device, bool staticOnly = false)
@@ -280,12 +287,8 @@ namespace DX12Native
 					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ReconstructRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ClearSpatialCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ClearAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"ApplyAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
-					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
+					{ L"DiagnosticRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ L"ApplyAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
 				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, staticOnly ? 3u : UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
@@ -310,7 +313,7 @@ namespace DX12Native
 				}
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
+				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"DiagnosticRayGen", L"ApplyAmdCacheRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
 				for (size_t i = 0; i < (staticOnly ? 3u : std::size(names)); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
@@ -362,7 +365,7 @@ namespace DX12Native
 			static auto* const store = new ProgramStore;
 			return *store;
 		}
-		constexpr uint32_t kStartupPassCount = 3 + NativeComposite::ComputePasses::Count;
+		constexpr uint32_t kStartupPassCount = 6 + NativeComposite::ComputePasses::Count;
 	}
 
 	uint32_t StartupPipelineTaskCount()
@@ -429,7 +432,13 @@ namespace DX12Native
 				programs->skinning = NativeCharacterCasters::CreateSkinning(device.get(), true);
 			} else {
 				auto& main = *programs->visibility;
-				main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 3);
+				if (index < 6) {
+					constexpr const char* shaders[]{ "ReconstructNativeLighting.dxil", "ClearNativeCaches.dxil", "PackNativeRayRegeneration.dxil" };
+					auto& target = index == 3 ? main.reconstruct : index == 4 ? main.clearCaches : main.packRR;
+					target = LoadNativeCompute(device.get(), main.root.get(), main.rootHash, shaders[index - 3], kMaxBytecodeBytes);
+				} else {
+					main.composite.InitializePass(device.get(), main.root.get(), main.rootHash, kMaxBytecodeBytes, index - 6);
+				}
 			}
 			std::scoped_lock lock(cache.mutex);
 			if (generation != cache.generation || programs != cache.staging)
@@ -1896,20 +1905,20 @@ namespace DX12Native
 					if (frame->timestamps)
 						commands->EndQuery(frame->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
-					if (lighting.UsesSpatialCache() && history && history->cache[0] && (!history->cacheInitialized || collectCache)) {
-						// One invocation clears counters only. A 256-wide dispatch also resets cache entries.
-						const uint32_t clearWidth = history->cacheInitialized ? 1u : 256u;
-						const uint32_t clearHeight = history->cacheInitialized ? 1u : (1u << history->logCapacity) / clearWidth;
-						pipeline->Dispatch(commands, clearWidth, clearHeight, PrimaryPass::CacheClear);
+					uint32_t clearFlags = amd ? 4u : 0u;
+					if (lighting.UsesSpatialCache() && history && history->cache[0] && (!history->cacheInitialized || collectCache))
+						clearFlags |= history->cacheInitialized ? 2u : 1u;
+					if (clearFlags) {
+						commands->SetComputeRoot32BitConstant(22, clearFlags, 0);
+						const bool full = (clearFlags & 1u) != 0u;
+						Pipeline::Compute(commands, pipeline->clearCaches.get(), full ? 256u : 1u,
+							full ? (1u << history->logCapacity) / 256u : 1u);
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
+						commands->SetComputeRoot32BitConstant(22, rrMask, 0);
 					}
-					if (amd) {
-						pipeline->Dispatch(commands, 1, 1, PrimaryPass::AmdCacheClear);
-						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
-						commands->ResourceBarrier(1, &ordered);
-					}
-					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height);
+					pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height,
+						mode == kPrimaryRendered ? PrimaryPass::Visibility : PrimaryPass::Diagnostic);
 					if (amd) {
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
@@ -1924,8 +1933,9 @@ namespace DX12Native
 						amdCacheActive.store(dispatchedCache, std::memory_order_relaxed);
 						amdCacheFrames.store(amd->frames, std::memory_order_relaxed);
 						if ((constants.guideFlags & kNativeAmdCachePredict) != 0u) {
-							pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height,
-								dispatchedCache ? PrimaryPass::AmdCacheApply : PrimaryPass::AmdCacheRecover);
+							commands->SetComputeRoot32BitConstant(22, dispatchedCache ? 1u : 0u, 0);
+							pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::AmdCacheApply);
+							commands->SetComputeRoot32BitConstant(22, rrMask, 0);
 							commands->ResourceBarrier(1, &ordered);
 						}
 					}
@@ -1936,7 +1946,7 @@ namespace DX12Native
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
 						commands->SetComputeRoot32BitConstant(22, rrMask, 0);
-						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::RayRegenerationPack);
+						Pipeline::Compute(commands, pipeline->packRR.get(), camera.renderExtent.width, camera.renderExtent.height);
 						commands->ResourceBarrier(1, &ordered);
 						const auto& p = camera.entry.posAdjust;
 						const auto& previous = camera.entry.previousPosAdjust;
@@ -1952,7 +1962,7 @@ namespace DX12Native
 						commands->SetComputeRoot32BitConstant(22, rrSuccess, 0);
 						const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 						commands->ResourceBarrier(1, &ordered);
-						pipeline->Dispatch(commands, camera.renderExtent.width, camera.renderExtent.height, PrimaryPass::Reconstruction);
+						Pipeline::Compute(commands, pipeline->reconstruct.get(), camera.renderExtent.width, camera.renderExtent.height);
 					}
 					if (constants.guideFlags & kNativeCompositeLighting)
 						pipeline->composite.ComposeLighting(commands, constants.width, constants.height);

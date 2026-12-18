@@ -273,7 +273,9 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     float4 glints = 0.0f;
     float glintWeight = 0.0f;
     float roughness = 0.0f, metallic = 0.0f, ao = 0.0f, specular = 0.0f, total = 0.0f, normalTotal = 0.0f;
-    [unroll] for (uint layer = 0u; layer < 6u; ++layer)
+    // Relief tracing and the full material stack are shared by every
+    // active terrain layer. Keep the loop rolled across secondary hits.
+    [loop] for (uint layer = 0u; layer < 6u; ++layer)
     {
         float weight = weights[layer];
         if (weight <= 0.001f)

@@ -6,6 +6,9 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     BuildLightClusters
     BuildStaticLightGuide
     NativePrimaryVisibility
+    ReconstructNativeLighting
+    PackNativeRayRegeneration
+    ClearNativeCaches
     CompositeNativeLighting
     CompositeNativeParticles
     MeterNativeExposure
