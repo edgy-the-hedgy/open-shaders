@@ -945,15 +945,12 @@ namespace
 		return std::isfinite(value) ? std::max(value, 0.f) : fallback;
 	}
 
-	void CaptureSubmersion(NativeRays::EnvironmentInputs& environment)
+	void CaptureWaterEnvironment(NativeRays::EnvironmentInputs& environment)
 	{
 		const auto* player = globals::game::player;
-		if (!player || !globals::game::shadowState || !player->loadedData || player->loadedData->underwaterCount <= 0)
+		if (!player || !globals::game::shadowState || !player->loadedData)
 			return;
 		auto eye = Util::GetEyePosition(0);
-		const float depth = globals::game::player->GetWaterHeight() - eye.z;
-		if (!std::isfinite(depth) || depth <= 0.f)
-			return;
 		const auto* water = [](const auto& data) -> const RE::TESWaterForm* {
 			if constexpr (requires { data.currentWaterType; }) return data.currentWaterType;
 			return nullptr;
@@ -966,6 +963,26 @@ namespace
 				water = world->worldWater;
 		}
 		if (!water)
+			return;
+		// Copy the engine's integrated scroll, preserving pause and time scale.
+		// Match each layer by texture before applying the cell's motion to a hit.
+		for (size_t i = 0; i < environment.waterNormals.size(); ++i) {
+			const auto& scroll = water->texScroll[i];
+			const auto* name = water->noiseTextures[i].textureName.c_str();
+			if (!name || !*name || !std::isfinite(scroll.red) || !std::isfinite(scroll.green))
+				continue;
+			auto path = Util::NormalizeTexturePath(name);
+			if (!Util::IsValidTexturePath(path) || path.starts_with(NativeTextures::kDummyPrefix))
+				continue;
+			environment.waterNormals[i] = std::move(path);
+			environment.waterMotion[i] = { std::fmod(scroll.red, 1.f), std::fmod(scroll.green, 1.f),
+				water->flags.any(RE::TESWaterForm::Flag::kEnableFlowmap) ? 1.f : 0.f,
+				EnvironmentValue(water->data.flowmapScale, 0.f) };
+		}
+		if (player->loadedData->underwaterCount <= 0)
+			return;
+		const float depth = globals::game::player->GetWaterHeight() - eye.z;
+		if (!std::isfinite(depth) || depth <= 0.f)
 			return;
 		const auto& data = water->data;
 		const auto& color = data.deepWaterColor;
@@ -1043,7 +1060,9 @@ namespace
 				layer.previous = texturePath(sky.lastWeather->cloudTextures[i].textureName.c_str());
 			if (layer.texture.empty() && layer.previous.empty()) continue;
 			const auto offset = [&](int speed) { return std::fmod(float(speed) * hours / 1024.f, 1.f); };
-			layer.uv = { offset(weather->cloudLayerSpeedX[i]), offset(weather->cloudLayerSpeedY[i]), 0, 0 };
+			const auto* prior = sky.lastWeather ? sky.lastWeather : weather;
+			layer.uv = { offset(weather->cloudLayerSpeedX[i]), offset(weather->cloudLayerSpeedY[i]),
+				offset(prior->cloudLayerSpeedX[i]), offset(prior->cloudLayerSpeedY[i]) };
 			environment.clouds.push_back(std::move(layer));
 		}
 	}
@@ -1120,7 +1139,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.inventory.reset();
 		const auto* manager = globals::game::smState;
 		const bool exterior = !Util::IsInterior();
-		CaptureSubmersion(lighting.environment);
+		CaptureWaterEnvironment(lighting.environment);
 		const auto now = std::chrono::steady_clock::now().time_since_epoch();
 		lighting.surfaceEnvironment[0] = float(std::fmod(std::chrono::duration<double>(now).count(), 6.283185307179586));
 		lighting.surfaceEnvironment[3] = exterior ? 1.0f : 0.0f;

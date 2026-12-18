@@ -61,6 +61,8 @@ namespace NativeRays
 		std::array<float, 4> sky{}; // Star visibility, rotation, weather blend, cloud count
 		std::array<float, 4> waterMultiplier{ 1, 1, 1, 0 };
 		std::array<float, 4> submergedColor{}, submergedRange{};
+		std::array<std::string, 3> waterNormals;
+		std::array<std::array<float, 4>, 3> waterMotion{};
 	};
 
 	struct LightingInputs

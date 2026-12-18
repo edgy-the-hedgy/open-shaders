@@ -266,7 +266,7 @@ float3 SkyRadiance(float3 direction)
             const float2 uv = dome + layer.uv.xy;
             float4 cloud, prior;
             const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
-            if (SkyLayers.z < 1.0f && SkyMap(layer.textures.y, uv, true, prior))
+            if (SkyLayers.z < 1.0f && SkyMap(layer.textures.y, dome + layer.uv.zw, true, prior))
                 cloud = resident ? lerp(prior, cloud, SkyLayers.z) : prior;
             else if (!resident) continue;
             const float alpha = saturate(layer.color.a * cloud.a) * smoothstep(0.0f, 0.04f, altitude);
@@ -817,7 +817,14 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
                     const float opticalDepth = depth / max(1.0f, m.waterFogDistance);
                     const float3 attenuation = exp(-opticalDepth * float3(6.0f, 3.0f, 2.0f));
                     const float3 medium = lerp(m.waterShallow, m.baseColor, saturate(opticalDepth));
-                    value = value * attenuation + medium * EnvironmentIrradiance(float3(0, 0, 1)) * (1.0f - attenuation);
+                    const float3 ambient = EnvironmentIrradiance(float3(0, 0, 1));
+                    value = value * attenuation + medium * ambient * (1.0f - attenuation);
+                    if (distance > 0.0f && m.waterFoam > 0.0f)
+                    {
+                        const float thickness = distance * abs(dot(direction, m.geometricNormal));
+                        const float coverage = m.waterFoam * (1.0f - smoothstep(2.0f, 32.0f, thickness));
+                        value = lerp(value, 0.82f * ambient, coverage);
+                    }
                 }
                 result.transmitted += value;
             }

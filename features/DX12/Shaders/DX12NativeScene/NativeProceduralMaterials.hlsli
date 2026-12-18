@@ -130,7 +130,8 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         if (maps[layer] >= DiffuseCount || s.pbrExtra[layer] <= 0.0f) continue;
         const float scale = clamp(s.pbrFuzz[layer], 0.01f, 256.0f);
         const float2 velocity = layer == 0u ? float2(1, 0) : (layer == 1u ? float2(-1, 1) : float2(0, -2));
-        const float2 uv = p.xy * scale / 4096.0f + velocity * (t / 6.2831853f);
+        const float2 offset = maps[layer] == WaterNormalMaps[layer] ? WaterMotion[layer].xy : velocity * (t / 6.2831853f);
+        const float2 uv = p.xy * scale / 4096.0f + offset;
         float4 texel;
         if (!MaterialMapLevel(s, maps[layer], uv, max(0.0f, log2(max(distance * scale, 1.0f) / 2048.0f)), texel))
             continue;
@@ -138,6 +139,13 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         textured = true;
     }
     if (textured) slope = slope * 0.25f + clamp(detail, -0.5f, 0.5f) * lerp(0.25f, 1.0f, fade);
+    // Keep foam local to an animated, matching river surface. Its final
+    // coverage depends on the optical path to actual submerged geometry.
+    if (textured && maps.x < DiffuseCount && maps.x == WaterNormalMaps.x && WaterMotion[0].z > 0.5f)
+    {
+        const float agitation = length(detail) * clamp(WaterMotion[0].w, 0.5f, 2.0f);
+        m.waterFoam = fade * smoothstep(0.08f, 0.32f, agitation);
+    }
     m.normal = NativeProceduralNormal(m.geometricNormal, float3(slope, 0.0f));
     m.ior = 1.333f;
     m.specular = 0.0204f;

@@ -25,7 +25,7 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     float3 waterShallow;
-    float waterFogDistance;
+    float waterFogDistance, waterFoam;
     uint reliefIndex, reliefClamp, reliefAlpha;
     uint glintSeed;
     float glintCount, glintRoughness, glintWeight;

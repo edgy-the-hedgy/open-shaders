@@ -56,8 +56,10 @@ namespace DX12Native
 			std::array<uint32_t, 4> textures{};
 			std::array<std::array<float, 4>, 3> disc{}, tint{};
 			std::array<float, 4> sky{}, waterMultiplier{}, submergedColor{}, submergedRange{};
+			std::array<uint32_t, 4> waterNormals{};
+			std::array<std::array<float, 4>, 3> waterMotion{};
 		};
-		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 11) * 16);
+		static_assert(sizeof(EnvironmentConstants) == (32 * 3 + 15) * 16);
 
 		struct Constants
 		{
@@ -1096,6 +1098,7 @@ namespace DX12Native
 				}
 				EnvironmentConstants environment;
 				environment.textures.fill(UINT32_MAX);
+				environment.waterNormals.fill(UINT32_MAX);
 				if (traversal && mode == kPrimaryRendered) {
 					const auto& source = lighting.environment;
 					auto& textures = dynamicBindings.textures;
@@ -1106,6 +1109,9 @@ namespace DX12Native
 					environment.waterMultiplier = source.waterMultiplier;
 					environment.submergedColor = source.submergedColor;
 					environment.submergedRange = source.submergedRange;
+					environment.waterMotion = source.waterMotion;
+					for (size_t i = 0; i < source.waterNormals.size(); ++i)
+						environment.waterNormals[i] = textures.Add(source.waterNormals[i], true);
 					for (size_t i = 0; i < source.textures.size(); ++i)
 						environment.textures[i] = textures.Add(source.textures[i], false);
 					const auto count = std::min(source.clouds.size(), environment.clouds.size());

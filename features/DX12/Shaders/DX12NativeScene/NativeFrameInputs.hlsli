@@ -35,4 +35,6 @@ cbuffer PrimaryInputs : register(b0)
     uint4 CelestialMaps;
     float4 DiscDirections[3], DiscColors[3];
     float4 SkyLayers, WaterMultiplier, SubmergedColor, SubmergedRange;
+    uint4 WaterNormalMaps;
+    float4 WaterMotion[3];
 };
