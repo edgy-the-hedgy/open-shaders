@@ -18,6 +18,7 @@ if(NATIVE_SHADOW_DXC)
         "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders/Common/NativeShadowRT.hlsli"
         "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders/Common/NativeShadowVisibilityABI.hlsli"
         "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders/Common/NativeClusterLayout.hlsli"
+        "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12/Shaders/DX12NativeScene/NativePrimaryRay.hlsli"
     )
     include("${CMAKE_CURRENT_LIST_DIR}/NativeDXILManifest.cmake")
     set(_native_source_dir
@@ -30,6 +31,9 @@ if(NATIVE_SHADOW_DXC)
     foreach(_name IN LISTS NATIVE_DXIL_OUTPUT_NAMES)
         set(_source_name "${_name}")
         set(_contracts)
+        set(_profile cs_6_5)
+        set(_entry -E main)
+        set(_defines)
         if(_name STREQUAL "ShadowRTRawSlices")
             set(_source_name "ShadowRT")
             set(_contracts ${_shadow_contracts})
@@ -38,11 +42,102 @@ if(NATIVE_SHADOW_DXC)
                 ${_shadow_contracts}
                 "${_native_source_dir}/ShadowRT.hlsl6"
             )
+        elseif(_name STREQUAL "CharacterSkinningNative")
+            set(_source_name "CharacterSkinning")
+            set(_defines -D NATIVE_POSED_ATTRIBUTES=1)
         elseif(_name STREQUAL "BuildStaticLightGuide")
             set(_contracts
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
             )
+        elseif(_name MATCHES "^(NativePrimaryVisibility|NativeStaticVisibility|NativeAmdCacheApply|ReconstructNativeLighting|PackNativeRayRegeneration|ClearNativeCaches|UpdateNativeWeather)$")
+            set(_source_name "NativePrimaryVisibility")
+            if(_name MATCHES "^(NativePrimaryVisibility|NativeStaticVisibility|NativeAmdCacheApply)$")
+                set(_profile lib_6_5)
+                set(_entry)
+                if(_name STREQUAL "NativeStaticVisibility")
+                    set(_defines -D NATIVE_STATIC_ONLY=1)
+                elseif(_name STREQUAL "NativeAmdCacheApply")
+                    set(_defines -D NATIVE_AMD_APPLY=1)
+                endif()
+            else()
+                set(_entry -E ${_name})
+                set(_defines -D NATIVE_LIGHTING_COMPUTE=1)
+            endif()
+            set(_contracts
+                "${_native_source_dir}/NativePrimaryRay.hlsli"
+                "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_source_dir}/NativeWeatherField.hlsli"
+                "${_native_common_dir}/WetnessEffectsSettings.hlsli"
+                "${_native_source_dir}/NativeCompositionShared.hlsli"
+                "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
+                "${_native_source_dir}/NativeFootprints.hlsli"
+                "${_native_source_dir}/NativeLighting.hlsli"
+                "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
+                "${_native_source_dir}/NativeProceduralMaterials.hlsli"
+                "${_native_source_dir}/NativeWetSurfaces.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/WetnessEffects.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/CharacterRainSpots.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/CharacterRainLighting.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/PuddleFill.hlsli"
+                "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/optimized-ggx.hlsli"
+                "${_native_common_dir}/Game.hlsli"
+                "${_native_source_dir}/NativeSnowMaterial.hlsli"
+                "${_native_source_dir}/NativeSkin.hlsli"
+                "${_native_common_dir}/SkinWetness.hlsli"
+                "${_native_common_dir}/Random.hlsli"
+                "${_native_common_dir}/Math.hlsli"
+                "${_native_common_dir}/BRDF.hlsli"
+                "${_native_common_dir}/Glints/Glints2023.hlsli"
+                "${_native_common_dir}/Glints/GlintNoise.hlsli"
+                "${_native_common_dir}/PBRMath.hlsli"
+                "${_native_common_dir}/Shading.hlsli"
+                "${_native_source_dir}/NativeRadianceReconstruction.hlsli"
+                "${_native_common_dir}/NativeGeometryMasks.hlsli"
+                "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"
+                "${_native_common_dir}/NativeGeometryABI.hlsli"
+                "${_native_common_dir}/NativeMeshParallaxMarch.hlsli"
+                "${_native_common_dir}/NativeParallaxStability.hlsli"
+            )
+        elseif(_name MATCHES "^(DiffuseNativeSkinHorizontal|CompositeNativeLighting|CompositeNativeParticles|MeterNativeExposure|ApplyNativeExposure)$")
+            set(_source_name "NativeComposite")
+            set(_entry -E ${_name})
+            set(_contracts
+                "${_native_source_dir}/NativeFrameInputs.hlsli"
+                "${_native_common_dir}/WetnessEffectsSettings.hlsli"
+                "${_native_source_dir}/NativeCompositionShared.hlsli"
+                "${_native_source_dir}/NativeCompositeExposure.hlsli"
+                "${_native_source_dir}/NativeSkinDiffusion.hlsli"
+                "${_native_common_dir}/Random.hlsli"
+                "${_native_common_dir}/Game.hlsli"
+                "${_native_common_dir}/Math.hlsli"
+                "${_native_common_dir}/NativePrimaryVisibilityABI.hlsli"
+                "${_native_common_dir}/NativeGeometryABI.hlsli"
+            )
+        elseif(_name STREQUAL "NativeUIVS")
+            set(_source_name "NativeUI")
+            set(_profile vs_6_0)
+            set(_entry -E VSMain)
+        elseif(_name STREQUAL "NativeUIPS")
+            set(_source_name "NativeUI")
+            set(_profile ps_6_0)
+            set(_entry -E PSMain)
+        elseif(_name STREQUAL "NativeMenuPS")
+            set(_source_name "NativeUI")
+            set(_profile ps_6_0)
+            set(_entry -E MenuPS)
+        elseif(_name STREQUAL "NativeHDRPS")
+            set(_source_name "NativeUI")
+            set(_profile ps_6_0)
+            set(_entry -E HDRPS)
+        elseif(_name STREQUAL "NativeFrameGenerationUI")
+            set(_source_name "NativeUI")
+            set(_entry -E FrameGenerationUI)
+            set(_defines -D NATIVE_FG_UI=1)
+        elseif(_name STREQUAL "NativeScenePS")
+            set(_source_name "NativeUI")
+            set(_profile ps_6_0)
+            set(_entry -E ScenePS)
         elseif(_name STREQUAL "BuildLightClusters")
             set(_contracts "${_native_common_dir}/NativeClusterLayout.hlsli")
         endif()
@@ -52,9 +147,9 @@ if(NATIVE_SHADOW_DXC)
             OUTPUT "${_dxil}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
             COMMAND
-                "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3
-                ${NATIVE_SHADER_VALIDATION_FLAGS} -I
-                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo "${_dxil}"
+                "${NATIVE_SHADOW_DXC}" -T ${_profile} ${_entry} -HV 2021 -O3
+                ${NATIVE_SHADER_VALIDATION_FLAGS} ${_defines} -I
+                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -I "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders" -Fo "${_dxil}"
                 "${_source}"
             DEPENDS "${_source}" ${_contracts}
             VERBATIM

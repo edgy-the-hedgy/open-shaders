@@ -19,6 +19,7 @@ namespace DX12Native
 		uint8_t participation = 3;
 		std::array<uintptr_t, 4> sourceIdentities{};
 		uint32_t stride = 0;
+		uintptr_t owner = 0, material = 0;
 
 		bool operator==(const HeldGeometryKey&) const noexcept = default;
 	};
@@ -52,6 +53,8 @@ namespace DX12Native
 			for (const auto identity : a_key.sourceIdentities)
 				add(identity);
 			add(a_key.stride);
+			add(a_key.owner);
+			add(a_key.material);
 			return static_cast<size_t>(hash);
 		}
 	};

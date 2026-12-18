@@ -1,0 +1,883 @@
+#include "NativePrimaryRay.hlsli"
+#include "Common/NativeGeometryMasks.hlsli"
+#include "Common/NativePrimaryVisibilityABI.hlsli"
+#include "Common/NativeGeometryABI.hlsli"
+
+// Publication-local surface indices address the exact TLAS input arrays.
+// Static and current dynamic BLAS builds use one geometry descriptor per instance.
+
+RaytracingAccelerationStructure Scene : register(t0);
+RaytracingAccelerationStructure DynamicScene : register(t1);
+StructuredBuffer<NativeGeometrySurface> Surfaces : register(t2);
+ByteAddressBuffer GeometryBuffers[] : register(t3);
+Texture2D<float4> DiffuseTextures[] : register(t0, space1);
+SamplerState DiffuseSampler : register(s0);
+ByteAddressBuffer DiffuseReady : register(t0, space2);
+StructuredBuffer<NativeDynamicPart> DynamicParts : register(t0, space3);
+ByteAddressBuffer LightGrid : register(t0, space4);
+RWStructuredBuffer<uint4> Visibility : register(u0);
+RWTexture2D<float4> Diagnostic : register(u1);
+RWTexture2D<float> UpscaleDepth : register(u2);
+RWTexture2D<float2> UpscaleMotion : register(u3);
+RWTexture2D<float> UpscaleReactive : register(u4);
+RWTexture2D<float> UpscaleComposition : register(u5);
+RWByteAddressBuffer RawRadiance : register(u6);
+RWByteAddressBuffer PreviousRadiance : register(u7);
+RWByteAddressBuffer CurrentRadiance : register(u8);
+RWByteAddressBuffer PreviousSpatialCache : register(u9);
+RWByteAddressBuffer CurrentSpatialCache : register(u10);
+RWByteAddressBuffer AmdPredictionInput : register(u11);
+RWByteAddressBuffer AmdPredictionOutput : register(u12);
+RWByteAddressBuffer AmdTrainInput : register(u13);
+RWByteAddressBuffer AmdTrainTarget : register(u14);
+RWByteAddressBuffer AmdSampleCounters : register(u15);
+RWByteAddressBuffer AmdPixelMapping : register(u16);
+RWTexture2D<float> RRDepth[2] : register(u17);
+RWTexture2D<float4> RRMotion[2] : register(u19);
+RWTexture2D<float4> RRNormals[2] : register(u21);
+RWTexture2D<float4> RRSpecular[2] : register(u23);
+RWTexture2D<float4> RRDiffuse[2] : register(u25);
+RWTexture2D<float4> RRInput[4] : register(u27);
+RWTexture2D<float4> RROutput[4] : register(u31);
+RWByteAddressBuffer NativeExposure : register(u35);
+RWByteAddressBuffer NativeGlintNoise : register(u36);
+cbuffer RRDispatch : register(b1) { uint RRSignalMask; };
+
+#include "NativeFrameInputs.hlsli"
+
+struct PrimaryPayload
+{
+    uint surface;
+    uint primitive;
+    uint barycentrics;
+    float distance;
+};
+
+#ifndef NATIVE_LIGHTING_COMPUTE
+[shader("miss")]
+void PrimaryMiss(inout PrimaryPayload payload)
+{
+    payload.surface = kPrimaryMissSurface;
+    payload.primitive = 0u;
+    payload.barycentrics = 0u;
+    payload.distance = -1.0f;
+}
+
+[shader("closesthit")]
+void PrimaryClosestHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
+{
+    const uint instance = InstanceIndex();
+    payload.surface = GeometryIndex() == 0u && instance <= kPrimaryMaxInstanceIndex
+        ? instance : kPrimaryUnavailableSurface;
+    payload.primitive = PrimitiveIndex();
+    const uint2 barycentrics = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
+    payload.barycentrics = barycentrics.x | (barycentrics.y << 16u);
+    payload.distance = RayTCurrent();
+}
+#endif
+
+#ifdef NATIVE_STATIC_ONLY
+// This pass only depends on the frozen camera and the static TLAS. Cutout
+// triangles here have already been baked, exactly as in TraceNative.
+[shader("raygeneration")]
+void StaticPrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    PrimaryPayload hit = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
+    RayDesc ray;
+    float3 origin;
+    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin))
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, hit);
+    Visibility[pixel.y * Size.x + pixel.x] = uint4(hit.surface, hit.primitive, hit.barycentrics, asuint(hit.distance));
+}
+
+#else
+float3 TransformEdge(NativeGeometrySurface surface, float3 edge)
+{
+    return float3(dot(surface.row0.xyz, edge), dot(surface.row1.xyz, edge), dot(surface.row2.xyz, edge));
+}
+
+bool FindDynamicPart(uint instance, uint primitive, out NativeDynamicPart part)
+{
+    part = (NativeDynamicPart)0;
+    uint lo = 0u, hi = DynamicPartCount;
+    while (lo < hi)
+    {
+        const uint mid = lo + (hi - lo) / 2u;
+        const NativeDynamicPart candidate = DynamicParts[mid];
+        if (candidate.instance < instance || (candidate.instance == instance && candidate.firstPrimitive <= primitive))
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo == 0u)
+        return false;
+    part = DynamicParts[lo - 1u];
+    return part.instance == instance && primitive >= part.firstPrimitive &&
+        primitive - part.firstPrimitive < part.surface.triangleCount;
+}
+
+bool ResolveSurface(PrimaryPayload hit, out NativeGeometrySurface surface, out uint primitive,
+    out uint firstVertex, out uint indexBuffer)
+{
+    surface = (NativeGeometrySurface)0;
+    primitive = hit.primitive;
+    firstVertex = 0u;
+    indexBuffer = 0u;
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) == 0u)
+    {
+        if (hit.surface >= SurfaceCount)
+            return false;
+        surface = Surfaces[hit.surface];
+        indexBuffer = surface.bufferIndex;
+        return true;
+    }
+    NativeDynamicPart part;
+    if (!FindDynamicPart(hit.surface & ~kPrimaryDynamicSurfaceBit, hit.primitive, part))
+        return false;
+    surface = part.surface;
+    primitive = hit.primitive - part.firstPrimitive;
+    firstVertex = part.firstVertex;
+    indexBuffer = part.indexBuffer;
+    return true;
+}
+
+bool LoadTriangleIndices(NativeGeometrySurface surface, uint primitive, uint indexBuffer, uint required, out uint3 indices)
+{
+    indices = 0u;
+    const uint flags = required | kGeometryHasTriangles;
+    if ((surface.flags & flags) != flags || primitive >= surface.triangleCount ||
+        surface.bufferIndex >= GeometryBufferCount || indexBuffer >= GeometryBufferCount)
+        return false;
+    indices = GeometryBuffers[NonUniformResourceIndex(indexBuffer)].Load3(surface.indexOffset + primitive * 12u);
+    return all(indices < surface.vertexCount);
+}
+
+bool ReadTriangle(PrimaryPayload hit, uint required, out NativeGeometrySurface surface, out uint3 indices, out uint firstVertex)
+{
+    indices = 0u;
+    uint primitive, indexBuffer;
+    if (!ResolveSurface(hit, surface, primitive, firstVertex, indexBuffer))
+        return false;
+    return LoadTriangleIndices(surface, primitive, indexBuffer, required, indices);
+}
+
+bool GeometricFrame(NativeGeometrySurface surface, uint3 indices, out float3 normal, out float3 edge1, out float3 edge2)
+{
+    normal = 0.0f;
+    const uint buffer = NonUniformResourceIndex(surface.bufferIndex);
+    const float3 a = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u));
+    const float3 b = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u));
+    const float3 c = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.z * 12u));
+    edge1 = TransformEdge(surface, b - a);
+    edge2 = TransformEdge(surface, c - a);
+    const float3 crossNormal = cross(edge1, edge2);
+    const float lengthSquared = dot(crossNormal, crossNormal);
+    if (!isfinite(lengthSquared) || lengthSquared <= 1e-16f)
+        return false;
+    normal = crossNormal * rsqrt(lengthSquared);
+    return all(isfinite(normal));
+}
+
+bool GeometricNormal(PrimaryPayload hit, out float3 normal)
+{
+    float3 e1, e2;
+    NativeGeometrySurface surface;
+    uint3 indices;
+    uint firstVertex;
+    normal = 0.0f;
+    if (!ReadTriangle(hit, 0u, surface, indices, firstVertex))
+        return false;
+    return GeometricFrame(surface, indices, normal, e1, e2);
+}
+
+float3 DecodeBarycentrics(uint packed)
+{
+    const float2 bary = float2(packed & 65535u, packed >> 16u) / 65535.0f;
+    const float3 weights = max(float3(1.0f - bary.x - bary.y, bary), 0.0f);
+    return weights / max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
+}
+
+bool LoadAttributes(PrimaryPayload hit, NativeGeometrySurface surface, uint3 indices, uint firstVertex,
+    out uint4 a, out uint4 b, out uint4 c, out float3 weights, out float4 chart)
+{
+    chart = float4(1, 0, 0, 1);
+    a = b = c = 0u;
+    weights = 0.0f;
+    if (surface.attributeBuffer >= GeometryBufferCount)
+        return false;
+    const uint attributes = NonUniformResourceIndex(surface.attributeBuffer);
+    weights = DecodeBarycentrics(hit.barycentrics);
+    if ((surface.flags & kGeometryAlphaBaked) != 0u)
+    {
+        // Position welding does not preserve seams. Map the hit through its
+        // generated triangle to original, unwelded vertices and barycentrics.
+        const uint address = surface.alphaProvenanceOffset + hit.primitive * 20u;
+        const uint4 provenance = GeometryBuffers[attributes].Load4(address);
+        const uint last = GeometryBuffers[attributes].Load(address + 16u);
+        indices = uint3(provenance.x & 65535u, provenance.x >> 16u, provenance.y);
+        const float3 v0 = DecodeBarycentrics(provenance.z);
+        const float3 v1 = DecodeBarycentrics(provenance.w);
+        const float3 v2 = DecodeBarycentrics(last);
+        chart = float4(v1.yz - v0.yz, v2.yz - v0.yz);
+        weights = v0 * weights.x + v1 * weights.y + v2 * weights.z;
+    }
+    if (any(indices < firstVertex))
+        return false;
+    indices -= firstVertex;
+    if (any(indices >= surface.attributeVertexCount))
+        return false;
+    a = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.x * 16u);
+    b = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.y * 16u);
+    c = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.z * 16u);
+    return true;
+}
+
+bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
+    out uint4 a, out uint4 b, out uint4 c, out float3 weights)
+{
+    float4 chart;
+    uint3 indices;
+    uint firstVertex;
+    a = b = c = 0u;
+    weights = 0.0f;
+    if (!ReadTriangle(hit, required, surface, indices, firstVertex))
+        return false;
+    return LoadAttributes(hit, surface, indices, firstVertex, a, b, c, weights, chart);
+}
+
+float4 UnpackRGBA(uint value)
+{
+    return float4(value & 255u, (value >> 8u) & 255u, (value >> 16u) & 255u, value >> 24u) / 255.0f;
+}
+
+float2 UnpackUV(uint value)
+{
+    return float2(f16tof32(value & 65535u), f16tof32(value >> 16u));
+}
+
+#include "NativeCompositionShared.hlsli"
+
+// Same clump coordinates for coverage and shading. Keep thinning stable in
+// texture space across camera, secondary and shadow rays.
+float2 NativeFurUv(float2 uv, float height, float wet)
+{
+    if (wet <= 0.0f) return uv;
+    const float2 cell = floor(uv * 48.0f);
+    const float2 hash = frac(sin(float2(dot(cell, float2(127.1f, 311.7f)), dot(cell, float2(269.5f, 183.3f)))) * 43758.5453f);
+    return lerp(uv, (cell + lerp(0.2f, 0.8f, hash)) / 48.0f, saturate(wet * 0.7f * height));
+}
+
+bool NativeFurCovered(NativeGeometrySurface surface, float2 uv)
+{
+    const float3 layer = UnpackRGBA(surface.landWeightOffset).xyz;
+    if (layer.y <= 0.0f) return false;
+    surface.materialIndex = surface.landDiffuse[4];
+    const float2 lookup = NativeFurUv(uv, layer.x, layer.z);
+    float4 shell;
+    if (!SampleSourceDiffuse(surface, lookup, shell)) return false;
+    const float2 threshold = UnpackRGBA(surface.landHeight[4]).zw;
+    if (!(shell.a > lerp(threshold.x, threshold.y, layer.x))) return false;
+    if (layer.y >= 1.0f) return true;
+    const uint2 cell = uint2(frac(lookup) * 4096.0f);
+    uint seed = cell.x * 1597334677u ^ cell.y * 3812015801u ^ (surface.landWeightOffset & 255u);
+    seed = (seed ^ (seed >> 16u)) * 2246822519u;
+    return float(seed >> 8u) * (1.0f / 16777216.0f) < layer.y;
+}
+
+bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c, float3 weights, out float3 normal)
+{
+    if ((surface.flags & kGeometryPosedAttributes) != 0u &&
+        any((uint3(a.y, b.y, c.y) >> 24u) == 0u))
+    {
+        normal = 0.0f;
+        return false;
+    }
+    const float3 local = (UnpackRGBA(a.y).xyz * weights.x + UnpackRGBA(b.y).xyz * weights.y +
+        UnpackRGBA(c.y).xyz * weights.z) * 2.0f - 1.0f;
+    const float3 r0 = surface.row0.xyz, r1 = surface.row1.xyz, r2 = surface.row2.xyz;
+    const float3 co0 = cross(r1, r2), co1 = cross(r2, r0), co2 = cross(r0, r1);
+    const float determinant = dot(r0, co0);
+    const float3 world = float3(dot(co0, local), dot(co1, local), dot(co2, local)) * sign(determinant);
+    const float n2 = dot(world, world);
+    normal = 0.0f;
+    if (!isfinite(n2) || n2 <= 1e-16f || abs(determinant) <= 1e-16f)
+        return false;
+    normal = world * rsqrt(n2);
+    return all(isfinite(normal));
+}
+
+// The per-draw projected UV basis only exists in the engine's vertex constants.
+// Use the live mesh bound as a projector and keep wrapping in material space.
+float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
+{
+    if (!planar)
+    {
+        float angle = dot(relative.xy, relative.xy) > 1e-10f ? atan2(relative.x, relative.y) : 0.0f;
+        return float2(abs(angle) * 0.318309886f, 0.5f + relative.z);
+    }
+    const float3 n = abs(normal);
+    return 0.5f + (n.z >= max(n.x, n.y) ? relative.xy : (n.y > n.x ? relative.xz : relative.yz));
+}
+
+float NativeEffectAngularMask(float4 curve, float3 relative, float3 normal)
+{
+    const float d2 = dot(relative, relative);
+    if (!isfinite(d2) || d2 < 1e-12f) return 0.0f;
+    const float cosine = saturate(abs(dot(relative, normal)) * rsqrt(d2));
+    const float width = curve.y - curve.x;
+    const float phase = abs(width) > 1e-5f ? saturate((cosine - curve.x) / width) : step(curve.x, cosine);
+    return saturate(lerp(curve.z, curve.w, phase * phase * (3.0f - 2.0f * phase)));
+}
+
+float NativeEffectVertexMask(NativeGeometrySurface s, uint4 vertex, float3 relative, float3 geometric)
+{
+    float3 normal;
+    if ((s.flags & kGeometryHasNormal) == 0u ||
+        !InterpolatedNormal(s, vertex, vertex, vertex, float3(1, 0, 0), normal))
+        normal = geometric;
+    return NativeEffectAngularMask(s.pbrSubsurface, relative, normal);
+}
+
+float NativeEffectMask(NativeGeometrySurface s, uint4 a, uint4 b, uint4 c, float3 weights,
+    float3 position, float3 geometric, float3 edge1, float3 edge2)
+{
+    // Effect.hlsl stores the original U in TexCoord0.z before projection.
+    if (s.pbrExtra.y > 0.5f && (s.flags & (kGeometryHasNormal | kGeometryHasUV)) == kGeometryHasUV)
+        return saturate(dot(float3(UnpackUV(a.x).x, UnpackUV(b.x).x, UnpackUV(c.x).x), weights));
+    if (s.pbrExtra.x < 0.5f) return 1.0f;
+    const float3 relative = position - PositionAdjust.xyz;
+    if ((s.flags & kGeometryAlphaBaked) != 0u)
+        return NativeEffectAngularMask(s.pbrSubsurface, relative, geometric);
+    // The raster VS evaluates the curve at the three vertices. Evaluating it
+    // at a ray hit can create a bright lobe in the middle of a large card.
+    const float3 v0 = relative - weights.y * edge1 - weights.z * edge2;
+    return dot(weights, float3(NativeEffectVertexMask(s, a, v0, geometric),
+        NativeEffectVertexMask(s, b, v0 + edge1, geometric),
+        NativeEffectVertexMask(s, c, v0 + edge2, geometric)));
+}
+
+float NativeEffectBaseAlpha(NativeGeometrySurface s, float texelAlpha, float vertexAlpha, float mask)
+{
+    const float source = (s.materialFeatures & 2u) != 0u ? 1.0f : texelAlpha;
+    return source * mask * (s.pbrExtra.w > 0.5f ? vertexAlpha : 1.0f) *
+        (float(s.translucencyAlpha & 255u) / 255.0f);
+}
+
+float NativeEffectPaletteAlpha(uint palette, float u, float opacity)
+{
+    NativeGeometrySurface lookup = (NativeGeometrySurface)0;
+    lookup.materialIndex = palette;
+    float4 value;
+    return SampleSourceDiffuse(lookup, float2(u, opacity), value) ? saturate(value.a) : 0.0f;
+}
+
+bool NativeMultiplyBlend(uint blend)
+{
+    // DEST_COLOR/ZERO, ZERO/SRC_COLOR and DEST_COLOR/SRC_COLOR.
+    return blend == 0x15u || blend == 0x22u || blend == 0x25u;
+}
+
+bool NativeSoftDiscardEnabled(NativeGeometrySurface s, uint blend)
+{
+    return s.pbrScales.z > 0.0f && !(s.pbrExtra.x > 0.5f && NativeMultiplyBlend(blend));
+}
+
+#ifndef NATIVE_LIGHTING_COMPUTE
+[shader("anyhit")]
+void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
+{
+    // Static traversal forces opaque: only animated cutout candidates reach here.
+    NativeDynamicPart part;
+    if (GeometryIndex() != 0u || !FindDynamicPart(InstanceIndex(), PrimitiveIndex(), part))
+        return;
+    // The final destination query bypasses extra blended sheets but still
+    // tests foliage, hair and other cutouts. Closest-hit writes the real index.
+    if (payload.primitive == 1u && part.surface.translucency != 0u &&
+        (part.alphaTest == 0u || part.surface.materialKind == 11u))
+    {
+        IgnoreHit();
+        return;
+    }
+    if (part.surface.translucency != 0u && part.alphaTest == 0u && (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0u)
+    {
+        IgnoreHit();
+        return;
+    }
+    const bool fur = (part.surface.flags & kGeometryFurShell) != 0u;
+    const uint effectBlend = (part.surface.translucencyAlpha >> 8u) & 255u;
+    const bool effectCard = part.surface.materialKind == 11u;
+    if (part.alphaTest == 0u && !fur && !effectCard) return;
+    if (effectCard && (part.surface.materialFeatures & 3u) != 0u)
+    {
+        // A grayscale source is an index, never a substitute for its palette.
+        if (!NativeTextureReady(part.surface.featureIndex))
+        {
+            IgnoreHit();
+            return;
+        }
+    }
+    const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
+    PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
+    // The part was already found for the coverage and terminal-ray rules.
+    const NativeGeometrySurface surface = part.surface;
+    uint3 indices;
+    uint4 a, b, c;
+    float3 weights;
+    float4 chart;
+    const bool projected = effectCard && surface.pbrExtra.y > 0.5f;
+    const bool textureless = effectCard && surface.pbrScales.y > 0.5f;
+    bool readable = LoadTriangleIndices(surface, candidate.primitive - part.firstPrimitive, part.indexBuffer,
+        projected || textureless ? 0u : kGeometryHasUV, indices);
+    if (readable)
+        readable = LoadAttributes(candidate, surface, indices, part.firstVertex, a, b, c, weights, chart);
+    if (!readable)
+    {
+        if (fur || (effectCard && !projected && !textureless)) IgnoreHit();
+        return;
+    }
+    float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
+        UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
+    if (fur)
+    {
+        // An unavailable shell texture must never inflate the opaque mesh.
+        if (!NativeFurCovered(surface, uv))
+        {
+            IgnoreHit();
+            return;
+        }
+        if (part.alphaTest == 0u) return;
+    }
+    float mask = 1.0f;
+    if (effectCard && (projected || surface.pbrExtra.x > 0.5f))
+    {
+        const float3 position = WorldRayOrigin() + WorldRayDirection() * candidate.distance;
+        float3 normal, edge1, edge2;
+        if (!GeometricFrame(surface, indices, normal, edge1, edge2)) return;
+        mask = NativeEffectMask(surface, a, b, c, weights, position, normal, edge1, edge2);
+        if (projected)
+        {
+            const bool planar = (surface.flags & kGeometryHasNormal) != 0u;
+            float3 smoothNormal;
+            if (planar && InterpolatedNormal(surface, a, b, c, weights, smoothNormal)) normal = smoothNormal;
+            const float3 relative = (position - surface.pbrCoat.xyz) * surface.pbrCoat.w;
+            uv = NativeEffectProjection(relative, normal, planar) * surface.uvTransform.xy + surface.uvTransform.zw;
+        }
+    }
+    float4 texel = 1.0f;
+    if (!textureless)
+    {
+        if (!SampleSourceDiffuse(surface, uv, texel))
+        {
+            if (fur || effectCard) IgnoreHit();
+            return;
+        }
+    }
+    if (effectCard)
+    {
+        const float vertex = (surface.flags & kGeometryHasColor) != 0u ?
+            dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
+        const float base = NativeEffectBaseAlpha(surface, texel.a, vertex, mask);
+        const bool paletteAlpha = (surface.materialFeatures & 2u) != 0u;
+        float alpha = base * surface.pbrScales.w;
+        // A soft palette's final lookup depends on the opaque destination.
+        // Only reject coverage here when fading cannot bring it back.
+        const bool deferred = surface.pbrScales.z > 0.0f &&
+            (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) == 0u;
+        if (paletteAlpha && !deferred)
+            alpha = NativeEffectPaletteAlpha(surface.featureIndex, texel.a, alpha);
+        const bool alphaBlend = effectBlend == 0u || effectBlend == 0x77u || effectBlend == 7u;
+        const bool emptyAdd = effectBlend == 1u &&
+            (mask <= 0.0f || ((surface.materialFeatures & 1u) == 0u && all(texel.rgb == 0.0f)));
+        if (emptyAdd || (alphaBlend && (!deferred || !paletteAlpha) && alpha <= 0.0f) ||
+            (NativeSoftDiscardEnabled(surface, effectBlend) && base < 0.003f) ||
+            (!deferred && part.alphaTest != 0u && !NativeAlphaPass(alpha, part.alphaThreshold, part.alphaTest >> 1u)))
+            IgnoreHit();
+        return;
+    }
+    const float vertexAlpha = part.vertexAlpha != 0u
+        ? dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
+    const float coverage = texel.a * vertexAlpha * part.materialAlpha;
+    if (!NativeAlphaPass(coverage, part.alphaThreshold, part.alphaTest >> 1u))
+        IgnoreHit();
+}
+#endif
+
+#include "NativeWeatherField.hlsli"
+#include "NativeMaterialEvaluation.hlsli"
+#include "NativeLighting.hlsli"
+#include "NativeRadianceReconstruction.hlsli"
+
+#if !defined(NATIVE_LIGHTING_COMPUTE) && !defined(NATIVE_AMD_APPLY)
+
+// FSR wants current device depth and previous-minus-current motion in normalized
+// screen UV. Reconstruct both from the same primary hit that supplied scene color.
+float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out float2 rrDepth)
+{
+    rrDepth = 0.0f;
+    float depth = (GuideFlags & 2u) != 0u ? 0.0f : 1.0f;
+    float2 motion = 0.0f;
+    float reactive = hit.surface == kPrimaryUnavailableSurface ? 1.0f : 0.0f;
+    if (hit.distance >= 0.0f && hit.surface != kPrimaryUnavailableSurface && hit.surface != kPrimaryMissSurface)
+    {
+        const float3 world = ray.Origin + ray.Direction * hit.distance;
+        const float4 clip = mul(ViewProjection, float4(world - PositionAdjust.xyz, 1.0f));
+        if (all(isfinite(clip)) && clip.w > 0.0f)
+            {
+            depth = saturate(clip.z / clip.w);
+            const float4 viewPosition = mul(InverseProjection, clip);
+            rrDepth.x = viewPosition.z / max(abs(viewPosition.w), 1e-6f) * sign(viewPosition.w);
+        }
+        else
+            reactive = 1.0f;
+
+        float3 previousWorld = world;
+        if ((hit.surface & kPrimaryDynamicSurfaceBit) != 0u)
+        {
+            NativeGeometrySurface surface;
+            uint3 indices;
+            uint firstVertex;
+            const bool readable = ReadTriangle(hit, 0u, surface, indices, firstVertex);
+            const uint rigidHistory = kGeometryHasPreviousTransform | kGeometryRigidMover;
+            if (readable && (surface.flags & rigidHistory) == rigidHistory)
+            {
+                const uint positions = (surface.flags & kGeometryHasPreviousPositions) != 0u &&
+                    surface.previousPositionBuffer < GeometryBufferCount ? surface.previousPositionBuffer : surface.bufferIndex;
+                const uint buffer = NonUniformResourceIndex(positions);
+                const float3 weights = DecodeBarycentrics(hit.barycentrics);
+                const float3 local = asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.x * 12u)) * weights.x +
+                    asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.y * 12u)) * weights.y +
+                    asfloat(GeometryBuffers[buffer].Load3(surface.vertexOffset + indices.z * 12u)) * weights.z;
+                const float4 p = float4(local, 1.0f);
+                previousWorld = float3(dot(surface.previousRow0, p), dot(surface.previousRow1, p), dot(surface.previousRow2, p));
+            }
+            else if (readable && (surface.flags & kGeometryHasPreviousPositions) != 0u &&
+                surface.previousPositionBuffer < GeometryBufferCount &&
+                (surface.flags & (kGeometryRigidMover | kGeometryAlphaBaked)) == 0u &&
+                all(indices >= firstVertex))
+            {
+                // Actor batches may reorder every frame. Rebase the current
+                // triangle's local indices into the matched prior part.
+                const uint previousFirstVertex = surface.alphaProvenanceOffset;
+                indices = indices - firstVertex + previousFirstVertex;
+                const uint buffer = NonUniformResourceIndex(surface.previousPositionBuffer);
+                const float3 weights = DecodeBarycentrics(hit.barycentrics);
+                previousWorld = asfloat(GeometryBuffers[buffer].Load3(indices.x * 12u)) * weights.x +
+                    asfloat(GeometryBuffers[buffer].Load3(indices.y * 12u)) * weights.y +
+                    asfloat(GeometryBuffers[buffer].Load3(indices.z * 12u)) * weights.z;
+            }
+            else
+                reactive = 1.0f;
+        }
+        if ((GuideFlags & 1u) != 0u)
+        {
+            const float4 currentClip = mul(UnjitteredViewProjection, float4(world - PositionAdjust.xyz, 1.0f));
+            const float4 previousClip = mul(PreviousViewProjection, float4(previousWorld - PreviousPositionAdjust.xyz, 1.0f));
+            if (all(isfinite(currentClip)) && all(isfinite(previousClip)) && currentClip.w > 0.0f && previousClip.w > 0.0f)
+            {
+                motion = float2(-0.5f, 0.5f) * (currentClip.xy / currentClip.w - previousClip.xy / previousClip.w);
+                const float4 previousViewPosition = mul(InverseProjection, previousClip);
+                rrDepth.y = previousViewPosition.z / max(abs(previousViewPosition.w), 1e-6f) * sign(previousViewPosition.w) - rrDepth.x;
+                // Half-float motion is the existing FG-compatible texture contract.
+                if (!all(isfinite(motion)) || any(abs(motion) > 65504.0f))
+                {
+                    motion = 0.0f;
+                    reactive = 1.0f;
+                }
+            }
+            else
+                reactive = 1.0f;
+        }
+    }
+    else if (hit.surface == kPrimaryMissSurface && (GuideFlags & 1u) != 0u)
+    {
+        // A direction at infinity reprojects camera rotation without translation.
+        const float4 currentClip = mul(UnjitteredViewProjection, float4(ray.Direction, 0.0f));
+        const float4 previousClip = mul(PreviousViewProjection, float4(ray.Direction, 0.0f));
+        if (all(isfinite(currentClip)) && all(isfinite(previousClip)) &&
+            currentClip.w > 0.0f && previousClip.w > 0.0f)
+        {
+            motion = float2(-0.5f, 0.5f) * (currentClip.xy / currentClip.w - previousClip.xy / previousClip.w);
+            if (!all(isfinite(motion)) || any(abs(motion) > 65504.0f))
+            {
+                motion = 0.0f;
+                reactive = 1.0f;
+            }
+        }
+        else
+            reactive = 1.0f;
+    }
+    UpscaleDepth[pixel] = depth;
+    UpscaleMotion[pixel] = motion;
+    UpscaleReactive[pixel] = reactive;
+    UpscaleComposition[pixel] = 0.0f;
+    return float3(motion, reactive);
+}
+
+// Both ray generators share the traversal contract. The production entry
+// never references opacity probes, material ID coloring or debug layers.
+PrimaryPayload TracePrimaryPixel(uint2 pixel, out RayDesc ray)
+{
+    PrimaryPayload payload = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
+    float3 origin;
+    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin))
+    {
+        // Each thread consumes its own static hit before replacing it with
+        // the nearest final hit. No secondary path ever reads the prefetched hit.
+        [branch] if ((GuideFlags & kNativeStaticVisibilityReady) != 0u)
+        {
+            const uint4 raw = Visibility[pixel.y * Size.x + pixel.x];
+            PrimaryPayload fixedHit = { raw.x, raw.y, raw.z, asfloat(raw.w) };
+            payload = MergeDynamicVisibility(ray, kDynamicReceiver | kDynamicViewModel, false, fixedHit);
+        }
+        else
+            payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
+    }
+    if (!CompactSkinPass())
+        Visibility[pixel.y * Size.x + pixel.x] = uint4(
+            payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));
+    return payload;
+}
+
+[shader("raygeneration")]
+void PrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    RayDesc ray;
+    const PrimaryPayload payload = TracePrimaryPixel(pixel, ray);
+    if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
+        AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
+    MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
+    PrimaryPayload guideHit;
+    float effectCoverage;
+    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel, guideHit, effectCoverage);
+    float2 rrDepth;
+    float3 guides = WriteUpscaleGuides(pixel, guideHit, ray, rrDepth);
+    if (effectCoverage >= 0.0f)
+    {
+        guides.z = max(guides.z, effectCoverage);
+        UpscaleReactive[pixel] = guides.z;
+        UpscaleComposition[pixel] = effectCoverage;
+    }
+    else if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
+    {
+        // Primary depth cannot describe the refracted background.
+        guides.z = 1.0f;
+        UpscaleReactive[pixel] = 1.0f;
+        UpscaleComposition[pixel] = saturate(max(radiance.opticalTransmission, max(radiance.transmittedWeight.x, max(radiance.transmittedWeight.y, radiance.transmittedWeight.z))));
+    }
+    // Geometry motion alone does not describe the displaced material UV under camera motion.
+    if (radiance.parallaxPixels > 0.0f && guides.z < 1.0f)
+    {
+        const float reactive = 0.35f * smoothstep(0.5f, 4.0f, radiance.parallaxPixels) *
+            smoothstep(0.15f, 2.0f, length(guides.xy * float2(Size)));
+        UpscaleReactive[pixel] = max(guides.z, reactive);
+    }
+    if (RRSignalMask != 0u)
+        PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
+    if ((GuideFlags & kNativeReconstruct) != 0u)
+        StoreNativeRawRadiance(pixel, payload, radiance, guides, abs(rrDepth.x));
+    else if ((GuideFlags & kNativeCacheOverlay) == 0u)
+    {
+        if (CompactSkinPass())
+        {
+            // Clear the tag even on a miss. A prefetched hit or previous frame
+            // must never participate in a neighboring skin sample.
+            uint4 record = 0u;
+            if (radiance.skinGuide != 0u && isfinite(rrDepth.x) && abs(rrDepth.x) > 0.0f)
+            {
+                const float3 diffuse = radiance.direct + radiance.indirect * radiance.indirectWeight;
+                const float3 sharp = radiance.directSpecular + radiance.reflected * radiance.reflectedWeight + radiance.emission;
+                record = uint4(PackRadiance(diffuse), PackRadiance(sharp),
+                    PackNativeGuide(radiance.normal, radiance.roughness), radiance.skinGuide);
+            }
+            Visibility[pixel.y * Size.x + pixel.x] = record;
+        }
+        // Also supplies a local result if depth cannot be unprojected.
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
+    }
+    if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;
+}
+
+[shader("raygeneration")]
+void DiagnosticRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    RayDesc ray;
+    const PrimaryPayload payload = TracePrimaryPixel(pixel, ray);
+    float3 color = 0.0f;
+    if (payload.surface == kPrimaryUnavailableSurface)
+        color = float3(1.0f, 0.0f, 1.0f);
+    else if (payload.surface != kPrimaryMissSurface)
+    {
+        if (DiagnosticMode == kPrimaryDiagnosticIdentity)
+        {
+            uint identity = payload.surface + 1u;
+            NativeGeometrySurface surface;
+            uint primitive, firstVertex, indexBuffer;
+            if (ResolveSurface(payload, surface, primitive, firstVertex, indexBuffer))
+                identity = surface.stableIdentityLow ^ surface.stableIdentityHigh;
+            const uint hash = identity * 0x9e3779b9u;
+            color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticNormals)
+        {
+            float3 normal;
+            color = GeometricNormal(payload, normal) ? normal * 0.5f + 0.5f : float3(1.0f, 0.0f, 1.0f);
+        }
+        else if (DiagnosticMode >= kPrimaryDiagnosticSmoothNormals && DiagnosticMode <= kPrimaryDiagnosticVertexColor)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            const uint required = DiagnosticMode == kPrimaryDiagnosticSmoothNormals ? kGeometryHasNormal :
+                (DiagnosticMode == kPrimaryDiagnosticUV ? kGeometryHasUV : kGeometryHasColor);
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, required, surface, a, b, c, weights))
+            {
+                if (DiagnosticMode == kPrimaryDiagnosticSmoothNormals)
+                {
+                    float3 normal;
+                    if (InterpolatedNormal(surface, a, b, c, weights, normal))
+                        color = normal * 0.5f + 0.5f;
+                }
+                else if (DiagnosticMode == kPrimaryDiagnosticUV)
+                {
+                    const float2 uv = UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y + UnpackUV(c.x) * weights.z;
+                    if (all(isfinite(uv)))
+                        color = float3(frac(uv), 0.0f);
+                }
+                else
+                    color = UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticTextured)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasUV, surface, a, b, c, weights))
+            {
+                const float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
+                    UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
+                float4 texel;
+                if (SampleSourceDiffuse(surface, uv, texel))
+                {
+                    color = texel.rgb;
+                    if ((surface.flags & kGeometryHasColor) != 0u)
+                        color *= UnpackRGBA(a.w).rgb * weights.x + UnpackRGBA(b.w).rgb * weights.y + UnpackRGBA(c.w).rgb * weights.z;
+                }
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticMaterial)
+        {
+            color = float3(1.0f, 0.0f, 1.0f);
+            NativeGeometrySurface surface;
+            uint primitive, firstVertex, indexBuffer;
+            if (ResolveSurface(payload, surface, primitive, firstVertex, indexBuffer))
+            {
+                if ((surface.materialIdentityLow | surface.materialIdentityHigh) != 0u)
+                {
+                    const uint hash = (surface.materialIdentityLow ^ surface.materialIdentityHigh) * 0x9e3779b9u;
+                    color = float3(hash & 255u, (hash >> 8u) & 255u, (hash >> 16u) & 255u) / 255.0f;
+                }
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticTangents)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasTangent, surface, a, b, c, weights) &&
+                ((surface.flags & kGeometryPosedAttributes) == 0u ||
+                    all((uint3(a.z, b.z, c.z) & 0x00ffffffu) != 0u)))
+            {
+                const float3 local = (UnpackRGBA(a.z).xyz * weights.x + UnpackRGBA(b.z).xyz * weights.y +
+                    UnpackRGBA(c.z).xyz * weights.z) * 2.0f - 1.0f;
+                const float3 world = TransformEdge(surface, local);
+                const float lengthSquared = dot(world, world);
+                if (isfinite(lengthSquared) && lengthSquared > 1e-16f)
+                    color = world * rsqrt(lengthSquared) * 0.5f + 0.5f;
+            }
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticHandedness)
+        {
+            NativeGeometrySurface surface;
+            uint4 a, b, c;
+            float3 weights;
+            color = float3(1.0f, 0.0f, 1.0f);
+            if (ReadAttributes(payload, kGeometryHasTangent | kGeometryHasHandedness, surface, a, b, c, weights))
+            {
+                const uint3 orientations = uint3(a.z, b.z, c.z) >> 24u;
+                if (all((orientations == 0u) | (orientations == 255u)))
+                {
+                    const float handedness = UnpackRGBA(a.z).w * weights.x + UnpackRGBA(b.z).w * weights.y + UnpackRGBA(c.z).w * weights.z;
+                    color = handedness > 0.5f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.3f, 0.0f);
+                }
+            }
+        }
+        else if (DiagnosticMode >= kPrimaryDiagnosticOpacity && DiagnosticMode <= kPrimaryDiagnosticLayers)
+        {
+            PrimaryPayload current = payload;
+            const uint limit = clamp(uint(TransportTuning.y), 1u, 16u);
+            uint layers = 0u;
+            RayDesc probe = ray;
+            [loop] for (uint n = 0u; n <= limit; ++n)
+            {
+                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false, pixel, (NativeRayDifferential)0);
+                if (DiagnosticMode == kPrimaryDiagnosticOpacity)
+                {
+                    color = m.sheetOpacity.xxx;
+                    break;
+                }
+                if (!NeedsDestination(m) || m.ior > 1.0f) break;
+                ++layers;
+                probe.TMin = NextLayerT(current.distance);
+                if (probe.TMin >= probe.TMax || n == limit) break;
+                current = TraceNative(probe, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
+                if (current.distance < 0.0f || current.surface == kPrimaryUnavailableSurface) break;
+                if (DiagnosticMode == kPrimaryDiagnosticDestination)
+                {
+                    NativeGeometrySurface target;
+                    uint primitive, firstVertex, indexBuffer;
+                    if (ResolveSurface(current, target, primitive, firstVertex, indexBuffer))
+                    {
+                        const uint key = (target.stableIdentityLow ^ target.stableIdentityHigh) * 0x9e3779b9u;
+                        color = float3(key & 255u, (key >> 8u) & 255u, (key >> 16u) & 255u) / 255.0f;
+                    }
+                    break;
+                }
+            }
+            if (DiagnosticMode == kPrimaryDiagnosticLayers)
+                color = layers > limit ? float3(1, 0, 0) : float3(0, float(layers) / float(limit), layers > 0u ? 0.3f : 0.0f);
+        }
+        else if (DiagnosticMode == kPrimaryDiagnosticDomain)
+            color = (payload.surface & kPrimaryDynamicSurfaceBit) != 0u ? float3(1.0f, 0.4f, 0.05f) : float3(0.1f, 0.6f, 1.0f);
+        else if (DiagnosticMode == kPrimaryDiagnosticDistance)
+            color = saturate(log2(1.0f + payload.distance) / 16.0f);
+        else if (DiagnosticMode == kPrimaryDiagnosticDepth)
+        {
+            // Engine camera matrices use position-adjusted world coordinates.
+            const float3 world = ray.Origin + ray.Direction * payload.distance - PositionAdjust.xyz;
+            const float4 clip = mul(ViewProjection, float4(world, 1.0f));
+            if (all(isfinite(clip)) && clip.w > 0.0f)
+                color = saturate(clip.z / clip.w);
+            else
+                color = float3(1.0f, 0.0f, 1.0f);
+        }
+        else
+            color = 1.0f;
+    }
+    Diagnostic[pixel] = float4(color, 1.0f);
+    float2 unusedRRDepth;
+    WriteUpscaleGuides(pixel, payload, ray, unusedRRDepth);
+}
+#endif
+#endif // NATIVE_STATIC_ONLY

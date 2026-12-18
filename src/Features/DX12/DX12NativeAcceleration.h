@@ -2,15 +2,20 @@
 
 #include "DX12NativeSceneInputs.h"
 #include "GraphicsBackend.h"
+#include "NativeStats.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+namespace NativeGeometry { struct Publication; }
 
 namespace DX12Native
 {
@@ -19,12 +24,15 @@ namespace DX12Native
 		std::shared_ptr<const DX12::Shape> shape;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		uint64_t offset = 0;
+		winrt::com_ptr<ID3D12Resource> renderGeometry;
+		uint64_t vertexOffset = 0, indexOffset = 0;
 	};
 
 	struct TopLevel
 	{
 		std::shared_ptr<const SceneInputs> inputs;
 		std::vector<std::shared_ptr<const BottomLevel>> bottoms;
+		std::shared_ptr<const NativeGeometry::Publication> renderGeometry;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		winrt::com_ptr<ID3D12Fence> producerFence;
 		uint64_t producerValue = 0;
@@ -43,7 +51,7 @@ namespace DX12Native
 	public:
 		~AccelerationScene();
 		// Retains the shared device and the native scene's direct queue.
-		bool Initialize(const GraphicsBackend& a_backend);
+		bool Initialize(const GraphicsBackend& a_backend, bool rendering = false);
 		// Invalidates the visible scene while letting submitted GPU work retire.
 		void Reset();
 		// Returns only a GPU-completed TLAS, with all rigid casters retained.
@@ -52,7 +60,7 @@ namespace DX12Native
 		bool HasPendingBuilds() const
 		{
 			for (const auto& build : builds)
-				if (build.allocator)
+				if (build.fence)
 					return true;
 			return false;
 		}
@@ -74,7 +82,8 @@ namespace DX12Native
 			std::vector<std::shared_ptr<const BottomLevel>> compacted;
 			winrt::com_ptr<ID3D12Resource> compactedSizes, compactedSizeReadback;
 			std::shared_ptr<TopLevel> top;
-			uint64_t fence = 0, generation = 0;
+			uint64_t fence = 0, generation = 0, meshEpoch = 0;
+			Stats::GpuTimeline<> gpu;
 		};
 		// One built batch and the sizes its bottom levels compact to.
 		struct Compaction
@@ -88,7 +97,7 @@ namespace DX12Native
 		void Submit(Build& a_build);
 		void Retire();
 		// Batch valid leading meshes within DXGI and transient budgets.
-		bool BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes);
+		bool BuildBottoms(Build& a_build, std::span<const std::shared_ptr<const DX12::Shape>> a_shapes);
 		bool BuildTop(Build& a_build);
 		// Compact live BLAS only when allocation pages are saved.
 		bool BuildCompaction(Build& a_build, const Compaction& a_compaction);
@@ -104,8 +113,16 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Device5> device;
 		winrt::com_ptr<ID3D12Fence> completion;
 		std::array<Build, 2> builds;
+		std::array<Stats::GpuTimeline<>, 2> buildTimers;
 		std::unordered_map<Util::ContentHash::Hash128, std::shared_ptr<const BottomLevel>, DX12::MeshKeyHash> bottoms;
 		std::vector<Compaction> compactions;
+		// Mesh residency is independent of placement revision. Reset/scope changes invalidate it.
+		std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> wantedMeshes;
+		// One worklist per placement revision. Meshes already in flight cross
+		// revision boundaries only within a single residency epoch.
+		std::vector<std::shared_ptr<const DX12::Shape>> pendingMeshes;
+		size_t nextMesh = 0;
+		uint64_t meshEpoch = 0;
 		// The published TLAS still points at bottom levels that compacted copies have replaced.
 		bool topStale = false;
 		std::shared_ptr<const SceneInputs> target;
@@ -114,7 +131,7 @@ namespace DX12Native
 		uint64_t targetRevision = 0;
 		uint32_t targetScope = 0;
 		std::string failure;
-		bool budgetDeferred = false;
+		bool budgetDeferred = false, renderingGeometry = false;
 	};
 
 	// Coordinate acceleration builds on the native pool; consumers never build inline.
@@ -127,7 +144,7 @@ namespace DX12Native
 		AccelerationWorker& operator=(const AccelerationWorker&) = delete;
 
 		// Captures device references lazily; initialization runs on the shared pool.
-		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context);
+		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool rendering = false);
 		// Build only the newest unpublished grid.
 		void Request(std::shared_ptr<const DX12::Grid> a_grid);
 		// Builds a destination grid without exposing it to gameplay consumers.

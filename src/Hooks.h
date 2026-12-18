@@ -54,6 +54,29 @@ namespace Hooks
 	/** @brief Installs the optional pre-input feature callback, returning false if attachment fails. */
 	bool InstallBeforeInputPoll();
 
+	// Only the identified engine shadow and water-reflection boundaries can
+	// opt into auxiliary GPU draw suppression in Full Native.
+	enum class NativeAuxiliaryRasterPass : uint8_t
+	{
+		None,
+		ShadowMap,
+		ShadowMask,
+		WaterReflection
+	};
+
+	class NativeAuxiliaryRasterScope
+	{
+	public:
+		explicit NativeAuxiliaryRasterScope(NativeAuxiliaryRasterPass pass);
+		~NativeAuxiliaryRasterScope();
+		NativeAuxiliaryRasterScope(const NativeAuxiliaryRasterScope&) = delete;
+		NativeAuxiliaryRasterScope& operator=(const NativeAuxiliaryRasterScope&) = delete;
+
+	private:
+		NativeAuxiliaryRasterPass previous = NativeAuxiliaryRasterPass::None;
+		bool engaged = false;
+	};
+
 	/** @brief Marks a paraboloid shadow map pass: inside it Utility paraboloid shadow draws get the seam clip geometry shader, which is unbound when the scope ends. */
 	struct ParaboloidClipScope
 	{

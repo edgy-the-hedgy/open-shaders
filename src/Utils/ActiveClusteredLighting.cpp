@@ -8,20 +8,24 @@
 
 bool ClusteredLighting::IsActive()
 {
-	return globals::features::dx12Control.UsesNativeLLF() || globals::features::lightLimitFix.loaded;
+	return globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery || globals::features::lightLimitFix.loaded;
 }
 
 ClusteredLighting::PerFrame ClusteredLighting::GetActiveFrameData()
 {
-	if (globals::features::dx12Control.UsesNativeLLF())
+	if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
 		return NativeLLF::GetRenderer().GetCommonBufferData();
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+		return {};
 	return globals::features::lightLimitFix.GetCommonBufferData();
 }
 
 std::array<ID3D11ShaderResourceView*, 3> ClusteredLighting::GetActiveClusterViews()
 {
-	if (globals::features::dx12Control.UsesNativeLLF())
+	if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
 		return NativeLLF::GetRenderer().GetClusterViews();
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+		return {};
 	return globals::features::lightLimitFix.GetClusterViews();
 }
 
@@ -29,20 +33,19 @@ void ClusteredLighting::AppendShaderDefines(std::vector<std::pair<const char*, c
 {
 	if (IsActive())
 		defines.emplace_back("LIGHT_LIMIT_FIX", "");
-	if (globals::features::dx12Control.UsesNativeLLF())
+	if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
 		defines.emplace_back("NATIVE_LLF", "1");
 }
 
 bool ClusteredLighting::BindActiveVolumeShadowResourcesCS()
 {
-	// The surface DXR visibility atlas is not a volumetric receiver publication.
 	return !globals::features::dx12Control.UsesNativeLLF() && globals::features::lightLimitFix.loaded &&
 	       globals::features::lightLimitFix.BindShadowResourcesCS();
 }
 
 bool ClusteredLighting::SunLitHairEnabled()
 {
-	if (globals::features::dx12Control.UsesNativeLLF())
+	if (globals::features::dx12Control.GetExecutionPolicy().rasterLightDelivery)
 		return NativeLLF::GetRenderer().SunLitHairEnabled();
-	return globals::features::lightLimitFix.settings.SunLitHair;
+	return !globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::features::lightLimitFix.settings.SunLitHair;
 }

@@ -63,6 +63,9 @@ public:
 
 	//////////////////////////////////////////////////////////////////////////////////
 
+	static std::array<uint, 3> GetProbeArrayDims(uint quality);
+	static bool IsWeatherOccluder(const RE::BSShaderProperty& property, RE::BSGeometry* geometry);
+
 	struct Settings
 	{
 		bool EnableSkylighting = true;
@@ -229,7 +232,6 @@ private:
 	uint lastProbeUpdateFrame = static_cast<uint>(-1);
 	uint occlusionCaptureCorner = 0;
 	uint nextOcclusionCorner = 0;
-	static std::array<uint, 3> GetProbeArrayDims(uint quality);
 	void CreateProbeResources(const std::array<uint, 3>& dimensions);
 	void ApplyProbeGrid();
 	uint activeProbeGridQuality = 2;

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <d3dcompiler.h>
@@ -39,7 +40,10 @@
 #include "Utils/StandaloneShaderCacheKey.h"
 #include "Utils/StringUtils.h"
 
+#include "Features/DX12/NativePipelineStartup.h"
+#include "Features/Upscaling.h"
 #include "Features/DynamicCubemaps.h"
+#include "Utils/TracyZones.h"
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
 #include "Features/TreeWind.h"
@@ -64,11 +68,18 @@ namespace SIE
 		const uint64_t total = cache->GetTotalTasks();
 		ShaderCompileStatus status{};
 		status.valid = true;
-		status.compiling = completed + failed < total;
+		const auto native = cache->GetNativePipelineProgress();
+		status.compiling = completed + failed < total || native.compiling;
 		status.completedTasks = completed;
 		status.totalTasks = total;
 		status.failedTasks = failed;
 		status.currentFailedCount = cache->GetCurrentFailedCount();
+		if (native.compiling) {
+			status.completedTasks += native.completed;
+			status.totalTasks += native.total;
+		}
+		if (native.failed)
+			++status.currentFailedCount;
 		return status;
 	}
 
@@ -3124,12 +3135,22 @@ namespace SIE
 
 	ShaderCache::~ShaderCache()
 	{
+		InvalidateNativePipelineStartup(NativePhase::Stopped);
 		Clear();
 		StopFileWatcher();
 		// Signal management thread to stop dispatching; pool workers observe the same
 		// stop token and will not pick up new tasks after current compilations finish.
 		HANDLE managementHandle = managementJthread.native_handle();
 		managementJthread.request_stop();
+		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Stopped) {
+			// A driver call cannot be interrupted safely. Keep the cache alive
+			// through the worker's final generation check and slot release.
+			if (managementJthread.joinable())
+				managementJthread.join();
+			compilationPool.purge();
+			compilationPool.wait();
+			return;
+		}
 		// Purge unstarted tasks so we only wait for compilations already in flight.
 		compilationPool.purge();
 		if (!compilationPool.wait_for(std::chrono::milliseconds(1000))) {
@@ -3141,6 +3162,7 @@ namespace SIE
 
 	void ShaderCache::Clear()
 	{
+		RequestNativePipelinePreparation();
 		compilationSet.BumpGeneration();
 		auto* state = globals::state;
 		if (globals::game::currentVertexShader && *globals::game::currentVertexShader == state->customVertexShader)
@@ -3229,8 +3251,10 @@ namespace SIE
 	void ShaderCache::ProcessPendingClear()
 	{
 		if (pendingClear.exchange(false, std::memory_order_relaxed)) {
+			pendingNativeReload.store(false, std::memory_order_release);
 			Clear();
 		}
+		AdvanceNativePipelineStartup();
 	}
 
 	bool ShaderCache::Clear(const std::string& a_path)
@@ -3518,6 +3542,190 @@ namespace SIE
 
 	bool ShaderCache::IsCompiling()
 	{
+		return nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Compiling || IsFXCCompiling();
+	}
+
+	bool ShaderCache::IsNativePipelineReady() const
+	{
+		return nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Ready;
+	}
+
+	ShaderCache::NativePipelineProgress ShaderCache::GetNativePipelineProgress() const
+	{
+		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Inactive)
+			return {};
+		std::scoped_lock lock(nativeStartup.mutex);
+		const auto phase = nativeStartup.phase.load(std::memory_order_relaxed);
+		return { nativeStartup.completed, nativeStartup.total, phase == NativePhase::Failed, phase == NativePhase::Compiling };
+	}
+
+	void ShaderCache::BeginNativePipelineStartup()
+	{
+		std::scoped_lock lock(nativeStartup.mutex);
+		if (nativeStartup.phase.load(std::memory_order_relaxed) != NativePhase::Inactive)
+			return;
+		nativeStartup.start = Util::GetQpcTicks();
+		nativeStartup.phase.store(NativePhase::Waiting, std::memory_order_release);
+	}
+
+	void ShaderCache::StopNativePipelineStartup()
+	{
+		InvalidateNativePipelineStartup(NativePhase::Stopped);
+	}
+
+	void ShaderCache::InvalidateNativePipelineStartup(NativePhase next)
+	{
+		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Inactive)
+			return;
+		std::scoped_lock lock(nativeStartup.mutex);
+		const auto phase = nativeStartup.phase.load(std::memory_order_relaxed);
+		if (phase == NativePhase::Stopped)
+			return;
+		nativeStartup.optionalPaused.store(next == NativePhase::Cancelled || next == NativePhase::Stopped, std::memory_order_release);
+		// A user restore cancels queued extensions without removing the active
+		// world renderer. Reload will publish a different program revision.
+		if (next == NativePhase::Cancelled && phase == NativePhase::Ready)
+			return;
+		nativeStartup.phase.store(next, std::memory_order_release);
+		nativeStartup.completed = nativeStartup.total = 0;
+		nativeStartup.start = Util::GetQpcTicks();
+		// The driver call never holds this mutex. A revision can be cancelled
+		// immediately even if CreateStateObject has yet to return.
+		DX12Native::InvalidateStartupPipelines(++nativeStartup.generation);
+	}
+
+	void ShaderCache::RequestNativePipelinePreparation()
+	{
+		InvalidateNativePipelineStartup(NativePhase::Waiting);
+	}
+
+	void ShaderCache::AdvanceNativePipelineStartup()
+	{
+		const auto phase = nativeStartup.phase.load(std::memory_order_acquire);
+		if (phase == NativePhase::Inactive || phase == NativePhase::Stopped || globals::game::quitGame ||
+			!globals::state->startupMenuInitializationComplete.load(std::memory_order_acquire))
+			return;
+		const auto& upscaling = globals::features::upscaling;
+		const auto& swapChain = upscaling.dx12SwapChain;
+		const auto* device = swapChain.d3d12Device.get();
+		if (pendingNativeReload.exchange(false, std::memory_order_acq_rel) ||
+			(nativeStartup.device && nativeStartup.device != device))
+			RequestNativePipelinePreparation();
+		nativeStartup.device = device;
+		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Ready) {
+			if (nativeStartup.optionalPaused.load(std::memory_order_acquire))
+				return;
+			// Hot toggles extend the same revision without stalling native rendering.
+			try {
+				if (auto task = DX12Native::TakeOptionalPipelineTask())
+					compilationSet.EnqueueAux(INT_MIN, [this, task = std::move(task)]() -> std::optional<int> {
+						if (!nativeStartup.optionalPaused.load(std::memory_order_acquire) && IsNativePipelineReady())
+							task();
+						return {};
+					});
+			} catch (const std::exception& e) {
+				logger::warn("[DX12] Optional program scheduling deferred: {}", e.what());
+			}
+			return;
+		}
+		if (nativeStartup.phase.load(std::memory_order_acquire) != NativePhase::Waiting ||
+			!upscaling.d3d12SwapChainActive || !device || !swapChain.commandQueue ||
+			GetDispatchedCompilationCount() || IsFXCCompiling())
+			return;
+
+		uint64_t generation;
+		{
+			std::scoped_lock lock(nativeStartup.mutex);
+			generation = nativeStartup.generation;
+			if (nativeStartup.phase.load(std::memory_order_relaxed) != NativePhase::Waiting)
+				return;
+		}
+
+		// Only the render thread snapshots the active device. No synchronous
+		// compilation or queue wait belongs in this per-Present pump.
+		uint32_t total = 0;
+		try {
+			total = DX12Native::StartupPipelineTaskCount();
+		} catch (const std::exception& e) {
+			std::scoped_lock lock(nativeStartup.mutex);
+			if (nativeStartup.generation == generation) {
+				nativeStartup.phase.store(NativePhase::Failed, std::memory_order_release);
+				logger::error("[DX12] Unable to start pipeline preparation: {}", e.what());
+			}
+			return;
+		}
+		if (!total)
+			return;
+		{
+			std::scoped_lock lock(nativeStartup.mutex);
+			if (nativeStartup.generation != generation)
+				return;
+			nativeStartup.total = total;
+			nativeStartup.fxcFinished = Util::GetQpcTicks();
+			nativeStartup.phase.store(NativePhase::Compiling, std::memory_order_release);
+			const double elapsed = Util::QpcElapsedUs(nativeStartup.start, nativeStartup.fxcFinished, Util::GetQpcFrequency()) / 1000.0;
+			TracyPlot("DX12.Compilation.MenuFXCDrainMs", elapsed);
+			logger::info("[DX12] Startup FXC drained after {:.1f} ms in menu. Preparing {} pipeline tasks", elapsed, total);
+		}
+		// Aux work shares compilationPool, TryTakeNext's foreground/background
+		// limit and cancellation. Queue only one heavy driver job per revision.
+		try {
+			compilationSet.EnqueueAux(INT_MIN, [this, generation] { return CompileNativePipeline(generation); });
+		} catch (const std::exception& e) {
+			std::scoped_lock lock(nativeStartup.mutex);
+			if (nativeStartup.generation == generation) {
+				nativeStartup.phase.store(NativePhase::Failed, std::memory_order_release);
+				logger::error("[DX12] Unable to schedule pipeline preparation: {}", e.what());
+			}
+		}
+	}
+
+	std::optional<int> ShaderCache::CompileNativePipeline(uint64_t generation)
+	{
+		ZoneScopedN("DX12::CompileNativePipeline");
+		uint32_t index;
+		{
+			std::scoped_lock lock(nativeStartup.mutex);
+			if (generation != nativeStartup.generation || globals::game::quitGame)
+				return {};
+			index = nativeStartup.completed;
+		}
+		const auto start = Util::GetQpcTicks();
+		bool ok = false;
+		try {
+			ok = DX12Native::PrepareStartupPipeline(index, generation);
+		} catch (const std::exception& e) {
+			logger::error("[DX12] Pipeline task {} failed: {}", index + 1, e.what());
+		} catch (...) {
+			logger::error("[DX12] Pipeline task {} failed with an unknown exception", index + 1);
+		}
+		const auto end = Util::GetQpcTicks();
+		const auto frequency = Util::GetQpcFrequency();
+		const double ms = Util::QpcElapsedUs(start, end, frequency) / 1000.0;
+		TracyPlot("DX12.Compilation.TaskMs", ms);
+		std::scoped_lock lock(nativeStartup.mutex);
+		if (generation != nativeStartup.generation || globals::game::quitGame)
+			return {};
+		if (!ok) {
+			nativeStartup.phase.store(NativePhase::Failed, std::memory_order_release);
+			logger::error("[DX12] Full Native unavailable after task {}/{} ({:.1f} ms)", index + 1, nativeStartup.total, ms);
+			return {};
+		}
+		++nativeStartup.completed;
+		logger::info("[DX12] Pipeline task {}/{} took {:.1f} ms", nativeStartup.completed, nativeStartup.total, ms);
+		if (nativeStartup.completed < nativeStartup.total)
+			return INT_MIN;  // Let any new game-requested FXC work go first.
+		nativeStartup.phase.store(NativePhase::Ready, std::memory_order_release);
+		const double pipelineMs = Util::QpcElapsedUs(nativeStartup.fxcFinished, end, frequency) / 1000.0;
+		const double menuMs = Util::QpcElapsedUs(nativeStartup.start, end, frequency) / 1000.0;
+		TracyPlot("DX12.Compilation.PipelineMs", pipelineMs);
+		TracyPlot("DX12.Compilation.MenuStartupMs", menuMs);
+		logger::info("[DX12] Full Native ready in {:.1f} ms ({:.1f} ms since menu startup)", pipelineMs, menuMs);
+		return {};
+	}
+
+	bool ShaderCache::IsFXCCompiling()
+	{
 		std::scoped_lock lock(standaloneMutex);
 		return (compilationSet.totalTasks && compilationSet.completedTasks + compilationSet.failedTasks < compilationSet.totalTasks) ||
 		       (standaloneGeneration == compilationSet.standaloneGeneration.load(std::memory_order_acquire) && standaloneCompletedTasks + standaloneFailedTasks < standaloneTotalTasks);
@@ -3555,6 +3763,7 @@ namespace SIE
 
 	void ShaderCache::StopCompilation()
 	{
+		InvalidateNativePipelineStartup(NativePhase::Stopped);
 		if (IsCompiling()) {
 			logger::info("Stopping {} remaining shader compilation tasks", compilationSet.totalTasks - compilationSet.completedTasks - compilationSet.failedTasks);
 		}
@@ -3565,6 +3774,7 @@ namespace SIE
 
 	void ShaderCache::CancelCompilation()
 	{
+		InvalidateNativePipelineStartup(NativePhase::Cancelled);
 		const auto remaining = compilationSet.totalTasks - compilationSet.completedTasks - compilationSet.failedTasks;
 		logger::info("Cancelling {} remaining shader compilation tasks (user-requested restore)", remaining);
 		// Let dispatched jobs release their slots; standalone jobs must still deliver their results.
@@ -6030,15 +6240,8 @@ namespace SIE
 			/*Woke up because of a stop request. */
 			return std::nullopt;
 		}
-		// Session clock is now managed by CompilationSet::Add(); this branch is kept
-		// as a safety net but will not trigger because totalTasks is incremented
-		// before the conditionVariable notification.
-		if (!shaderCache.IsCompiling()) {
-			QueryPerformanceCounter(&lastReset);
-			lastResetQpc.store(lastReset.QuadPart, std::memory_order_relaxed);
-			lastCalculation = lastReset;
-		}
-
+		// CompilationSet::Add owns the matrix session clock. Auxiliary work
+		// may run long after FXC completion and must leave that interval intact.
 		// Matrix and standalone work share one priority order; demanded matrix shaders go before both.
 		const bool takeAux = !pendingAuxTasks.empty() && demandedTasks.empty() &&
 		                     (availableTasks.empty() || pendingAuxTasks.begin()->first > availableTasks.rbegin()->GetPriority());
@@ -6531,6 +6734,11 @@ namespace SIE
 				bool clearCache = false;
 				for (fileAction fAction : queue) {
 					const std::filesystem::path filePath = std::filesystem::path(std::format("{}\\{}", fAction.dir, fAction.filename));
+					if (Util::IEndsWith(fAction.filename, ".dxil") &&
+						Util::ToLowerAscii(filePath.parent_path().filename().string()) == "dx12nativescene") {
+						cache->RequestNativeShaderReload();
+						continue;
+					}
 					bool fileDone = false;
 					switch (fAction.action) {
 					case efsw::Actions::Add:

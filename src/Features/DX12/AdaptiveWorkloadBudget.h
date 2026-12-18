@@ -16,6 +16,14 @@ namespace DX12
 		int targetFps = 60;
 	};
 
+	// Full Native completes its required work instead of adapting admission to an FPS target.
+	constexpr AdaptiveBudgetSettings BudgetForRenderer(AdaptiveBudgetSettings settings, bool fullNative)
+	{
+		if (fullNative)
+			settings.enabled = false;
+		return settings;
+	}
+
 	inline constexpr unsigned kMaximumWorkloadStage = 8;
 	inline constexpr float kDistantLightUnits = 2048.0f;
 	inline constexpr float kFurthestLightUnits = 4096.0f;

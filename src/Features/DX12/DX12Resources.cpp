@@ -439,7 +439,7 @@ namespace DX12
 			shape->indices.size() % 3)
 			return RuntimeShapePublication::Refused;
 		const uint64_t shapeBytes = uint64_t(shape->positions.size()) * sizeof(float3) +
-		                            uint64_t(shape->indices.size()) * sizeof(uint32_t);
+		                            uint64_t(shape->indices.size()) * sizeof(uint32_t) + shape->ShadingBytes();
 		if (!shapeBytes || !IsInvertibleTransform3x4(shape->transform))
 			return RuntimeShapePublication::Refused;
 		PreparationBounds bounds;
@@ -539,6 +539,7 @@ namespace DX12
 	void ResourceGrid::Clear()
 	{
 		std::scoped_lock lock(mutex);
+		invalidPrepared.clear();
 		pending.clear();
 		recentTiles.clear();
 		previousScope = previousSize = 0;
@@ -626,13 +627,29 @@ namespace DX12
 		return true;
 	}
 
+	void ResourceGrid::RejectPrepared(const std::shared_ptr<const Shape>& shape)
+	{
+		// Defer grid copying to the next preparation boundary. Hold the exact
+		// immutable publication so pointer reuse cannot invalidate a replacement.
+		std::scoped_lock lock(mutex);
+		try {
+			invalidPrepared.insert(shape);
+		} catch (const std::bad_alloc&) {
+			// A later observation may retry. Never unwind through the engine draw callback.
+		}
+	}
+
 	void ResourceGrid::EvictPrepared(std::span<const ReferencePlacement> stale)
 	{
-		if (stale.empty())
-			return;
 		std::scoped_lock lock(mutex);
+		if (stale.empty() && invalidPrepared.empty())
+			return;
 		auto next = std::make_shared<Grid>(*snapshot.load(std::memory_order_acquire));
-		const auto isStale = [&](const auto& shape) { return shape && shape->source.formID && std::ranges::contains(stale, shape->source); };
+		const auto isStale = [&](const auto& shape) {
+			return shape && ((!invalidPrepared.empty() && invalidPrepared.contains(shape)) ||
+				(shape->source.formID && std::ranges::contains(stale, shape->source)));
+		};
+		std::erase_if(recentTiles, [&](const auto& tile) { return tile && std::ranges::any_of(tile->shapes, isStale); });
 		const auto evict = [&](auto& tiles) {
 			bool changed = false;
 			for (auto& tile : tiles) {
@@ -643,7 +660,7 @@ namespace DX12
 					if (!isStale(shape))
 						return false;
 					kept->bytes -= std::min(kept->bytes, uint64_t(shape->positions.size()) * sizeof(float3) +
-															 uint64_t(shape->indices.size()) * sizeof(uint32_t));
+															 uint64_t(shape->indices.size()) * sizeof(uint32_t) + shape->ShadingBytes());
 					kept->eligibleShapes -= std::min(kept->eligibleShapes, 1u);
 					return true;
 				});
@@ -659,7 +676,9 @@ namespace DX12
 			return changed;
 		};
 		const bool residentChanged = evict(next->resident);
-		if (!evict(next->predictiveResident) && !residentChanged)
+		const bool predictiveChanged = evict(next->predictiveResident);
+		invalidPrepared.clear();
+		if (!predictiveChanged && !residentChanged)
 			return;
 		if (residentChanged)
 			next->geometryRevision = NextGeometryRevision();
@@ -1528,9 +1547,11 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	inFlightSize = neighborhood->size;
 	const auto activeMissing = [&] {
 		const auto current = target.Snapshot();
-		return std::ranges::any_of(current->resident, [](const auto& tile) {
+		const auto missing = [](const auto& tile) {
 			return !tile || tile->state == DX12::Tile::State::Requested || tile->memoryDeferred;
-		});
+		};
+		// Consolidation deliberately clears every slot except the center.
+		return current->wholeCell ? missing(current->resident.front()) : std::ranges::any_of(current->resident, missing);
 	};
 	const bool needActive = activeMissing();
 	std::erase_if(inFlight, [&](const auto& key) {
@@ -1658,9 +1679,15 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	constexpr double kLoadingCaptureSliceUs = 4000.0;
 	constexpr double kGameplayCaptureSliceUs = 2000.0;
 	const auto captureStarted = Util::GetQpcTicks();
-	const double requestedSliceUs = loading ? kLoadingCaptureSliceUs : kGameplayCaptureSliceUs;
-	const double effectiveSliceUs = scheduler ? scheduler->CaptureBudgetUs(requestedSliceUs) : requestedSliceUs;
-	const auto captureLimit = loading && scheduler ? std::min(worker->Capacity(), scheduler->CaptureAllowance(true, kLoadingCaptureSliceUs)) : 1u;
+	const bool nativeCold = globals::features::dx12Control.GetExecutionPolicy().fullNative &&
+		(loading || needActive || (sceneCapture &&
+			std::ranges::contains(neighborhood->requested, sceneCapture->request.key)));
+	const double requestedSliceUs = nativeCold ? DX12::FullNativeInitialCaptureSliceUs(loading) :
+		loading ? kLoadingCaptureSliceUs : kGameplayCaptureSliceUs;
+	const double effectiveSliceUs = scheduler && !nativeCold ? scheduler->CaptureBudgetUs(requestedSliceUs) : requestedSliceUs;
+	const auto captureLimit = nativeCold ? worker->Capacity() :
+		loading && scheduler ? std::min(worker->Capacity(), scheduler->CaptureAllowance(true, kLoadingCaptureSliceUs)) : 1u;
+	TracyPlot("DX12.SceneCapture.NativeCold", int64_t(nativeCold));
 	for (unsigned captured = 0; captured < captureLimit && worker->CanAccept(); ++captured) {
 		if (captured && Util::QpcElapsedUs(captureStarted, Util::GetQpcTicks(), Util::GetQpcFrequency()) >= effectiveSliceUs)
 			break;
@@ -1952,11 +1979,11 @@ void DX12Resources::EvictStalePlacements()
 			if (reference && (reference->IsDisabled() || reference->IsDeleted() || DX12::ReadPlacement(*reference) != placement))
 				stale.push_back(placement);
 		});
-	if (stale.empty())
-		return;
-	for (const auto& observed : current->runtimeShapes)
-		if (observed.shape && std::ranges::contains(stale, observed.shape->source))
-			globals::features::dx12NativeScene().RejectRuntimeGeometry(observed.shape->casterSource.geometry);
+	if (!stale.empty()) {
+		for (const auto& observed : current->runtimeShapes)
+			if (observed.shape && std::ranges::contains(stale, observed.shape->source))
+				globals::features::dx12NativeScene().RejectRuntimeGeometry(observed.shape->casterSource.geometry);
+	}
 	grid->EvictPrepared(stale);
 }
 
@@ -2041,7 +2068,17 @@ void DX12Resources::PreShadowMaps()
 	if (loadingGrid) {
 		CancelPreparationWork();
 		if (loadingGridSerial == loadingSerial.load(std::memory_order_acquire)) {
-			grid->MergePrepared(*loadingGrid->Snapshot());
+			const auto prepared = loadingGrid->Snapshot();
+			const auto& center = prepared->resident.front();
+			// Loading can enumerate lights before any attached static subtree
+			// is drawable. A whole-cell merge would suppress all live requests
+			// until the next cell change. Give that interior one live capture.
+			const bool recapture = globals::features::dx12Control.GetExecutionPolicy().fullNative &&
+				prepared->wholeCell && center && center->shapes.empty() && !center->alphaInputs &&
+				prepared->runtimeShapes.empty();
+			if (!recapture)
+				grid->MergePrepared(*prepared);
+			TracyPlot("DX12.SceneCapture.EmptyLoadingRecapture", int64_t(recapture));
 			if (grid->Snapshot()->wholeCell)
 				consolidationAttemptScope = scope;
 		}
@@ -2152,18 +2189,18 @@ void DX12Resources::OnRuntimeDisabled()
 	}
 }
 
-std::vector<DX12::PreparedLight> DX12Resources::CollectPreparedLights(const DX12::Grid& current)
+std::vector<DX12::PreparedLight> DX12Resources::CollectPreparedLights(const DX12::Grid& current, bool rasterDelivery)
 {
 	std::vector<DX12::PreparedLight> lights;
-	lights.reserve(DX12::kMaxPreparedLights);
+	if (rasterDelivery)
+		lights.reserve(DX12::kMaxPreparedLights);
 	std::unordered_set<uint32_t> seen;
 	const auto append = [&](const auto& tiles) {
 		for (const auto& tile : tiles) {
 			if (!tile)
 				continue;
 			for (const auto& light : tile->lights) {
-				// Active tiles come first; never publish more than the shadow consumer can trace.
-				if (lights.size() >= DX12::kMaxPreparedLights)
+				if (rasterDelivery && lights.size() >= DX12::kMaxPreparedLights)
 					return;
 				if (light.referenceID && !seen.insert(light.referenceID).second)
 					continue;

@@ -183,6 +183,9 @@ public:
 	virtual void DrawDebugSection() override;
 
 	virtual void LoadSettings(json& o_json) override;
+	void LoadSurfaceSettings(const json& values);
+	// Also used by Full Native, without installing the raster rain hooks.
+	void CalibrateRainDensity();
 	virtual void SaveSettings(json& o_json) override;
 
 	virtual void RestoreDefaultSettings() override;
@@ -227,9 +230,6 @@ public:
 	}
 
 private:
-	/** @brief Collects authored densities from rain weathers in loaded climate and region weather lists. */
-	void CalibrateRainDensity();
-
 	/** @brief Draws the environment wetness settings. */
 	void DrawEnvironmentWetnessSettings();
 

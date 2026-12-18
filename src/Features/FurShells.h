@@ -3,6 +3,10 @@
 #include "FurShells/InertiaSpring.h"
 #include "FurShells/Interactors.h"
 #include "Utils/LastUpload.h"
+#include <memory>
+#include <optional>
+
+namespace NativeGeometry { struct FurMotion; }
 
 struct FurShells : Feature
 {
@@ -64,6 +68,11 @@ struct FurShells : Feature
 		float FadeStart = 700.0f;
 		float FadeEnd = 2500.0f;
 	};
+
+	ShellOverride GetGlobalValues(bool a_skin) const;
+	void ResetNativeMotion();
+	std::shared_ptr<const NativeGeometry::FurMotion> CaptureNativeMotion(RE::BSGeometry* geometry,
+		float length, float droop, float fadeStart, float fadeEnd, float minPixels, float shellCount);
 
 	virtual bool SupportsVR() override { return true; }
 
@@ -210,7 +219,6 @@ private:
 	void BeginOverlayPass(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, const FrameBody& a_body);
 	void BindPass(const PerPass& a_perPass, ID3D11ShaderResourceView* a_shellView, ID3D11ShaderResourceView* a_normalView);
 	const DepthStates* GetDepthStates(ID3D11DepthStencilState* a_source);
-	ShellOverride GetGlobalValues(bool a_skin) const;
 	void LoadOverride(const std::string& a_shellPath, ShellData& a_data);
 	bool SaveOverride(const std::string& a_shellPath, const ShellOverride& a_values, std::string& a_outputPath);
 	void UpdateOverrideFadeEnd();
@@ -279,6 +287,8 @@ private:
 	};
 	ankerl::unordered_dense::map<const RE::BSGeometry*, InertiaState> inertiaStates;
 	uint32_t frameIndex = 0;
+	std::optional<uint32_t> nativeMotionFrame;
+	float nativeWetness = 0.f;
 	float maxInertia = 0.0f;
 	float lastMaxInertia = 0.0f;
 	RE::NiSourceTexture* lastDiffuse = nullptr;

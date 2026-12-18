@@ -1,7 +1,15 @@
 #include "State.h"
+#include "RE/B/BarterMenu.h"
+#include "RE/B/BookMenu.h"
+#include "RE/C/ContainerMenu.h"
+#include "RE/C/CraftingMenu.h"
+#include "RE/I/InventoryMenu.h"
+#include "RE/M/MagicMenu.h"
+#include "RE/R/RaceSexMenu.h"
 #include <algorithm>
 
 #include <codecvt>
+#include <fmt/ranges.h>
 
 #include <pystring/pystring.h>
 
@@ -36,6 +44,16 @@
 #include "Features/SceneManager.h"
 #include "Features/SceneSelector.h"
 #include "Features/Skin.h"
+#include "Features/SubsurfaceScattering.h"
+#include "Features/WetnessEffects.h"
+#include "Features/SnowCover.h"
+#include "Features/HairSpecular.h"
+#include "Features/FurShells.h"
+#include "Features/ExtendedTranslucency.h"
+#include "Features/ExtendedMaterials.h"
+#include "Features/VanillaFresnel.h"
+#include "Features/FoliageLighting.h"
+#include "Features/LODBlending.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/TerrainBlending.h"
@@ -83,11 +101,55 @@ static thread_local std::vector<bool> s_perfEventEmitted;
 
 namespace
 {
+	// Workers can request ordinary world textures while a preview model is loading.
+	// Keep a mask so closing a child book or inventory does not expose its parent.
+	constexpr std::array<std::string_view, 11> nativePreviewMenus{
+		RE::MainMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME, RE::MapMenu::MENU_NAME, RE::StatsMenu::MENU_NAME,
+		RE::InventoryMenu::MENU_NAME, RE::MagicMenu::MENU_NAME, RE::BookMenu::MENU_NAME,
+		RE::RaceSexMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME, RE::CraftingMenu::MENU_NAME, RE::BarterMenu::MENU_NAME
+	};
+	// Publish mask and revision together. An open/close pair between renders still
+	// invalidates the previously displayed world, even when the mask ends at zero.
+	static_assert(nativePreviewMenus.size() <= 32);
+	std::atomic<uint64_t> nativePreviewState{ 0 };
+
+	uint64_t NextPreviewState(uint64_t current, uint32_t mask)
+	{
+		return (((current >> 32) + 1) << 32) | mask;
+	}
+
+	void ReconcileNativePreviews(RE::UI& ui)
+	{
+		auto before = nativePreviewState.load(std::memory_order_acquire);
+		uint32_t mask = 0;
+		for (size_t i = 0; i < nativePreviewMenus.size(); ++i)
+			if (ui.IsMenuOpen(nativePreviewMenus[i]))
+				mask |= 1u << i;
+		// If an event arrived during enumeration, keep the newer event state.
+		if (uint32_t(before) != mask)
+			nativePreviewState.compare_exchange_strong(before, NextPreviewState(before, mask), std::memory_order_acq_rel);
+	}
+
 	class LoadingMenuEvents final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
 	public:
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
+			if (event && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+				for (size_t i = 0; i < nativePreviewMenus.size(); ++i) {
+					if (event->menuName != nativePreviewMenus[i])
+						continue;
+					const uint32_t bit = 1u << i;
+					auto current = nativePreviewState.load(std::memory_order_acquire);
+					for (;;) {
+						const auto mask = uint32_t(current);
+						const auto next = event->opening ? mask | bit : mask & ~bit;
+						if (nativePreviewState.compare_exchange_weak(current, NextPreviewState(current, next), std::memory_order_acq_rel))
+							break;
+					}
+					break;
+				}
+			}
 			if (event && event->menuName == RE::LoadingMenu::MENU_NAME) {
 				{
 					std::scoped_lock lock(mutex);
@@ -112,11 +174,23 @@ namespace
 	LoadingMenuEvents loadingMenuEvents;
 }
 
+bool State::IsNativePreviewOpen()
+{
+	return uint32_t(nativePreviewState.load(std::memory_order_acquire)) != 0;
+}
+
+uint32_t State::NativePreviewRevision()
+{
+	return uint32_t(nativePreviewState.load(std::memory_order_acquire) >> 32);
+}
+
 void State::RegisterSceneTransitions()
 {
-	if (auto* ui = globals::game::ui)
+	if (auto* ui = globals::game::ui) {
 		ui->AddEventSink<RE::MenuOpenCloseEvent>(&loadingMenuEvents);
-	else
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+			ReconcileNativePreviews(*ui);
+	} else
 		logger::error("Cannot register scene transitions: UI event source not found");
 }
 
@@ -255,13 +329,25 @@ void State::BindSharedDataCS(ID3D11DeviceContext* a_context, bool a_withFeatureD
 	a_context->CSSetConstantBuffers(kSharedDataRegister, a_withFeatureData ? ARRAYSIZE(buffers) : 1, buffers);
 }
 
-void State::Draw(bool a_isCompute)
+void State::Draw(bool a_isCompute, bool a_skipRasterPreparation)
 {
 	TracyZones::Count(TracyZones::Family::StateDraw);
 	CS_DRAW_ZONE("State::Draw");
 	UpdateGrassGpuPass();
 	if (globals::features::sceneManager.loaded)
 		globals::features::sceneManager.Update();
+
+	// Suppression is scoped by the render-pass hook after live asset capture.
+	// Keep engine state transitions and feature observers, skip raster-only
+	// bindings and debug bookkeeping for draws that never reach the GPU.
+	if (a_skipRasterPreparation && !a_isCompute) {
+		if (globals::shaderCache->IsEnabled()) {
+			if (currentShader)
+				Feature::ApplyDrawHooks();
+			updateShader = false;
+		}
+		return;
+	}
 
 	auto shaderCache = globals::shaderCache;
 	auto& terrainBlending = globals::features::terrainBlending;
@@ -314,11 +400,13 @@ void State::Draw(bool a_isCompute)
 			globals::features::treeWind.SetShaderResources(context);
 		}
 
-		UpdatePermutationBuffer();
+		if (!a_skipRasterPreparation)
+			UpdatePermutationBuffer();
 
 		if (currentShader && updateShader) {
 			if (currentShader->shaderType.get() == RE::BSShader::Type::Utility) {
-				if (currentPixelDescriptor & static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmask)) {
+				if ((currentPixelDescriptor & static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::RenderShadowmask)) &&
+					!globals::features::upscaling.UseNativeWorldPresentation()) {
 					globals::deferred->CaptureDirectionalShadowMap();
 				}
 			}
@@ -534,6 +622,10 @@ void State::Reset()
 		isLoadingMenuOpen = ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
 		isMapMenuOpen = ui->IsMenuOpen(RE::MapMenu::MENU_NAME);
 		isStatsMenuOpen = ui->IsMenuOpen(RE::StatsMenu::MENU_NAME);
+		// Recover missed close events without querying every preview on every frame.
+		if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative &&
+			frameCount % (IsNativePreviewOpen() ? 15u : 60u) == 0)
+			ReconcileNativePreviews(*ui);
 	} else {
 		isMainMenuOpen = false;
 		isLoadingMenuOpen = false;
@@ -584,7 +676,8 @@ void State::Reset()
 
 void State::Setup()
 {
-	globals::features::truePBR.SetupResources();
+	if (globals::features::dx12Control.GetActiveMode() != DX12Native::RendererMode::FullNative)
+		globals::features::truePBR.SetupResources();
 	SetupResources();
 	globals::hiZPyramid->SetupResources();
 
@@ -879,7 +972,8 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 		// Load core settings (Menu, Advanced, General, Replace Original Shaders)
 		logger::info("Loading core settings");
 		LoadFromJson(settings);
-		for (auto* feature : Feature::GetFeatureList()) {
+		auto& dx12 = globals::features::dx12Control;
+		const auto loadFeature = [&](Feature* feature) {
 			try {
 				const std::string featureName = feature->GetShortName();
 				// Resolved here rather than in Feature::Load so features disabled at boot,
@@ -892,11 +986,46 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				feature->installed = ec || iniExists;
 				if (Feature::IsFeatureReplaced(featureName, Feature::ReplacementState::Effective)) {
 					feature->loaded = false;
-					continue;
+					// Native capture consumes the merged material settings without installing
+					// the replaced features' shaders, hooks or D3D11 resources.
+					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+						using namespace globals::features;
+						if (feature == &wetnessEffects) {
+							wetnessEffects.LoadSurfaceSettings(settings.value(feature->GetName(), json::object()));
+							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName])
+								wetnessEffects.settings.EnableWetnessEffects = 0;
+						} else if (feature == &snowCover)
+							snowCover.LoadNativeSettings(settings.value(feature->GetName(), json::object()),
+								disabledFeatures.contains(featureName) && disabledFeatures[featureName]);
+						else if (feature == &skylighting || feature == &subsurfaceScattering || feature == &skin || feature == &hairSpecular || feature == &truePBR ||
+							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
+							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {
+							auto values = settings.value(feature->GetName(), json::object());
+							feature->LoadSettings(values);
+							if (feature == &subsurfaceScattering)
+								subsurfaceScattering.nativeDiffusionEnabled = !disabledFeatures.contains(featureName) || !disabledFeatures[featureName];
+							if (disabledFeatures.contains(featureName) && disabledFeatures[featureName]) {
+								if (feature == &skylighting) skylighting.settings.EnableSkylighting = false;
+								if (feature == &skin) skin.settings.EnableSkin = false;
+								if (feature == &hairSpecular) hairSpecular.settings.Enabled = false;
+								if (feature == &vanillaFresnel) vanillaFresnel.settings.Enable = false;
+								if (feature == &foliageLighting) foliageLighting.settings.Enable = false;
+								if (feature == &extendedMaterials) {
+									auto& params = extendedMaterials.settings;
+									params.EnableComplexMaterial = params.EnableParallax = params.EnableTerrain = 0;
+									params.EnableHeightBlending = params.EnableShadows = 0;
+								}
+							}
+						}
+					}
+					if (!restoring && !restoringDefaults)
+						logger::info("Feature '{}' suppressed by DX12 renderer mode.", featureName);
+					return;
 				}
 				if ((restoring || restoringDefaults) && !feature->loaded)
-					continue;
-				bool isDisabled = !feature->IsAlwaysEnabled() && ((disabledFeatures.contains(featureName) && disabledFeatures[featureName]) || !feature->conflictMessage.empty());
+					return;
+				const bool requiresUpscaling = DX12Native::RequiresUpscaling(dx12.GetActiveMode(), featureName);
+				const bool isDisabled = !feature->IsAlwaysEnabled() && ((!requiresUpscaling && disabledFeatures.contains(featureName) && disabledFeatures[featureName]) || !feature->conflictMessage.empty());
 				if (!isDisabled) {
 					logger::info("Loading Feature: '{}'", featureName);
 
@@ -914,6 +1043,21 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				                                   (feature->failedLoadedMessage + "\n" + feature->GetDisplayName() + " failed to load. Check OpenShaders.log");
 				logger::warn("Error loading setting for feature '{}': {}", feature->GetShortName(), e.what());
 			}
+		};
+		const bool loadNativeFirst = !restoring && !restoringDefaults && !globals::game::isVR &&
+		                             dx12.GetSelectedMode() == DX12Native::RendererMode::FullNative;
+		if (loadNativeFirst)
+			loadFeature(&dx12);
+		for (auto* feature : Feature::GetFeatureList()) {
+			if (!loadNativeFirst || feature != &dx12)
+				loadFeature(feature);
+		}
+		if (loadNativeFirst && dx12.GetActiveMode() != DX12Native::RendererMode::FullNative)
+			logger::warn("Full Native could not initialize; baseline feature boot preferences were retained.");
+		if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative && !restoring && !restoringDefaults) {
+			logger::info("Full Native boot feature set: {}", fmt::format("{}", fmt::join(Feature::GetLoadedFeatureNames(), ", ")));
+			if (!globals::features::upscaling.loaded)
+				logger::warn("Full Native requires Upscaling, but it could not be loaded.");
 		}
 
 		json appliedSettings;
@@ -1742,6 +1886,7 @@ void State::SaveCoreToJson(json& settings)
 	general["Enable Async"] = shaderCache->IsAsync();
 	general["Language"] = I18n::GetSingleton()->GetCurrentLocale();
 	PostProcessingMode::Save(general);
+	general["DX12 Mode"] = std::string(DX12Native::RendererModeName(globals::features::dx12Control.GetPreferredMode()));
 
 	settings["General"] = general;
 
@@ -1871,6 +2016,8 @@ void State::LoadFromJson(nlohmann::json& settings)
 	if (settings.contains("General") && settings["General"].is_object()) {
 		json& general = settings["General"];
 		PostProcessingMode::Load(general);
+		const auto mode = general.find("DX12 Mode");
+		globals::features::dx12Control.SetPreferredMode(mode != general.end() && mode->is_string() ? DX12Native::PreferredRendererMode(mode->get_ref<const std::string&>()) : DX12Native::RendererMode::RTShadows);
 		if (general.contains("Enable Shaders") && general["Enable Shaders"].is_boolean())
 			shaderCache->SetEnabled(general["Enable Shaders"]);
 		if (general.contains("Enable Disk Cache") && general["Enable Disk Cache"].is_boolean())
@@ -2100,9 +2247,10 @@ bool State::SaveFeaturePreference(const json& patch, bool trackInSnapshot)
 	}
 }
 
-bool State::SetFeatureBootEnabled(const std::string& featureName, bool enabled)
+bool State::SetFeatureBootEnabled(const std::string& featureName, bool enabled, json preferences)
 {
-	if (!SaveFeaturePreference(json{ { "Disable at Boot", { { featureName, !enabled } } } }))
+	preferences["Disable at Boot"][featureName] = !enabled;
+	if (!SaveFeaturePreference(preferences))
 		return false;
 	userBootPreferences[featureName] = !enabled;
 	SetFeatureDisabled(featureName, !enabled);

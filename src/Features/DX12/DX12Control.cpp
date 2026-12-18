@@ -1,13 +1,24 @@
 #include "DX12Control.h"
+#include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
+#include "../NativeComposite/NativeComposite.h"
 #include "../NativeLLF/NativeLLF.h"
+#include "../NativeTextures/NativeTextures.h"
+#include "../Skin.h"
+#include "../SubsurfaceScattering.h"
+#include "../WetnessEffects.h"
+#include "../Upscaling.h"
 #include "../NativeLLF/NativeLightingFeature.h"
 #include "DX12NativeScene.h"
+#include "NativeCamera.h"
 #include "DX12Resources.h"
+#include "NativeStats.h"
+#include "ShaderCache.h"
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
 #include "GraphicsBackend.h"
 #include "State.h"
 #include "Utils/DevBenchUx.h"
+#include "Utils/Game.h"
 #include "Utils/FileSystem.h"
 #include "Utils/UI.h"
 
@@ -49,6 +60,9 @@ struct DX12Control::Services
 	NativeLLF::LightingFeature lighting;
 	DX12Resources resources;
 	DX12NativeScene scene;
+	std::unique_ptr<NativeComposite::Composite> composite;
+	std::unique_ptr<DX12Native::NativeCamera> camera;
+	std::unique_ptr<NativeTextures::Catalog> textures;
 };
 
 DX12Control::DX12Control() = default;
@@ -78,9 +92,33 @@ namespace globals::features
 	DX12NativeScene& dx12NativeScene() { return dx12Control.Scene(); }
 }
 
+DX12Native::RendererMode DX12Control::GetSelectedMode() const
+{
+	return DX12Native::ResolveRendererMode(globals::state && !globals::state->IsFeatureDisabled("DX12"), GetPreferredMode());
+}
+
+DX12Native::RendererMode DX12Control::GetActiveMode() const
+{
+	if (!UsesNativeLLF())
+		return DX12Native::RendererMode::Off;
+	return modeBootSnapshot.Boot(&DX12Native::RendererModeSettings::mode);
+}
+
 bool DX12Control::HasAnyPendingRestart() const
 {
-	return globals::state && (!globals::state->IsFeatureDisabled("DX12") != UsesNativeLLF());
+	return globals::state && GetSelectedMode() != GetActiveMode();
+}
+
+bool DX12Control::SuppressesFeature(std::string_view feature) const
+{
+	return DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature) || (feature == "LightLimitFix" && UsesNativeLLF());
+}
+
+const char* DX12Control::GetSettingsLockReason(std::string_view feature) const
+{
+	if (DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature))
+		return T("menu.dx12.master.baseline_suppressed", "Full Native disables this baseline feature for the current session.");
+	return Feature::GetSettingsLockReason(feature);
 }
 
 std::span<const Feature::FeatureReplacement> DX12Control::GetFeatureReplacements() const
@@ -93,52 +131,100 @@ std::span<const Feature::FeatureReplacement> DX12Control::GetFeatureReplacements
 
 bool DX12Control::HasRequestedFeatureReplacements() const
 {
-	return !globals::game::isVR && globals::state && !globals::state->IsFeatureDisabled("DX12");
+	return !globals::game::isVR && GetSelectedMode() != DX12Native::RendererMode::Off;
+}
+
+bool DX12Control::ReplacesFeature(std::string_view feature, ReplacementState state) const
+{
+	if (globals::game::isVR)
+		return false;
+	if (state == ReplacementState::Effective)
+		return SuppressesFeature(feature);
+	const auto mode = GetSelectedMode();
+	return DX12Native::SuppressesBaselineFeature(mode, feature) ||
+		(mode != DX12Native::RendererMode::Off && feature == "LightLimitFix");
 }
 
 void DX12Control::DrawUnloadedUI()
 {
-	DrawSimpleSettings();
+	DrawModeSelector();
 	if (!failedLoadedMessage.empty())
 		Feature::DrawUnloadedUI();
 }
 
+void DX12Control::DrawModeSelector()
+{
+	using DX12Native::RendererMode;
+	const char* modes[] = {
+		T("menu.dx12.master.mode_off", "Off"),
+		T("menu.dx12.master.mode_rt_shadows", "RT Shadows"),
+		T("menu.dx12.master.mode_full_native", "Full Native")
+	};
+	int selected = static_cast<int>(GetSelectedMode());
+	if (ImGui::Combo(T("menu.dx12.master.mode", "DX12 Mode"), &selected, modes, IM_ARRAYSIZE(modes))) {
+		const auto requested = static_cast<RendererMode>(selected);
+		const auto preferred = requested == RendererMode::Off ? GetPreferredMode() : requested;
+		const json preferences{ { "General", { { "DX12 Mode", std::string(DX12Native::RendererModeName(preferred)) } } } };
+		if (globals::state->SetFeatureBootEnabled(GetShortName(), requested != RendererMode::Off, preferences)) {
+			SetPreferredMode(preferred);
+			globals::state->CheckSettingsChanged({ { "General", { { "DX12 Mode", true } } }, { "Disable at Boot", { { GetShortName(), true } } } });
+		}
+	}
+	ImGui::TextDisabled(T("menu.dx12.master.active_mode", "Current session: %s"), modes[static_cast<int>(GetActiveMode())]);
+	if (HasAnyPendingRestart())
+		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; the current renderer remains active until then."));
+	if (GetSelectedMode() == RendererMode::FullNative)
+		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Full Native keeps DX12, upscaling and optional HDR Display available. Other baseline features are disabled at startup."));
+}
+
 void DX12Control::DrawSimpleSettings()
 {
-	bool enabled = !globals::state->IsFeatureDisabled(GetShortName());
-	if (ImGui::Checkbox(T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"), &enabled))
-		globals::state->SetFeatureBootEnabled(GetShortName(), enabled);
-	if (HasAnyPendingRestart())
-		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; DX12 Resources retains its boot state until then."));
-	if (!IsActive())
-		return;
-
-	ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
-	bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
-	ImGui::BeginDisabled(!settings.Budget.enabled);
-	changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, 30, 165);
-	ImGui::EndDisabled();
-	if (changed)
-		DX12::WorkloadBudget().Configure(settings.Budget);
-	ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
-	Scene().DrawSettings();
+	if (GetExecutionPolicy().legacyShadows) {
+		ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
+		bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
+		ImGui::BeginDisabled(!settings.Budget.enabled);
+		changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, 30, 165);
+		ImGui::EndDisabled();
+		if (changed)
+			DX12::WorkloadBudget().Configure(settings.Budget);
+	}
+	if (GetExecutionPolicy().fullNative)
+		Scene().DrawEyeAdaptationSettings();
+	if (GetExecutionPolicy().legacyShadows) {
+		ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
+		Scene().DrawSettings();
+	}
 }
 
 void DX12Control::DrawSettings()
 {
-	if (!IsActive()) {
-		DrawSimpleSettings();
+	DrawModeSelector();
+	if (!IsActive())
 		return;
-	}
 	const bool developerMode = globals::state && globals::state->IsDeveloperMode();
 	if (!Util::BeginPillTabBar("##DX12Tabs"))
 		return;
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.stats", "Stats"))) {
-		Resources().DrawResourceStatus();
+		if (GetExecutionPolicy().fullNative)
+			Scene().DrawNativeStatistics();
+		else
+			Resources().DrawResourceStatus();
+		Util::EndPillTabItem();
+	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.materials", "Materials"))) {
+		Scene().DrawMaterialSettings();
 		Util::EndPillTabItem();
 	}
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.settings", "Settings"))) {
 		DrawSimpleSettings();
+		Util::EndPillTabItem();
+	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.ray_tracing", "Ray Tracing"))) {
+		Scene().DrawRaySettings();
+		Util::EndPillTabItem();
+	}
+	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.radiance_cache", "Radiance Cache"))) {
+		Scene().DrawRadianceCacheSettings();
 		Util::EndPillTabItem();
 	}
 	if (IsActive() && developerMode && Util::BeginPillTabItem(T("menu.dx12.tab.dev", "Dev"))) {
@@ -164,6 +250,17 @@ void DX12Control::DrawSettings()
 		Resources().DrawSettings();
 		Resources().DrawDevResourceStatus();
 		Scene().DrawDevSettings();
+		if (const auto* composite = GetComposite()) {
+			const auto status = composite->GetStatistics();
+			ImGui::SeparatorText("NativeComposite");
+			ImGui::Text("Frame %u | Generation %llu | %u x %u", status.identity.frame,
+				static_cast<unsigned long long>(status.identity.generation), status.extent.width, status.extent.height);
+			ImGui::Text("Resources: %s | Executions: %llu | Skipped composition: %llu",
+				status.resourcesReady ? "Ready" : "Unavailable", static_cast<unsigned long long>(status.executions),
+				static_cast<unsigned long long>(status.skipped));
+			ImGui::Text("Outputs ready %u / pending %u | Invalidated %llu", status.readyOutputs, status.pendingOutputs,
+				static_cast<unsigned long long>(status.invalidated));
+		}
 		Util::EndPillTabItem();
 	}
 	Util::EndPillTabBar();
@@ -171,6 +268,8 @@ void DX12Control::DrawSettings()
 
 std::vector<std::pair<std::string_view, std::string_view>> DX12Control::GetShaderDefineOptions()
 {
+	if (!GetExecutionPolicy().rasterLightDelivery)
+		return {};
 	return { { "NATIVE_LLF", "1" } };
 }
 
@@ -195,16 +294,25 @@ void DX12Control::LoadSettings(json& input)
 		probedAdapter = ProbeEngineAdapter();
 		auto candidate = std::make_unique<Services>();
 		candidate->resources.LoadSettings(resources);
-		candidate->scene.LoadSettings(scene);
+		candidate->scene.LoadSettings(scene, GetPreferredMode() == DX12Native::RendererMode::RTShadows);
 		candidate->lighting.LoadSettings(native);
-		DX12::WorkloadBudget().Configure(settings.Budget);
+		if (GetPreferredMode() == DX12Native::RendererMode::FullNative) {
+			candidate->composite = std::make_unique<NativeComposite::Composite>();
+			candidate->camera = std::make_unique<DX12Native::NativeCamera>();
+			candidate->textures = std::make_unique<NativeTextures::Catalog>();
+		}
+		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetPreferredMode() == DX12Native::RendererMode::FullNative));
 		services = std::move(candidate);
+		modeBootSnapshot.LatchIfNeeded(modeSettings);
 		session.store(SessionState::Active, std::memory_order_release);
+		logger::info("DX12 renderer mode: {}", DX12Native::RendererModeName(GetActiveMode()));
+		if (services->composite)
+			logger::info("NativeComposite initialized (experimental diagnostic integration)");
 	} else {
-		DX12::WorkloadBudget().Configure(settings.Budget);
+		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetExecutionPolicy().fullNative));
 		Lighting().LoadSettings(native);
 		Resources().LoadSettings(resources);
-		Scene().LoadSettings(scene);
+		Scene().LoadSettings(scene, GetExecutionPolicy().legacyShadows);
 	}
 }
 
@@ -228,6 +336,11 @@ void DX12Control::OnRuntimeDisabled()
 	auto expected = SessionState::Active;
 	if (!session.compare_exchange_strong(expected, SessionState::Stopped, std::memory_order_acq_rel))
 		return;
+	if (globals::shaderCache)
+		globals::shaderCache->StopNativePipelineStartup();
+	ShutdownComposite();
+	if (services->textures)
+		services->textures->Reset();
 	NativeLLF::Get().Reset();
 	Scene().OnRuntimeDisabled();
 	Resources().OnRuntimeDisabled();
@@ -236,8 +349,53 @@ void DX12Control::OnRuntimeDisabled()
 
 void DX12Control::RegisterUxActions()
 {
+	FEATURE_QUERY("mode", "Current and next-boot DX12 renderer modes. Params: none.",
+		([](const Feature*, const json&) -> json {
+			const auto& control = globals::features::dx12Control;
+			return { { "active", std::string(DX12Native::RendererModeName(control.GetActiveMode())) },
+				{ "selected", std::string(DX12Native::RendererModeName(control.GetSelectedMode())) },
+				{ "restartPending", control.HasAnyPendingRestart() },
+				{ "loadedFeatures", Feature::GetLoadedFeatureNames() } };
+		}));
 	if (!IsActive())
 		return;
+	if (GetNativeCamera()) {
+		FEATURE_QUERY("camera", "Immutable Full Native world camera diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* camera = globals::features::dx12Control.GetNativeCamera();
+				const auto view = camera ? camera->Get() : nullptr;
+				const auto pose = camera ? camera->GetPose() : nullptr;
+				if (!view)
+					return { { "published", false }, { "poseObserved", bool(pose) } };
+				return { { "published", true }, { "poseObserved", bool(pose) }, { "frame", view->identity.frame },
+					{ "generation", view->identity.generation }, { "revision", view->revision },
+					{ "width", view->renderExtent.width }, { "height", view->renderExtent.height },
+					{ "historyValid", view->historyValid }, { "reversedDepth", view->reversedDepth } };
+			}));
+	}
+	if (GetComposite()) {
+		FEATURE_QUERY("composite", "NativeComposite pre-upscale boundary diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* composite = globals::features::dx12Control.GetComposite();
+				if (!composite)
+					return { { "active", false } };
+				const auto s = composite->GetStatistics();
+				return { { "active", !s.stopped }, { "resourcesReady", s.resourcesReady },
+					{ "frame", s.identity.frame }, { "generation", s.identity.generation },
+					{ "width", s.extent.width }, { "height", s.extent.height }, { "loading", s.loading },
+					{ "executions", s.executions }, { "skipped", s.skipped }, { "duplicateBoundaries", s.duplicateBoundaries },
+					{ "readyOutputs", s.readyOutputs }, { "pendingOutputs", s.pendingOutputs }, { "invalidated", s.invalidated },
+					{ "consumedOutputs", s.consumedOutputs }, { "compositionDispatches", 0 }, { "interopCopies", s.interopCopies },
+					{ "interopLogicalBytes", s.interopLogicalBytes }, { "gpuWaits", s.gpuWaits }, { "signalFailures", s.signalFailures } };
+			}));
+	}
+	if (GetNativeTextures()) {
+		FEATURE_QUERY("textures", "Full Native authored texture source diagnostics. Params: none.",
+			([](const Feature*, const json&) -> json {
+				const auto* catalog = globals::features::dx12Control.GetNativeTextures();
+				return catalog ? catalog->GetStatus() : json{ { "active", false } };
+			}));
+	}
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid and published TLAS counts. Params: none.",
 		[](const Feature*, const json&) -> json { return globals::features::dx12NativeScene().GetStatus(); });
 	FEATURE_QUERY("inventory", "Returns the current native light inventory counts and frame. Params: none.",
@@ -259,6 +417,10 @@ void DX12Control::PostPostLoad()
 		return;
 	Lighting().PostPostLoad();
 	Scene().PostPostLoad();
+	if (GetComposite())
+		Upscaling::InstallPreUpscaleHook();
+	if (GetNativeTextures())
+		NativeTextures::InstallMaterialSubstitution();
 }
 
 void DX12Control::DataLoaded()
@@ -267,6 +429,138 @@ void DX12Control::DataLoaded()
 		return;
 	Lighting().DataLoaded();
 	Resources().DataLoaded();
+	if (GetNativeTextures()) {
+		globals::features::skin.DataLoaded();
+		globals::features::subsurfaceScattering.DataLoaded();
+		globals::features::wetnessEffects.CalibrateRainDensity();
+	}
+}
+
+NativeComposite::Composite* DX12Control::GetComposite() const
+{
+	return IsActive() ? services->composite.get() : nullptr;
+}
+
+DX12Native::NativeCamera* DX12Control::GetNativeCamera() const
+{
+	return IsActive() ? services->camera.get() : nullptr;
+}
+
+NativeTextures::Catalog* DX12Control::GetNativeTextures() const
+{
+	return IsActive() ? services->textures.get() : nullptr;
+}
+
+void DX12Control::ObserveNativeCamera(const DX12Native::CameraStateEntry& entry)
+{
+	if (auto* camera = GetNativeCamera())
+		camera->ObserveBuilt(entry, services->composite->GetStatistics().identity.generation);
+}
+
+void DX12Control::PublishNativeCamera(bool required)
+{
+	if (auto* camera = GetNativeCamera())
+	{
+		ZoneScopedN("DX12.Engine.PublishNativeCamera");
+		DX12Native::Stats::EngineInterval publication(DX12Native::Stats::publishMs, "DX12.Engine.CameraPublicationMs", GetExecutionPolicy().fullNative);
+		const auto* cell = Util::GetPlayerCell();
+		const auto* playerCamera = globals::game::playerCamera;
+		const NativeComposite::FrameContext context{
+			cell ? cell->GetFormID() : 0u,
+			playerCamera ? reinterpret_cast<uintptr_t>(playerCamera->currentState.get()) : 0u,
+			static_cast<uint32_t>(globals::features::upscaling.GetUpscaleMethod())
+		};
+		camera->Publish(services->composite->PrepareFrame(context, required));
+		const auto snapshot = camera->Get();
+		if (snapshot && globals::game::graphicsState && snapshot->identity.frame == globals::game::graphicsState->GetFrameCount() &&
+			services->composite->NeedsFrame(snapshot->identity))
+			Scene().OfferPrimaryDiagnostic(snapshot, services->composite->GetStatistics().colorFormat, required);
+	}
+}
+
+void DX12Control::OnPreUpscale()
+{
+	auto& upscaling = globals::features::upscaling;
+	if (globals::game::graphicsState)
+		upscaling.fidelityFX.DiscardStaleNativeFrameGeneration(globals::game::graphicsState->GetFrameCount());
+	if (auto* composite = GetComposite()) {
+		const bool fullNative = GetExecutionPolicy().fullNative;
+		ZoneScopedN("DX12.Engine.PreUpscale");
+		DX12Native::Stats::EngineInterval interval(DX12Native::Stats::preUpscaleMs, "DX12.Engine.PreUpscaleMs", fullNative);
+		if (fullNative && globals::game::graphicsState)
+			DX12Native::Stats::ObserveFrame(globals::game::graphicsState->GetFrameCount());
+		const bool compatibility = upscaling.IsNativeCompatibilityView();
+		if (composite->SetCompatibility(compatibility)) {
+			Scene().ResetPrimaryDiagnostic();
+			if (auto* camera = GetNativeCamera())
+				camera->Invalidate();
+		}
+		if (compatibility) {
+			upscaling.frameGenerationPrepared = false;
+			if (upscaling.ShouldUseNativeFsrInputRoute())
+				(void)composite->RunRuntimeUpscaling(true);
+			return; // Menu color belongs to the non-RT compatibility producer.
+		}
+		const bool diagnostic = Scene().WantsPrimaryDiagnostic();
+		if (diagnostic)
+			PublishNativeCamera(true);
+		const auto* nativeCamera = GetNativeCamera();
+		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
+		if (diagnostic && view && Scene().EffectivePrimaryMode() == DX12Native::kPrimaryRendered) {
+			const auto* cell = Util::GetPlayerCell();
+			upscaling.dx12SwapChain.SetNativeWorldContext(view->identity.frame, view->identity.generation,
+				cell ? cell->GetFormID() : 0u, view->historyValid);
+		}
+		// Resolve frame-generation eligibility while the visibility worker records.
+		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
+			!upscaling.dx12SwapChain.useDLSSG;
+		const bool nativeUpscale = upscaling.ShouldUseNativeFsrInputRoute();
+		if (!diagnostic)
+			Scene().ResetPrimaryDiagnostic();
+		else if (view && globals::game::graphicsState && view->identity.frame == globals::game::graphicsState->GetFrameCount() &&
+			composite->NeedsFrame(view->identity))
+			Scene().PublishPrimaryDiagnostic(*view, *composite);
+		// NC owns both temporal consumers. FG is independent of the FSR setting;
+		// unsupported providers and menu frames never consume baseline world guides.
+		if (!composite->Execute(view ? view->revision : 0, diagnostic, nativeUpscale, prepareFG))
+			return;
+		upscaling.frameGenerationPrepared = false;
+		if (prepareFG && view) {
+			if (auto frame = composite->TakeFrameGenerationFrame(view->identity.frame))
+				upscaling.frameGenerationPrepared = upscaling.fidelityFX.PrepareNativeFrameGeneration(*frame);
+		}
+		if (nativeUpscale && !composite->RunRuntimeUpscaling(false))
+			upscaling.frameGenerationPrepared = false;
+		if (auto* camera = GetNativeCamera()) {
+			const auto snapshot = camera->Get();
+			if (snapshot && snapshot->identity.generation != composite->GetStatistics().identity.generation)
+				camera->Invalidate();
+		}
+	}
+}
+
+void DX12Control::ShutdownComposite()
+{
+	if (UsesNativeLLF() && services->composite) {
+		services->camera->Shutdown();
+		services->composite->Shutdown();
+	}
+}
+
+void DX12Control::PreCreateRenderTargets()
+{
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
+}
+
+void DX12Control::GameReset()
+{
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
 }
 
 void DX12Control::SetupResources()
@@ -281,32 +575,43 @@ void DX12Control::SetupResources()
 	}
 	if (UsesNativeLLF())
 		Lighting().SetupResources();
+	if (auto* composite = GetComposite())
+		composite->Invalidate();
+	if (auto* camera = GetNativeCamera())
+		camera->Invalidate();
 }
 
 void DX12Control::OnPreShadowMapsComplete()
 {
-	// Every native producer hook has run; primary DXR no longer needs the depth prepass.
-	if (UsesNativeLLF())
+	if (ExecutesLegacyShadows())
 		Scene().DispatchNativeVisibility();
 }
 
 void DX12Control::OnWorldCameraBuilt(RE::BSGraphics::CameraStateData& a_entry, bool a_jitter)
 {
-	if (globals::game::isVR || !UsesNativeLLF())
+	if (globals::game::isVR || !GetExecutionPolicy().nativeCamera)
 		return;
-	if (auto entry = DX12Native::ReadCameraStateEntry(a_entry, a_jitter))
-		Scene().OnWorldCameraBuilt(*entry, a_jitter);
+	if (auto entry = DX12Native::ReadCameraStateEntry(a_entry, a_jitter)) {
+		if (GetExecutionPolicy().fullNative)
+			ObserveNativeCamera(*entry);
+		else
+			Scene().OnWorldCameraBuilt(*entry, a_jitter);
+	}
 }
 
 void DX12Control::OnWorldCameraPublished()
 {
-	if (!globals::game::isVR && UsesNativeLLF())
+	if (globals::game::isVR || !GetExecutionPolicy().nativeCamera)
+		return;
+	if (GetExecutionPolicy().fullNative)
+		PublishNativeCamera();
+	else
 		Scene().OnWorldCameraPublished();
 }
 
 void DX12Control::OnFrameJitterReady()
 {
-	if (!globals::game::isVR && UsesNativeLLF())
+	if (!globals::game::isVR && ExecutesLegacyShadows())
 		Scene().OnFrameJitterReady();
 }
 
@@ -329,10 +634,14 @@ void DX12Control::PreShadowMaps()
 {
 	if (!UsesNativeLLF())
 		return;
+	DX12Native::Stats::EngineInterval capture(DX12Native::Stats::captureMs, "DX12.Engine.PreShadowMapsMs", GetExecutionPolicy().fullNative);
 	Lighting().PreShadowMaps();
 	if (IsActive()) {
 		Resources().PreShadowMaps();
 		Scene().PreShadowMaps();
+		Scene().PumpNativeTextures();
+		if (Scene().WantsPrimaryDiagnostic())
+			PublishNativeCamera();
 	}
 }
 
@@ -362,14 +671,24 @@ std::function<void()> DX12Control::OnRenderPassBegin(const RE::BSRenderPass* pas
 
 void DX12Control::OnOpaqueRasterReady()
 {
-	if (IsActive())
+	if (IsActive()) {
+		DX12Native::Stats::EngineInterval opaque(DX12Native::Stats::opaqueMs, "DX12.Engine.OpaqueMs", GetExecutionPolicy().fullNative);
 		Scene().OnOpaqueRasterReady();
+		if (Scene().WantsPrimaryDiagnostic())
+			PublishNativeCamera();
+	}
 }
 
 void DX12Control::OnLoadingMenuEvent(bool opening)
 {
 	if (!IsActive())
 		return;
+	if (auto* composite = GetComposite())
+		composite->SetLoading(opening);
+	if (auto* camera = GetNativeCamera())
+		camera->SetLoading(opening);
+	if (auto* textures = GetNativeTextures(); opening && textures)
+		textures->Reset();
 	Resources().OnLoadingMenuEvent(opening);
 	Scene().OnLoadingMenuEvent(opening);
 }

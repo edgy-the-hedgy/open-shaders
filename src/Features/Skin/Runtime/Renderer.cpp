@@ -164,6 +164,28 @@ SkinMaterials::Material Skin::Compose(const std::string& a_key, const SkinCharac
 	return material;
 }
 
+std::optional<Skin::NativeProfile> Skin::ResolveNativeProfile(RE::BSGeometry* geometry, const RE::BSShaderProperty* property,
+	std::string_view diffuse, std::string_view normal)
+{
+	std::lock_guard lock(mutex);
+	if (!settings.EnableSkin || !SkinMaterials::IsCompatible(property) || SkinSurfaces::IsRaceMenuOverlay(geometry, property))
+		return std::nullopt;
+
+	// Use the same library, override precedence and parameter validation as
+	// Prepare(). NativeTextures owns the resources, so only return values.
+	const auto characters = SkinCharacters::Get();
+	const auto target = geometry ? SkinCharacters::TargetOf(SkinSurfaces::Owner(geometry)).key : std::string{};
+	const auto* customization = FindCustomization(target, *characters);
+	const auto key = ResolveActiveKey(TextureKey(diffuse), TextureKey(normal), customization);
+	const auto material = Resolve(Compose(key, customization, Layer::CharacterMaterial), settings.DefaultProfile);
+	NativeProfile profile{ MakeData(material, SkinSurfaces::IsHead(geometry)), material.textures };
+	if (profile.textures[2].empty())
+		profile.textures[2] = settings.DetailTexture;
+	if (geometry && property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kSkinned) && globals::state && globals::game::deltaTime)
+		profile.wetness = GetWetness(geometry);
+	return profile;
+}
+
 Skin::GeometryEntry& Skin::Observe(RE::BSGeometry* a_geometry, RE::BSShaderProperty* a_property)
 {
 	auto& entry = geometries[a_geometry];

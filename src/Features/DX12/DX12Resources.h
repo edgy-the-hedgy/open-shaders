@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AlphaBakeData.h"
+#include "../NativeGeometry/NativeGeometryData.h"
 #include "DX12MeshKey.h"
 #include "Feature.h"
 #include "NativeCasterSource.h"
@@ -23,6 +24,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unordered_set>
 
 namespace DX12
 {
@@ -48,7 +50,7 @@ namespace DX12
 		float4 nativeSpot{};
 	};
 
-	// The preparation publishes triangle geometry without textures or materials.
+	// Intersection geometry and optional Full Native shading inputs.
 	struct Shape
 	{
 		uint64_t identity = 0;
@@ -57,7 +59,13 @@ namespace DX12
 		std::vector<float3> positions;
 		std::vector<uint32_t> indices;
 		Util::ContentHash::Hash128 mesh;  // MeshKey of positions and indices.
-		std::array<float, 12> transform{};
+		std::array<float, 12> transform{}, previousTransform{};
+		bool previousTransformValid = false;
+		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
+		std::shared_ptr<const NativeGeometry::AlphaProvenance> alphaProvenance;
+		NativeGeometry::MaterialSource material;
+		std::shared_ptr<const AlphaBakeMaterial> bakedCoverage;
+		uint64_t ShadingBytes() const { return (bakedCoverage ? sizeof(AlphaBakeMaterial) + bakedCoverage->path.size() : 0u) + (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + material.Bytes(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 		ReferencePlacement source;
@@ -195,6 +203,7 @@ namespace DX12
 		bool RemoveRuntimeShape(uintptr_t object, uint32_t scope, uint64_t expectedPreparedRevision = 0);
 		// Drops prepared shapes captured from these placements; draw-time observation recaptures any still visible.
 		void EvictPrepared(std::span<const ReferencePlacement> stale);
+		void RejectPrepared(const std::shared_ptr<const Shape>& shape);
 		// Retains an immutable render-consumer snapshot.
 		std::shared_ptr<const Grid> Snapshot() const { return snapshot.load(std::memory_order_acquire); }
 
@@ -203,6 +212,7 @@ namespace DX12
 		std::atomic<std::shared_ptr<const Grid>> snapshot{ std::make_shared<const Grid>() };
 		void PublishSnapshot(std::shared_ptr<Grid> next);
 		std::vector<SubcellKey> pending;
+		std::unordered_set<std::shared_ptr<const Shape>> invalidPrepared;
 		std::deque<std::shared_ptr<const Tile>> recentTiles;
 		double previousX = 0, previousY = 0, movementX = 0, movementY = 0;
 		uint32_t previousScope = 0, previousSize = 0;
@@ -236,6 +246,11 @@ struct DX12Resources final : private RE::BSTEventSink<RE::PositionPlayerEvent>, 
 	void OnRuntimeDisabled();
 	// Returns current geometry residency without traversing engine objects.
 	std::shared_ptr<const DX12::Grid> GetGrid() const { return grid ? grid->Snapshot() : nullptr; }
+	void RejectPrepared(const std::shared_ptr<const DX12::Shape>& shape)
+	{
+		if (grid)
+			grid->RejectPrepared(shape);
+	}
 	// Accepts a bounded, static renderer observation for native geometry (never for raster suppression).
 	DX12::RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const DX12::Shape> shape, uint32_t expectedScope = 0)
 	{
@@ -251,7 +266,7 @@ struct DX12Resources final : private RE::BSTEventSink<RE::PositionPlayerEvent>, 
 	// True while the main-thread loading menu notification is active.
 	bool IsLoading() const { return loadingActive.load(std::memory_order_acquire); }
 	// Collect an immutable grid's ordered light selection without engine access.
-	static std::vector<DX12::PreparedLight> CollectPreparedLights(const DX12::Grid& grid);
+	static std::vector<DX12::PreparedLight> CollectPreparedLights(const DX12::Grid& grid, bool rasterDelivery = true);
 	// In-memory generation timings for active 3x3, predictive sides and corners.
 	std::shared_ptr<const DX12::PreparationStats> GetPreparationStats() const
 	{

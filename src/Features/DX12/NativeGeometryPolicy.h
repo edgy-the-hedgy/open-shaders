@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Globals.h"
+#include "../NativeMaterials/Terrain.h"
 #include "RE/B/BSGeometry.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/N/NiAlphaProperty.h"
@@ -61,14 +62,34 @@ namespace DX12Native
 	}
 
 	inline GeometryParticipation ClassifyGeometryWithRuntime(RE::BSGeometry& geometry, const auto& runtime,
-		bool allowAlphaBake, bool actor, uint32_t frame, bool verifiedLightingProperty = false)
+		bool allowAlphaBake, bool actor, uint32_t frame, bool verifiedLightingProperty = false, bool nativeTransparency = false)
 	{
 		if (geometry.GetAppCulled())
 			return { false, false, GeometryRejection::Hidden };
 		const auto* property = runtime.shaderProperty.get();
+		// Both skinned and rigid equipment effects need the same camera mask
+		// and projection as their owning actor. Particle systems remain separate.
+		if (nativeTransparency && actor && (runtime.skinInstance || geometry.AsTriShape()) && property &&
+			property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get())
+			return { true, true, GeometryRejection::None };
 		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		if (nativeTransparency && !actor && NativeMaterials::IsTerrain(property))
+			return { true, property->flags.any(Flag::kCastShadows, Flag::kZBufferWrite), GeometryRejection::None };
+		// Only explicit world refraction is optical. Actor fading uses the
+		// original camera ray, even when temporary refraction flags are present.
+		if (nativeTransparency && (property->flags.any(Flag::kScreendoorAlphaFade) ||
+			(!actor && property->flags.any(Flag::kRefraction, Flag::kTempRefraction)) ||
+			(actor && property->flags.any(Flag::kTempRefraction)))) {
+			if (property->flags.any(Flag::kBillboard) || HasBillboardAncestor(geometry.parent, frame))
+				return { false, false, GeometryRejection::Billboard };
+			return { true, actor, GeometryRejection::None };
+		}
+		// Native decals are depth-tested receiver sheets. Do not retain them
+		// in the opaque classification cache or cast a rectangular shadow.
+		if (nativeTransparency && property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect))
+			return { true, actor, GeometryRejection::None };
 		// Opaque verified material classification persists; visibility and ancestor validity remain live.
 		if constexpr (requires { static_cast<uint64_t>(property->flags.underlying()); }) {
 			if (verifiedLightingProperty && frame != UINT32_MAX && !allowAlphaBake && !actor && !runtime.alphaProperty) {
@@ -110,6 +131,8 @@ namespace DX12Native
 			return { false, false, GeometryRejection::Billboard };
 		const bool alphaTest = runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting();
 		const bool alphaBlend = runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending();
+		if (nativeTransparency && alphaBlend && !HasBillboardAncestor(geometry.parent, frame))
+			return { true, actor || (alphaTest && property->flags.any(Flag::kCastShadows)), GeometryRejection::None };
 		if (alphaBlend && (!alphaTest || actor || runtime.alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne))
 			return { false, false, GeometryRejection::Blended };
 		if (alphaTest && !allowAlphaBake && !(actor && runtime.skinInstance && !alphaBlend))
@@ -123,8 +146,8 @@ namespace DX12Native
 		return { depthWriting, caster, GeometryRejection::None };
 	}
 
-	inline GeometryParticipation ClassifyGeometry(RE::BSGeometry& geometry, bool allowAlphaBake, bool actor = false, uint32_t frame = UINT32_MAX)
+	inline GeometryParticipation ClassifyGeometry(RE::BSGeometry& geometry, bool allowAlphaBake, bool actor = false, uint32_t frame = UINT32_MAX, bool nativeTransparency = false)
 	{
-		return ClassifyGeometryWithRuntime(geometry, geometry.GetGeometryRuntimeData(), allowAlphaBake, actor, frame);
+		return ClassifyGeometryWithRuntime(geometry, geometry.GetGeometryRuntimeData(), allowAlphaBake, actor, frame, false, nativeTransparency);
 	}
 }

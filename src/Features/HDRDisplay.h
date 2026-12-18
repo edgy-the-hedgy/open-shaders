@@ -4,7 +4,9 @@
 #include "Feature.h"
 
 #include <DirectXMath.h>
+#include <d3d12.h>
 #include <dxgi.h>
+#include <optional>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -210,6 +212,9 @@ public:
 	ConstantBuffer* hdrDataCB = nullptr;
 
 	Texture2D* hdrTexture = nullptr;
+	// DX12 view of the same FP16 target used by the engine's menu image-space pass.
+	winrt::com_ptr<ID3D12Resource> nativeMenuHDR;
+	std::optional<uint32_t> nativeMenuRevision;
 	Texture2D* outputTexture = nullptr;
 	Texture2D* uiTexture = nullptr;            // Separate UI render target for proper compositing
 	Texture2D* cleanSceneCapture = nullptr;    // Pre-blur copy of hdrTexture for clean captures

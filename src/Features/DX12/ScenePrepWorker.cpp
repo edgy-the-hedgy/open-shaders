@@ -1,7 +1,11 @@
 #include "ScenePrepWorker.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
+#include "../NativeMaterials/ProjectedMaterial.h"
 #include "AlphaBakeCapture.h"
 #include "DX12TaskScheduler.h"
+#include "DX12Control.h"
 #include "NativeGeometryPolicy.h"
+#include "../NativeGeometry/NativePlacement.h"
 #include "SystemMemoryBudget.h"
 
 #include "Globals.h"
@@ -54,6 +58,12 @@ namespace DX12
 		constexpr uint32_t kInteriorReuseLifetimeMs = 2000;
 		constexpr uint32_t kMaxSceneGraphDepth = 32;
 		constexpr uint32_t kTerrainOrdinalBase = 0x10000u;
+
+		bool SameLayout(const NativeGeometry::AttributeLayout& a, const NativeGeometry::AttributeLayout& b)
+		{
+			return a.uv == b.uv && a.normal == b.normal && a.tangent == b.tangent &&
+			       a.color == b.color && a.bitangentX == b.bitangentX && a.landWeights == b.landWeights;
+		}
 
 		void RecordRejection(
 			std::vector<std::pair<std::string, uint32_t>>& a_reasons, uint32_t& a_failedCount,
@@ -120,6 +130,8 @@ namespace DX12
 			uint32_t indexCount = 0;
 			uint32_t stride = 0;
 			std::optional<AlphaBakeMaterial> alpha;
+			NativeGeometry::AttributeLayout attributes;
+			NativeGeometry::MaterialSource material;
 			bool primaryReceiver = true, shadowCaster = true;
 		};
 
@@ -131,7 +143,7 @@ namespace DX12
 		};
 
 		GeometryInspectResult InspectGeometry(
-			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason)
+			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason, bool fullNative)
 		{
 			auto* tri = a_geom.AsTriShape();
 			if (a_geom.AsDynamicTriShape()) {
@@ -147,25 +159,29 @@ namespace DX12
 				a_outReason = "skinned geometry";
 				return GeometryInspectResult::Rejected;
 			}
-			const auto participation = DX12Native::ClassifyGeometry(a_geom, true);
+			const bool terrain = fullNative && NativeMaterials::IsTerrain(runtime.shaderProperty.get());
+			const auto participation = DX12Native::ClassifyGeometry(a_geom, true, false, UINT32_MAX, terrain);
 			if (!participation)
 				return GeometryInspectResult::SkippedNonShadow;
 			a_out.primaryReceiver = participation.receiver;
 			a_out.shadowCaster = participation.caster;
 			const auto* property = runtime.shaderProperty.get();
-			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
+			if (fullNative && !terrain && runtime.alphaProperty && (runtime.alphaProperty->GetAlphaBlending() ||
+				runtime.alphaProperty->GetControllers() || runtime.shaderProperty->GetControllers()))
+				return GeometryInspectResult::SkippedNonShadow; // Blended and controller-driven coverage stays on the dynamic TLAS.
+			if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
 				if (!property->material ||
 					property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
 					a_outReason = "unsupported alpha material";
 					return GeometryInspectResult::Rejected;
 				}
 				a_out.alpha = CaptureAlphaBakeMaterial(*runtime.alphaProperty,
-					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc);
+					*static_cast<const RE::BSLightingShaderMaterialBase*>(property->material), runtime.vertexDesc, fullNative, property);
 				if (!a_out.alpha) {
 					a_outReason = "unsupported alpha material";
 					return GeometryInspectResult::Rejected;
 				}
-			} else if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending()) {
+			} else if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending()) {
 				a_outReason = "alpha-blended geometry (not binary coverage)";
 				return GeometryInspectResult::Rejected;
 			}
@@ -203,6 +219,11 @@ namespace DX12
 			a_out.firstIndex = firstIndex;
 			a_out.indexCount = indexCount;
 			a_out.stride = stride;
+			if (fullNative) {
+				a_out.attributes = NativeGeometry::CaptureLayout(desc);
+				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
+					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, &a_geom);
+			}
 			return GeometryInspectResult::Accepted;
 		}
 
@@ -223,7 +244,8 @@ namespace DX12
 		}
 
 		void CaptureAttachedSubtree(
-			RE::NiAVObject* a_obj, uint32_t a_ownerFormID, std::string_view a_nifPath, uint32_t& a_shapeOrdinal, uint32_t a_depth, ScenePrepRequest& a_request, CaptureCache& a_cache, const ReferencePlacement& a_source = {})
+			RE::NiAVObject* a_obj, uint32_t a_ownerFormID, std::string_view a_nifPath, uint32_t& a_shapeOrdinal, uint32_t a_depth, ScenePrepRequest& a_request, CaptureCache& a_cache, const ReferencePlacement& a_source = {},
+			const NativeMaterials::ProjectionSnapshot& projection = {})
 		{
 			if (a_request.captureBudgetExceeded || !a_obj || a_obj->GetAppCulled())
 				return;
@@ -232,14 +254,15 @@ namespace DX12
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
 			}
-			if (a_obj->GetControllers() != nullptr) {
+			if (a_request.fullNative ?
+				NativeGeometry::HasPlacementController(*a_obj) : a_obj->GetControllers() != nullptr) {
 				RecordRejection(a_request.rejectionReasons, a_request.failedShapes, "controlled scene subtree");
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
 			}
 			if (auto* node = a_obj->AsNode()) {
 				ForEachDrawnChild(*node, [&](RE::NiAVObject* a_child) {
-					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache, a_source);
+					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache, a_source, projection);
 				});
 				return;
 			}
@@ -250,7 +273,7 @@ namespace DX12
 			const uint32_t ordinal = a_shapeOrdinal++;
 			ExtractedShapeDesc extracted{};
 			std::string_view rejectReason;
-			const auto status = InspectGeometry(*geom, extracted, rejectReason);
+			const auto status = InspectGeometry(*geom, extracted, rejectReason, a_request.fullNative);
 			if (status == GeometryInspectResult::SkippedNonShadow)
 				return;
 			if (status == GeometryInspectResult::Rejected) {
@@ -258,6 +281,7 @@ namespace DX12
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
 			}
+			NativeMaterials::BindProjection(extracted.material, projection);
 			const auto rows = TransformToRows3x4(FromNiTransform(geom->world));
 			if (!IsInvertibleTransform3x4(rows)) {
 				RecordRejection(a_request.rejectionReasons, a_request.failedShapes, "invalid NIF transform");
@@ -284,6 +308,8 @@ namespace DX12
 			std::shared_ptr<const CapturedMeshSlice> mesh;
 			if (const auto found = a_cache.meshes.find(key); found != a_cache.meshes.end())
 				mesh = found->second.lock();
+			if (mesh && a_request.fullNative && !SameLayout(mesh->attributes, extracted.attributes))
+				mesh.reset();
 			if (mesh && a_cache.verifyBytes && (mesh->vertices.size() != vertexBytes || mesh->indices.size() != extracted.indexCount || std::memcmp(mesh->vertices.data(), extracted.rawVertices, size_t(vertexBytes)) != 0 || std::memcmp(mesh->indices.data(), first, size_t(extracted.indexCount) * sizeof(uint16_t)) != 0))
 				mesh.reset();
 			if (!mesh) {
@@ -296,6 +322,7 @@ namespace DX12
 				auto owned = std::make_shared<CapturedMeshSlice>();
 				owned->vertexCount = extracted.vertexCount;
 				owned->stride = extracted.stride;
+				owned->attributes = extracted.attributes;
 				owned->vertices.assign(extracted.rawVertices, extracted.rawVertices + size_t(vertexBytes));
 				owned->indices.assign(first, first + extracted.indexCount);
 				mesh = std::move(owned);
@@ -303,26 +330,39 @@ namespace DX12
 			}
 			// Only owned bytes cross the worker boundary.
 			if (extracted.alpha) {
-				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + extracted.alpha->path.size());
+				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + extracted.alpha->path.size() + extracted.material.Bytes());
 				if (!reservation) {
 					a_request.captureBudgetExceeded = true;
 					return;
 				}
-				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, a_source });
+				CasterSource source{};
+				if (a_request.fullNative)
+					source = { reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
+						reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
+						extracted.stride, extracted.firstIndex };
+				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
+					std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source, source });
 				return;
 			}
 			a_request.attachedShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
 				{ reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
 					reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 					extracted.stride, extracted.firstIndex },
-				extracted.primaryReceiver, extracted.shadowCaster, a_source });
+				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source });
 		}
 
 		struct CachedDecodedMesh
 		{
 			std::vector<float3> positions;
 			std::vector<uint32_t> indices;
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 			uint64_t bytes = 0;
+			Util::ContentHash::Hash128 key{};
+
+			void ComputeKey()
+			{
+				key = MeshKey(std::as_bytes(std::span(positions)), std::as_bytes(std::span(indices)));
+			}
 		};
 
 		struct ExtractedModelShape
@@ -331,6 +371,7 @@ namespace DX12
 			std::shared_ptr<const CachedDecodedMesh> mesh;
 			AffineTransform toModel{};
 			bool primaryReceiver = true, shadowCaster = true;
+			NativeGeometry::MaterialSource material;
 		};
 
 		struct CachedModelExtraction
@@ -343,6 +384,7 @@ namespace DX12
 				AffineTransform toModel;
 				AlphaBakeMaterial material;
 				bool primaryReceiver, shadowCaster;
+				NativeGeometry::MaterialSource renderingMaterial;
 			};
 			std::vector<AlphaModelShape> alphaShapes;
 			uint32_t missing = 0;
@@ -352,7 +394,7 @@ namespace DX12
 
 		void WalkDemandModelSubtree(
 			RE::NiAVObject* a_obj, const AffineTransform& a_parentTransform, uint32_t& a_shapeOrdinal,
-			uint32_t a_depth, CachedModelExtraction& a_out)
+			uint32_t a_depth, CachedModelExtraction& a_out, bool fullNative)
 		{
 			if (!a_obj || a_obj->GetAppCulled())
 				return;
@@ -362,7 +404,8 @@ namespace DX12
 				++a_out.missing;
 				return;
 			}
-			if (a_obj->GetControllers() != nullptr) {
+			if (fullNative ?
+				NativeGeometry::HasPlacementController(*a_obj) : a_obj->GetControllers() != nullptr) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, "controlled scene subtree");
 				++a_out.missing;
@@ -371,7 +414,7 @@ namespace DX12
 			const auto currentTransform = ComposeAffine(a_parentTransform, FromNiTransform(a_obj->local));
 			if (auto* node = a_obj->AsNode()) {
 				ForEachDrawnChild(*node, [&](RE::NiAVObject* a_child) {
-					WalkDemandModelSubtree(a_child, currentTransform, a_shapeOrdinal, a_depth + 1, a_out);
+					WalkDemandModelSubtree(a_child, currentTransform, a_shapeOrdinal, a_depth + 1, a_out, fullNative);
 				});
 				return;
 			}
@@ -382,7 +425,7 @@ namespace DX12
 			const uint32_t ordinal = a_shapeOrdinal++;
 			ExtractedShapeDesc extracted{};
 			std::string_view rejectReason;
-			const auto status = InspectGeometry(*geom, extracted, rejectReason);
+			const auto status = InspectGeometry(*geom, extracted, rejectReason, fullNative);
 			if (status == GeometryInspectResult::SkippedNonShadow)
 				return;
 			if (status == GeometryInspectResult::Rejected) {
@@ -401,20 +444,21 @@ namespace DX12
 			if (extracted.alpha) {
 				const uint64_t vertexBytes = uint64_t(extracted.vertexCount) * extracted.stride;
 				const uint64_t bytes = vertexBytes + uint64_t(extracted.indexCount) * sizeof(uint16_t);
-				PreparationMemoryReservation reservation(bytes + sizeof(CapturedMeshSlice) + sizeof(CachedModelExtraction::AlphaModelShape) + extracted.alpha->path.size());
+				PreparationMemoryReservation reservation(bytes + sizeof(CapturedMeshSlice) + sizeof(CachedModelExtraction::AlphaModelShape) + extracted.alpha->path.size() + extracted.material.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
 				auto owned = std::make_shared<CapturedMeshSlice>();
 				owned->vertexCount = extracted.vertexCount;
 				owned->stride = extracted.stride;
+				owned->attributes = extracted.attributes;
 				owned->vertices.assign(extracted.rawVertices, extracted.rawVertices + size_t(vertexBytes));
 				const auto* first = extracted.rawIndices + extracted.firstIndex;
 				owned->indices.assign(first, first + extracted.indexCount);
-				a_out.bytes += bytes;
-				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster });
+				a_out.bytes += bytes + extracted.material.Bytes() + extracted.alpha->path.size();
+				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 				return;
 			}
-			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * sizeof(float3) +
+			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * (sizeof(float3) + (extracted.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 													 uint64_t(extracted.indexCount) * sizeof(uint32_t) + sizeof(CachedDecodedMesh) + sizeof(ExtractedModelShape));
 			if (!reservation)
 				throw PreparationMemoryDeferred{};
@@ -427,10 +471,13 @@ namespace DX12
 				++a_out.missing;
 				return;
 			}
+			mesh->attributes = NativeGeometry::DecodeAttributes(extracted.rawVertices, extracted.vertexCount, extracted.stride, extracted.attributes);
 			mesh->bytes = uint64_t(mesh->positions.size()) * sizeof(float3) +
-			              uint64_t(mesh->indices.size()) * sizeof(uint32_t);
+			              uint64_t(mesh->indices.size()) * sizeof(uint32_t) + (mesh->attributes ? mesh->attributes->Bytes() : 0);
+			if (fullNative)
+				mesh->ComputeKey();
 			a_out.bytes += 128ull + mesh->bytes;
-			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster });
+			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
 		}
 	}
 
@@ -448,6 +495,7 @@ namespace DX12
 
 		ZoneScopedN("DX12::Preparation::Capture");
 		const auto captureStarted = Util::GetQpcTicks();
+		const bool nativeOnly = globals::features::dx12Control.GetExecutionPolicy().fullNative;
 		if (a_progress && (!a_cell->IsAttached() || (!a_world && !a_consolidate))) {
 			*a_progress = {};
 			return std::nullopt;
@@ -458,12 +506,13 @@ namespace DX12
 		auto& captureCache = a_sharedCache ? *a_sharedCache : (a_progress ? a_progress->meshCache : localCache);
 		captureCache.verifyBytes = a_sharedCache || a_progress;
 		if (a_progress && a_progress->initialized) {
-			if (request.key != a_key || request.size != a_size || request.loading != a_loading ||
+			if (request.fullNative != nativeOnly || request.key != a_key || request.size != a_size || request.loading != a_loading ||
 				request.worldspace != bool(a_world) || request.consolidate != a_consolidate) {
 				*a_progress = {};
 				return std::nullopt;
 			}
 		} else {
+			request.fullNative = nativeOnly;
 			request.key = a_key;
 			request.size = a_size;
 			request.worldspace = a_world != nullptr;
@@ -515,7 +564,12 @@ namespace DX12
 				if (request.consolidate)
 					request.spatialBounds.Include(pos.x, pos.y);
 				if (request.consolidate || InsideSubcellXY(pos.x, pos.y, a_key.x, a_key.y, a_size)) {
-					if (request.lights.size() < kMaxPreparedLights) {
+					if (nativeOnly && request.lights.size() == request.lights.capacity() &&
+						!HasAvailableSystemMemory(std::max<size_t>(1, request.lights.capacity()) * sizeof(PreparedLight) * 2u)) {
+						request.captureBudgetExceeded = true;
+						return RE::BSContainer::ForEachResult::kStop;
+					}
+					if (nativeOnly || request.lights.size() < kMaxPreparedLights) {
 						PreparedLight prepared;
 						prepared.referenceID = refID;
 						prepared.position = float3{ pos.x, pos.y, pos.z };
@@ -561,6 +615,8 @@ namespace DX12
 				if (!knownBounds)
 					request.unlocalizedRejections += request.failedShapes - beforeRejections;
 			});
+			if (nativeOnly && NativeGeometry::ClassifyPlacement(a_ref) != NativeGeometry::Placement::Fixed)
+				return RE::BSContainer::ForEachResult::kContinue;
 			const bool supportedStatic = base->Is(
 				RE::FormType::Static, RE::FormType::StaticCollection,
 				RE::FormType::Furniture, RE::FormType::MovableStatic);
@@ -589,7 +645,8 @@ namespace DX12
 				if (!request.consolidate && knownBounds && !bounds.MayOverlap(a_key.x, a_key.y, a_size))
 					return RE::BSContainer::ForEachResult::kContinue;
 				uint32_t ordinal = 0;
-				CaptureAttachedSubtree(root, refID, nifView, ordinal, 0, request, captureCache, ReadPlacement(*a_ref));
+				CaptureAttachedSubtree(root, refID, nifView, ordinal, 0, request, captureCache, ReadPlacement(*a_ref),
+					nativeOnly ? NativeMaterials::CaptureProjection(base) : nullptr);
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 
@@ -614,7 +671,7 @@ namespace DX12
 			request.unattachedPlacements.push_back({ refID,
 				*nifPath,
 				*placement,
-				ReadPlacement(*a_ref) });
+				ReadPlacement(*a_ref), nativeOnly ? NativeMaterials::CaptureProjection(base) : nullptr });
 			return RE::BSContainer::ForEachResult::kContinue;
 		};
 
@@ -908,6 +965,73 @@ namespace DX12
 		std::condition_variable finished;
 		std::vector<std::shared_ptr<Work>> jobs;
 		std::atomic<uint64_t> generation{ 1 };
+
+		// Worker-only cache of local-space streams. A content key never owns
+		// a placement, a material, a previous pose or an engine object.
+		struct DecodedSlot
+		{
+			Util::ContentHash::Hash128 rawKey{};
+			NativeGeometry::AttributeLayout layout{};
+			uint32_t stride = 0;
+			std::shared_ptr<const CachedDecodedMesh> decoded;
+		};
+		std::mutex decodedMutex;
+		std::vector<DecodedSlot> decodedSlots;
+		size_t evictSlot = 0;
+		uint64_t decodedBytes = 0, decodedGeneration = 0;
+		static constexpr uint64_t kDecodedLimit = 16ull * 1024 * 1024;
+
+		void TrimDecoded(uint64_t epoch, uint64_t allowance)
+		{
+			std::scoped_lock lock(decodedMutex);
+			if (epoch != generation.load(std::memory_order_acquire))
+				return;
+			if (decodedGeneration != epoch || decodedBytes > std::min(kDecodedLimit, allowance)) {
+				decodedSlots.clear();
+				decodedBytes = evictSlot = 0;
+				decodedGeneration = epoch;
+			}
+		}
+
+		std::shared_ptr<const CachedDecodedMesh> FindDecoded(uint64_t epoch,
+			const Util::ContentHash::Hash128& key, const CapturedMeshSlice& mesh)
+		{
+			std::scoped_lock lock(decodedMutex);
+			if (epoch != decodedGeneration || decodedSlots.empty())
+				return {};
+			const auto& slot = decodedSlots[MeshKeyHash{}(key) % decodedSlots.size()];
+			if (slot.decoded && slot.rawKey == key && slot.stride == mesh.stride &&
+				slot.decoded->positions.size() == mesh.vertexCount && SameLayout(slot.layout, mesh.attributes))
+				return slot.decoded;
+			return {};
+		}
+
+		void RememberDecoded(uint64_t epoch, uint64_t allowance, const Util::ContentHash::Hash128& key,
+			const CapturedMeshSlice& mesh, const std::shared_ptr<const CachedDecodedMesh>& decoded)
+		{
+			const uint64_t limit = std::min(kDecodedLimit, allowance);
+			if (decoded->bytes > limit)
+				return;
+			std::scoped_lock lock(decodedMutex);
+			if (epoch != decodedGeneration || epoch != generation.load(std::memory_order_acquire))
+				return;
+			if (decodedSlots.empty())
+				decodedSlots.resize(1024);
+			auto& slot = decodedSlots[MeshKeyHash{}(key) % decodedSlots.size()];
+			if (slot.decoded) {
+				decodedBytes -= slot.decoded->bytes;
+				slot.decoded.reset();
+			}
+			while (decodedBytes > limit - decoded->bytes) {
+				auto& victim = decodedSlots[evictSlot++ % decodedSlots.size()];
+				if (victim.decoded) {
+					decodedBytes -= victim.decoded->bytes;
+					victim.decoded.reset();
+				}
+			}
+			slot = { key, mesh.attributes, mesh.stride, decoded };
+			decodedBytes += decoded->bytes;
+		}
 	};
 
 	// Frozen input, parallel immutable decoding, single-owner reductions. Engine model acquisition is admitted through the serial SceneModel lane.
@@ -984,6 +1108,8 @@ namespace DX12
 
 		void Fail(std::string_view reason, bool memoryDeferred = false) noexcept
 		{
+			if (request.fullNative && memoryDeferred)
+				owner->TrimDecoded(epoch, 0);
 			try {
 				result = {};
 				result.publication.key = request.key;
@@ -1033,7 +1159,8 @@ namespace DX12
 			uint64_t a_identity, const std::vector<float3>& a_positions,
 			const std::vector<uint32_t>& a_indices, const std::array<float, 12>& a_transform,
 			std::string_view a_nifPath, CasterSource a_source = {}, bool primaryReceiver = true, bool shadowCaster = true,
-			const ReferencePlacement& a_placement = {})
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes = {}, const NativeGeometry::MaterialSource& material = {},
+			const ReferencePlacement& placement = {}, const Util::ContentHash::Hash128* meshKey = nullptr)
 		{
 			const auto& a_request = request;
 			auto& pub = result.publication;
@@ -1056,7 +1183,7 @@ namespace DX12
 
 			++pub.eligibleShapes;
 			const uint64_t bytes = uint64_t(a_positions.size()) * sizeof(float3) +
-			                       uint64_t(a_indices.size()) * sizeof(uint32_t);
+			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.Bytes();
 			if (!a_identity || !emittedIdentities.insert(a_identity).second) {
 				RecordRejection(pub.rejectionReasons, pub.failedShapes, "duplicate shape identity");
 				return;
@@ -1072,11 +1199,17 @@ namespace DX12
 			shape->casterSource = a_source;
 			shape->primaryReceiver = primaryReceiver;
 			shape->shadowCaster = shadowCaster;
-			shape->source = a_placement;
+			shape->source = placement;
 			shape->positions = a_positions;
 			shape->indices = a_indices;
-			shape->mesh = MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
+			shape->attributes = std::move(attributes);
+			shape->material = material;
+			shape->mesh = meshKey ? *meshKey : MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 			shape->transform = a_transform;
+			if (shape->attributes) {
+				shape->previousTransform = a_transform;
+				shape->previousTransformValid = true; // Prepared rigid placement is stationary in this publication.
+			}
 			pub.geometryBytes += bytes;
 			if (a_request.consolidate)
 				batchShapes.push_back({ shape, shapeBounds, bytes });
@@ -1136,6 +1269,8 @@ namespace DX12
 				return;
 			}
 			cacheAllowance = AvailablePreparationMemory() / std::max<uint64_t>(1u, owner->scheduler->Capacity()) / 2u;
+			if (a_request.fullNative)
+				owner->TrimDecoded(epoch, cacheAllowance);
 			if (a_request.consolidate)
 				for (const auto& light : pub.lights)
 					Include(light.position.x, light.position.y);
@@ -1147,7 +1282,7 @@ namespace DX12
 				if (!attached.mesh || !seen.insert(attached.mesh.get()).second)
 					continue;
 				const auto& mesh = *attached.mesh;
-				const uint64_t bytes = uint64_t(mesh.vertexCount) * sizeof(float3) + uint64_t(mesh.indices.size()) * sizeof(uint32_t);
+				const uint64_t bytes = uint64_t(mesh.vertexCount) * (sizeof(float3) + (mesh.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) + uint64_t(mesh.indices.size()) * sizeof(uint32_t);
 				if (reserved > cacheAllowance || bytes > cacheAllowance - reserved)
 					continue;
 				reserved += bytes;
@@ -1186,7 +1321,14 @@ namespace DX12
 				for (size_t i = first; i < last && !Canceled(); ++i) {
 					auto& input = decodeInputs[i];
 					const auto& mesh = *input.mesh;
-					PreparationMemoryReservation reservation(uint64_t(mesh.vertexCount) * sizeof(float3) +
+					Util::ContentHash::Hash128 rawKey{};
+					if (request.fullNative) {
+						rawKey = MeshKey(std::as_bytes(std::span(mesh.vertices)), std::as_bytes(std::span(mesh.indices)));
+						input.decoded = owner->FindDecoded(epoch, rawKey, mesh);
+						if (input.decoded)
+							continue;
+					}
+					PreparationMemoryReservation reservation(uint64_t(mesh.vertexCount) * (sizeof(float3) + (mesh.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 															 uint64_t(mesh.indices.size()) * sizeof(uint32_t) + sizeof(CachedDecodedMesh));
 					if (!reservation)
 						continue;
@@ -1194,7 +1336,12 @@ namespace DX12
 					if (!DecodeRawMeshBuffers(mesh.vertices.data(), mesh.vertexCount, mesh.stride,
 							mesh.indices.data(), 0, static_cast<uint32_t>(mesh.indices.size()), fresh->positions, fresh->indices))
 						continue;
-					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) + uint64_t(fresh->indices.size()) * sizeof(uint32_t);
+					fresh->attributes = NativeGeometry::DecodeAttributes(mesh.vertices.data(), mesh.vertexCount, mesh.stride, mesh.attributes);
+					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) + uint64_t(fresh->indices.size()) * sizeof(uint32_t) + (fresh->attributes ? fresh->attributes->Bytes() : 0);
+					if (request.fullNative) {
+						fresh->ComputeKey();
+						owner->RememberDecoded(epoch, cacheAllowance, rawKey, mesh, fresh);
+					}
 					input.decoded = std::move(fresh);
 				}
 			} catch (const std::bad_alloc&) {
@@ -1255,7 +1402,7 @@ namespace DX12
 				if (const auto it = rawCache.find(sliceKey); it != rawCache.end()) {
 					decoded = it->second;
 				} else {
-					const uint64_t bytes = uint64_t(attached.mesh->vertexCount) * sizeof(float3) +
+					const uint64_t bytes = uint64_t(attached.mesh->vertexCount) * (sizeof(float3) + (attached.mesh->attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 					                       uint64_t(attached.mesh->indices.size()) * sizeof(uint32_t) + sizeof(CachedDecodedMesh);
 					if (!HasAvailableSystemMemory(bytes)) {
 						rawCache.clear();
@@ -1272,8 +1419,11 @@ namespace DX12
 						RecordRejection(pub.rejectionReasons, pub.failedShapes, "invalid decoded mesh data");
 						continue;
 					}
+					fresh->attributes = NativeGeometry::DecodeAttributes(attached.mesh->vertices.data(), attached.mesh->vertexCount, attached.mesh->stride, attached.mesh->attributes);
 					fresh->bytes = uint64_t(fresh->positions.size()) * sizeof(float3) +
-					               uint64_t(fresh->indices.size()) * sizeof(uint32_t);
+					               uint64_t(fresh->indices.size()) * sizeof(uint32_t) + (fresh->attributes ? fresh->attributes->Bytes() : 0);
+					if (a_request.fullNative)
+						fresh->ComputeKey();
 					decoded = fresh;
 					if (rawCacheBytes <= cacheAllowance && fresh->bytes <= cacheAllowance - rawCacheBytes) {
 						rawCacheBytes += fresh->bytes;
@@ -1288,7 +1438,8 @@ namespace DX12
 					rawCache.clear();
 					rawCacheBytes = 0;
 				}
-				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, attached.source);
+				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, decoded->attributes, attached.material, attached.source,
+					a_request.fullNative ? &decoded->key : nullptr);
 			}
 			rawCache.clear();
 			a_request.attachedShapes.clear();
@@ -1353,7 +1504,7 @@ namespace DX12
 					++fresh->missing;
 				} else {
 					uint32_t ordinal = 0;
-					WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh);
+					WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh, request.fullNative);
 					if (fresh->shapes.empty() && fresh->alphaShapes.empty() && !fresh->missing) {
 						uint32_t ignored = 0;
 						RecordRejection(fresh->rejections, ignored, "no supported opaque rigid triangles");
@@ -1391,10 +1542,11 @@ namespace DX12
 					RecordRejection(pub.rejectionReasons, pub.failedShapes, "invalid alpha placement");
 					continue;
 				}
-				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size());
+				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size() + alpha.renderingMaterial.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
-				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, placement.source });
+				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial, placement.source });
+				NativeMaterials::BindProjection(request.alphaShapes.back().renderingMaterial, placement.projection);
 			}
 			for (const auto& modelShape : extraction->shapes) {
 				const auto worldAffine = ComposeAffine(placement.transform, modelShape.toModel);
@@ -1407,10 +1559,20 @@ namespace DX12
 					modelCache.clear();
 					modelCacheBytes = 0;
 				}
+				// The NIF extraction cache is shared across all references. Bind a
+				// per-placement copy only for shapes receiving this projection.
+				const auto* material = &modelShape.material;
+				std::optional<NativeGeometry::MaterialSource> projected;
+				if (placement.projection && material->acceptsProjection) {
+					projected.emplace(*material);
+					NativeMaterials::BindProjection(*projected, placement.projection);
+					material = &*projected;
+				}
 				EmitShape(
 					MakeShapeIdentity(placement.refFormID, modelShape.ordinal),
 					modelShape.mesh->positions, modelShape.mesh->indices, rows,
-					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, placement.source);
+					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, modelShape.mesh->attributes, *material, placement.source,
+					request.fullNative ? &modelShape.mesh->key : nullptr);
 			}
 		}
 

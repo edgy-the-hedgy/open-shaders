@@ -23,6 +23,7 @@ namespace DX12
 		std::array<float, 12> transform{};
 		CasterSource casterSource;
 		bool primaryReceiver = true, shadowCaster = true;
+		NativeGeometry::MaterialSource material;
 		ReferencePlacement source;
 	};
 
@@ -32,6 +33,7 @@ namespace DX12
 		std::string nifPath;
 		AffineTransform transform{};
 		ReferencePlacement source;
+		std::shared_ptr<const NativeGeometry::MaterialSource::Projection> projection;
 	};
 
 	struct InteriorPreparationBatch
@@ -81,6 +83,7 @@ namespace DX12
 		std::vector<std::pair<std::string, uint32_t>> rejectionReasons;
 		uint32_t failedShapes = 0;
 		uint32_t rejectedLights = 0;
+		bool fullNative = false;
 	};
 
 	struct SceneCaptureMeshCache

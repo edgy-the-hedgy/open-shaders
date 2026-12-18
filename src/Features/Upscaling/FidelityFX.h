@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <string>
@@ -23,7 +24,10 @@
 #include "../../Buffer.h"
 #include "../../State.h"
 #include "DX12SwapChain.h"
+#include "../NativeComposite/NativeCompositeTypes.h"
 #include "Utils/Logging.h"
+
+namespace NativeComposite { struct Output; }
 
 /** @brief Manages FidelityFX upscaling and frame generation with host FSR3 fallback and runtime provider discovery. */
 class FidelityFX
@@ -40,7 +44,7 @@ public:
 	HMODULE module = nullptr;
 
 	ffx::Context swapChainContext{};
-	ffx::Context frameGenContext;
+	ffx::Context frameGenContext{};
 	FfxFsr3Context fsrContext[2];
 
 	bool featureFSR3FG = false;
@@ -56,6 +60,11 @@ public:
 	static inline std::atomic<bool> needsReset = false;
 
 	// Track previous HDR parameters to detect changes that require FG reset
+	uint32_t nativeFGRenderWidth = 0, nativeFGRenderHeight = 0;
+	NativeComposite::TemporalParameters nativeFGTemporal;
+	std::shared_ptr<const NativeComposite::Output> nativeFGFrame;
+	bool nativeRuntimeFailed = false;
+	bool NativeRuntimeAvailable() const { return IsRuntimeUpscalerPresent() && !nativeRuntimeFailed && !runtimeUpscalerQuarantined && !runtimeUpscalerFailureLatched; }
 	bool prevHDRActive = false;
 	float prevPeakNits = 1000.0f;
 
@@ -70,8 +79,10 @@ public:
 	 * @brief Presents the current frame, optionally performing FidelityFX frame generation.
 	 * @param a_useFrameGeneration Whether to enable frame generation for this present call.
 	 * @param a_isHDR Whether HDR output is active, affecting color space configuration.
+	 * @param a_deferUI Register UI separately after its conversion command list is submitted.
 	 */
-	void Present(bool a_useFrameGeneration, bool a_isHDR = false);
+	void Present(bool a_useFrameGeneration, bool a_isHDR = false, bool a_deferUI = false);
+	void RegisterFrameGenerationUI(bool a_useFrameGeneration);
 
 	/** @brief Creates FSR3 upscaling resources including scratch buffers and context. */
 	void CreateFSRResources();
@@ -82,6 +93,17 @@ public:
 	// a_colorOut, if non-null, redirects the upscaled result to a displayRes target instead
 	// of writing back into a_upscalingTexture (needed when kMAIN is renderRes, e.g. PerfMode).
 	void Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_depth, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors, float a_sharpness, ID3D11Resource* a_colorOut = nullptr);
+
+	/** @brief DX12-native FSR input route, with a non-RT compatibility route for menus. */
+	bool UpscaleNativeFrame(const NativeComposite::Output* a_native, ID3D11Resource* a_color, ID3D11Resource* a_output,
+		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
+		float a_sharpness, bool a_compatibility);
+
+	/** @brief Prepare FG from an exact NC publication independently of upscaling. */
+	bool PrepareNativeFrameGeneration(const NativeComposite::Output& a_native);
+	void DiscardStaleNativeFrameGeneration(uint32_t frame);
+	bool HasNativeFrameGenerationLease() const { return bool(nativeFGFrame); }
+	void RetireNativeFrameGeneration(ID3D12Fence* fence, uint64_t value);
 
 	/** @brief True if the active adapter is an AMD GPU. */
 	bool IsAmdAdapterDetected() const;
@@ -158,15 +180,21 @@ private:
 	uint32_t runtimeUpscalerMaxDisplayWidth = 0;
 	uint32_t runtimeUpscalerMaxDisplayHeight = 0;
 	uint32_t runtimeUpscalerRequestedVersion = 0;
+	bool runtimeUpscalerAutoExposure = true;
 	D3D11_TEXTURE2D_DESC runtimeColorSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeDepthSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeMotionSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeReactiveSharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeTransparencySharedDesc{};
 	D3D11_TEXTURE2D_DESC runtimeOutputSharedDesc{};
+	bool runtimeNativeOnlyResources = false;
+	bool runtimeDirectOutputResources = false;
+	bool runtimeLastNativeDispatch = false, runtimeLastCompatibilityDispatch = false;
 	ffx::Context runtimeUpscalerContexts[2]{};
 
 	SharedFence runtimeFence;
+	// DX12-only submission timeline; never opened or signaled by D3D11.
+	SharedFence runtimeNativeFence;
 	ID3D11Query* pendingFSRResourceFreeIdleFence = nullptr;
 	uint64_t pendingRuntimeTeardownD3D11FenceValue = 0;
 	uint64_t pendingRuntimeTeardownD3D12FenceValue = 0;
@@ -177,6 +205,10 @@ private:
 		winrt::com_ptr<ID3D12CommandAllocator> commandAllocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commandList;
 		uint64_t fenceValue = 0;
+		bool nativeTimeline = false;
+		winrt::com_ptr<ID3D12DescriptorHeap> compatibilityCpuUavs, compatibilityGpuUavs;
+		winrt::com_ptr<ID3D12Resource> manualExposure;
+		winrt::com_ptr<ID3D12DescriptorHeap> exposureCpuUav, exposureGpuUav;
 	};
 	std::array<RuntimeCommandContext, kRuntimeCommandContextCount> runtimeCommandContexts;
 	uint32_t runtimeCommandContextCursor = 0;
@@ -187,6 +219,7 @@ private:
 	WrappedResource* runtimeReactiveShared[2]{};
 	WrappedResource* runtimeTransparencyShared[2]{};
 	WrappedResource* runtimeOutputShared[2]{};
+	winrt::com_ptr<ID3D12Resource> runtimeOutputNative[2]{};
 
 	HMODULE frameGenerationModule = nullptr;
 	HMODULE runtimeUpscalerModule = nullptr;
@@ -249,11 +282,12 @@ private:
 		const D3D11_TEXTURE2D_DESC& a_motionDesc,
 		const D3D11_TEXTURE2D_DESC& a_reactiveDesc,
 		const D3D11_TEXTURE2D_DESC& a_transparencyDesc,
-		const D3D11_TEXTURE2D_DESC& a_outputDesc);
+		const D3D11_TEXTURE2D_DESC& a_outputDesc, bool a_nativeOnly = false, bool a_compatibility = false, bool a_directOutput = false);
 	bool DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Resource* a_color, ID3D11Resource* a_depth, ID3D11Resource* a_motionVectors,
 		ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_output,
 		uint32_t a_renderWidth, uint32_t a_renderHeight, uint32_t a_displayWidth, uint32_t a_displayHeight,
-		float a_motionVectorScaleX, float a_motionVectorScaleY, float a_sharpness);
+		float a_motionVectorScaleX, float a_motionVectorScaleY, float a_sharpness,
+		const NativeComposite::Output* a_native = nullptr, bool a_compatibility = false);
 	void DestroyRuntimeUpscalerContexts(bool a_waitForIdle = true);
 	void DestroyRuntimeUpscalerResources(bool a_waitForIdle = true);
 };

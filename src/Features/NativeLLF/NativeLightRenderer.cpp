@@ -187,7 +187,7 @@ namespace NativeLLF
 			geometry.FirstPerson = 1;
 			geometry.WorldEyePosition = float4{ worldEye[0].x, worldEye[0].y, worldEye[0].z, 0.0f };
 		}
-		if (frame != UINT32_MAX && frame == publishedFrame && visibilityAttemptFrame != frame &&
+		if (globals::features::dx12Control.ExecutesLegacyShadows() && frame != UINT32_MAX && frame == publishedFrame && visibilityAttemptFrame != frame &&
 			geometryInventory && geometryInventory->revision == publishedInventoryRevision && worldGeometry && !geometry.FirstPerson) {
 			const bool reflection = globals::state && (globals::state->permutationData.ExtraShaderDescriptor &
 														  static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections));
@@ -216,7 +216,7 @@ namespace NativeLLF
 		const auto count = std::min(uint32_t(pass->numLights - 1), capacity);
 		const bool interior = Util::IsInterior();
 		const auto frame = globals::game::graphicsState ? globals::game::graphicsState->GetFrameCount() : UINT32_MAX;
-		const bool shadowInventoryMatches = inWorld && IsSelectedInventory(frame, geometryInventory.get());
+		const bool shadowInventoryMatches = globals::features::dx12Control.ExecutesLegacyShadows() && inWorld && IsSelectedInventory(frame, geometryInventory.get());
 		uint32_t collected[ClusteredLighting::kStrictLightCapacity]{};
 		uint32_t collectedCount = 0;
 #if defined(_MSC_VER)

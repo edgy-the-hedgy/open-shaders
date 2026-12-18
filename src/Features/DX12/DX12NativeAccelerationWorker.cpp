@@ -25,6 +25,7 @@ namespace DX12Native
 		uint64_t resetSerial = 0;
 		uint64_t lastRevision = std::numeric_limits<uint64_t>::max();
 		uint32_t lastScope = 0;
+		bool renderingGeometry = false;
 		bool scheduled = false;
 		bool closing = false;
 		bool needsAdvance = false;
@@ -48,7 +49,7 @@ namespace DX12Native
 		Stop();
 	}
 
-	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
+	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool rendering)
 	{
 		if (!a_device || !a_context)
 			return false;
@@ -58,6 +59,7 @@ namespace DX12Native
 				return false;
 			auto next = std::make_shared<State>();
 			next->scheduler = std::move(scheduler);
+			next->renderingGeometry = rendering;
 			next->device.copy_from(a_device);
 			next->context.copy_from(a_context);
 			state.store(std::move(next), std::memory_order_release);
@@ -180,7 +182,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> completed;
 		winrt::com_ptr<ID3D12Fence> waitFence;
 		uint64_t waitValue = 0;
-		bool needsAdvance = false;
+		bool needsAdvance = false, fillSecondSlot = false;
 		uint64_t deferredRevision = UINT64_MAX;
 		std::string failure;
 
@@ -216,7 +218,7 @@ namespace DX12Native
 			if (!a_state->acceleration && a_state->inputs) {
 				auto backend = GraphicsBackend::Create(a_state->device.get(), a_state->context.get(), failure);
 				auto acceleration = std::make_unique<AccelerationScene>();
-				if (!backend || !acceleration->Initialize(*backend)) {
+				if (!backend || !acceleration->Initialize(*backend, a_state->renderingGeometry)) {
 					if (failure.empty())
 						failure = acceleration->Failure();
 					if (failure.empty())
@@ -227,16 +229,29 @@ namespace DX12Native
 			}
 			if (a_state->acceleration && failure.empty()) {
 				auto& acceleration = *a_state->acceleration;
+				const auto previousFence = acceleration.nextFence;
 				acceleration.Advance(a_state->inputs);
 				if (acceleration.BudgetDeferred() && a_state->inputs && a_state->inputs->residency && a_state->inputs->residency->wholeCell)
 					deferredRevision = a_state->inputs->geometryRevision;
 				completed = acceleration.GetScene();
 				failure = acceleration.Failure();
-				needsAdvance = (a_state->inputs && !completed) || acceleration.HasPendingBuilds();
+				// BuildTop cannot produce a TLAS for a lights-only revision. Keep
+				// retiring submitted work, then sleep until RequestImpl sees a
+				// different geometry revision (including completed alpha bakes).
+				const bool hasGeometry = a_state->inputs && !a_state->inputs->geometry.empty();
+				needsAdvance = acceleration.HasPendingBuilds() || (hasGeometry && (!completed ||
+					completed->geometryRevision != a_state->inputs->geometryRevision ||
+					completed->scope != a_state->inputs->residency->requested.front().scope ||
+					(a_state->renderingGeometry && acceleration.topStale)));
 				for (const auto& build : acceleration.builds) {
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;
 				}
+				// Queue the second independent batch before waiting for the
+				// first. Never spin on a failed admission or a saturated pool.
+				fillSecondSlot = a_state->renderingGeometry && acceleration.nextFence != previousFence && waitValue &&
+					acceleration.nextMesh < acceleration.pendingMeshes.size() &&
+					std::ranges::any_of(acceleration.builds, [](const auto& build) { return !build.fence; });
 				if (waitValue)
 					waitFence = acceleration.completion;
 			}
@@ -257,6 +272,8 @@ namespace DX12Native
 			a_state->waitRegistered = false;
 			a_state->waitReady = false;
 		}
+		if (fillSecondSlot)
+			a_state->waitReady = true;
 		if (!a_state->closing && epoch == a_state->epoch) {
 			a_state->budgetDeferredRevision.store(deferredRevision, std::memory_order_release);
 			if (!failure.empty()) {

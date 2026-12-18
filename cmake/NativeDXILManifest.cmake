@@ -2,8 +2,27 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     ShadowRTRawSlices
     ShadowRTSoftSlices
     CharacterSkinning
+    CharacterSkinningNative
     BuildLightClusters
     BuildStaticLightGuide
+    NativePrimaryVisibility
+    NativeStaticVisibility
+    NativeAmdCacheApply
+    ReconstructNativeLighting
+    PackNativeRayRegeneration
+    ClearNativeCaches
+    UpdateNativeWeather
+    DiffuseNativeSkinHorizontal
+    CompositeNativeLighting
+    CompositeNativeParticles
+    MeterNativeExposure
+    ApplyNativeExposure
+    NativeUIVS
+    NativeUIPS
+    NativeScenePS
+    NativeMenuPS
+    NativeHDRPS
+    NativeFrameGenerationUI
 )
 set(NATIVE_DXIL_RELATIVE_PATHS)
 foreach(_native_name IN LISTS NATIVE_DXIL_OUTPUT_NAMES)

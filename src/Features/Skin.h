@@ -86,6 +86,15 @@ struct Skin : Feature
 	static_assert(sizeof(PerGeometryData) == 144);
 	SkinData GetCommonBufferData();
 
+	struct NativeProfile
+	{
+		SkinData data;
+		std::array<std::string, SkinMaterials::TextureCount> textures;
+		float4 wetness{};
+	};
+	std::optional<NativeProfile> ResolveNativeProfile(RE::BSGeometry* geometry, const RE::BSShaderProperty* property,
+		std::string_view diffuse, std::string_view normal);
+
 	enum class Layer
 	{
 		Material,          ///< The texture material file shared by everyone showing the texture.

@@ -23,6 +23,8 @@
 #include "VanillaBinding.h"
 
 #include "Features/CSUtility.h"
+#include "Features/DX12/DX12Control.h"
+#include "Features/DX12/DX12NativeScene.h"
 #include "Features/Effects11.h"
 #include "Features/GrassLighting.h"
 #include "Features/HDRDisplay.h"
@@ -47,9 +49,130 @@
 
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace
 {
+	// Suppress the final GPU submission, not the engine's render-pass execution.
+	// Keep the scope on the render thread and inside verified world geometry passes.
+	// Upload, animation, asset discovery and state restoration still run.
+	bool nativeWorldDrawHooksInstalled = false;
+	thread_local bool suppressNativeWorldDraw = false;
+	thread_local uint32_t nativeResidentBypasses = 0;
+	thread_local uint32_t nativeCutoutBypasses = 0;
+	thread_local Hooks::NativeAuxiliaryRasterPass nativeAuxiliaryRasterPass = Hooks::NativeAuxiliaryRasterPass::None;
+
+	bool CanSuppressNativeRaster()
+	{
+		return nativeWorldDrawHooksInstalled && globals::features::upscaling.UseNativeWorldPresentation() &&
+			globals::features::dx12NativeScene().IsNativeFrameReady();
+	}
+
+	class NativeWorldDrawScope
+	{
+	public:
+		explicit NativeWorldDrawScope(const RE::BSRenderPass* pass) :
+			previous(std::exchange(suppressNativeWorldDraw, ShouldSuppress(pass)))
+		{}
+		template <class Pass>
+		bool BypassResident(const Pass* pass, bool alphaTest) const
+		{
+			if (!suppressNativeWorldDraw || nativeAuxiliaryRasterPass != Hooks::NativeAuxiliaryRasterPass::None ||
+				!pass || !pass->geometry || DX12NativeScene::residentGeometry != pass->geometry)
+				return false;
+			const auto* alpha = pass->geometry->GetGeometryRuntimeData().alphaProperty.get();
+			// Only the exact prepared-source match can mark a cutout resident.
+			// Blending, unknown coverage and alpha-to-coverage overrides retain engine setup.
+			if ((alphaTest && !alpha) || (alpha && (!alpha->GetAlphaTesting() || alpha->GetAlphaBlending())))
+				return false;
+			if constexpr (requires { pass->shader->shaderType.get(); }) {
+				if (!pass->shader || pass->shader->shaderType.get() != RE::BSShader::Type::Lighting)
+					return false;
+			} else {
+				return false;
+			}
+			if (!globals::features::dx12NativeScene().GetPublishedScene())
+				return false;
+			++nativeResidentBypasses;
+			if (alpha)
+				++nativeCutoutBypasses;
+			return true;
+		}
+		~NativeWorldDrawScope() { suppressNativeWorldDraw = previous; }
+		NativeWorldDrawScope(const NativeWorldDrawScope&) = delete;
+		NativeWorldDrawScope& operator=(const NativeWorldDrawScope&) = delete;
+
+	private:
+		static bool ShouldSuppress(const RE::BSRenderPass* pass)
+		{
+			const auto* state = globals::state;
+			if (!state || !pass || !pass->geometry || !pass->shaderProperty)
+				return false;
+			const auto flags = state->permutationData.ExtraShaderDescriptor;
+			const bool reflection = (flags & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
+			const bool world = (flags & static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld)) != 0;
+			using Pass = Hooks::NativeAuxiliaryRasterPass;
+			if (!((world && !reflection && nativeAuxiliaryRasterPass == Pass::None) ||
+				(reflection && nativeAuxiliaryRasterPass == Pass::WaterReflection)))
+				return false;
+			// Utility, UI, image-space, unknown and unclassified reflection passes fail open.
+			return pass->shaderProperty == pass->geometry->GetGeometryRuntimeData().shaderProperty.get() &&
+				pass->shaderProperty->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() && CanSuppressNativeRaster();
+		}
+		bool previous;
+	};
+
+	bool SuppressNativeRasterSubmission()
+	{
+		using Pass = Hooks::NativeAuxiliaryRasterPass;
+		if (!suppressNativeWorldDraw && nativeAuxiliaryRasterPass == Pass::None)
+			return false;
+		const auto* state = globals::state;
+		if (!state || !state->currentShader)
+			return false;
+		const auto type = state->currentShader->shaderType.get();
+		if (type == RE::BSShader::Type::Lighting)
+			return suppressNativeWorldDraw;
+		if (type != RE::BSShader::Type::Utility)
+			return false;
+		using Flags = SIE::ShaderCache::UtilityShaderFlags;
+		constexpr auto shadowMasks = static_cast<uint32_t>(Flags::RenderShadowmask) |
+			static_cast<uint32_t>(Flags::RenderShadowmaskSpot) | static_cast<uint32_t>(Flags::RenderShadowmaskPb) |
+			static_cast<uint32_t>(Flags::RenderShadowmaskDpb);
+		const auto descriptor = state->modifiedVertexDescriptor | state->modifiedPixelDescriptor;
+		if (nativeAuxiliaryRasterPass == Pass::ShadowMap)
+			return (descriptor & static_cast<uint32_t>(Flags::RenderShadowmap)) &&
+				!(descriptor & static_cast<uint32_t>(Flags::OpaqueEffect));
+		if (nativeAuxiliaryRasterPass == Pass::ShadowMask)
+			return (descriptor & shadowMasks) != 0;
+		// Plain depth, stencil, occlusion, map and unknown utility passes still run.
+		return false;
+	}
+
+	template <class Tag, class... Args>
+	struct NativeWorldDrawHook
+	{
+		static void WINAPI thunk(ID3D11DeviceContext* context, Args... args)
+		{
+			if (!SuppressNativeRasterSubmission() || context != globals::d3d::context)
+				func(context, args...);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct NativeDrawIndexedTag;
+	struct NativeDrawTag;
+	struct NativeDrawIndexedInstancedTag;
+	struct NativeDrawInstancedTag;
+	struct NativeDrawIndexedInstancedIndirectTag;
+	struct NativeDrawInstancedIndirectTag;
+	using NativeDrawIndexed = NativeWorldDrawHook<NativeDrawIndexedTag, UINT, UINT, INT>;
+	using NativeDraw = NativeWorldDrawHook<NativeDrawTag, UINT, UINT>;
+	using NativeDrawIndexedInstanced = NativeWorldDrawHook<NativeDrawIndexedInstancedTag, UINT, UINT, UINT, INT, UINT>;
+	using NativeDrawInstanced = NativeWorldDrawHook<NativeDrawInstancedTag, UINT, UINT, UINT, UINT>;
+	using NativeDrawIndexedInstancedIndirect = NativeWorldDrawHook<NativeDrawIndexedInstancedIndirectTag, ID3D11Buffer*, UINT>;
+	using NativeDrawInstancedIndirect = NativeWorldDrawHook<NativeDrawInstancedIndirectTag, ID3D11Buffer*, UINT>;
+
 	using ShaderBytecode = std::vector<std::uint8_t>;
 
 	std::unordered_map<void*, std::shared_ptr<const ShaderBytecode>> ShaderBytecodeMap;
@@ -80,6 +203,21 @@ namespace
 			ParaboloidClipBound = geometryShader != nullptr;
 		}
 	}
+}
+
+Hooks::NativeAuxiliaryRasterScope::NativeAuxiliaryRasterScope(NativeAuxiliaryRasterPass pass)
+{
+	if (!nativeWorldDrawHooksInstalled)
+		return;
+	previous = std::exchange(nativeAuxiliaryRasterPass,
+		pass != NativeAuxiliaryRasterPass::None && CanSuppressNativeRaster() ? pass : NativeAuxiliaryRasterPass::None);
+	engaged = true;
+}
+
+Hooks::NativeAuxiliaryRasterScope::~NativeAuxiliaryRasterScope()
+{
+	if (engaged)
+		nativeAuxiliaryRasterPass = previous;
 }
 
 Hooks::ParaboloidClipScope::ParaboloidClipScope()
@@ -285,9 +423,11 @@ namespace LightingExtensions
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
-			globals::state->UpdateLightingShaderPermutation(pass);
+			if (!suppressNativeWorldDraw)
+				globals::state->UpdateLightingShaderPermutation(pass);
 			func(shader, pass, renderFlags);
-			globals::deferred->BindForwardHairMasks();
+			if (!suppressNativeWorldDraw)
+				globals::deferred->BindForwardHairMasks();
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -664,6 +804,12 @@ struct IDXGISwapChain_Present
 		NvPerf::OnPresentEnd();
 
 		TracyD3D11Collect(globals::state->tracyCtx);
+		if (nativeWorldDrawHooksInstalled) {
+			TracyPlot("DX12.Geometry.ResidentPassBypasses", int64_t(nativeResidentBypasses));
+			nativeResidentBypasses = 0;
+			TracyPlot("DX12.Geometry.ResidentCutoutBypasses", int64_t(nativeCutoutBypasses));
+			nativeCutoutBypasses = 0;
+		}
 		TracyZones::PlotAndResetCounters();
 
 		return retval;
@@ -732,8 +878,9 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
 	func(isCompute);
-	globals::state->Draw(isCompute);
-	if (!isCompute) {
+	const bool skipRasterPreparation = nativeWorldDrawHooksInstalled && !isCompute && SuppressNativeRasterSubmission();
+	globals::state->Draw(isCompute, skipRasterPreparation);
+	if (!isCompute && !skipRasterPreparation) {
 		globals::state->BindVertexPermutationData();
 		VanillaBinding::BindDrawResources();
 	}
@@ -966,6 +1113,16 @@ namespace Hooks
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
 
 			globals::InstallD3DHooks(globals::d3d::context);
+			if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+				// Direct and indirect graphics submissions; DrawAuto and compute remain untouched.
+				stl::detour_vfunc<12, NativeDrawIndexed>(globals::d3d::context);
+				stl::detour_vfunc<13, NativeDraw>(globals::d3d::context);
+				stl::detour_vfunc<20, NativeDrawIndexedInstanced>(globals::d3d::context);
+				stl::detour_vfunc<21, NativeDrawInstanced>(globals::d3d::context);
+				stl::detour_vfunc<39, NativeDrawIndexedInstancedIndirect>(globals::d3d::context);
+				stl::detour_vfunc<40, NativeDrawInstancedIndirect>(globals::d3d::context);
+				nativeWorldDrawHooksInstalled = true;
+			}
 
 			globals::menu->Init();
 		}
@@ -1447,10 +1604,18 @@ namespace Hooks
 			return;
 
 		// No vector/std::function machinery touched at all until a feature opts in.
+		if (nativeWorldDrawHooksInstalled)
+			DX12NativeScene::residentGeometry = nullptr;
 		std::optional<Feature::RenderScope> renderPassHookScope;
 		if (!Feature::GetRenderPassHookFeatures().empty()) {
 			TracyZones::Count(TracyZones::Family::RenderPassHook);
 			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
+		}
+		std::optional<NativeWorldDrawScope> nativeDrawScope;
+		if (nativeWorldDrawHooksInstalled) {
+			nativeDrawScope.emplace(a_pass);
+			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
+				return;
 		}
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1465,10 +1630,18 @@ namespace Hooks
 			ShouldSkipRenderPassForFeatures(a_pass))
 			return;
 
+		if (nativeWorldDrawHooksInstalled)
+			DX12NativeScene::residentGeometry = nullptr;
 		std::optional<Feature::RenderScope> renderPassHookScope;
 		if (!Feature::GetRenderPassHookFeatures().empty()) {
 			TracyZones::Count(TracyZones::Family::RenderPassHook);
 			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
+		}
+		std::optional<NativeWorldDrawScope> nativeDrawScope;
+		if (nativeWorldDrawHooksInstalled) {
+			nativeDrawScope.emplace(a_pass);
+			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
+				return;
 		}
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1483,10 +1656,18 @@ namespace Hooks
 			ShouldSkipRenderPassForFeatures(a_pass))
 			return;
 
+		if (nativeWorldDrawHooksInstalled)
+			DX12NativeScene::residentGeometry = nullptr;
 		std::optional<Feature::RenderScope> renderPassHookScope;
 		if (!Feature::GetRenderPassHookFeatures().empty()) {
 			TracyZones::Count(TracyZones::Family::RenderPassHook);
 			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
+		}
+		std::optional<NativeWorldDrawScope> nativeDrawScope;
+		if (nativeWorldDrawHooksInstalled) {
+			nativeDrawScope.emplace(a_pass);
+			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
+				return;
 		}
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
@@ -1501,10 +1682,18 @@ namespace Hooks
 			ShouldSkipRenderPassForFeatures(a_pass))
 			return;
 
+		if (nativeWorldDrawHooksInstalled)
+			DX12NativeScene::residentGeometry = nullptr;
 		std::optional<Feature::RenderScope> renderPassHookScope;
 		if (!Feature::GetRenderPassHookFeatures().empty())
 			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin",
 				[a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); });
+		std::optional<NativeWorldDrawScope> nativeDrawScope;
+		if (nativeWorldDrawHooksInstalled) {
+			nativeDrawScope.emplace(a_pass);
+			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
+				return;
+		}
 		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
 

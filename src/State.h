@@ -116,14 +116,17 @@ public:
 	/**
 	 * @brief Per-draw-call hook: updates feature state, constant buffers, and overlay.
 	 * @param a_isCompute True when the engine is setting up a compute dispatch rather than a draw.
+	 * @param a_skipRasterPreparation True only for a verified native-suppressed graphics submission.
 	 */
-	void Draw(bool a_isCompute);
+	void Draw(bool a_isCompute, bool a_skipRasterPreparation = false);
 	/** @brief Keeps one GPU timer open across each contiguous batch of Grass draw calls. */
 	void UpdateGrassGpuPass();
 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
 	void Debug();
 	/** @brief Queue loading menu edges without touching render resources. */
 	static void RegisterSceneTransitions();
+	static bool IsNativePreviewOpen();
+	static uint32_t NativePreviewRevision();
 	/** @brief Drain transitions before the frame's first rendering pass. */
 	void DispatchSceneTransitions();
 	/** @brief Per-frame reset: advances timer, caches menu state, resets descriptors and frame counters. */
@@ -194,7 +197,7 @@ public:
 	json GetUnsavedSettingsChanges();
 
 	/** @brief Saves a feature's boot preference immediately; returns false on failure. */
-	bool SetFeatureBootEnabled(const std::string& featureName, bool enabled);
+	bool SetFeatureBootEnabled(const std::string& featureName, bool enabled, json preferences = json::object());
 	/** @brief Saves a loaded feature's favorite status immediately; returns false on failure. */
 	bool SetFeatureFavorite(const std::string& featureName, bool favorite);
 	/** @brief Saves category or alphabetical feature sorting immediately; returns false on failure. */

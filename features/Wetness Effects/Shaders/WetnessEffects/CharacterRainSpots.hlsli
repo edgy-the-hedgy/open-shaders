@@ -1,10 +1,12 @@
 #ifndef __CHARACTER_RAIN_SPOTS_HLSLI__
 #define __CHARACTER_RAIN_SPOTS_HLSLI__
 
+#ifndef NATIVE_WET_SURFACES
 #include "Common/FrameBuffer.hlsli"
+#include "Common/SharedData.hlsli"
+#endif
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
-#include "Common/SharedData.hlsli"
 
 namespace CharacterRainSpots
 {
@@ -257,17 +259,23 @@ namespace CharacterRainSpots
 
 	/** @brief Returns surface-attached coverage, water height, and trail absorption shared by both eyes. */
 	float3 Evaluate(float3 modelPosition, float3 relativeWorldPosition, float3 worldNormal, float skyVisibility,
-		bool heldWeapon, uint eyeIndex)
+		bool heldWeapon, uint eyeIndex
+#ifdef NATIVE_WET_SURFACES
+		, float3 modelDx, float3 modelDy, float3 worldDx, float3 worldDy
+#endif
+	)
 	{
 		const SharedData::WetnessEffectsSettings settings = SharedData::wetnessEffectsSettings;
 		float retainedWetness = settings.CharacterRetainedWetness;
 		float3 water = float3(0.0f, 0.0f, 0.0f);
 		{
 			// Derivatives filter edges and select surface projections, but never seed or animate drops.
+#ifndef NATIVE_WET_SURFACES
 			float3 modelDx = ddx(modelPosition);
 			float3 modelDy = ddy(modelPosition);
 			float3 worldDx = ddx(relativeWorldPosition);
 			float3 worldDy = ddy(relativeWorldPosition);
+#endif
 			float footprint = max(length(worldDx), length(worldDy));
 			float3 projectionWeights = abs(cross(modelDx, modelDy));
 			projectionWeights /= max(max(projectionWeights.x, max(projectionWeights.y, projectionWeights.z)), EPSILON_WEIGHT_SUM);
@@ -275,11 +283,15 @@ namespace CharacterRainSpots
 			projectionWeights *= projectionWeights;
 			projectionWeights /= max(dot(projectionWeights, 1.0f.xxx), EPSILON_WEIGHT_SUM);
 
+#ifdef NATIVE_WET_SURFACES
+			float3 headRelativePosition = relativeWorldPosition;
+#else
 			float3 headPosition = FrameBuffer::CameraPosAdjust[0].xyz;
 #ifdef VR
 			headPosition = (headPosition + FrameBuffer::CameraPosAdjust[1].xyz) * 0.5f;
 #endif
 			float3 headRelativePosition = relativeWorldPosition + (FrameBuffer::CameraPosAdjust[eyeIndex].xyz - headPosition);
+#endif
 			float distanceFade = 1.0f - smoothstep(SpotDrawDistance * DrawDistanceFadeStart,
 											SpotDrawDistance, length(headRelativePosition));
 			float rainExposure = smoothstep(SkyVisibilityFadeStart, SkyVisibilityFadeEnd, skyVisibility);

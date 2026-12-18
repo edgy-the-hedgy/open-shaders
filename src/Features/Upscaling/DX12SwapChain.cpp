@@ -7,12 +7,18 @@
 
 #include "../../State.h"
 #include "../HDRDisplay.h"
+#include "RE/T/TweenMenu.h"
+#include "RE/U/UI.h"
+#include "../DX12/DX12Control.h"
+#include "../DX12/DX12GpuRetirement.h"
 #include "../ScreenshotFeature.h"
 #include "../Upscaling.h"
 #include "FidelityFX.h"
 #include "Hooks.h"
 #include "Streamline.h"
 #include "Utils/D3D.h"
+#include "Utils/FileSystem.h"
+#include "Utils/TracyZones.h"
 
 /** @brief Drains queued presents before releasing Anti-Lag state, retaining it if draining fails. */
 DX12SwapChain::~DX12SwapChain()
@@ -111,10 +117,11 @@ void DX12SwapChain::ReleaseD3D12Device()
 		logger::info("[DX12SwapChain] Released unused D3D12 device ({} references remain)", device->Release());
 }
 
-void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
+void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC a_swapChainDesc, bool useFidelitySwapChain)
 {
 	CreateD3D12Device(adapter);
-	InitializeAntiLag2();
+	if (useFidelitySwapChain)
+		InitializeAntiLag2();
 
 	winrt::com_ptr<IDXGIFactory4> dxgiFactory;
 	DX::ThrowIfFailed(adapter->GetParent(IID_PPV_ARGS(dxgiFactory.put())));
@@ -169,8 +176,21 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 
 	auto& fidelityFX = globals::features::upscaling.fidelityFX;
 
-	if (ffx::CreateContext(fidelityFX.swapChainContext, nullptr, ffxSwapChainDesc) != ffx::ReturnCode::Ok) {
-		logger::critical("[FidelityFX] Failed to create swap chain context!");
+	if (useFidelitySwapChain) {
+		if (ffx::CreateContext(fidelityFX.swapChainContext, nullptr, ffxSwapChainDesc) != ffx::ReturnCode::Ok || !swapChain) {
+			logger::critical("[FidelityFX] Failed to create swap chain context!");
+			DX::ThrowIfFailed(E_FAIL);
+		}
+	} else {
+		DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+		fullscreen.RefreshRate = a_swapChainDesc.BufferDesc.RefreshRate;
+		fullscreen.ScanlineOrdering = a_swapChainDesc.BufferDesc.ScanlineOrdering;
+		fullscreen.Scaling = a_swapChainDesc.BufferDesc.Scaling;
+		fullscreen.Windowed = a_swapChainDesc.Windowed;
+		winrt::com_ptr<IDXGISwapChain1> ordinary;
+		DX::ThrowIfFailed(dxgiFactory->CreateSwapChainForHwnd(commandQueue.get(), a_swapChainDesc.OutputWindow,
+			&swapChainDesc, fullscreen.Windowed ? nullptr : &fullscreen, nullptr, ordinary.put()));
+		DX::ThrowIfFailed(ordinary->QueryInterface(IID_PPV_ARGS(&swapChain)));
 	}
 
 	DX::ThrowIfFailed(swapChain->GetBuffer(0, IID_PPV_ARGS(&swapChainBuffers[0])));
@@ -184,7 +204,8 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 	// Only set HDR color space if not falling back to SDR format
 	SetColorSpace(enableHDR && !fallbackUsed);
 
-	fidelityFX.SetupFrameGeneration();
+	if (useFidelitySwapChain)
+		fidelityFX.SetupFrameGeneration();
 }
 
 void DX12SwapChain::CreateSwapChainDirect(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
@@ -325,6 +346,466 @@ void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
 	const float clearColor[4]{};
 	d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, clearColor);
 	d3d11Context->ClearRenderTargetView(uiBufferWrapped->rtv, clearColor);
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		CreateNativeUIComposition(desc.Format);
+}
+
+void DX12SwapChain::CreateNativeFrameGenerationUI()
+{
+	auto* ui = uiBufferWrapped->resource.get();
+	const auto desc = ui->GetDesc();
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ DXGI_FORMAT_R8G8B8A8_UNORM };
+	const auto required = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+	if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+		FAILED(d3d12Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+		(support.Support2 & required) != required)
+		return;
+
+	const auto cs = Util::FileHelpers::ReadBoundedBinary(
+		Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / "NativeFrameGenerationUI.dxil", 4 * 1024 * 1024);
+	CD3DX12_DESCRIPTOR_RANGE range;
+	range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+	CD3DX12_ROOT_PARAMETER parameters[2];
+	parameters[0].InitAsDescriptorTable(1, &range);
+	parameters[1].InitAsConstants(sizeof(HDRTransform) / sizeof(float), 0);
+	const CD3DX12_ROOT_SIGNATURE_DESC root(2, parameters);
+	winrt::com_ptr<ID3DBlob> serialized, errors;
+	DX::ThrowIfFailed(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
+	DX::ThrowIfFailed(d3d12Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(nativeFGUIRoot.put())));
+
+	const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(nativeFGUIHeap.put())));
+	D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+	view.Format = support.Format;
+	view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+	d3d12Device->CreateUnorderedAccessView(ui, nullptr, &view, nativeFGUIHeap->GetCPUDescriptorHandleForHeapStart());
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+	pipeline.pRootSignature = nativeFGUIRoot.get();
+	pipeline.CS = { cs.data(), cs.size() };
+	DX::ThrowIfFailed(d3d12Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(nativeFGUIPipeline.put())));
+}
+
+void DX12SwapChain::EncodeNativeFrameGenerationUI(ID3D12GraphicsCommandList* commands, const HDRTransform& transform)
+{
+	auto* ui = uiBufferWrapped->resource.get();
+	const auto desc = ui->GetDesc();
+	D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	commands->ResourceBarrier(1, &barrier);
+	ID3D12DescriptorHeap* heaps[] = { nativeFGUIHeap.get() };
+	commands->SetDescriptorHeaps(1, heaps);
+	commands->SetComputeRootSignature(nativeFGUIRoot.get());
+	commands->SetComputeRootDescriptorTable(0, nativeFGUIHeap->GetGPUDescriptorHandleForHeapStart());
+	commands->SetComputeRoot32BitConstants(1, sizeof(HDRTransform) / sizeof(float), &transform, 0);
+	commands->SetPipelineState(nativeFGUIPipeline.get());
+	commands->Dispatch((UINT(desc.Width) + 7u) / 8u, (desc.Height + 7u) / 8u, 1);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	commands->ResourceBarrier(1, &barrier);
+}
+
+void DX12SwapChain::CreateNativeUIComposition(DXGI_FORMAT format)
+{
+	nativeUiPipeline = nullptr;
+	nativeMenuPipeline = nullptr;
+	nativeMenuUISeparate.reset();
+	pendingHDRMenu.reset();
+	nativeHDRHeap = nullptr;
+	nativeHDRPipeline = nullptr;
+	nativeFGUIPipeline = nullptr;
+	nativeFGUIHeap = nullptr;
+	nativeFGUIRoot = nullptr;
+	nativeLastWorld = nullptr;
+	lastWorldGeneration = 0;
+	nativeScenePipeline = nullptr;
+	nativeUiRoot = nullptr;
+	nativeUiSrvHeap = nullptr;
+	nativeUiRtvHeap = nullptr;
+	nativeSceneSrvHeap = nullptr;
+	try {
+		constexpr uint64_t kMaxShaderBytes = 4 * 1024 * 1024;
+		const auto directory = Util::PathHelpers::GetShadersPath() / "DX12NativeScene";
+		const auto vs = Util::FileHelpers::ReadBoundedBinary(directory / "NativeUIVS.dxil", kMaxShaderBytes);
+		const auto ps = Util::FileHelpers::ReadBoundedBinary(directory / "NativeUIPS.dxil", kMaxShaderBytes);
+		CD3DX12_DESCRIPTOR_RANGE range;
+		range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0);
+		CD3DX12_ROOT_PARAMETER parameters[2];
+		parameters[0].InitAsDescriptorTable(1, &range, D3D12_SHADER_VISIBILITY_PIXEL);
+		parameters[1].InitAsConstants(sizeof(HDRTransform) / sizeof(float), 0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
+		const CD3DX12_ROOT_SIGNATURE_DESC root(2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+		winrt::com_ptr<ID3DBlob> serialized, errors;
+		DX::ThrowIfFailed(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
+		DX::ThrowIfFailed(d3d12Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(nativeUiRoot.put())));
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+		pipeline.pRootSignature = nativeUiRoot.get();
+		pipeline.VS = { vs.data(), vs.size() };
+		pipeline.PS = { ps.data(), ps.size() };
+		pipeline.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		auto& blend = pipeline.BlendState.RenderTarget[0];
+		blend.BlendEnable = TRUE;
+		blend.SrcBlend = D3D12_BLEND_ONE;
+		blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+		blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+		pipeline.SampleMask = UINT_MAX;
+		pipeline.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+		pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pipeline.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+		pipeline.DepthStencilState.DepthEnable = FALSE;
+		pipeline.DepthStencilState.StencilEnable = FALSE;
+		pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pipeline.NumRenderTargets = 1;
+		pipeline.RTVFormats[0] = format;
+		pipeline.SampleDesc.Count = 1;
+		DX::ThrowIfFailed(d3d12Device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(nativeUiPipeline.put())));
+
+		const D3D12_DESCRIPTOR_HEAP_DESC srvHeap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		const D3D12_DESCRIPTOR_HEAP_DESC rtvHeap{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kMaxBackBuffers, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&srvHeap, IID_PPV_ARGS(nativeUiSrvHeap.put())));
+		DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&rtvHeap, IID_PPV_ARGS(nativeUiRtvHeap.put())));
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MipLevels = 1;
+		d3d12Device->CreateShaderResourceView(uiBufferWrapped->resource.get(), &view, nativeUiSrvHeap->GetCPUDescriptorHandleForHeapStart());
+		const auto step = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		view.Format = format;
+		d3d12Device->CreateShaderResourceView(swapChainBufferWrapped->resource.get(), &view,
+			CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeUiSrvHeap->GetCPUDescriptorHandleForHeapStart(), 1, step));
+		const auto scenePS = Util::FileHelpers::ReadBoundedBinary(directory / "NativeScenePS.dxil", kMaxShaderBytes);
+		pipeline.PS = { scenePS.data(), scenePS.size() };
+		pipeline.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+		DX::ThrowIfFailed(d3d12Device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(nativeScenePipeline.put())));
+		const D3D12_DESCRIPTOR_HEAP_DESC sceneHeap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kMaxBackBuffers * 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&sceneHeap, IID_PPV_ARGS(nativeSceneSrvHeap.put())));
+		for (UINT i = 0; i < kMaxBackBuffers; ++i)
+			d3d12Device->CreateShaderResourceView(nullptr, &view,
+				CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetCPUDescriptorHandleForHeapStart(), INT(i * 2 + 1), step));
+
+		// Optional paths fail independently of native world presentation.
+		try {
+			const auto menuPS = Util::FileHelpers::ReadBoundedBinary(directory / "NativeMenuPS.dxil", kMaxShaderBytes);
+			pipeline.PS = { menuPS.data(), menuPS.size() };
+			DX::ThrowIfFailed(d3d12Device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(nativeMenuPipeline.put())));
+		} catch (const std::exception& e) {
+			logger::warn("[DX12SwapChain] Using menu copy fallback: {}", e.what());
+		}
+		if (format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+			try {
+				const auto hdrPS = Util::FileHelpers::ReadBoundedBinary(directory / "NativeHDRPS.dxil", kMaxShaderBytes);
+				pipeline.PS = { hdrPS.data(), hdrPS.size() };
+				DX::ThrowIfFailed(d3d12Device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(nativeHDRPipeline.put())));
+				// Separate pairs for scene encoding and compositing over cached PQ.
+				const D3D12_DESCRIPTOR_HEAP_DESC hdrHeap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kMaxBackBuffers * 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+				DX::ThrowIfFailed(d3d12Device->CreateDescriptorHeap(&hdrHeap, IID_PPV_ARGS(nativeHDRHeap.put())));
+			} catch (const std::exception& e) {
+				nativeHDRPipeline = nullptr;
+				nativeHDRHeap = nullptr;
+				logger::warn("[DX12SwapChain] Native HDR unavailable: {}", e.what());
+			}
+			if (nativeHDRPipeline) {
+				try {
+					CreateNativeFrameGenerationUI();
+				} catch (const std::exception& e) {
+					nativeFGUIPipeline = nullptr;
+					nativeFGUIHeap = nullptr;
+					nativeFGUIRoot = nullptr;
+					logger::warn("[DX12SwapChain] Falling back to D3D11 HDR UI conversion: {}", e.what());
+				}
+			}
+		}
+		const auto color = swapChainBufferWrapped->resource->GetDesc();
+		const auto history = CD3DX12_RESOURCE_DESC::Tex2D(format, color.Width, color.Height, 1, 1);
+		const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+		if (FAILED(d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &history, D3D12_RESOURCE_STATE_COPY_DEST,
+				nullptr, IID_PPV_ARGS(nativeLastWorld.put()))))
+			logger::warn("[DX12SwapChain] Continuity image unavailable");
+	} catch (const std::exception& e) {
+		logger::error("[DX12SwapChain] Native presentation initialization failed; retaining compatibility rendering: {}", e.what());
+		nativeScenePipeline = nullptr;
+		nativeSceneSrvHeap = nullptr;
+		nativeUiPipeline = nullptr;
+		nativeUiRoot = nullptr;
+		nativeUiSrvHeap = nullptr;
+		nativeUiRtvHeap = nullptr;
+	}
+}
+
+void DX12SwapChain::CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, bool menu)
+{
+	auto* ui = uiBufferWrapped->resource.get();
+	const auto rtv = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeUiRtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		INT(frameIndex), d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+	d3d12Device->CreateRenderTargetView(target, nullptr, rtv);
+	const D3D12_RESOURCE_BARRIER before[]{
+		CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+	};
+	commands->ResourceBarrier(UINT(std::size(before)), before);
+	if (menu) {
+		const auto readMenu = CD3DX12_RESOURCE_BARRIER::Transition(swapChainBufferWrapped->resource.get(),
+			D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		commands->ResourceBarrier(1, &readMenu);
+	}
+	DrawNativeFullscreen(commands, menu ? nativeMenuPipeline.get() : nativeUiPipeline.get(), nativeUiSrvHeap.get(),
+		nativeUiSrvHeap->GetGPUDescriptorHandleForHeapStart(), rtv);
+	if (menu) {
+		const auto releaseMenu = CD3DX12_RESOURCE_BARRIER::Transition(swapChainBufferWrapped->resource.get(),
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+		commands->ResourceBarrier(1, &releaseMenu);
+	}
+	const D3D12_RESOURCE_BARRIER after[]{
+		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+		CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)
+	};
+	commands->ResourceBarrier(UINT(std::size(after)), after);
+}
+
+void DX12SwapChain::BeginNativeSceneFrame(uint32_t frame)
+{
+	if (!HasNativeScenePresentation())
+		return;
+	const auto revision = State::NativePreviewRevision();
+	if (!pendingNativeScene || pendingNativeScene->frame != frame || pendingNativeScene->previewRevision != revision)
+		pendingNativeScene = NativeSceneImage{ .frame = frame, .previewRevision = revision };
+}
+
+void DX12SwapChain::CancelNativeSceneFrame()
+{
+	pendingNativeScene.reset();
+	lastWorldGeneration = 0;
+}
+
+void DX12SwapChain::SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous)
+{
+	if (!IsNativeSceneFramePending(frame))
+		return;
+	pendingNativeScene->generation = generation;
+	pendingNativeScene->cell = cell;
+	pendingNativeScene->continuous = continuous;
+}
+
+bool DX12SwapChain::CanReplayWorld(const NativeSceneImage& image) const
+{
+	// Bound by engine frames, including counter wrap. A replay never refreshes this timestamp.
+	constexpr uint32_t maxGap = 2;
+	const uint32_t age = image.frame - lastWorldFrame;
+	return nativeLastWorld && image.continuous && image.generation && image.generation == lastWorldGeneration &&
+		image.previewRevision == lastWorldPreviewRevision && image.cell && image.cell == lastWorldCell && age && age <= maxGap && worldReplays < maxGap;
+}
+
+bool DX12SwapChain::IsNativeSceneFramePending(uint32_t frame) const
+{
+	return pendingNativeScene && pendingNativeScene->frame == frame;
+}
+
+bool DX12SwapChain::PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
+	std::shared_ptr<const void> lease, bool validWorld)
+{
+	if (!IsNativeSceneFramePending(frame) || (pendingNativeScene->generation && !validWorld) || !color || !ready || !value || value == UINT64_MAX ||
+		ready->GetCompletedValue() == UINT64_MAX)
+		return false;
+	winrt::com_ptr<ID3D12Device> owner, fenceOwner;
+	if (FAILED(color->GetDevice(IID_PPV_ARGS(owner.put()))) ||
+		FAILED(ready->GetDevice(IID_PPV_ARGS(fenceOwner.put()))) ||
+		owner.get() != d3d12Device.get() || fenceOwner.get() != d3d12Device.get())
+		return false;
+	const auto desc = color->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !desc.Width || !desc.Height ||
+		desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+		return false;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ desc.Format };
+	if (FAILED(d3d12Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+		!(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
+		return false;
+	auto& image = *pendingNativeScene;
+	image.color.copy_from(color);
+	image.ready.copy_from(ready);
+	image.value = value;
+	image.lease = std::move(lease);
+	return true;
+}
+
+void DX12SwapChain::DrawNativeFullscreen(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline,
+	ID3D12DescriptorHeap* srvHeap, D3D12_GPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const HDRTransform* transform)
+{
+	ID3D12DescriptorHeap* heaps[]{ srvHeap };
+	commands->SetDescriptorHeaps(UINT(std::size(heaps)), heaps);
+	commands->SetGraphicsRootSignature(nativeUiRoot.get());
+	commands->SetPipelineState(pipeline);
+	commands->SetGraphicsRootDescriptorTable(0, srv);
+	if (transform)
+		commands->SetGraphicsRoot32BitConstants(1, sizeof(HDRTransform) / sizeof(float), transform, 0);
+	const D3D12_VIEWPORT viewport{ 0, 0, float(swapChainDesc.Width), float(swapChainDesc.Height), 0, 1 };
+	const D3D12_RECT rect{ 0, 0, LONG(swapChainDesc.Width), LONG(swapChainDesc.Height) };
+	commands->RSSetViewports(1, &viewport);
+	commands->RSSetScissorRects(1, &rect);
+	commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+	commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	commands->DrawInstanced(3, 1, 0, 0);
+}
+
+bool DX12SwapChain::PublishNativeHDRMenu(ID3D12Resource* scene, const HDRTransform& transform)
+{
+	pendingHDRMenu.reset();
+	if (!HasNativeHDRPresentation() || !scene || !globals::state || !nativeMenuUISeparate.value_or(false))
+		return false;
+	const auto desc = scene->GetDesc();
+	winrt::com_ptr<ID3D12Device> owner;
+	if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.Width != swapChainDesc.Width ||
+		desc.Height != swapChainDesc.Height || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
+		(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+		FAILED(scene->GetDevice(IID_PPV_ARGS(owner.put()))) || owner.get() != d3d12Device.get())
+		return false;
+
+	auto& menu = pendingHDRMenu.emplace();
+	menu.scene.copy_from(scene);
+	menu.transform = transform;
+	menu.frame = globals::state->frameCount;
+	menu.previewRevision = State::NativePreviewRevision();
+	return true;
+}
+
+void DX12SwapChain::CacheNativeWorld(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image)
+{
+	// Cache display-resolution color after FSR and before UI. Never pin a producer slot.
+	const auto copy = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	commands->ResourceBarrier(1, &copy);
+	commands->CopyResource(nativeLastWorld.get(), target);
+	const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+	commands->ResourceBarrier(1, &finish);
+	worldReplays = 0;
+	lastWorldFrame = image.frame;
+	lastWorldCell = image.cell;
+	lastWorldGeneration = image.generation;
+	lastWorldPreviewRevision = image.previewRevision;
+}
+
+void DX12SwapChain::DrawNativeHDR(ID3D12GraphicsCommandList* commands, ID3D12Resource* target,
+	ID3D12Resource* scene, const HDRTransform& transform, const NativeSceneImage* cache)
+{
+	// The engine's FP16 menu color and Scaleform may be written again only after
+	// the queue releases them to COMMON and the D3D11 interop wait has passed.
+	const auto sceneState = transform.inputPQ > 0.f ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
+	auto* ui = uiBufferWrapped->resource.get();
+	const auto step = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const INT offset = INT(frameIndex * 4 + (transform.inputPQ > 0.f ? 2 : 0));
+	const auto cpu = nativeHDRHeap->GetCPUDescriptorHandleForHeapStart();
+	const auto gpu = CD3DX12_GPU_DESCRIPTOR_HANDLE(nativeHDRHeap->GetGPUDescriptorHandleForHeapStart(), offset, step);
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MipLevels = 1;
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	d3d12Device->CreateShaderResourceView(ui, &view, CD3DX12_CPU_DESCRIPTOR_HANDLE(cpu, offset, step));
+	view.Format = scene ? scene->GetDesc().Format : DXGI_FORMAT_R16G16B16A16_FLOAT;
+	d3d12Device->CreateShaderResourceView(scene, &view, CD3DX12_CPU_DESCRIPTOR_HANDLE(cpu, offset + 1, step));
+
+	const auto rtv = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeUiRtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		INT(frameIndex), d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+	d3d12Device->CreateRenderTargetView(target, nullptr, rtv);
+	D3D12_RESOURCE_BARRIER barriers[3]{
+		CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+	};
+	const UINT count = scene ? 3u : 2u;
+	if (scene)
+		barriers[2] = CD3DX12_RESOURCE_BARRIER::Transition(scene, sceneState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	commands->ResourceBarrier(count, barriers);
+	DrawNativeFullscreen(commands, nativeHDRPipeline.get(), nativeHDRHeap.get(), gpu, rtv, &transform);
+	for (UINT i = 0; i < count; ++i)
+		std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+	if (cache) {
+		commands->ResourceBarrier(count - 1, barriers + 1);
+		CacheNativeWorld(commands, target, *cache);
+	} else {
+		commands->ResourceBarrier(count, barriers);
+	}
+}
+
+void DX12SwapChain::RecordNativeHDRWorld(ID3D12GraphicsCommandList* commands, ID3D12Resource* target,
+	const NativeSceneImage& image, HDRTransform transform)
+{
+	auto& upscaling = globals::features::upscaling;
+	if (image.color && image.ready && image.ready->GetCompletedValue() != UINT64_MAX &&
+		SUCCEEDED(commandQueue->Wait(image.ready.get(), image.value))) {
+		const bool cache = nativeLastWorld && image.generation && image.cell;
+		const bool externalUI = upscaling.ShouldUseFrameGenerationThisFrame() && !upscaling.UsesDLSSGFrameGen();
+		transform.skipUI = (cache || externalUI) ? 1.f : 0.f;
+		DrawNativeHDR(commands, target, image.color.get(), transform, cache ? &image : nullptr);
+		if (!cache)
+			lastWorldGeneration = 0;
+		if (!cache || externalUI)
+			return;
+	} else {
+		upscaling.frameGenerationPrepared = false;
+		if (!CanReplayWorld(image)) {
+			lastWorldGeneration = 0;
+			transform.blackBackground = 1.f;
+			DrawNativeHDR(commands, target, nullptr, transform);
+			return;
+		}
+		++worldReplays;
+	}
+
+	// Compose live UI over the HUD-free display image. The history never retains
+	// Scaleform, even on a replay while the producer has no image available.
+	transform.inputPQ = 1.f;
+	transform.skipUI = 0.f;
+	DrawNativeHDR(commands, target, nativeLastWorld.get(), transform);
+}
+
+void DX12SwapChain::RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image)
+{
+	const auto rtv = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeUiRtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		INT(frameIndex), d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+	d3d12Device->CreateRenderTargetView(target, nullptr, rtv);
+	const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	commands->ResourceBarrier(1, &begin);
+	if (image.color && image.ready && image.ready->GetCompletedValue() != UINT64_MAX &&
+		SUCCEEDED(commandQueue->Wait(image.ready.get(), image.value))) {
+		const auto step = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const auto cpu = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetCPUDescriptorHandleForHeapStart(), INT(frameIndex * 2), step);
+		const auto gpu = CD3DX12_GPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetGPUDescriptorHandleForHeapStart(), INT(frameIndex * 2), step);
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = image.color->GetDesc().Format;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MipLevels = 1;
+		d3d12Device->CreateShaderResourceView(image.color.get(), &view, cpu);
+		const auto read = CD3DX12_RESOURCE_BARRIER::Transition(image.color.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		commands->ResourceBarrier(1, &read);
+		DrawNativeFullscreen(commands, nativeScenePipeline.get(), nativeSceneSrvHeap.get(), gpu, rtv);
+		const auto release = CD3DX12_RESOURCE_BARRIER::Transition(image.color.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+		commands->ResourceBarrier(1, &release);
+		if (nativeLastWorld && image.generation && image.cell) {
+			CacheNativeWorld(commands, target, image);
+			return;
+		}
+		lastWorldGeneration = 0;
+	} else if (CanReplayWorld(image)) {
+		++worldReplays;
+		// Previous color is for display only. Never feed it into FG, FSR or reconstruction.
+		globals::features::upscaling.frameGenerationPrepared = false;
+		const D3D12_RESOURCE_BARRIER copy[]{
+			CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+			CD3DX12_RESOURCE_BARRIER::Transition(nativeLastWorld.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)
+		};
+		commands->ResourceBarrier(UINT(std::size(copy)), copy);
+		commands->CopyResource(target, nativeLastWorld.get());
+		const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(nativeLastWorld.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+		commands->ResourceBarrier(1, &finish);
+		return;
+	} else {
+		lastWorldGeneration = 0;
+		// Missing or stale world data must never expose baseline raster color.
+		globals::features::upscaling.frameGenerationPrepared = false;
+		constexpr float unavailable[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+		commands->ClearRenderTargetView(rtv, unavailable, 0, nullptr);
+	}
+	const auto end = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+	commands->ResourceBarrier(1, &end);
 }
 
 DXGISwapChainProxy* DX12SwapChain::GetSwapChainProxy()
@@ -389,6 +870,24 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 			height = static_cast<UINT>(std::max(1L, client.bottom));
 	}
 
+	if (HasNativeUIComposition()) {
+		// Resize may replace the UI SRV and RTV heaps; retire both API timelines first.
+		const auto uiDone = interopFence.Next();
+		DX::ThrowIfFailed(d3d11Context->Signal(interopFence.fence11.get(), uiDone));
+		d3d11Context->Flush();
+		DX::ThrowIfFailed(commandQueue->Wait(interopFence.fence12.get(), uiDone));
+		const auto presentDone = interopFence.Next();
+		DX::ThrowIfFailed(commandQueue->Signal(interopFence.fence12.get(), presentDone));
+		if (!interopFence.CpuWait(presentDone, kFrameFenceTimeoutMs))
+			return DXGI_ERROR_WAS_STILL_DRAWING;
+		CancelNativeSceneFrame();
+		for (auto& image : inFlightNativeScenes)
+			image.reset();
+		pendingHDRMenu.reset();
+		for (auto& menu : inFlightHDRMenus)
+			menu.reset();
+	}
+
 	// These references are to FidelityFX replacement buffers. They must not keep
 	// the old generation alive across the provider's resize, and must be refreshed
 	// before CS records another copy.
@@ -423,6 +922,12 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 	if (wrappedResourcesChanged)
 		RecreateWrappedResources(resizedDesc);
 	swapChainDesc = resizedDesc;
+	auto& hdr = globals::features::hdrDisplay;
+	if (wrappedResourcesChanged && hdr.loaded && HasNativeScenePresentation() && !HasNativeHDRPresentation()) {
+		std::scoped_lock lock(hdr.settingsMutex);
+		hdr.HoldHDROffWithoutHDRSwapChain();
+		SetColorSpace(false);
+	}
 
 	for (UINT i = 0; i < backBufferCount; i++) {
 		DX::ThrowIfFailed(swapChain->GetBuffer(i, IID_PPV_ARGS(swapChainBuffers[i].put())));
@@ -437,6 +942,9 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	auto& upscaling = globals::features::upscaling;
 	auto* ui = globals::game::ui;
 	const bool presenting = !(Flags & DXGI_PRESENT_TEST);
+	if (!presenting && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		return swapChain->Present(SyncInterval, Flags);
+	ZoneNamedN(presentZone, "DX12SwapChain::PresentImpl", true);
 	const bool worldRendered = globals::state->worldRenderedThisFrame;
 	const bool loadingScreen = presenting && !worldRendered && ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
 	if (presenting && lastPresentWasLoadingScreen && worldRendered && ui) {
@@ -445,21 +953,49 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			// The outgoing world can reach the proxy before the first black fade is drawn.
 			constexpr float black[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
 			d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, black);
+			if (pendingHDRMenu)
+				pendingHDRMenu->transform.blackBackground = 1.f;
+			if (pendingNativeScene)
+				pendingNativeScene = NativeSceneImage{ .frame = pendingNativeScene->frame, .previewRevision = pendingNativeScene->previewRevision };
 			upscaling.frameGenerationPrepared = false;
 		}
 	}
 
-	// Scale UI brightness BEFORE fence sync so the D3D11 UIBrightnessCS dispatch
-	// is covered by the D3D11→D3D12 fence. Without this, FidelityFX may read
-	// uiBufferWrapped on D3D12 before the PQ encoding completes on D3D11.
-	// Only runs when HDR Display feature is loaded (UIBrightnessCS may not exist otherwise)
+	// Do not convert Scaleform to the FG UI transfer function when this frame
+	// will display a replay or a compatibility view with a live overlay.
+	if (pendingHDRMenu && pendingHDRMenu->frame != globals::state->frameCount)
+		pendingHDRMenu.reset();
+	if (pendingHDRMenu || (pendingNativeScene && (!pendingNativeScene->color || !globals::game::graphicsState ||
+			pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount() ||
+			pendingNativeScene->previewRevision != State::NativePreviewRevision())))
+		upscaling.frameGenerationPrepared = false;
+
 	auto* hdr = globals::features::hdrDisplay.loaded ? &globals::features::hdrDisplay : nullptr;
-	if (hdr)
+	const bool isHDR = hdr && hdr->settings.enableHDR;
+	const bool nativeHDR = isHDR && HasNativeHDRPresentation();
+	const bool nativeFGUI = nativeHDR && nativeFGUIPipeline && !useDLSSG && !upscaling.UsesDLSSGFrameGen() &&
+		pendingNativeScene && pendingNativeScene->color && upscaling.ShouldUseFrameGenerationThisFrame();
+	// The fallback must finish before the shared D3D11 signal. On the native
+	// path, leave Scaleform in gamma until the final world lease is accepted.
+	if (hdr && !nativeFGUI)
 		hdr->ScaleUIBrightnessForFG();
 
 	globals::features::screenshotFeature.ProcessCaptureRequest();
 
-	bool isHDR = hdr && hdr->settings.enableHDR;
+	HDRTransform worldTransform;
+	if (nativeHDR) {
+		worldTransform.paperWhite = static_cast<float>(hdr->settings.hdrPaperWhite);
+		worldTransform.peakNits = static_cast<float>(hdr->settings.hdrPeakNits);
+		worldTransform.uiBrightness = hdr->settings.hdrUIBrightness;
+		if (lastWorldPaperWhite != worldTransform.paperWhite) {
+			lastWorldGeneration = 0;
+			lastWorldPaperWhite = worldTransform.paperWhite;
+		}
+	}
+	if (isHDR != lastWorldHDR) {
+		lastWorldGeneration = 0;
+		lastWorldHDR = isHDR;
+	}
 
 	// Wait for D3D11 to finish (includes ApplyHDR scene encoding AND UIBrightnessCS)
 	const uint64_t d3d11SignalValue = interopFence.Next();
@@ -468,8 +1004,10 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	// New frame, reset
 	if (frameFenceValues[frameIndex]) {
+		ZoneScopedN("DX12SwapChain::WaitForBackBuffer");
 		DWORD waitError = 0;
 		const auto outcome = interopFence.CpuWaitOutcome(frameFenceValues[frameIndex], kFrameFenceTimeoutMs, &waitError);
+		TracyPlot("DX12.Present.BackBufferTimeout", int64_t(outcome == SharedFence::WaitOutcome::kTimeout));
 		if (outcome == SharedFence::WaitOutcome::kTimeout) {
 			static bool timeoutLogged = false;
 			if (!std::exchange(timeoutLogged, true))
@@ -479,6 +1017,43 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		if (outcome == SharedFence::WaitOutcome::kFailed)
 			return waitError ? HRESULT_FROM_WIN32(waitError) : DXGI_ERROR_DEVICE_REMOVED;
 	}
+	// The prior slot's scene lease and descriptor can be reused only after its present fence.
+	inFlightNativeScenes[frameIndex].reset();
+	auto& hdrMenu = inFlightHDRMenus[frameIndex];
+	hdrMenu = std::exchange(pendingHDRMenu, std::nullopt);
+	if (hdrMenu && hdrMenu->previewRevision != State::NativePreviewRevision())
+		hdrMenu->transform.blackBackground = 1.f;
+	// A menu may open after pre-upscale. An already captured movie/menu owns
+	// this present, including a close event between the UI draw and presentation.
+	const bool menu = HasNativeScenePresentation() && (hdrMenu || upscaling.IsNativeCompatibilityView());
+	// HDR output and its fallback already contain menu UI. If HDR was requested
+	// but its resources are unavailable, the UI redirect can still be separate.
+	const bool overlaySeparate = menu ? nativeMenuUISeparate.value_or(!isHDR) : !isHDR;
+	const bool hdrMenuComposite = menu && overlaySeparate && nativeHDR;
+	const bool nativeMenu = menu && overlaySeparate && (hdrMenuComposite || nativeMenuPipeline);
+	const bool nativeScene = HasNativeScenePresentation() && pendingNativeScene.has_value() && !menu;
+	if (nativeScene) {
+		if (!globals::game::graphicsState || pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount() ||
+			pendingNativeScene->previewRevision != State::NativePreviewRevision()) {
+			pendingNativeScene = NativeSceneImage{};
+			upscaling.frameGenerationPrepared = false;
+		}
+		inFlightNativeScenes[frameIndex] = std::exchange(pendingNativeScene, std::nullopt);
+		if (!inFlightNativeScenes[frameIndex]->color)
+			upscaling.frameGenerationPrepared = false;
+	} else {
+		CancelNativeSceneFrame();
+		if (menu)
+			upscaling.frameGenerationPrepared = false;
+	}
+#ifdef TRACY_ENABLE
+	if (presenting && globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative) {
+		const auto& image = inFlightNativeScenes[frameIndex];
+		TracyPlot("DX12.Present.WorldRendered", int64_t(worldRendered));
+		TracyPlot("DX12.Present.SceneFrame", image && image->color ? int64_t(image->frame) : int64_t(-1));
+		TracyPlot("DX12.Present.FGPrepared", int64_t(upscaling.frameGenerationPrepared));
+	}
+#endif
 	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
 	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
 	ReleaseRetiredDLSSGInputCopies();
@@ -492,23 +1067,39 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		// copy/present rather than pass a null resource to D3D12.
 		if (!realSwapChain)
 			return DXGI_ERROR_DEVICE_REMOVED;
-		{
-			const D3D12_RESOURCE_BARRIER barriers[] = {
-				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)
-			};
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+		const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+		commandLists[frameIndex]->ResourceBarrier(1, &begin);
+		if (hdrMenuComposite) {
+			// A late menu open can precede its first FP16 draw. Show live UI on
+			// black instead of sampling a retained world or stale menu model.
+			worldTransform.blackBackground = 1.f;
+			DrawNativeHDR(commandLists[frameIndex].get(), realSwapChain,
+				hdrMenu ? hdrMenu->scene.get() : nullptr, hdrMenu ? hdrMenu->transform : worldTransform);
+		} else if (nativeMenu) {
+			CompositeNativeUI(commandLists[frameIndex].get(), realSwapChain, true);
+		} else if (nativeScene) {
+			if (nativeHDR)
+				RecordNativeHDRWorld(commandLists[frameIndex].get(), realSwapChain, *inFlightNativeScenes[frameIndex], worldTransform);
+			else
+				RecordNativeScene(commandLists[frameIndex].get(), realSwapChain, *inFlightNativeScenes[frameIndex]);
+		} else {
+			const auto read = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			commandLists[frameIndex]->ResourceBarrier(1, &read);
+			commandLists[frameIndex]->CopyResource(realSwapChain, fakeSwapChain);
+			const auto release = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+			commandLists[frameIndex]->ResourceBarrier(1, &release);
 		}
+		if (!nativeMenu && overlaySeparate && HasNativeUIComposition() && !upscaling.ShouldUseFrameGenerationThisFrame())
+			CompositeNativeUI(commandLists[frameIndex].get(), realSwapChain);
+		const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+		commandLists[frameIndex]->ResourceBarrier(1, &finish);
+	}
 
-		commandLists[frameIndex]->CopyResource(realSwapChain, fakeSwapChain);
-
-		{
-			const D3D12_RESOURCE_BARRIER barriers[] = {
-				CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-				CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)
-			};
-			commandLists[frameIndex]->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
-		}
+	// A late menu, failed producer fence or replay needs the original gamma UI.
+	const bool convertFGUI = nativeFGUI && nativeScene && upscaling.ShouldUseFrameGenerationThisFrame();
+	if (convertFGUI) {
+		worldTransform.tweenMenu = ui && ui->IsMenuOpen(RE::TweenMenu::MENU_NAME) ? 1.f : 0.f;
+		EncodeNativeFrameGenerationUI(commandLists[frameIndex].get(), worldTransform);
 	}
 
 	if (useDLSSG) {
@@ -535,7 +1126,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	} else {
 		if constexpr (WithAntiLag2)
 			PublishAntiLag2SwapChainData();
-		upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR);
+		ZoneScopedN("DX12SwapChain::FidelityFXPresent");
+		upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR, convertFGUI);
 	}
 
 	DX::ThrowIfFailed(commandLists[frameIndex]->Close());
@@ -545,6 +1137,23 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	ID3D12CommandList* commandListsToExecute[] = { commandLists[frameIndex].get() };
 	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
+	// The swap chain may enqueue a copy on registration. Submit PQ writes
+	// first, leaving FG preparation on the original graphics command list.
+	if (convertFGUI)
+		upscaling.fidelityFX.RegisterFrameGenerationUI(upscaling.fidelityFX.isFrameGenActive);
+	if (nativeScene || upscaling.fidelityFX.HasNativeFrameGenerationLease()) {
+		// Release the producer slot as soon as the scene draw retires, not on
+		// back-buffer reuse. Primary visibility slots may otherwise stay
+		// leased while the next mandatory NC publication waits for a slot.
+		const auto sceneDone = interopFence.Next();
+		const HRESULT hr = commandQueue->Signal(interopFence.fence12.get(), sceneDone);
+		frameFenceValues[frameIndex] = SUCCEEDED(hr) ? sceneDone : UINT64_MAX;
+		if (nativeScene)
+			DX12Native::RetireAfterFences(std::exchange(inFlightNativeScenes[frameIndex], std::nullopt), d3d12Device,
+				{ DX12Native::FencePoint(interopFence.fence12.get(), frameFenceValues[frameIndex]) });
+		upscaling.fidelityFX.RetireNativeFrameGeneration(interopFence.fence12.get(), frameFenceValues[frameIndex]);
+		DX::ThrowIfFailed(hr);
+	}
 	if constexpr (WithAntiLag2)
 		MarkAntiLag2EndOfFrame();
 
@@ -553,8 +1162,12 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		upscaling.streamlineDX12.EmitPCLMarker(sl::PCLMarker::ePresentStart);
 	}
 
-	// Present the frame
-	DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+	{
+		ZoneScopedN("DX12SwapChain::DXGIPresent");
+		const HRESULT result = swapChain->Present(SyncInterval, Flags);
+		TracyPlot("DX12.Present.Result", int64_t(result));
+		DX::ThrowIfFailed(result);
+	}
 	if (presenting)
 		lastPresentWasLoadingScreen = loadingScreen;
 
@@ -738,6 +1351,8 @@ void DX12SwapChain::SetColorSpace(bool enableHDR)
 
 void DX12SwapChain::ClearUIBuffer()
 {
+	pendingHDRMenu.reset();
+	nativeMenuUISeparate.reset();
 	if (!uiBufferWrapped)
 		return;
 
@@ -853,8 +1468,11 @@ DX12SwapChain::BlurResources DX12SwapChain::GetBlurResources() const
 	return res;
 }
 
+
 void DX12SwapChain::CreateSharedResources()
 {
+	if (globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative)
+		return; // Full Native FG leases NC's depth and motion directly.
 	auto renderer = globals::game::renderer;
 
 	// Create depth buffer

@@ -39,6 +39,7 @@ public:
 	};
 
 	Settings settings;
+	bool nativeDiffusionEnabled = true;
 
 	float CharacterLightingStrengthOriginal = -1.0f;
 

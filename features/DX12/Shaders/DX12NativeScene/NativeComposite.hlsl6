@@ -1,0 +1,203 @@
+#include "Common/NativeGeometryABI.hlsli"
+#include "Common/NativePrimaryVisibilityABI.hlsli"
+#include "NativeFrameInputs.hlsli"
+
+Texture2D<float4> DiffuseTextures[] : register(t0, space1);
+SamplerState DiffuseSampler : register(s0);
+ByteAddressBuffer DiffuseReady : register(t0, space2);
+ByteAddressBuffer EffectTiles : register(t0, space4);
+RWByteAddressBuffer ReconstructedLighting : register(u0);
+RWByteAddressBuffer RawRadiance : register(u6);
+RWTexture2D<float4> Diagnostic : register(u1);
+RWTexture2D<float> UpscaleDepth : register(u2);
+RWTexture2D<float> UpscaleReactive : register(u4);
+RWTexture2D<float> UpscaleComposition : register(u5);
+RWByteAddressBuffer NativeExposure : register(u35);
+
+#include "NativeCompositionShared.hlsli"
+#include "NativeSkinDiffusion.hlsli"
+
+// Fold the current material, optical layers, emission and atmosphere into
+// filtered radiance before any particle reads the undistorted world image.
+[numthreads(8, 8, 1)]
+void CompositeNativeLighting(uint3 threadID : SV_DispatchThreadID)
+{
+    const uint2 pixel = threadID.xy;
+    if (any(pixel >= Size)) return;
+    const uint index = pixel.y * Size.x + pixel.x;
+    [branch] if (CompactSkinPass())
+    {
+        float3 view;
+        const uint4 center = CompactSkinRecord(pixel, view);
+        if (!IsDiffuseSkin(center)) return;
+        const float3 diffuse = DiffuseNativeSkin(pixel, center);
+        const float4 fog = CompactSkinAtmosphere(pixel, view);
+        const float3 color = (diffuse + UnpackRadiance(center.y)) * saturate(fog.w) + fog.rgb;
+        if (all(isfinite(color))) Diagnostic[pixel] = float4(FiniteRadiance(color), 1.0f);
+        return;
+    }
+    const uint4 light = ReconstructedLighting.Load4(index * kPrimaryVisibilityRecordBytes);
+    const uint address = index * kNativeRawGuideBytes;
+    NativeRadiance r = (NativeRadiance)0;
+    // The guide state occupies byte 16. The separate composition word
+    // follows the packed motion and weight block.
+    const uint composition = RawRadiance.Load(address + kNativeCompositionOffset);
+    DecodeNativeComposition(r, uint4(composition, RawRadiance.Load3(address + 20u)), RawRadiance.Load4(address + 32u));
+    [branch] if (IsDiffuseSkin(light))
+    {
+        r.transmitted = r.transmittedWeight = 0.0f;
+        r.direct = DiffuseNativeSkin(pixel, light);
+        r.directSpecular = UnpackRadiance(light.y);
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
+        return;
+    }
+    r.direct = UnpackRadiance(light.x);
+    r.indirect = UnpackRadiance(light.y);
+    r.reflected = UnpackRadiance(light.z);
+    // Successful Ray Regeneration lobes already include material modulation.
+    if ((light.w & 4u) != 0u) r.indirectWeight = 1.0f;
+    if ((light.w & 8u) != 0u) r.reflectedWeight = 1.0f;
+    Diagnostic[pixel] = float4(CompositeNativeRadiance(r), 1.0f);
+}
+
+float StripEdge(float2 a, float2 b)
+{
+    return a.x * b.y - a.y * b.x;
+}
+
+// A perspective-correct strip uses two triangles with a shared diagonal.
+// The far cross-section belongs to the following segment only.
+bool StripTriangle(float2 p, float2 a, float2 b, float2 c, out float2 uv)
+{
+    const float area = StripEdge(b - a, c - a);
+    uv = 0.0f;
+    if (abs(area) < 1e-5f) return false;
+    uv = float2(StripEdge(p - a, c - a), StripEdge(b - a, p - a)) / area;
+    return all(uv >= 0.0f) && uv.x + uv.y <= 1.0f;
+}
+
+bool SampleStrip(uint address, float2 p, out float2 uv, out float depth, inout float4 tint, out float2 extent)
+{
+    const float4 a = asfloat(EffectTiles.Load4(address + 88u));
+    const float4 b = asfloat(EffectTiles.Load4(address + 104u));
+    const float4 z = asfloat(EffectTiles.Load4(address + 120u));
+    depth = 0.0f;
+    extent = 1.0f;
+    if (!StripTriangle(p, a.xy, a.zw, b.xy, uv))
+    {
+        if (!StripTriangle(p, b.zw, b.xy, a.zw, uv)) return false;
+        uv = 1.0f - uv;
+    }
+    if (uv.y >= 1.0f) return false;
+    const float diagonal = uv.x + uv.y - 1.0f;
+    const float4 weights = float4(max(-diagonal, 0.0f), min(uv.x, 1.0f - uv.y),
+        min(uv.y, 1.0f - uv.x), max(diagonal, 0.0f));
+    depth = dot(z, weights);
+    const float4 perspective = weights * asfloat(EffectTiles.Load4(address + 136u));
+    uv = (perspective.yz + perspective.w) / max(dot(perspective, float4(1, 1, 1, 1)), 1e-10f);
+    tint = lerp(tint, asfloat(EffectTiles.Load4(address + 152u)), uv.y);
+    extent = float2(lerp(length(a.zw - a.xy), length(b.zw - b.xy), uv.y),
+        0.5f * length(b.xy + b.zw - a.xy - a.zw));
+    return true;
+}
+
+// Particles have no persistent triangle identity. Composite them after native
+// reconstruction and publish coverage to the upscaler before exposure metering.
+[numthreads(8, 8, 1)]
+void CompositeNativeParticles(uint3 threadID : SV_DispatchThreadID)
+{
+    const uint2 pixel = threadID.xy;
+    if (any(pixel >= Size) || Padding.z == 0u) return;
+    const uint2 tile = pixel / Padding.z;
+    const uint2 list = EffectTiles.Load2(Padding.x + (tile.y * Padding.y + tile.x) * 8u);
+    if (list.y == 0u) return;
+    float4 color = Diagnostic[pixel];
+    const float sceneDepth = UpscaleDepth[pixel];
+    const float2 ndc = ((float2(pixel) + 0.5f) / float2(Size)) * float2(2, -2) + float2(-1, 1);
+    const float4 scene = mul(InverseProjection, float4(ndc, sceneDepth, 1.0f));
+    float coverage = 0.0f;
+    [loop] for (uint i = 0u; i < list.y; ++i)
+    {
+        const uint address = EffectTiles.Load(list.x + 4u * i);
+        const float4 rect = asfloat(EffectTiles.Load4(address));
+        const uint4 params = EffectTiles.Load4(address + 72u);
+        const float2 rotation = asfloat(params.xy);
+        const uint4 info = EffectTiles.Load4(address + 16u);
+        const uint2 palette = EffectTiles.Load2(address + 64u);
+        float4 tint = asfloat(EffectTiles.Load4(address + 32u));
+        float depth = asfloat(info.x);
+        float2 extent = 2.0f * rect.zw;
+        float2 uv;
+        if ((palette.y & 64u) != 0u)
+        {
+            if (!SampleStrip(address, float2(pixel) + 0.5f, uv, depth, tint, extent)) continue;
+        }
+        else
+        {
+            const float2 delta = float2(pixel) + 0.5f - rect.xy;
+            const float2 local = float2(dot(delta, rotation), dot(delta, float2(-rotation.y, rotation.x)));
+            uv = local / extent + 0.5f;
+            if (any(uv < 0.0f) || any(uv >= 1.0f)) continue;
+        }
+        if ((GuideFlags & 2u) != 0u ? depth < sceneDepth : depth > sceneDepth) continue;
+        float4 texel = 1.0f;
+        if ((palette.y & 16u) == 0u)
+        {
+            NativeGeometrySurface surface = (NativeGeometrySurface)0;
+            surface.materialIndex = info.z;
+            surface.clampMode = (palette.y >> 2u) & 3u;
+            const float4 transform = asfloat(EffectTiles.Load4(address + 48u));
+            if (!NativeTextureReady(surface.materialIndex)) continue;
+            uint width, height;
+            DiffuseTextures[NonUniformResourceIndex(info.z)].GetDimensions(width, height);
+            const float2 footprint = float2(width, height) * abs(transform.xy) / max(extent, 1.0f);
+            const float mip = log2(max(1.0f, max(footprint.x, footprint.y)));
+            if (!SampleSourceDiffuseLevel(surface, uv * transform.xy + transform.zw, mip, texel)) continue;
+        }
+        const float4 shaded = NativeEffectColor(texel, tint, palette.x, palette.y & 3u);
+        if (!NativeAlphaPass(saturate(shaded.a), float(params.w & 255u) / 255.0f, params.w >> 8u)) continue;
+        const float softDepth = asfloat(params.z) > 0.0f ? asfloat(params.z) : asfloat(info.y) * 0.25f;
+        const float4 particleView = mul(InverseProjection, float4(ndc, depth, 1.0f));
+        const float z = abs(particleView.z) / max(abs(particleView.w), 1e-6f);
+        const float fade = abs(scene.w) < 1e-6f ? 1.0f :
+            saturate((abs(scene.z / scene.w) - z) / max(softDepth, 0.01f));
+        const float alpha = saturate(shaded.a) * fade;
+        if ((palette.y & 32u) != 0u)
+        {
+            // Displace a stable pre-effect image, with the original depth test
+            // repeated at the displaced pixel to prevent foreground smearing.
+            const float2 gradient = texel.rg * 2.0f - 1.0f;
+            const float2 displacement = float2(dot(gradient, float2(rotation.x, -rotation.y)), dot(gradient, rotation.yx));
+            const int2 offset = int2(round(displacement * min(12.0f, min(rect.z, rect.w) * 0.1f)));
+            const int2 sampleAt = clamp(int2(pixel) + offset, int2(0, 0), int2(Size) - 1);
+            const float displacedDepth = UpscaleDepth[sampleAt];
+            if ((GuideFlags & 2u) != 0u ? depth < displacedDepth : depth > displacedDepth) continue;
+            const uint sceneIndex = max(DiffuseCount, 1u);
+            const float3 displaced = DiffuseTextures[sceneIndex].Load(int3(sampleAt, 0)).rgb;
+            color.rgb = lerp(color.rgb, displaced, alpha);
+            coverage += (1.0f - coverage) * alpha;
+            continue;
+        }
+        const float3 toParticle = mul((float3x3)InverseView, particleView.xyz / max(abs(particleView.w), 1e-6f));
+        const float radialDistance = length(toParticle);
+        const float4 fog = NativeAtmosphere(radialDistance, toParticle.z / max(radialDistance, 1e-6f));
+        const float3 rgb = max(shaded.rgb, 0.0f) * fog.w;
+        const bool additive = info.w != 0u && ((info.w - 1u) >> 4u) == 0u;
+        const float3 source = additive ? rgb : rgb + fog.rgb;
+        // A black ONE/ONE texel leaves the image untouched. The temporal
+        // mask must not mark the entire moving quad as new content.
+        const float3 before = color.rgb;
+        color.rgb = info.w == 1u ? before + source * fade : NativeBlend(source, before, alpha, info.w);
+        const float3 deltaRGB = abs(color.rgb - before);
+        const float visible = saturate(max(deltaRGB.r, max(deltaRGB.g, deltaRGB.b)));
+        coverage += (1.0f - coverage) * visible;
+    }
+    if (coverage > 0.0f)
+    {
+        Diagnostic[pixel] = float4(FiniteRadiance(color.rgb), color.a);
+        UpscaleReactive[pixel] = max(UpscaleReactive[pixel], coverage);
+        UpscaleComposition[pixel] = max(UpscaleComposition[pixel], coverage);
+    }
+}
+
+#include "NativeCompositeExposure.hlsli"

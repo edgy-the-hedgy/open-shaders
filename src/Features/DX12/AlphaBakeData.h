@@ -1,7 +1,7 @@
 #pragma once
-
 #include "ReferencePlacement.h"
-
+#include "NativeCasterSource.h"
+#include "../NativeGeometry/NativeGeometryData.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -15,6 +15,7 @@ namespace DX12
 		std::vector<uint8_t> vertices;
 		std::vector<uint16_t> indices;
 		uint32_t vertexCount = 0, stride = 0;
+		NativeGeometry::AttributeLayout attributes;
 	};
 
 	struct AlphaBakeMaterial
@@ -25,6 +26,7 @@ namespace DX12
 		uint32_t comparison = 0, clampMode = 3;
 		uint32_t uvOffset = 0, colorOffset = 0;
 		bool vertexAlpha = false;
+		bool operator==(const AlphaBakeMaterial&) const = default;
 	};
 
 	struct AlphaBakeInput
@@ -34,7 +36,9 @@ namespace DX12
 		std::array<float, 12> transform{};
 		AlphaBakeMaterial material;
 		bool primaryReceiver = true, shadowCaster = true;
+		NativeGeometry::MaterialSource renderingMaterial;
 		ReferencePlacement source;
+		CasterSource casterSource{};
 	};
 
 	struct AlphaBakeStats

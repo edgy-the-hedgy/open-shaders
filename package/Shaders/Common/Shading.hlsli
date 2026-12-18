@@ -72,13 +72,8 @@ float3x3 ReconstructTBN(float3 worldPos, float3 worldNormal, float2 uv)
 	return float3x3(tangent, bitangent, normalize(worldNormal));
 }
 
-float3 CalculateNormalFromHeight(float height, float heightScale, float2 uv)
+float3 CalculateNormalFromHeightGradient(float dHdx, float dHdy, float heightScale, float2 dUVdx, float2 dUVdy)
 {
-	float dHdx = ddx(height);
-	float dHdy = ddy(height);
-	float2 dUVdx = ddx(uv);
-	float2 dUVdy = ddy(uv);
-
 	float det = dUVdx.x * dUVdy.y - dUVdx.y * dUVdy.x;
 	if (abs(det) < EPSILON_DIVISION) {
 		return float3(0, 0, 1);  // Avoid division by zero (abs keeps valid mirrored-UV dets)
@@ -88,6 +83,11 @@ float3 CalculateNormalFromHeight(float height, float heightScale, float2 uv)
 	float dHdy_Tex = (dHdy * dUVdx.x - dHdx * dUVdy.x) / det;
 	float3 normal = float3(-dHdx_Tex, -dHdy_Tex, 0);
 	return normal * heightScale + float3(0, 0, 1);
+}
+
+float3 CalculateNormalFromHeight(float height, float heightScale, float2 uv)
+{
+	return CalculateNormalFromHeightGradient(ddx(height), ddy(height), heightScale, ddx(uv), ddy(uv));
 }
 
 #endif  // __SHADING_HLSLI__

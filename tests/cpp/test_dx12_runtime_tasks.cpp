@@ -1,20 +1,36 @@
+#include "Features/NativeRays/RadianceHistoryPolicy.h"
+#include "Features/NativeRays/SamplingPolicy.h"
+#include "Features/NativeRays/RadianceCachePolicy.h"
+#include "Features/NativeMaterials/MaterialBindings.h"
+#include "Features/NativeRays/LightGrid.h"
 #include "../../package/Shaders/Common/NativeGeometryMasks.hlsli"
+#include "../../package/Shaders/Common/NativeGeometryABI.hlsli"
+#include "../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
+#include "../../package/Shaders/Common/NativeParallaxStability.hlsli"
+#include "Features/DX12/NativeProjectionPolicy.h"
+#include "Features/NativeGeometry/NativeGeometryData.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/DX12/AccelerationBatchPolicy.h"
 #include "Features/DX12/AdaptiveWorkloadBudget.h"
 #include "Features/DX12/AlphaBakePolicy.h"
 #include "Features/DX12/CharacterTopologyPolicy.h"
+#include "Features/NativeGeometry/CharacterReconciliation.h"
+#include "Features/NativeGeometry/NativePlacementPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
+#include "Features/NativeComposite/NativeCompositeTypes.h"
+#include "Features/DX12/NativeCameraPolicy.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DX12/FullShadowLightConsolidation.h"
 #include "Features/DX12/GeometryEquivalencePolicy.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
+#include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/NativeLightPublication.h"
 #include "Features/DX12/NativeWorldClusterPolicy.h"
 #include "Features/DX12/SpatialGrid.h"
 #include "Features/DX12/TilePreparationPolicy.h"
 #include "Features/NativeLLF/NativeLightDeliveryPolicy.h"
+#include "Features/NativeTextures/TextureSourcePolicy.h"
 #include "Features/NativeLLF/NativeLightMetadataPolicy.h"
 #include "Features/NativeLLF/NativeLightSpatialPolicy.h"
 #include "Utils/ParticleLightMath.h"
@@ -48,6 +64,122 @@ namespace
 	}
 }
 
+TEST_CASE("NativeComposite rejects old frames and invalidates resource generations", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	FrameTracker tracker;
+	const auto generation = tracker.Generation();
+	CHECK(tracker.CanPublish({ 10, generation }));
+	CHECK(tracker.Enter(10));
+	CHECK_FALSE(tracker.Enter(10));
+	CHECK_FALSE(tracker.CanPublish({ 10, generation }));
+	CHECK_FALSE(tracker.CanPublish({ 9, generation }));
+	CHECK(tracker.CanPublish({ 11, generation }));
+	tracker.Invalidate();
+	CHECK_FALSE(tracker.CanPublish({ 11, generation }));
+	CHECK(tracker.CanPublish({ 11, tracker.Generation() }));
+	CHECK(tracker.Enter(11));
+}
+
+TEST_CASE("NativeComposite frame ordering survives engine counter wrap", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	FrameTracker tracker;
+	CHECK(tracker.Enter(UINT32_MAX));
+	CHECK(tracker.CanPublish({ 0, tracker.Generation() }));
+	CHECK(tracker.Enter(0));
+	CHECK_FALSE(tracker.Enter(UINT32_MAX));
+}
+
+TEST_CASE("NativeComposite publication validity is independent of pixel values", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameIdentity frame{ 12, 4 };
+	CHECK(ClassifyOutput(frame, frame, true, false, 0, 0) == OutputState::Ready);
+	CHECK(ClassifyOutput(frame, frame, true, true, 5, 6) == OutputState::Pending);
+	CHECK(ClassifyOutput(frame, frame, true, true, 6, 6) == OutputState::Ready);
+	CHECK(ClassifyOutput(frame, frame, true, true, UINT64_MAX, 6) == OutputState::Invalidated);
+	CHECK(ClassifyOutput(frame, frame, false, false, 0, 0) == OutputState::Unavailable);
+	CHECK(ClassifyOutput({ 11, 4 }, frame, true, false, 0, 0) == OutputState::Invalidated);
+	CHECK(ClassifyOutput({ 12, 3 }, frame, true, false, 0, 0) == OutputState::Invalidated);
+}
+
+TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	CHECK(PreferredRendererMode("") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("invalid") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("off") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode(RendererModeName(RendererMode::FullNative)) == RendererMode::FullNative);
+	CHECK(ResolveRendererMode(false, RendererMode::RTShadows) == RendererMode::Off);
+	CHECK(ResolveRendererMode(false, RendererMode::FullNative) == RendererMode::Off);
+	CHECK(ResolveRendererMode(true, RendererMode::RTShadows) == RendererMode::RTShadows);
+	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
+}
+
+TEST_CASE("Native camera history rejects scene and resolution changes", "[dx12][camera]")
+{
+	using namespace DX12Native;
+	using NativeComposite::Extent;
+	const Extent extent{ 1920, 1080 };
+	CHECK(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, extent, false));
+	CHECK(CameraHistoryCompatible({ UINT32_MAX, 2 }, { 0, 2 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 3 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 9, 2 }, extent, extent, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, { 1280, 720 }, false));
+	CHECK_FALSE(CameraHistoryCompatible({ 7, 2 }, { 8, 2 }, extent, extent, true));
+}
+
+TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	const auto off = RendererPolicy(RendererMode::Off);
+	const auto shadows = RendererPolicy(RendererMode::RTShadows);
+	const auto full = RendererPolicy(RendererMode::FullNative);
+	CHECK_FALSE(off.nativeInfrastructure);
+	CHECK_FALSE(off.legacyShadows);
+	CHECK_FALSE(off.fullNative);
+	CHECK(shadows.nativeCamera);
+	CHECK(shadows.nativeGeometry);
+	CHECK(shadows.nativeLightSourcing);
+	CHECK(shadows.rasterLightDelivery);
+	CHECK(shadows.legacyShadows);
+	CHECK_FALSE(shadows.fullNative);
+	CHECK(full.nativeCamera);
+	CHECK(full.nativeGeometry);
+	CHECK(full.nativeLightSourcing);
+	CHECK_FALSE(full.rasterLightDelivery);
+	CHECK_FALSE(full.legacyShadows);
+	CHECK(full.fullNative);
+}
+
+TEST_CASE("Full Native excludes baseline features without affecting other renderer modes", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	for (const auto name : { "DX12", "Upscaling", "HDRDisplay", "TruePBR", "ReverseZ", "LightLimitFix", "DynamicCubemaps", "PostProcessing", "NewFeature" }) {
+		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::Off, name));
+		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::RTShadows, name));
+		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (std::string_view(name) != "DX12" && std::string_view(name) != "Upscaling" && std::string_view(name) != "HDRDisplay"));
+		CHECK(RequiresUpscaling(RendererMode::FullNative, name) == (std::string_view(name) == "Upscaling"));
+		CHECK_FALSE(RequiresUpscaling(RendererMode::Off, name));
+		CHECK_FALSE(RequiresUpscaling(RendererMode::RTShadows, name));
+	}
+}
+
+TEST_CASE("Renderer mode remains boot-latched when the next-boot choice changes", "[dx12][mode]")
+{
+	using namespace DX12Native;
+	RendererModeSettings settings;
+	Util::Settings::BootSnapshot<RendererModeSettings> boot{ kRendererRestartFields };
+	boot.LatchIfNeeded(settings);
+	settings.mode = RendererMode::FullNative;
+	boot.LatchIfNeeded(settings);
+	CHECK(boot.Boot(&RendererModeSettings::mode) == RendererMode::RTShadows);
+	CHECK(boot.HasPendingChange(settings, &RendererModeSettings::mode));
+	settings.mode = RendererMode::RTShadows;
+	CHECK_FALSE(boot.HasPendingChange(settings, &RendererModeSettings::mode));
+}
+
 TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-task]")
 {
 	using DX12::TaskWorkerCount;
@@ -62,6 +194,14 @@ TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-
 	CHECK(TaskWorkerCount(16) == 8);
 	CHECK(TaskWorkerCount(24) == 12);
 	CHECK(TaskWorkerCount(32) == 16);
+	CHECK(TaskWorkerCount(0, true) == 1);
+	CHECK(TaskWorkerCount(3, true) == 3);
+	CHECK(TaskWorkerCount(4, true) == 3);
+	CHECK(TaskWorkerCount(8, true) == 6);
+	CHECK(TaskWorkerCount(12, true) == 9);
+	CHECK(TaskWorkerCount(16, true) == 12);
+	CHECK(TaskWorkerCount(24, true) == 18);
+	CHECK(TaskWorkerCount(32, true) == 24);
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 0));
 	CHECK(DX12::PreparationWorkerAcceptsRequest(5, 4));
 	CHECK_FALSE(DX12::PreparationWorkerAcceptsRequest(5, 5));
@@ -1025,6 +1165,24 @@ TEST_CASE("A full set of the held shape cache gives up one slot at a time", "[dx
 	CHECK(cache.Holds(sameSet[HeldGeometryCache::kWays], scope));
 }
 
+TEST_CASE("Baked alpha triangles retain unwelded source indices and corner barycentrics", "[dx12][alpha-bake]")
+{
+	using namespace NativeGeometry;
+	constexpr auto a = PackAlphaBarycentrics(0.0f, 0.0f);
+	constexpr auto b = PackAlphaBarycentrics(1.0f, 0.0f);
+	constexpr auto c = PackAlphaBarycentrics(0.0f, 1.0f);
+	constexpr auto p = MakeAlphaProvenance({ 12, 65534, 73 }, { a, b, c });
+	CHECK(sizeof(AlphaTriangleProvenance) == 20);
+	CHECK((p.source01 & 65535u) == 12u);
+	CHECK((p.source01 >> 16u) == 65534u);
+	CHECK(p.source2 == 73u);
+	CHECK(p.barycentrics[0] == 0u);
+	CHECK(p.barycentrics[1] == 65535u);
+	CHECK(p.barycentrics[2] == 0xffff0000u);
+	CHECK(PackAlphaBarycentrics(0.5f, 0.25f) == 0x40008000u);
+	CHECK(PackAlphaBarycentrics(-1.0f, 2.0f) == 0xffff0000u);
+}
+
 TEST_CASE("Alpha baking keeps uniform coverage and isolates mixed coverage", "[dx12][alpha-bake]")
 {
 	using namespace DX12;
@@ -1454,6 +1612,186 @@ TEST_CASE("Native scheduling metadata preserves critical lane policy", "[dx12][r
 	CHECK(TaskLaneLimit(TaskLane::RuntimeGeometry, 8) == 8);
 }
 
+TEST_CASE("NativeComposite ignores cell-only changes but detects camera and upscale changes", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameContext context{ 12, 34, 1 };
+	CHECK_FALSE(ContextChanged(std::nullopt, context));
+	CHECK_FALSE(ContextChanged(context, context));
+	CHECK_FALSE(ContextChanged(context, { 13, 34, 1 }));
+	CHECK(ContextChanged(context, { 12, 35, 1 }));
+	CHECK(ContextChanged(context, { 12, 34, 2 }));
+}
+
+TEST_CASE("Full Native diagnostic identity cannot be relabelled", "[dx12][composite]")
+{
+	using namespace NativeComposite;
+	const FrameIdentity frame{ 12, 4 };
+	const Extent extent{ 1920, 1080 };
+	CHECK(MatchesDiagnostic(frame, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic({ 11, 4 }, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic({ 12, 3 }, 7, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic(frame, 6, extent, frame, 7, extent));
+	CHECK_FALSE(MatchesDiagnostic(frame, 7, { 1280, 720 }, frame, 7, extent));
+}
+
+TEST_CASE("Full Native disables FPS-driven workload reductions", "[dx12][budget]")
+{
+	const DX12::AdaptiveBudgetSettings settings{ true, 60 };
+	CHECK(DX12::BudgetForRenderer(settings, false).enabled);
+	CHECK_FALSE(DX12::BudgetForRenderer(settings, true).enabled);
+	CHECK(DX12::BudgetForRenderer(settings, true).targetFps == 60);
+	DX12::AdaptiveWorkloadBudget budget;
+	budget.Configure(DX12::BudgetForRenderer(settings, true));
+	for (uint32_t frame = 1; frame <= 100; ++frame)
+		budget.ObserveFrame(frame, int64_t(frame) * 50, 1000);
+	CHECK(budget.Stage() == 0);
+	CHECK(budget.AppliedPressure() == 0.0);
+	CHECK(budget.AdmitEngineWork(DX12::EngineWork::RigidRefresh, 1, 100, 99, 5000.0));
+}
+
+TEST_CASE("Native light publication does not inherit the DX11 capacity", "[dx12][lights]")
+{
+	using NativeLLF::DeliveryPolicy::AdmitRecord;
+	CHECK(AdmitRecord(true, 1023, 1024));
+	CHECK_FALSE(AdmitRecord(true, 1024, 1024));
+	CHECK(AdmitRecord(false, 1024, 1024));
+	CHECK(AdmitRecord(false, 4096, 1024));
+}
+
+TEST_CASE("NativeTextures only preflights unshared ordinary world normals", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole | 1u, true));
+	CHECK_FALSE(NormalCandidate("textures\\architecture\\stone_n.dds", kNormalRole, false));
+	CHECK_FALSE(NormalCandidate("textures\\interface\\icon_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\effects\\flame_n.dds", kNormalRole, true));
+	CHECK_FALSE(NormalCandidate("textures\\communityshaders\\nativepbr\\dummy_normal.dds", kNormalRole, true));
+	CHECK(NormalMetadataEligible(true, false, 1, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, true, 6, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, false, 2, 2048, 2048, 12));
+	CHECK_FALSE(NormalMetadataEligible(true, false, 1, 0, 2048, 12));
+}
+
+TEST_CASE("Native material duds cover shared authored roles and protected assets", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(MaterialCandidate("textures\\architecture\\stone.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\custommod\\stone_n.dds", kNormalRole, true));
+	CHECK(MaterialCandidate("textures\\clutter\\stone_g.dds", 1u << 2, true));
+	CHECK(MaterialCandidate("textures\\clutter\\shared.dds", 3u, true));
+	CHECK_FALSE(MaterialCandidate("textures\\clutter\\stone.dds", 1u, false));
+	CHECK_FALSE(MaterialCandidate("textures\\interface\\icon.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", 1u, true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\actors\\character\\facegendata\\facetint\\face.dds", false));
+	CHECK_FALSE(MaterialCandidate(kWhiteDummyAsset, 1u, true));
+	CHECK(MaterialCandidate("textures\\water\\water.dds", 1u, true));
+	CHECK(MaterialCandidate("textures\\custompbr\\stone_rmaos.dds", 1u << 5, true));
+	CHECK(DirectWorldCandidate("textures\\water\\water.dds", false));
+	CHECK(DirectWorldCandidate("textures\\cubemaps\\ice.dds", false));
+	CHECK(DirectWorldCandidate("textures\\customland\\soil.dds", true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\customland\\soil.dds", false));
+	CHECK_FALSE(DirectWorldCandidate("textures\\terrain\\worldmap\\map.dds", true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\interface\\icon.dds", true));
+	CHECK_FALSE(MaterialCandidate("textures\\loadscreenart\\dragon.dds", 1u, true));
+	CHECK_FALSE(DirectWorldCandidate("textures\\loadscreens\\background.dds", true));
+	CHECK_FALSE(MaterialCandidate("textures\\mainmenu\\logo.dds", 1u, true));
+	CHECK(DirectSlot("textures\\landscape\\snow_n.dds", false) == kNormalSlot);
+	CHECK(DirectSlot("textures\\custompbr\\stone.dds", true) == 3u);
+	CHECK(DirectSlot("textures\\custompbr\\stone_rmaos.dds", false) == 3u);
+	CHECK(DummyForSlot(kDiffuseSlot) == DummyKind::White);
+	CHECK(DummyForSlot(kNormalSlot) == DummyKind::Normal);
+	CHECK(DummyForSlot(2u) == DummyKind::Black);
+}
+
+TEST_CASE("Native camera projection classification preserves finite and infinite reverse-Z modes", "[dx12][camera]")
+{
+	struct MatrixFields
+	{
+		float _31 = 0, _32 = 0, _41 = 0, _42 = 0, _33 = 0, _34 = 1, _43 = 0, _44 = 1;
+	};
+	using DX12Native::ProjectionMode;
+	MatrixFields m;
+	m._33 = 9;
+	CHECK(ProjectionMode(m) == 1);
+	m._33 = -9;
+	m._34 = 10;
+	CHECK(ProjectionMode(m) == 2);
+	m = {};
+	m._43 = -1;
+	CHECK(ProjectionMode(m) == 3);
+	m._43 = 1;
+	m._44 = 0;
+	CHECK(ProjectionMode(m) == 4);
+	m._31 = 0.1f;
+	CHECK(ProjectionMode(m) == 0);
+	m = {};
+	m._33 = std::numeric_limits<float>::quiet_NaN();
+	CHECK(ProjectionMode(m) == 0);
+}
+
+TEST_CASE("Texture substitution validates full source and staging mip footprints", "[dx12][textures]")
+{
+	using NativeTextures::DDSMipChainFits;
+	const auto rgba = [](uint64_t width, uint64_t height) {
+		return std::pair{ width * 4, width * height * 4 };
+	};
+	const auto bc1 = [](uint64_t width, uint64_t height) {
+		const auto row = ((width + 3) / 4) * 8;
+		return std::pair{ row, row * ((height + 3) / 4) };
+	};
+	constexpr uint64_t header = NativeTextures::kDDSMinimumHeaderBytes;
+	CHECK(DDSMipChainFits(4, 4, 2, header + 80, 4096, 1536, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 2, header + 79, 4096, 1536, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 2, header + 80, 4096, 1535, 256, 512, rgba));
+	CHECK(DDSMipChainFits(1, 1, 1, header + 8, 4096, 256, 256, 512, bc1));
+	CHECK_FALSE(DDSMipChainFits(1, 1, 2, header + 16, 4096, 1024, 256, 512, bc1));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 1, header + 64, header + 63, 4096, 256, 512, rgba));
+	CHECK_FALSE(DDSMipChainFits(4, 4, 1, header + 64, 4096, 4096, 0, 512, rgba));
+}
+
+TEST_CASE("Native rendering surface and visibility layouts preserve disjoint domains", "[dx12][geometry]")
+{
+	using namespace DX12Native;
+	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
+	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
+	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 472);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 504);
+	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
+	const NativeGeometry::DynamicPartRecord opaquePart;
+	CHECK(opaquePart.alphaTest == 0);
+	CHECK(opaquePart.materialAlpha == 1.0f);
+	CHECK((kPrimaryMaxInstanceIndex & kPrimaryDynamicSurfaceBit) == 0);
+	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryMissSurface);
+	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryUnavailableSurface);
+	const NativeGeometry::SurfaceRecord unavailable;
+	CHECK(unavailable.flags == 0);
+	CHECK(unavailable.materialIndex == UINT32_MAX);
+}
+
+TEST_CASE("Dynamic surface ranges remain local to the associated BLAS", "[dx12][geometry]")
+{
+	using NativeGeometry::ValidDynamicRange;
+	CHECK(ValidDynamicRange(0, 3, 10));
+	CHECK(ValidDynamicRange(3, 7, 10));
+	CHECK_FALSE(ValidDynamicRange(10, 1, 10));
+	CHECK_FALSE(ValidDynamicRange(0, 0, 10));
+	CHECK_FALSE(ValidDynamicRange(11, 1, 10));
+	CHECK_FALSE(ValidDynamicRange(UINT32_MAX - 1, 4, UINT32_MAX));
+}
+
+TEST_CASE("Full Native character pose retention remains bounded", "[dx12][geometry]")
+{
+	using DX12Native::CharacterPoseWithinAge;
+	using DX12Native::kFullNativeCharacterPoseAge;
+	CHECK(CharacterPoseWithinAge(20, 20, kFullNativeCharacterPoseAge));
+	CHECK(CharacterPoseWithinAge(23, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(24, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(19, 20, kFullNativeCharacterPoseAge));
+	CHECK_FALSE(CharacterPoseWithinAge(22, 20, 1));
+}
+
 TEST_CASE("LitLodDimmer lights a zeroed shadow light and keeps every fade", "[dx12]")
 {
 	const auto shadow = [] { return true; };
@@ -1495,4 +1833,472 @@ TEST_CASE("Static flicker holds emission and reach but leaves the current positi
 	CHECK(live.emitterRadius == held.emitterRadius);
 	CHECK(live.position.x == 5);
 	CHECK_FALSE(live.eligible);
+}
+
+TEST_CASE("Native capture pressure limits new work and admits oversized meshes", "[dx12][geometry]")
+{
+	NativeGeometry::AcquisitionWindow window;
+	CHECK(window.Admit(1, 64, 8, 8));
+	CHECK_FALSE(window.Admit(1, 64, 8, 8));
+	CHECK(window.deferred == 1);
+	CHECK(window.Admit(2, 64, 8, 0));
+	CHECK(window.Admit(2, 64, 8, 0));
+	CHECK(window.bytes == 128);
+	CHECK(window.Admit(3, 16u << 20, 8, 8));
+	CHECK_FALSE(window.Admit(3, 1, 8, 8));
+	CHECK(window.Admit(4, 1, 8, 8));
+}
+
+TEST_CASE("Held geometry expires on owner or material replacement", "[dx12][geometry]")
+{
+	DX12Native::HeldGeometryCache cache;
+	DX12Native::HeldGeometryScope scope{};
+	DX12Native::HeldGeometryKey key{};
+	key.object = 1;
+	key.owner = 2;
+	key.material = 3;
+	cache.Remember(key, scope);
+	CHECK(cache.Holds(key, scope));
+	key.owner = 4;
+	CHECK_FALSE(cache.Holds(key, scope));
+	key.owner = 2;
+	key.material = 5;
+	CHECK_FALSE(cache.Holds(key, scope));
+}
+
+TEST_CASE("Player reconciliation preserves ambiguous surfaces and remaps surviving triangles", "[dx12][geometry]")
+{
+	struct Part
+	{
+		uintptr_t objectIdentity;
+		uint32_t firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool bindPose, attributes;
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 0, 1, 0, 3, true, true, { "" } },
+		{ 2, 1, 1, 3, 3, true, true, { "" } },
+		{ 1, 2, 1, 6, 3, true, true, { "body.dds" } },
+		{ 1, 3, 1, 9, 3, true, true, { "layer.dds" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+	auto different = indices;
+	std::swap(different[0], different[1]);
+	CHECK(NativeGeometry::ReconcilePlayer(parts, different).removed == 0);
+	const auto result = NativeGeometry::ReconcilePlayer(parts, indices);
+	CHECK(result.removed == 1);
+	CHECK(result.missing == 2);
+	REQUIRE(parts.size() == 3);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts.back().firstPrimitive == 2);
+	REQUIRE(indices.size() == 9);
+	CHECK(indices.front() == 3);
+	CHECK(indices.back() == 11);
+	CHECK(NativeGeometry::ReconcilePlayer(parts, indices).removed == 0);
+}
+
+TEST_CASE("Native material bindings separate color and linear views", "[dx12][geometry]")
+{
+	using namespace NativeMaterials;
+	CHECK(UsePbrLayout(true, false, false));
+	CHECK(UsePbrLayout(false, true, true));
+	CHECK_FALSE(UsePbrLayout(false, false, true));
+	CHECK_FALSE(UsePbrLayout(false, true, false));
+	TextureBindings table;
+	NativeGeometry::MaterialSource material;
+	material.diffusePath = material.normalPath = "textures\\shared.dds";
+	material.kind = Kind::PBR;
+	NativeGeometry::SurfaceRecord a, b;
+	table.Bind(a, material);
+	table.Bind(b, material);
+	CHECK(a.materialIndex != a.normalIndex);
+	CHECK(a.normalIndex == b.normalIndex);
+	REQUIRE(table.paths.size() == 2);
+	CHECK(table.linear[0] == 0);
+	CHECK(table.linear[1] == 1);
+	CHECK(a.heightIndex == UINT32_MAX);
+}
+
+TEST_CASE("Native rays cluster publication bounds cell membership", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	const auto empty = BuildLightGrid({});
+	REQUIRE(empty.words.size() == 16);
+	CHECK(empty.words[3] == 0);
+	const LightRecord light{ { -100, 0, 0, 150 }, { 1, 1, 1, 1 }, { 0, 0, 0, 0 }, { 0, 0, 0, 1 } };
+	const auto grid = BuildLightGrid(std::vector<LightRecord>(kLightsPerCell + 1, light));
+	CHECK(grid.lights == kLightsPerCell + 1);
+	CHECK(grid.overflow > 0);
+	REQUIRE(grid.words[7] == (16 + grid.lights * 16) * 4);
+	for (size_t i = grid.words[7] / 4; i < grid.words.size(); i += kLightsPerCell + 1)
+		CHECK(grid.words[i] <= kLightsPerCell);
+	auto invalid = light;
+	invalid.positionRadius[3] = 0;
+	CHECK(BuildLightGrid({ invalid }).lights == 0);
+}
+
+TEST_CASE("Native radiance history admits bounded consecutive frames", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	CHECK(AdmitRadianceHistory(1024, 512, 2048, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 512, 2049, 4096));
+	CHECK_FALSE(AdmitRadianceHistory(UINT64_MAX, 512, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, UINT64_MAX, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(kMaxRadianceHistoryBytes, 1, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(0, 512, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 0, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(1024, 512, 4097, 4096));
+	CHECK(ConsecutiveRadianceFrame(1, 2, 2, 2, true));
+	CHECK(ConsecutiveRadianceFrame(UINT32_MAX, 2, 0, 2, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 3, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 3, 2, true));
+	CHECK_FALSE(ConsecutiveRadianceFrame(1, 2, 2, 2, false));
+	constexpr auto raw = DX12Native::kNativeRadianceRecordBytes;
+	constexpr auto history = DX12Native::kNativeRadianceHistoryRecordBytes;
+	CHECK(DX12Native::kNativeCompositionOffset == 48u);
+	CHECK(DX12Native::kNativeRawGuideBytes == 52u);
+	CHECK(raw == 68u);
+	CHECK(history == 36u);
+	CHECK(AdmitRadianceHistory(2560ull * 1440 * raw, 2560ull * 1440 * history, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceHistory(3840ull * 2160 * raw, 3840ull * 2160 * history, 0, UINT64_MAX));
+}
+
+TEST_CASE("Native landscape bindings keep valid weights and separate layers", "[dx12][geometry]")
+{
+	using namespace NativeGeometry;
+	CHECK(ValidPackedLandscapeWeights({ 255u, 0u }));
+	CHECK(ValidPackedLandscapeWeights({ 0x7f80u, 0x12340000u }));
+	CHECK_FALSE(ValidPackedLandscapeWeights({ 0u, 0u }));
+	CHECK_FALSE(ValidPackedLandscapeWeights({ UINT32_MAX, UINT32_MAX }));
+	MaterialSource material;
+	material.kind = NativeMaterials::Kind::Landscape;
+	auto layers = std::make_shared<MaterialSource::LandscapeLayers>();
+	layers->diffuse[0] = layers->normal[0] = "textures\\landscape\\shared.dds";
+	material.landscape = layers;
+	NativeMaterials::TextureBindings table;
+	SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.landDiffuse[0] != record.landNormal[0]);
+	CHECK(record.landDiffuse[1] == UINT32_MAX);
+	CHECK(record.landWeightOffset == UINT32_MAX);
+}
+
+TEST_CASE("Native specialized material parameters remain publication local", "[dx12][geometry]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Hair;
+	material.features = NativeMaterials::kHairTint;
+	material.tint = { 1.0f, 0.5f, 0.0f };
+	material.roughness = 0.5f;
+	material.specular = 0.25f;
+	NativeGeometry::SurfaceRecord record;
+	NativeMaterials::TextureBindings table;
+	table.Bind(record, material);
+	CHECK(record.materialTint == 0xff0080ffu);
+	CHECK((record.materialGloss & 65535u) == 32768u);
+	CHECK((record.materialGloss >> 16u) == 16384u);
+	CHECK(record.materialFeatures == NativeMaterials::kHairTint);
+}
+
+TEST_CASE("An equipped clone only replaces a missing source with matching topology", "[dx12][geometry]")
+{
+	struct Part
+	{
+		uintptr_t objectIdentity, nameIdentity, sourceVertices;
+		uint32_t actorIdentity, firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool activeEquipment, bindPose, attributes;
+		std::array<float, 12> sourcePose{};
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 10, 100, 1, 0, 1, 0, 3, false, true, true, {}, { "" } },
+		{ 2, 10, 101, 1, 1, 1, 3, 3, true, true, true, {}, { "base.dds" } },
+		{ 3, 10, 102, 1, 2, 1, 6, 3, false, true, true, {}, { "base.dds" } },
+		{ 4, 10, 103, 1, 3, 1, 9, 3, false, true, true, {}, { "" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 10 };
+	const auto result = NativeGeometry::ReconcileActorParts(parts, indices);
+	CHECK(result.missingRemoved == 1);
+	REQUIRE(parts.size() == 3);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts.back().objectIdentity == 4);
+}
+
+TEST_CASE("Native complex parallax shares the linear packed-map binding", "[dx12][materials]")
+{
+	NativeMaterials::TextureBindings bindings;
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Complex;
+	material.propertiesPath = "textures\\stone_m.dds";
+	material.heightPath = material.propertiesPath;
+	material.features = NativeMaterials::kHeightAlpha;
+	NativeGeometry::SurfaceRecord surface{};
+	bindings.Bind(surface, material);
+	CHECK(surface.heightIndex == surface.propertiesIndex);
+	REQUIRE(bindings.paths.size() == 1);
+	CHECK(bindings.linear.front() == 1);
+	CHECK(surface.materialFeatures == NativeMaterials::kHeightAlpha);
+}
+
+TEST_CASE("Active equipment wins over a duplicate missing-source clone", "[dx12][geometry]")
+{
+	using NativeGeometry::SameActorSource;
+	CHECK(SameActorSource(1, 2, 10, 10, 20, 20, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 11, 20, 20, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 21, false, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 20, true, true));
+	CHECK_FALSE(SameActorSource(1, 2, 10, 10, 20, 20, false, false));
+}
+
+TEST_CASE("Parallax sources follow authored NIF and TruePBR slots", "[dx12][materials]")
+{
+	CHECK(NativeMaterials::kLegacyHeightSlot == 4u);
+	CHECK(NativeMaterials::kLegacyEnvironmentMaskSlot == 2u);
+	CHECK(NativeMaterials::kPbrHeightSlot == 3u);
+	CHECK(NativeMaterials::kPbrPropertiesSlot == 5u);
+}
+
+TEST_CASE("Static native ownership requires matching source slice and live transform", "[dx12][geometry]")
+{
+	DX12::CasterSource source{ 1, 2, 3, 10, 12, 32, 6 };
+	std::array<float, 12> pose{ 1, 0, 0, 12, 0, 1, 0, 10, 0, 0, 1, 8 };
+	CHECK_FALSE(source.Valid());
+	CHECK(source.ValidNativeSource());
+	CHECK(DX12::SameCasterSource(source, source, pose, pose, true));
+	auto moved = pose;
+	moved[3] += 1.0f;
+	CHECK_FALSE(DX12::SameCasterSource(source, source, pose, moved, true));
+	auto different = source;
+	different.firstIndex = 0;
+	CHECK_FALSE(DX12::SameCasterSource(source, different, pose, pose, true));
+}
+
+TEST_CASE("Native spatial radiance cache memory is independent of render extent", "[dx12][geometry]")
+{
+	using namespace NativeRays;
+	constexpr auto bytes = uint64_t(DX12Native::kNativeCacheEntries) * DX12Native::kNativeCacheRecordBytes;
+	CHECK(bytes == 2ull * 1024 * 1024);
+	CHECK((DX12Native::kNativeCacheEntries & (DX12Native::kNativeCacheEntries - 1)) == 0u);
+	CHECK(AdmitRadianceCache(bytes, 0, bytes * 2));
+	CHECK_FALSE(AdmitRadianceCache(bytes, 1, bytes * 2));
+	CHECK_FALSE(AdmitRadianceCache(UINT64_MAX, 0, UINT64_MAX));
+	CHECK_FALSE(AdmitRadianceCache(bytes, bytes + 1, bytes));
+	CHECK_FALSE(AdmitRadianceCache(0, 0, bytes));
+}
+
+TEST_CASE("Native winter materials preserve authored classification", "[dx12][geometry]")
+{
+	using namespace NativeMaterials;
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, true, false) == kAuthoredSnow);
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, false, false) == 0u);
+	CHECK(WinterMaterialFeatures(kSnowNifFlag, true, true) == 0u);
+	CHECK(WinterMaterialFeatures(0u, true, false) == 0u);
+
+	NativeGeometry::MaterialSource land;
+	land.kind = Kind::Landscape;
+	land.landscape = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
+	land.pbr.extra[0] = 33.f;
+	land.translucency = 4;
+	land.translucencyAlpha = 0;
+	land.blendCode = 0x77;
+	NativeGeometry::SurfaceRecord record;
+	TextureBindings{}.Bind(record, land);
+	CHECK(record.translucency == 0u);
+	CHECK(record.translucencyAlpha == 255u);
+	CHECK(record.pbrExtra[0] == 33.f);
+}
+
+TEST_CASE("Active actor clones win without dropping distinct armor surfaces", "[dx12][geometry]")
+{
+	struct Part
+	{
+		uintptr_t objectIdentity, nameIdentity, sourceVertices;
+		uint32_t actorIdentity, firstPrimitive, primitiveCount, firstVertex, vertexCount;
+		bool activeEquipment, bindPose, attributes;
+		std::array<float, 12> sourcePose{};
+		struct Material { std::string diffusePath; } material;
+	};
+	std::vector<Part> parts{
+		{ 1, 10, 101, 1, 0, 1, 0, 3, false, true, true, {}, { "body.dds" } },
+		{ 2, 10, 101, 1, 1, 1, 3, 3, true, true, true, {}, { "body.dds" } },
+		{ 3, 10, 101, 1, 2, 1, 6, 3, true, true, true, {}, { "body.dds" } },
+		{ 4, 10, 101, 2, 3, 1, 9, 3, true, true, true, {}, { "body.dds" } },
+		{ 5, 10, 101, 1, 4, 1, 12, 3, true, true, true, { 1.0f }, { "body.dds" } },
+		{ 6, 11, 102, 1, 5, 1, 15, 3, false, true, true, {}, { "" } }
+	};
+	std::vector<uint32_t> indices{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+	const auto result = NativeGeometry::ReconcileActorParts(parts, indices);
+	CHECK(result.removed == 2);
+	CHECK(result.missing == 1);
+	CHECK(result.missingRemoved == 0);
+	REQUIRE(parts.size() == 4);
+	CHECK(parts.front().objectIdentity == 2);
+	CHECK(parts[1].actorIdentity == 2);
+	CHECK(parts[2].objectIdentity == 5);
+	CHECK(parts.back().firstPrimitive == 3);
+	CHECK(indices == std::vector<uint32_t>{ 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17 });
+}
+
+TEST_CASE("Skin source retention survives copied material bindings", "[dx12][textures]")
+{
+	using namespace NativeTextures;
+	CHECK(PreserveSkinSource(true, false, kDiffuseSlot));
+	CHECK(PreserveSkinSource(true, false, kNormalSlot));
+	CHECK(PreserveSkinSource(false, true, kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource(false, false, kDiffuseSlot));
+	CHECK_FALSE(PreserveSkinSource(true, false, 4));
+}
+
+
+TEST_CASE("Native parallax smoothly rejects grazing and minified relief", "[dx12][materials]")
+{
+	using namespace NativeParallax;
+	CHECK(Strength(0.0f, 0.0f) == 0.0f);
+	CHECK(Strength(0.10f, 0.0f) == 0.0f);
+	CHECK(Strength(0.25f, 0.0f) > 0.0f);
+	CHECK(Strength(0.25f, 0.0f) < Strength(0.45f, 0.0f));
+	CHECK(Strength(1.0f, 0.0f) == 0.35f);
+	CHECK(Strength(1.0f, 3.0f) < Strength(1.0f, 2.0f));
+	CHECK(Strength(1.0f, 5.0f) == 0.0f);
+	CHECK(Flatten(1.0f, 1.0f) == 0.0f);
+	CHECK(Flatten(0.15f, 0.0f) == 0.0f);
+	CHECK(Flatten(0.15f, 0.5f) > Flatten(0.3f, 0.5f));
+}
+
+TEST_CASE("Native ray sample counts remain independent and bounded in the shader ABI", "[dx12][rays]")
+{
+	using NativeRays::SamplingPolicy;
+	SamplingPolicy sampling;
+	CHECK(sampling.Pack() == 0x1114u);
+	sampling.counts = { -9, 0, 9, 2 };
+	CHECK(sampling.Pack() == 0x2800u);
+	sampling.counts = { 0, 0, 0, 0 };
+	CHECK(sampling.Pack() == 0u);
+	sampling.counts = { 8, 8, 8, 8 };
+	CHECK(sampling.Pack() == 0x8888u);
+	sampling.counts = { 0, 3, 5, 7 };
+	CHECK(sampling.Pack() == 0x7530u);
+	CHECK(sampling.PackLayout() == 0u);
+	CHECK(sampling.RawBytes(1920, 1080) == 1920ull * 1080 * DX12Native::kNativeRadianceRecordBytes);
+	sampling.checkerboard[0] = true;
+	sampling.quarter[1] = true;
+	sampling.checkerboard[2] = sampling.quarter[2] = true;
+	CHECK(sampling.PackLayout() == 0x39u);
+	// Odd extents must round up to avoid compact latched-pixel overruns.
+	CHECK(sampling.RawBytes(7, 5) == 35ull * DX12Native::kNativeRawGuideBytes + (4ull * 5 + 4ull * 3 + 2ull * 3 + 35ull) * 4);
+	const auto rr = sampling.RegenerationGroups(1920, 1080);
+	CHECK(rr[0].signals == 0x9u);
+	CHECK(rr[0].checker == 0x1u);
+	CHECK(rr[0].width == 1920);
+	CHECK(rr[1].signals == 0x6u);
+	CHECK(rr[1].checker == 0x4u);
+	CHECK(rr[1].width == 960);
+	CHECK(rr[1].height == 540);
+	const auto odd = sampling.RegenerationGroups(1922, 1080);
+	CHECK(odd[0].signals == 0x9u);
+	CHECK(odd[1].signals == 0u); // Half-width checkerboard cannot represent 961 columns.
+	CHECK(sampling.RegenerationGroups(1921, 1080)[0].signals == 0u);
+}
+
+TEST_CASE("Radiance providers keep unavailable AMD separate from native cache", "[dx12][rays]")
+{
+	using namespace NativeRays;
+	CHECK(SanitizeCacheMode(0) == RadianceCacheMode::Off);
+	CHECK(SanitizeCacheMode(1) == RadianceCacheMode::NativeSpatial);
+	CHECK(SanitizeCacheMode(2) == RadianceCacheMode::AmdFsr);
+	CHECK(SanitizeCacheMode(999) == RadianceCacheMode::NativeSpatial);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::AmdFsr, false) == RadianceCacheMode::Off);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::AmdFsr, true) == RadianceCacheMode::AmdFsr);
+	CHECK(EffectiveCacheMode(RadianceCacheMode::NativeSpatial, false) == RadianceCacheMode::NativeSpatial);
+}
+
+TEST_CASE("Native PBR packed and specialized textures use their authored color spaces", "[dx12][materials]")
+{
+	using namespace NativeMaterials;
+	NativeGeometry::MaterialSource material;
+	material.kind = Kind::PBR;
+	material.features = kSubsurface | kFuzz;
+	material.propertiesPath = "textures\\mesh_rmaos.dds";
+	material.featurePath = "textures\\scatter.dds";
+	material.feature2Path = "textures\\fuzz.dds";
+	material.pbr.scales = { 0.8f, 0.04f, 1.5f, 0.06f };
+	TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(table.linear[record.propertiesIndex] == 1);
+	CHECK(table.linear[record.featureIndex] == 0);
+	CHECK(table.linear[record.feature2Index] == 0);
+	CHECK(record.pbrScales == material.pbr.scales);
+}
+
+TEST_CASE("Native terrain retains independent RMAOS and height bindings per layer", "[dx12][materials]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Landscape;
+	auto layers = std::make_shared<NativeGeometry::MaterialSource::LandscapeLayers>();
+	layers->properties[0] = "textures\\dirt_rmaos.dds";
+	layers->height[0] = "textures\\dirt_p.dds";
+	layers->pbr[0].scales = { 0.5f, 0.03f, 2.0f, 0.04f };
+	material.landscape = layers;
+	NativeMaterials::TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.landProperties[0] != UINT32_MAX);
+	CHECK(record.landHeight[0] != UINT32_MAX);
+	CHECK(record.landProperties[1] == UINT32_MAX);
+	CHECK(record.landPbrScales[0] == layers->pbr[0].scales);
+	CHECK(table.linear[record.landProperties[0]] == 1);
+	CHECK(table.linear[record.landHeight[0]] == 1);
+}
+
+TEST_CASE("Native skin profiles retain linear control, wet, detail and thickness maps", "[dx12][materials]")
+{
+	using namespace NativeMaterials;
+	NativeGeometry::MaterialSource material;
+	material.kind = Kind::Skin;
+	material.features = kSkinProfile;
+	material.propertiesPath = "textures\\skin_rfaos.dds";
+	material.featurePath = "textures\\skin_wet.dds";
+	material.feature2Path = "shaders\\skin\\skin_detail_n.dds";
+	material.heightPath = "textures\\skin_thickness.dds";
+	material.pbr.scales = { 0.7f, 0.35f, 0.0278f, 0.15f };
+	TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.materialFeatures == kSkinProfile);
+	CHECK(record.pbrScales == material.pbr.scales);
+	CHECK(table.linear[record.propertiesIndex] == 1);
+	CHECK(table.linear[record.featureIndex] == 1);
+	CHECK(table.linear[record.feature2Index] == 1);
+	CHECK(table.linear[record.heightIndex] == 1);
+}
+
+TEST_CASE("Native hair tangent shift is a linear data texture", "[dx12][materials]")
+{
+	NativeGeometry::MaterialSource material;
+	material.kind = NativeMaterials::Kind::Hair;
+	material.features = NativeMaterials::kHairProfile;
+	material.featurePath = "shaders\\hair\\tangentshift.dds";
+	NativeMaterials::TextureBindings table;
+	NativeGeometry::SurfaceRecord record;
+	table.Bind(record, material);
+	CHECK(record.materialFeatures == NativeMaterials::kHairProfile);
+	CHECK(table.linear[record.featureIndex] == 1);
+}
+
+TEST_CASE("AMD radiance cache training capacity covers each rotating sparse phase", "[dx12][radiance]")
+{
+	using namespace NativeRays;
+	CHECK(AmdTrainingCapacity(0) == 0);
+	CHECK(AmdTrainingCapacity(1) == 1);
+	CHECK(AmdTrainingCapacity(32) == 1);
+	CHECK(AmdTrainingCapacity(33) == 2);
+	CHECK(AmdTrainingCapacity(1920u * 1080u) == 64800u);
+	for (uint32_t count : { 1u, 31u, 32u, 33u, 1025u })
+		for (uint32_t phase = 0; phase < kAmdTrainingPeriod; ++phase) {
+			uint32_t selected = 0;
+			for (uint32_t pixel = 0; pixel < count; ++pixel)
+				selected += uint32_t((pixel + phase) % kAmdTrainingPeriod == 0);
+			CHECK(selected <= AmdTrainingCapacity(count));
+		}
 }

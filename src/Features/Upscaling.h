@@ -101,6 +101,15 @@ public:
 		uint streamlineLogLevel = 0;         // 0=Off, 1=Default, 2=Verbose
 		// Both default to 0.8, matching AMD's own FSR3 sample default.
 		float sharpnessFSR = 0.8f;
+		// Full Native runtime FSR controls. Defaults preserve the baseline path.
+		bool nativeFsrAutoExposure = true;
+		float nativeFsrExposure = 1.0f;
+		bool nativeFsrSharpen = true;
+		bool nativeFsrFgAsync = true;
+		bool nativeFsrFgDebugTear = false;
+		bool nativeFsrFgDebugReset = false;
+		bool nativeFsrFgDebugView = false;
+		bool nativeFsrFgGeneratedOnly = false;
 		bool sharpnessEnabledDLSS = false;
 		float sharpnessDLSS = 0.8f;
 		uint presetDLSS = 0;  // 0=Default, 1=J, 2=K, 3=L, 4=M
@@ -287,6 +296,8 @@ public:
 	**/
 	virtual void Load() override;
 	virtual void PostPostLoad() override;
+	/** @brief Installs the shared pre-upscaling interception once, including Full Native without Upscaling. */
+	static void InstallPreUpscaleHook();
 	virtual void SetupResources() override;
 	/** @brief Routes rain around temporal reconstruction for both vendor upscalers. */
 	bool WantsDrawHook() const override { return true; }
@@ -302,6 +313,9 @@ public:
 	PostProcessingInput GetPostProcessingInput() const override;
 
 	UpscaleMethod GetUpscaleMethod() const;
+	bool ShouldUseNativeFsrInputRoute() const;
+	bool UseNativeWorldPresentation() const;
+	bool IsNativeCompatibilityView() const;
 	/** @brief Returns cached OpenComposite upscaling ownership; render thread only. */
 	bool IsOpenCompositeUpscalingActive() const { return GetOpenCompositeUpscalingBlocker().active; }
 	FrameGenMethod GetFrameGenMethod() const;

@@ -1,4 +1,6 @@
 #include "FidelityFX.h"
+#include "../DX12/DX12Control.h"
+#include "../NativeComposite/NativeComposite.h"
 #include "Features/ReverseZ.h"
 #include "Utils/Game.h"
 
@@ -181,15 +183,34 @@ void FidelityFX::SetupFrameGeneration()
 		logger::critical("[FidelityFX] Failed to create frame generation context!");
 }
 
-/**
- * @brief Presents the current frame, optionally performing frame generation using FidelityFX.
- *
- * Configures and dispatches FidelityFX frame generation for the current swap chain frame if enabled. Sets up frame pacing, prepares resources, and issues dispatches for both frame generation parameters and camera information. Increments the internal frame ID after each call.
- *
- * @param a_useFrameGeneration If true, enables frame generation and dispatches the necessary workloads; otherwise, presents without frame generation.
- */
-void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
+void FidelityFX::RegisterFrameGenerationUI(bool a_useFrameGeneration)
 {
+	if (!swapChainContext || !frameGenContext)
+		return;
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	// Register UI buffer with FidelityFX only when FG is active
+	// On non-interpolated frames the presentation path has already drawn the UI.
+	ffx::ConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiConfig{};
+	if (a_useFrameGeneration) {
+		uiConfig.uiResource = ffxApiGetResourceDX12(swapChain.uiBufferWrapped->resource.get());
+		// Use both premultiplied alpha and double buffering for consistent blending
+		uiConfig.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
+		                 FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
+	} else {
+		// No UI resource when FG is disabled - backbuffer already has UI composited
+		uiConfig.uiResource = FfxApiResource({});
+		uiConfig.flags = 0;
+	}
+
+	if (ffx::Configure(swapChainContext, uiConfig) != ffx::ReturnCode::Ok) {
+		logger::critical("[FidelityFX] Failed to configure UI composition!");
+	}
+}
+
+void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI)
+{
+	if (!swapChainContext || !frameGenContext)
+		return;
 	auto& upscaling = globals::features::upscaling;
 	auto& swapChain = globals::features::upscaling.dx12SwapChain;
 
@@ -213,7 +234,11 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// Use seq_cst for both to ensure the callback sees both values consistently
 	hdrPeakNits.store(peakNits, std::memory_order_seq_cst);
 	isHDRActive.store(a_isHDR, std::memory_order_seq_cst);
-	needsReset.store(hdrParamsChanged, std::memory_order_seq_cst);
+	const bool nativeFrame = globals::features::dx12Control.GetActiveMode() == DX12Native::RendererMode::FullNative;
+	if (nativeFrame && (!nativeFGFrame || !nativeFGFrame->upscale))
+		a_useFrameGeneration = false;
+	const bool nativeResume = a_useFrameGeneration && !isFrameGenActive && nativeFrame;
+	needsReset.store(hdrParamsChanged || nativeResume, std::memory_order_seq_cst);
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 
@@ -259,7 +284,7 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// If HDR parameters changed, skip a frame ID to force FidelityFX to reset its history
 	// This prevents interpolation artifacts when frames were encoded with different parameters
 	// Per FidelityFX docs: "Any non-exactly-one difference will reset the frame generation logic"
-	if (hdrParamsChanged && a_useFrameGeneration) {
+	if ((hdrParamsChanged || nativeResume) && a_useFrameGeneration) {
 		frameID += 2;  // Skip one ID to trigger reset
 	}
 
@@ -267,11 +292,24 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	configParameters.swapChain = swapChain.swapChain;
 	configParameters.onlyPresentGenerated = false;
 	configParameters.flags = 0;
-	configParameters.allowAsyncWorkloads = true;
+	configParameters.allowAsyncWorkloads = !nativeFrame || upscaling.settings.nativeFsrFgAsync;
+	if (nativeFrame && a_useFrameGeneration) {
+		configParameters.onlyPresentGenerated = upscaling.settings.nativeFsrFgGeneratedOnly;
+		if (upscaling.settings.nativeFsrFgDebugTear)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
+		if (upscaling.settings.nativeFsrFgDebugReset)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
+		if (upscaling.settings.nativeFsrFgDebugView)
+			configParameters.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
+	}
 
 	auto state = globals::state;
 
 	auto renderSize = state->screenSize * upscaling.resolutionScale;
+	if (nativeFrame && a_useFrameGeneration) {
+		renderSize.x = static_cast<float>(nativeFGRenderWidth);
+		renderSize.y = static_cast<float>(nativeFGRenderHeight);
+	}
 
 	configParameters.generationRect.left = (swapChain.swapChainDesc.Width - swapChain.swapChainDesc.Width) / 2;
 	configParameters.generationRect.top = (swapChain.swapChainDesc.Height - swapChain.swapChainDesc.Height) / 2;
@@ -282,24 +320,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 		logger::critical("[FidelityFX] Failed to configure frame generation!");
 	}
 
-	// Register UI buffer with FidelityFX only when FG is active
-	// When paused, UI is composited in HDROutputCS to avoid flickering from inconsistent FidelityFX compositing
-	ffx::ConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiConfig{};
-	if (a_useFrameGeneration) {
-		uiConfig.uiResource = ffxApiGetResourceDX12(swapChain.uiBufferWrapped->resource.get());
-		// Use both premultiplied alpha and double buffering for consistent blending
-		uiConfig.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
-		                 FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
-	} else {
-		// No UI resource when FG is disabled - backbuffer already has UI composited
-		uiConfig.uiResource = FfxApiResource({});
-		uiConfig.flags = 0;
-	}
-
-	if (ffx::Configure(swapChainContext, uiConfig) != ffx::ReturnCode::Ok) {
-		logger::critical("[FidelityFX] Failed to configure UI composition!");
-	}
-
+	if (!a_deferUI)
+		RegisterFrameGenerationUI(a_useFrameGeneration);
 	if (a_useFrameGeneration) {
 		ffx::DispatchDescFrameGenerationPrepare dispatchParameters{};
 
@@ -310,44 +332,69 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 		dispatchParameters.renderSize.width = static_cast<uint32_t>(renderSize.x);
 		dispatchParameters.renderSize.height = static_cast<uint32_t>(renderSize.y);
 
-		dispatchParameters.jitterOffset.x = -upscaling.jitter.x;
-		dispatchParameters.jitterOffset.y = -upscaling.jitter.y;
-
-		dispatchParameters.frameTimeDelta = RE::GetSecondsSinceLastFrame() * 1000.f;
-
-		dispatchParameters.cameraFar = *globals::game::cameraFar;
-		dispatchParameters.cameraNear = *globals::game::cameraNear;
-
-		dispatchParameters.cameraFovAngleVertical = Util::GetVerticalFOVRad();
+		dispatchParameters.jitterOffset.x = nativeFrame ? nativeFGTemporal.jitterX : -upscaling.jitter.x;
+		dispatchParameters.jitterOffset.y = nativeFrame ? nativeFGTemporal.jitterY : -upscaling.jitter.y;
+		dispatchParameters.frameTimeDelta = nativeFrame ? nativeFGTemporal.frameTimeMs : RE::GetSecondsSinceLastFrame() * 1000.f;
+		dispatchParameters.cameraFar = nativeFrame ? nativeFGTemporal.farPlane : *globals::game::cameraFar;
+		dispatchParameters.cameraNear = nativeFrame ? nativeFGTemporal.nearPlane : *globals::game::cameraNear;
+		dispatchParameters.cameraFovAngleVertical = nativeFrame ? nativeFGTemporal.verticalFov : Util::GetVerticalFOVRad();
 		dispatchParameters.viewSpaceToMetersFactor = 0.01428222656f;
 
 		dispatchParameters.frameID = frameID;
 
-		dispatchParameters.depth = ffxApiGetResourceDX12(swapChain.depthBufferShared12->resource.get());
-		dispatchParameters.motionVectors = ffxApiGetResourceDX12(swapChain.motionVectorBufferShared12->resource.get());
+		std::array<D3D12_RESOURCE_BARRIER, 2> nativeGuideBarriers{};
+		if (nativeFrame) {
+			const auto& guides = *nativeFGFrame->upscale;
+			auto* depth = guides.resources[static_cast<size_t>(NativeComposite::UpscaleInput::Depth)].get();
+			auto* motion = guides.resources[static_cast<size_t>(NativeComposite::UpscaleInput::Motion)].get();
+			nativeGuideBarriers = {
+				CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+				CD3DX12_RESOURCE_BARRIER::Transition(motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+			};
+			swapChain.commandLists[swapChain.frameIndex]->ResourceBarrier(static_cast<UINT>(nativeGuideBarriers.size()), nativeGuideBarriers.data());
+			dispatchParameters.depth = ffxApiGetResourceDX12(depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+			dispatchParameters.motionVectors = ffxApiGetResourceDX12(motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+		} else {
+			dispatchParameters.depth = ffxApiGetResourceDX12(swapChain.depthBufferShared12->resource.get());
+			dispatchParameters.motionVectors = ffxApiGetResourceDX12(swapChain.motionVectorBufferShared12->resource.get());
+		}
 
 		ffx::DispatchDescFrameGenerationPrepareCameraInfo cameraConfig{};
 
-		auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
+		if (nativeFrame) {
+			for (size_t i = 0; i < nativeFGTemporal.right.size(); ++i) {
+				cameraConfig.cameraRight[i] = nativeFGTemporal.right[i];
+				cameraConfig.cameraUp[i] = nativeFGTemporal.up[i];
+				cameraConfig.cameraForward[i] = nativeFGTemporal.forward[i];
+				cameraConfig.cameraPosition[i] = nativeFGTemporal.position[i];
+			}
+		} else {
+			auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
 
-		cameraConfig.cameraRight[0] = viewMatrix._11;
-		cameraConfig.cameraRight[1] = viewMatrix._12;
-		cameraConfig.cameraRight[2] = viewMatrix._13;
+			cameraConfig.cameraRight[0] = viewMatrix._11;
+			cameraConfig.cameraRight[1] = viewMatrix._12;
+			cameraConfig.cameraRight[2] = viewMatrix._13;
 
-		cameraConfig.cameraUp[0] = viewMatrix._21;
-		cameraConfig.cameraUp[1] = viewMatrix._22;
-		cameraConfig.cameraUp[2] = viewMatrix._23;
+			cameraConfig.cameraUp[0] = viewMatrix._21;
+			cameraConfig.cameraUp[1] = viewMatrix._22;
+			cameraConfig.cameraUp[2] = viewMatrix._23;
 
-		cameraConfig.cameraForward[0] = viewMatrix._31;
-		cameraConfig.cameraForward[1] = viewMatrix._32;
-		cameraConfig.cameraForward[2] = viewMatrix._33;
+			cameraConfig.cameraForward[0] = viewMatrix._31;
+			cameraConfig.cameraForward[1] = viewMatrix._32;
+			cameraConfig.cameraForward[2] = viewMatrix._33;
 
-		cameraConfig.cameraPosition[0] = globals::game::frameBufferCached.GetCameraPosAdjust().x;
-		cameraConfig.cameraPosition[1] = globals::game::frameBufferCached.GetCameraPosAdjust().y;
-		cameraConfig.cameraPosition[2] = globals::game::frameBufferCached.GetCameraPosAdjust().z;
+			cameraConfig.cameraPosition[0] = globals::game::frameBufferCached.GetCameraPosAdjust().x;
+			cameraConfig.cameraPosition[1] = globals::game::frameBufferCached.GetCameraPosAdjust().y;
+			cameraConfig.cameraPosition[2] = globals::game::frameBufferCached.GetCameraPosAdjust().z;
+		}
 
 		if (ffx::Dispatch(frameGenContext, dispatchParameters, cameraConfig) != ffx::ReturnCode::Ok) {
 			logger::critical("[FidelityFX] Failed to dispatch frame generation!");
+		}
+		if (nativeFrame) {
+			for (auto& barrier : nativeGuideBarriers)
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			swapChain.commandLists[swapChain.frameIndex]->ResourceBarrier(static_cast<UINT>(nativeGuideBarriers.size()), nativeGuideBarriers.data());
 		}
 	}
 

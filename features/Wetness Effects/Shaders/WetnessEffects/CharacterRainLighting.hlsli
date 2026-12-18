@@ -1,9 +1,11 @@
 #ifndef __CHARACTER_RAIN_LIGHTING_HLSLI__
 #define __CHARACTER_RAIN_LIGHTING_HLSLI__
 
-#include "Common/LightingEval.hlsli"
 #include "Common/Math.hlsli"
+#ifndef NATIVE_WET_SURFACES
+#include "Common/LightingEval.hlsli"
 #include "Common/SharedData.hlsli"
+#endif
 
 namespace CharacterRainSpots
 {
@@ -24,6 +26,7 @@ namespace CharacterRainSpots
 		return 1.0f - exp(-saturate(coverage) * max(intensity, 0.0f));
 	}
 
+#ifndef NATIVE_WET_SURFACES
 	/** @brief Returns a water highlight independent of the underlying material's specular masks. */
 	float3 EvaluateLighting(float3 normal, DirectContext context, float roughness, float coverage, float intensity)
 	{
@@ -55,12 +58,11 @@ namespace CharacterRainSpots
 		return result;
 	}
 
+#endif
+
 	/** @brief Builds the bead normal in world units independently of mesh UV scale or seams. */
-	float3 CalculateWorldNormalFromHeight(float dropHeight, float3 surfaceWorldPosition, float3 baseSurfaceNormal)
+	float3 CalculateWorldNormalFromGradient(float2 dropHeightGradient, float3 surfaceDx, float3 surfaceDy, float3 baseSurfaceNormal)
 	{
-		float3 surfaceDx = ddx(surfaceWorldPosition);
-		float3 surfaceDy = ddy(surfaceWorldPosition);
-		float2 dropHeightGradient = float2(ddx(dropHeight), ddy(dropHeight));
 		float3 tangentBasisX = cross(surfaceDy, baseSurfaceNormal);
 		float3 tangentBasisY = cross(baseSurfaceNormal, surfaceDx);
 		float determinant = dot(surfaceDx, tangentBasisX);
@@ -70,6 +72,13 @@ namespace CharacterRainSpots
 		normalGradient *= min(1.0f, MaximumNormalGradient * rsqrt(max(dot(normalGradient, normalGradient), EPSILON_LENGTH_SQ)));
 		return normalize(baseSurfaceNormal - normalGradient);
 	}
+#ifndef NATIVE_WET_SURFACES
+	float3 CalculateWorldNormalFromHeight(float dropHeight, float3 surfaceWorldPosition, float3 baseSurfaceNormal)
+	{
+		return CalculateWorldNormalFromGradient(float2(ddx(dropHeight), ddy(dropHeight)),
+			ddx(surfaceWorldPosition), ddy(surfaceWorldPosition), baseSurfaceNormal);
+	}
+#endif
 }
 
 #endif

@@ -73,16 +73,25 @@ namespace ParticleLighting
 			float3 position{}, emission{};
 			float radius = 0.0f, alpha = 1.0f;
 		};
+		struct NativeParticleLight
+		{
+			float3 position{}, color{};
+			float fade = 1.0f, radius = 0.0f;
+			uint64_t emitterIdentity = 0;
+			uint32_t groupOrdinal = 0;
+		};
+
 		struct NativeEmitter
 		{
 			std::vector<NativeSample> samples;
 			uint32_t sourceOrdinal = 0;
+			uint64_t identity = 0;
 			float fade = 1.0f, radiusMultiplier = 1.0f;
 			bool billboard = false;
 
-			LightData MakeLight() const
+			NativeParticleLight MakeLight() const
 			{
-				LightData light{};
+				NativeParticleLight light{};
 				light.fade = fade;
 				return light;
 			}
@@ -93,9 +102,10 @@ namespace ParticleLighting
 			RE::NiPoint3 eye{};
 			float fadeStart = 0.0f, fadeEnd = 0.0f;
 			std::vector<NativeEmitter> emitters;
+			bool nativeOnly = false;
 		};
-		NativeSnapshot CaptureNative(const RE::NiPoint3& eye);
-		static std::vector<LightData> ExpandNative(const NativeSnapshot& input,
+		NativeSnapshot CaptureNative(const RE::NiPoint3& eye, bool nativeOnly = false);
+		static std::vector<NativeParticleLight> ExpandNative(const NativeSnapshot& input,
 			std::vector<std::vector<uint32_t>>* provenance = nullptr);
 
 		/** @brief Add baseline particle contributions to the gameplay light result. */
@@ -108,6 +118,7 @@ namespace ParticleLighting
 	private:
 		using LightFlags = PointLightFlags::Flags;
 		static constexpr uint32_t MAX_LIGHTS = ClusteredLighting::kMaxLights;
+		static constexpr size_t kMaxQueuedParticleLights = 16'384;
 
 		struct CachedParticleLight
 		{

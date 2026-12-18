@@ -2,9 +2,80 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string_view>
+
+#include "Utils/BootSnapshot.h"
 
 namespace DX12Native
 {
+	enum class RendererMode
+	{
+		Off,
+		RTShadows,
+		FullNative
+	};
+
+	constexpr std::string_view RendererModeName(RendererMode mode)
+	{
+		switch (mode) {
+		case RendererMode::Off:
+			return "off";
+		case RendererMode::FullNative:
+			return "full_native";
+		default:
+			return "rt_shadows";
+		}
+	}
+
+	constexpr RendererMode PreferredRendererMode(std::string_view name)
+	{
+		return name == RendererModeName(RendererMode::FullNative) ? RendererMode::FullNative : RendererMode::RTShadows;
+	}
+
+	constexpr RendererMode ResolveRendererMode(bool enabled, RendererMode preference)
+	{
+		return enabled ? preference : RendererMode::Off;
+	}
+
+	constexpr bool SuppressesBaselineFeature(RendererMode mode, std::string_view feature)
+	{
+		// HDR Display owns monitor settings and the engine's floating-point menu
+		// input. It stays optional. The native presentation queue encodes HDR10.
+		return mode == RendererMode::FullNative && feature != "DX12" && feature != "Upscaling" && feature != "HDRDisplay";
+	}
+
+	constexpr bool RequiresUpscaling(RendererMode mode, std::string_view feature)
+	{
+		return mode == RendererMode::FullNative && feature == "Upscaling";
+	}
+
+	struct RendererExecutionPolicy
+	{
+		bool nativeInfrastructure;
+		bool nativeCamera;
+		bool nativeGeometry;
+		bool nativeLightSourcing;
+		bool rasterLightDelivery;
+		bool legacyShadows;
+		bool fullNative;
+	};
+
+	constexpr RendererExecutionPolicy RendererPolicy(RendererMode mode)
+	{
+		const bool native = mode != RendererMode::Off;
+		const bool raster = mode == RendererMode::RTShadows;
+		return { native, native, native, native, raster, raster, mode == RendererMode::FullNative };
+	}
+
+	struct RendererModeSettings
+	{
+		RendererMode mode = RendererMode::RTShadows;
+	};
+
+	inline constexpr Util::Settings::RestartTable<RendererModeSettings, 1> kRendererRestartFields{ {
+		UTIL_RESTART_FIELD(RendererModeSettings, mode, "DX12 Mode"),
+	} };
+
 	inline constexpr float kOverdriveStaticShadowReach = 1.2f;
 
 	struct ShadowExecutionPolicy

@@ -243,6 +243,8 @@ public:
 	/** @brief Expected ownership after restart, independent of current initialization. */
 	virtual bool HasRequestedFeatureReplacements() const { return false; }
 	const FeatureReplacement* FindDeclaredReplacement(std::string_view featureShortName) const;
+	/** @brief Evaluates mode-dependent ownership for the requested or effective session. */
+	virtual bool ReplacesFeature(std::string_view featureShortName, ReplacementState state) const;
 	static bool IsFeatureReplaced(std::string_view featureShortName, ReplacementState state);
 	/** @brief Returns a localized reason while this feature owns another feature's settings. */
 	virtual const char* GetSettingsLockReason(std::string_view featureShortName) const;

@@ -587,14 +587,17 @@ const Feature::FeatureReplacement* Feature::FindDeclaredReplacement(std::string_
 	return nullptr;
 }
 
+bool Feature::ReplacesFeature(std::string_view featureShortName, ReplacementState state) const
+{
+	return FindDeclaredReplacement(featureShortName) &&
+		(state == ReplacementState::Effective ? HasActiveFeatureReplacements() : HasRequestedFeatureReplacements());
+}
+
 bool Feature::IsFeatureReplaced(std::string_view featureShortName, ReplacementState state)
 {
-	for (auto* provider : GetFeatureList()) {
-		if (!provider->FindDeclaredReplacement(featureShortName))
-			continue;
-		if (state == ReplacementState::Effective ? provider->HasActiveFeatureReplacements() : provider->HasRequestedFeatureReplacements())
+	for (auto* provider : GetFeatureList())
+		if (provider->ReplacesFeature(featureShortName, state))
 			return true;
-	}
 	return false;
 }
 

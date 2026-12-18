@@ -1,7 +1,9 @@
 #include "DX12NativeRuntimeCapture.h"
+#include "../NativeGeometry/NativeGeometryCapture.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
 #include "SystemMemoryBudget.h"
+#include "AdaptiveWorkloadBudget.h"
 
 #include "Globals.h"
 #include "Utils/Hash.h"
@@ -42,6 +44,11 @@ namespace DX12Native
 		uint64_t Identity(const RuntimeGeometryCandidate& source)
 		{
 			uint64_t hash = ObjectHash(source);
+			if (source.coalesceFrameObservations && source.heldKey) {
+				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->owner);
+				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->material);
+				hash = Util::Fnv1a64(source.material.diffusePath, hash);
+			}
 			for (float value : source.transform)
 				Util::AppendFnv1a64LittleEndian(hash, std::bit_cast<uint32_t>(value));
 			Util::AppendFnv1a64Byte(hash, source.primaryReceiver ? 1 : 0);
@@ -69,6 +76,19 @@ namespace DX12Native
 		{
 			const auto& center = grid.requested.front();
 			return { epoch, center.scope, center.x, center.y, grid.size, grid.wholeCell };
+		}
+
+		struct FrameObservation
+		{
+			HeldGeometryKey key;
+			HeldGeometryScope scope;
+			uint32_t frame = UINT32_MAX;
+		};
+
+		FrameObservation& ObservationSlot(const HeldGeometryKey& key)
+		{
+			static thread_local std::array<FrameObservation, 1024> entries{};
+			return entries[HeldGeometryKeyHash{}(key) % entries.size()];
 		}
 
 	}
@@ -111,6 +131,7 @@ namespace DX12Native
 		for (auto& bits : trackedFilter) bits.store(0, std::memory_order_relaxed);
 		stableObservations.clear();
 		lastObservationPrune = 0;
+		acquisition = {};
 	}
 
 	void RuntimeGeometryCapture::MarkTracked(uintptr_t object) noexcept
@@ -159,9 +180,16 @@ namespace DX12Native
 		holdEpoch.store(NextHoldEpoch(), std::memory_order_release);
 	}
 
+	bool RuntimeGeometryCapture::ObservedThisFrame(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t frame) const
+	{
+		const auto& entry = ObservationSlot(heldKey);
+		return entry.frame == frame && entry.key == heldKey && entry.scope == HoldScope(holdEpoch.load(std::memory_order_acquire), grid);
+	}
+
 	bool RuntimeGeometryCapture::Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const
 	{
-		return ThreadHeldCache().Holds(heldKey, HoldScope(holdEpoch.load(std::memory_order_acquire), grid), grid.preparedGeometryRevision);
+		const auto scope = HoldScope(holdEpoch.load(std::memory_order_acquire), grid);
+		return ThreadHeldCache().Holds(heldKey, scope, grid.preparedGeometryRevision);
 	}
 
 	void RuntimeGeometryCapture::Observe(const RuntimeGeometryCandidate& candidate, uint32_t frame,
@@ -210,7 +238,7 @@ namespace DX12Native
 				return;
 			if (const auto held = captured.find(objectKey); held != captured.end() && held->second.identity == id &&
 															(!held->second.preparedRevision || held->second.preparedRevision == grid->preparedGeometryRevision)) {
-				if (candidate.heldKey)
+				if (candidate.heldKey && (!candidate.coalesceFrameObservations || !candidate.material.diffusePath.empty()))
 					ThreadHeldCache().Remember(*candidate.heldKey, HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), held->second.preparedRevision);
 				return;
 			}
@@ -244,6 +272,14 @@ namespace DX12Native
 			const auto scheduler = DX12::PeekTaskScheduler();
 			if (!scheduler || outstanding >= DX12::TaskLaneQueueLimit(DX12::TaskLane::RuntimeGeometry, scheduler->Capacity()) + scheduler->Capacity())
 				return;
+			if (candidate.coalesceFrameObservations && !captured.contains(objectKey)) {
+				if (acquisition.frame != frame) {
+					TracyPlot("DX12.Geometry.AcquisitionBytes", int64_t(acquisition.bytes));
+					TracyPlot("DX12.Geometry.Deferred", int64_t(acquisition.deferred));
+				}
+				if (!acquisition.Admit(frame, bytes, uint32_t(scheduler->Capacity()) * kPacketsPerBatch, DX12::WorkloadBudget().Stage()))
+					return;
+			}
 			DX12::PreparationMemoryReservation metadata(sizeof(uint64_t) * 16u);
 			if (!metadata)
 				return;
@@ -284,6 +320,8 @@ namespace DX12Native
 			packet.transform = candidate.transform;
 			packet.stride = candidate.stride;
 			packet.vertexCount = candidate.vertexCount;
+			packet.attributes = candidate.attributes;
+			packet.material = candidate.material;
 			packet.recheck = recheck;
 			packet.source = candidate.source;
 			if (recheck) {
@@ -303,6 +341,9 @@ namespace DX12Native
 				// Borrowed engine arrays have already been copied; only immutable packets enter the batch.
 				staged.push_back(std::move(packet));
 				transferred = true;
+				if (candidate.coalesceFrameObservations && candidate.heldKey && !candidate.material.diffusePath.empty())
+					ObservationSlot(*candidate.heldKey) = { *candidate.heldKey,
+						HoldScope(holdEpoch.load(std::memory_order_relaxed), *grid), frame };
 				flush = staged.size() >= kPacketsPerBatch;
 			}
 			if (flush)
@@ -390,7 +431,7 @@ namespace DX12Native
 				return {};
 			return { true, grid->preparedGeometryRevision, covering };
 		}
-		DX12::PreparationMemoryReservation allocation(uint64_t(packet.vertexCount) * sizeof(float3) +
+		DX12::PreparationMemoryReservation allocation(uint64_t(packet.vertexCount) * (sizeof(float3) + (packet.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
 													  uint64_t(packet.indices.size()) * sizeof(uint32_t) + sizeof(DX12::Shape));
 		if (!allocation)
 			return {};
@@ -420,12 +461,23 @@ namespace DX12Native
 			return {};
 		}
 		shape->indices.assign(packet.indices.begin(), packet.indices.end());
+		shape->attributes = NativeGeometry::DecodeAttributes(packet.vertices.data(), packet.vertexCount, packet.stride, packet.attributes);
+		shape->material = packet.material;
 		shape->mesh = DX12::MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 
 		const auto grid = globals::features::dx12Resources().GetGrid();
 		if (!grid || !grid->requested.front().scope ||
 			grid->requested.front().scope != packet.sourceCenter.scope) {
 			return {};
+		}
+		if (shape->attributes && shape->runtimeObjectKey) {
+			for (const auto& observed : grid->runtimeShapes) {
+				if (observed.shape && observed.shape->runtimeObjectKey == shape->runtimeObjectKey && observed.shape->mesh == shape->mesh) {
+					shape->previousTransform = observed.shape->transform;
+					shape->previousTransformValid = true;
+					break;
+				}
+			}
 		}
 		std::weak_ptr<const DX12::Shape> covering;
 		const bool prepared = grid->preparedGeometryRevision && DX12::ContainsPreparedGeometry(*grid, *shape, &covering);

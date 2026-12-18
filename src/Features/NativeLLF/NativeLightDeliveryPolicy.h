@@ -7,6 +7,12 @@
 
 namespace NativeLLF::DeliveryPolicy
 {
+	// The raster ABI limits only its own delivery, never the native inventory.
+	constexpr bool AdmitRecord(bool rasterDelivery, size_t count, size_t rasterCapacity)
+	{
+		return !rasterDelivery || count < rasterCapacity;
+	}
+
 	struct DirtyRange
 	{
 		uint32_t first = 0, last = 0;

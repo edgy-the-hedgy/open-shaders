@@ -13,16 +13,20 @@ namespace DX12
 		uintptr_t geometry = 0, vertices = 0, indices = 0;
 		uint32_t vertexCount = 0, indexCount = 0, stride = 0, firstIndex = 0;
 		constexpr bool operator==(const CasterSource&) const = default;
+		[[nodiscard]] constexpr bool ValidNativeSource() const noexcept
+		{
+			return geometry && vertices && indices && vertexCount && indexCount && stride;
+		}
 		[[nodiscard]] constexpr bool Valid() const noexcept
 		{
-			return geometry && vertices && indices && vertexCount && indexCount && stride && !firstIndex;
+			return ValidNativeSource() && !firstIndex;
 		}
 	};
 
 	[[nodiscard]] inline bool SameCasterSource(const CasterSource& published, const CasterSource& live,
-		const std::array<float, 12>& publishedTransform, const std::array<float, 12>& liveTransform) noexcept
+		const std::array<float, 12>& publishedTransform, const std::array<float, 12>& liveTransform, bool nativeSlice = false) noexcept
 	{
-		if (!published.Valid() || !live.Valid() || published != live)
+		if (!(nativeSlice ? published.ValidNativeSource() && live.ValidNativeSource() : published.Valid() && live.Valid()) || published != live)
 			return false;
 		for (std::size_t i = 0; i < publishedTransform.size(); ++i)
 			if (!std::isfinite(publishedTransform[i]) || publishedTransform[i] != liveTransform[i])

@@ -1,4 +1,5 @@
 #pragma once
+#include "../NativeGeometry/NativePlacementPolicy.h"
 
 #include "DX12Resources.h"
 #include "HeldGeometryPolicy.h"
@@ -30,6 +31,9 @@ namespace DX12Native
 		// Key of the drawn shape, unset when not computed.
 		std::optional<HeldGeometryKey> heldKey;
 		uintptr_t parentIdentity = 0, propertyIdentity = 0;
+		NativeGeometry::AttributeLayout attributes;
+		NativeGeometry::MaterialSource material;
+		bool coalesceFrameObservations = false;
 		DX12::ReferencePlacement source;
 	};
 
@@ -47,6 +51,7 @@ namespace DX12Native
 			const std::shared_ptr<const DX12::Grid>& grid);
 		// True when the shape with this HeldGeometryKey is already held under this grid, so the caller can skip building its candidate. Takes no lock.
 		[[nodiscard]] bool Holds(const HeldGeometryKey& heldKey, const DX12::Grid& grid) const;
+		[[nodiscard]] bool ObservedThisFrame(const HeldGeometryKey& heldKey, const DX12::Grid& grid, uint32_t frame) const;
 		void Flush();
 		void Reject(uintptr_t object);
 		void Reset();
@@ -62,7 +67,9 @@ namespace DX12Native
 			uint32_t stride = 0, vertexCount = 0;
 			std::vector<uint8_t> vertices;
 			std::vector<uint16_t> indices;
-			std::weak_ptr<const DX12::Shape> covering;  // Set: no points are copied, only asked whether this prepared shape still stands.
+			NativeGeometry::AttributeLayout attributes;
+			NativeGeometry::MaterialSource material;
+			std::weak_ptr<const DX12::Shape> covering;
 			bool recheck = false;
 			DX12::ReferencePlacement source;
 		};
@@ -107,6 +114,7 @@ namespace DX12Native
 			uint32_t frame = 0, count = 0;
 		};
 		std::unordered_map<uint64_t, Observation> stableObservations;
+		NativeGeometry::AcquisitionWindow acquisition;
 		uint32_t lastObservationPrune = 0;
 		DX12::SubcellKey activeCenter{};
 		uint32_t activeSize = 0;
