@@ -307,8 +307,20 @@ namespace NativeMaterials
 		if (std::isfinite(lighting.specularColorScale) && lighting.specularColorScale >= 0.0f) {
 			const auto& color = lighting.specularColor;
 			const float level = std::max({ color.red, color.green, color.blue });
+			if (std::isfinite(level) && level > 0.f && std::isfinite(color.red) && std::isfinite(color.green) && std::isfinite(color.blue))
+				result.specularTint = { std::max(color.red, 0.f) / level, std::max(color.green, 0.f) / level, std::max(color.blue, 0.f) / level, 1.f };
 			if (std::isfinite(level))
 				result.specular = std::clamp(0.04f * level * lighting.specularColorScale, 0.0f, 0.95f);
+		}
+		if (result.kind != Kind::Landscape && property && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+			const auto* shader = static_cast<const RE::BSLightingShaderProperty*>(property);
+			if (const auto* c = shader->emissiveColor; c && std::isfinite(shader->emissiveMult)) {
+				const auto channel = [&](float value) {
+					const float radiance = value * shader->emissiveMult;
+					return std::isfinite(radiance) ? std::clamp(radiance, 0.f, 65504.f) : 0.f;
+				};
+				result.emissive = { channel(c->red), channel(c->green), channel(c->blue), 1.f };
+			}
 		}
 		if (result.kind == Kind::Skin)
 			CaptureSkin(result, skinTextures ? skinTextures : lighting.textureSet.get(),
@@ -370,6 +382,8 @@ namespace NativeMaterials
 		};
 		for (float value : result.tint)
 			hashFloat(value);
+		for (float value : result.emissive) hashFloat(value);
+		for (float value : result.specularTint) hashFloat(value);
 		hashFloat(result.roughness);
 		hashFloat(result.specular);
 		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })

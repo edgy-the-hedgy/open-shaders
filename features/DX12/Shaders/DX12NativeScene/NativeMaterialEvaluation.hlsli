@@ -16,7 +16,7 @@ static const uint MaterialEffect = 11u;
 
 struct MaterialSample
 {
-    float3 baseColor, normal, geometricNormal, tangent, emission;
+    float3 baseColor, normal, geometricNormal, tangent, emission, specularTint;
     float roughness, metallic, ao, specular, transmission, sheetOpacity;
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
@@ -321,6 +321,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
 {
     MaterialSample m = (MaterialSample)0;
     m.baseColor = 0.5f;
+    m.specularTint = 1.0f;
     m.reliefIndex = 0xffffffffu;
     m.roughness = 0.72f;
     m.ao = 1.0f;
@@ -348,6 +349,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         if (ResolveSurface(hit, s, primitive, firstVertex, indexBuffer))
         {
             m.kind = s.materialKind;
+            if (m.kind != MaterialLandscape && s.emissionIndex == 0xffffffffu && s.landPbrScales[0].w > 0.0f)
+                m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
                 ApplyWaterMaterial(m, worldPosition, hit.distance);
             else if (m.kind == MaterialEffect)
@@ -498,8 +501,13 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             }
         }
     }
+    if (m.kind != MaterialPBR && m.kind != MaterialLandscape && s.landPbrScales[1].w > 0.0f)
+        m.specularTint = saturate(s.landPbrScales[1].rgb);
+    const bool authoredEmission = m.kind != MaterialLandscape && s.landPbrScales[0].w > 0.0f;
     if (MaterialMapLevel(s, s.emissionIndex, uv, materialMip, texel))
-        m.emission = max(texel.rgb, 0.0f);
+        m.emission = max(texel.rgb, 0.0f) * (authoredEmission ? s.landPbrScales[0].rgb : 1.0f);
+    else if (authoredEmission && s.emissionIndex == 0xffffffffu)
+        m.emission = s.landPbrScales[0].rgb;
     m.scatterColor = m.baseColor;
     m.coatNormal = m.normal;
     m.fuzzColor = m.baseColor;

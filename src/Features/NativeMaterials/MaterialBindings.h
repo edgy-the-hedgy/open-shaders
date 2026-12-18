@@ -61,7 +61,13 @@ namespace NativeMaterials
 			record.materialGloss = unorm(material.roughness, 65535u) | (unorm(material.specular, 65535u) << 16u);
 			record.uvTransform = material.uvTransform;
 			record.clampMode = material.clampMode;
-			if (material.landscape)
+			// The layer constants are a tagged union. Non-terrain surfaces use
+			// the first two float4s for HDR emission and normalized legacy F0.
+			if (material.kind != Kind::Landscape) {
+				record.landPbrScales[0] = material.emissive;
+				record.landPbrScales[1] = material.specularTint;
+			}
+			else if (material.landscape)
 				for (size_t layer = 0; layer < material.landscape->diffuse.size(); ++layer) {
 					record.landDiffuse[layer] = Add(material.landscape->diffuse[layer], false);
 					record.landNormal[layer] = Add(material.landscape->normal[layer], true);

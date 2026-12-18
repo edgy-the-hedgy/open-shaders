@@ -157,7 +157,7 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
     const float distribution = a2 / max(NativePi * d * d, 1e-12f);
     const float k = (m.roughness + 1.0f) * (m.roughness + 1.0f) * 0.125f;
     const float geometryTerm = (nv / lerp(nv, 1.0f, k)) * (nl / max(lerp(nl, 1.0f, k), 1e-5f));
-    const float3 f = Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), vh);
+    const float3 f = Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), vh);
     float3 specular = distribution * geometryTerm * f / max(4.0f * nv * nl, 1e-4f);
     if (m.kind == MaterialSkin && m.skinSecondaryWeight > 0.0f)
         specular = lerp(specular, f * NativeSkinSpecular(m.skinSecondaryRoughness, nv, nl, nh), saturate(m.skinSecondaryWeight));
@@ -447,7 +447,7 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
             const float3 incoming = dot(next, m.geometricNormal) > 0.0f ?
                 SecondaryRadiance(q, m.geometricNormal, next, NativeSecondaryReach, true, nextDistance) : 0.0f;
             const float3 throughput = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao *
-                (1.0f - Fresnel(m.specular.xxx, saturate(dot(m.normal, -direction))));
+                (1.0f - Fresnel(m.specular * m.specularTint, saturate(dot(m.normal, -direction))));
             local = m.emission + DirectLighting(m, q, -direction, true) + incoming * throughput;
             AmdSampleCounters.InterlockedAdd(4u, 1u, slot);
             StoreAmdInput(AmdTrainInput, slot, position, m, -direction);
@@ -538,7 +538,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.normal = m.normal;
     result.roughness = m.roughness;
     result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
-    result.rrSpecularAlbedo = saturate(Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view))));
+    result.rrSpecularAlbedo = saturate(Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), saturate(dot(m.normal, view))));
     result.rrMaterial = m.kind == MaterialSkin || m.kind == MaterialHair ? 1u : (m.kind == MaterialWater ? 2u : (m.sheetOpacity < 0.999f ? 3u : 0u));
     result.parallaxPixels = m.parallaxPixels;
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
@@ -567,7 +567,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     const float eta = m.kind == MaterialWater && ray.Direction.z > 0.0f ? m.ior : rcp(m.ior);
     const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
     const bool totalInternalReflection = optical && dot(transmitted, transmitted) < 1e-6f;
-    const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular.xxx, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
+    const float3 f = totalInternalReflection ? 1.0f : Fresnel(lerp(m.specular * m.specularTint, m.baseColor, m.metallic), saturate(dot(m.normal, view)));
     result.indirectWeight = m.baseColor * (1.0f - f) *
         (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao;
     if (NativeSamples(1u) == 0u)
