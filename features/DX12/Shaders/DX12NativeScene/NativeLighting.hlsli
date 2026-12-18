@@ -208,7 +208,7 @@ float3 SkyRadiance(float3 direction)
 // Beer-style segment transmittance fitted to the engine's weather fog range.
 float4 NativeAtmosphere(float distance)
 {
-    if (Ambient.w < 0.5f || FogFarColor.w <= 0.0f || !all(isfinite(FogParameters)) ||
+    if (FogFarColor.w <= 0.0f || !all(isfinite(FogParameters)) ||
         FogParameters.y <= FogParameters.x || distance <= 0.0f)
         return float4(0, 0, 0, 1);
     const float t = saturate((distance - FogParameters.x) / (FogParameters.y - FogParameters.x));
@@ -351,11 +351,12 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
 }
 
-float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
+float3 LayeredRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, float startDistance, out float distance)
 {
     RayDesc ray = SecondaryRay(p, normal, direction, reach);
     float3 accumulated = 0.0f;
     float throughput = 1.0f;
+    float4 priorFog = NativeAtmosphere(startDistance);
     distance = -1.0f;
     // Bounded front-to-back source-over composition. No recursion or new
     // pipeline state: the same hit supplies opacity and authored lighting.
@@ -369,7 +370,12 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows);
         const float3 local = m.kind == MaterialEffect ? m.emission : m.emission + m.baseColor * EnvironmentIrradiance(m.normal) * m.ao *
             (1.0f - m.metallic) * (1.0f - m.transmission) + DirectLighting(m, q, -direction, shadows);
-        const float4 atmosphere = NativeAtmosphere(hit.distance);
+        // Evaluate just the segment behind the preceding layer. Restarting
+        // the near-fog ramp at every sheet makes stacked glass erase fog.
+        startDistance += hit.distance;
+        const float4 endFog = NativeAtmosphere(startDistance);
+        const float4 atmosphere = float4(max(endFog.rgb - priorFog.rgb, 0.0f), endFog.w) / max(priorFog.w, 1e-5f);
+        priorFog = endFog;
         const float opacity = NativeSamples(3u) == 0u ? 1.0f : saturate(m.sheetOpacity);
         accumulated += throughput * (local * opacity * atmosphere.w + atmosphere.rgb);
         throughput *= (m.additiveEffect && NativeSamples(3u) != 0u ? 1.0f : 1.0f - opacity) * atmosphere.w;
@@ -379,6 +385,11 @@ float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach,
         ray = SecondaryRay(q, m.geometricNormal, direction, remaining);
     }
     return accumulated + throughput * SkyRadiance(direction);
+}
+
+float3 SecondaryRadiance(float3 p, float3 normal, float3 direction, float reach, bool shadows, out float distance)
+{
+    return LayeredRadiance(p, normal, direction, reach, shadows, 0.0f, distance);
 }
 
 float2 PixelRandom(uint2 pixel, uint sampleIndex)
@@ -550,7 +561,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         if (NativeSamples(3u) != 0u)
         {
             float distance;
-            result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);
+            result.transmitted = LayeredRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, true, hit.distance, distance);
             result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         }
         const float4 fog = NativeAtmosphere(hit.distance);
@@ -645,7 +656,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     if (NativeSamples(3u) != 0u && (m.additiveEffect || m.sheetOpacity < 0.999f) && !optical)
     {
         float distance;
-        result.transmitted = SecondaryRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, false, distance);
+        result.transmitted = LayeredRadiance(p, m.geometricNormal, ray.Direction, NativeSecondaryReach, true, hit.distance, distance);
         result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
         result.direct *= m.sheetOpacity;
         result.directSpecular *= m.sheetOpacity;

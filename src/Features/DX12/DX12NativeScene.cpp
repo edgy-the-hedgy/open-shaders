@@ -912,6 +912,19 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 			lighting.ambientY = { m.entry[0][1], m.entry[1][1], m.entry[2][1], 0 };
 			lighting.ambientZ = { m.entry[0][2], m.entry[1][2], m.entry[2][2], 0 };
 		}
+		// The engine's interpolated fog remains valid when an interior hides the sky.
+		if (const auto* sky = globals::game::sky; sky && std::isfinite(sky->fogNear) && std::isfinite(sky->fogFar) &&
+			sky->fogFar > std::max(0.f, sky->fogNear) && std::isfinite(sky->fogClamp) && sky->fogClamp > 0.f) {
+			const auto fogColor = [&](auto index) {
+				const auto& c = sky->skyColor[static_cast<uint32_t>(index)];
+				const auto clean = [](float x) { return std::isfinite(x) ? std::max(x, 0.f) : 0.f; };
+				return std::array<float, 4>{ clean(c.red), clean(c.green), clean(c.blue), 1.f };
+			};
+			lighting.fogNearColor = fogColor(RE::TESWeather::ColorTypes::kFogNear);
+			lighting.fogFarColor = fogColor(RE::TESWeather::ColorTypes::kFogFar);
+			lighting.fogParameters = { std::max(0.f, sky->fogNear), sky->fogFar,
+				std::isfinite(sky->fogPower) ? sky->fogPower : 1.f, std::min(sky->fogClamp, 1.f) };
+		}
 		if (exterior) {
 			const auto* sun = manager && manager->shadowSceneNode[0] ? manager->shadowSceneNode[0]->GetRuntimeData().sunLight : nullptr;
 			if (auto* directional = sun ? skyrim_cast<RE::NiDirectionalLight*>(sun->light.get()) : nullptr) {
@@ -931,9 +944,6 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 				lighting.skyUpper = color(WeatherColor::kSkyUpper);
 				lighting.skyLower = color(WeatherColor::kSkyLower);
 				lighting.skyHorizon = color(WeatherColor::kHorizon);
-				lighting.fogNearColor = color(WeatherColor::kFogNear);
-				lighting.fogFarColor = color(WeatherColor::kFogFar);
-				lighting.fogParameters = { sky->fogNear, sky->fogFar, sky->fogPower, sky->fogClamp };
 				if (auto sunNode = sky->sun; sunNode && sunNode->sunBase)
 					if (const auto* property = skyrim_cast<RE::BSSkyShaderProperty*>(sunNode->sunBase->GetGeometryRuntimeData().shaderProperty.get())) {
 						const auto& c = property->kBlendColor;
