@@ -3568,13 +3568,23 @@ namespace SIE
 		nativeStartup.phase.store(NativePhase::Waiting, std::memory_order_release);
 	}
 
+	void ShaderCache::StopNativePipelineStartup()
+	{
+		InvalidateNativePipelineStartup(NativePhase::Stopped);
+	}
+
 	void ShaderCache::InvalidateNativePipelineStartup(NativePhase next)
 	{
 		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Inactive)
 			return;
 		std::scoped_lock lock(nativeStartup.mutex);
 		const auto phase = nativeStartup.phase.load(std::memory_order_relaxed);
-		if (phase == NativePhase::Stopped || (next == NativePhase::Cancelled && phase == NativePhase::Ready))
+		if (phase == NativePhase::Stopped)
+			return;
+		nativeStartup.optionalPaused.store(next == NativePhase::Cancelled || next == NativePhase::Stopped, std::memory_order_release);
+		// A user restore cancels queued extensions without removing the active
+		// world renderer. Reload will publish a different program revision.
+		if (next == NativePhase::Cancelled && phase == NativePhase::Ready)
 			return;
 		nativeStartup.phase.store(next, std::memory_order_release);
 		nativeStartup.completed = nativeStartup.total = 0;
@@ -3603,11 +3613,14 @@ namespace SIE
 			RequestNativePipelinePreparation();
 		nativeStartup.device = device;
 		if (nativeStartup.phase.load(std::memory_order_acquire) == NativePhase::Ready) {
+			if (nativeStartup.optionalPaused.load(std::memory_order_acquire))
+				return;
 			// Hot toggles extend the same revision without stalling native rendering.
 			try {
 				if (auto task = DX12Native::TakeOptionalPipelineTask())
-					compilationSet.EnqueueAux(INT_MIN, [task = std::move(task)]() -> std::optional<int> {
-						task();
+					compilationSet.EnqueueAux(INT_MIN, [this, task = std::move(task)]() -> std::optional<int> {
+						if (!nativeStartup.optionalPaused.load(std::memory_order_acquire) && IsNativePipelineReady())
+							task();
 						return {};
 					});
 			} catch (const std::exception& e) {
@@ -6227,15 +6240,8 @@ namespace SIE
 			/*Woke up because of a stop request. */
 			return std::nullopt;
 		}
-		// Session clock is now managed by CompilationSet::Add(); this branch is kept
-		// as a safety net but will not trigger because totalTasks is incremented
-		// before the conditionVariable notification.
-		if (!shaderCache.IsCompiling()) {
-			QueryPerformanceCounter(&lastReset);
-			lastResetQpc.store(lastReset.QuadPart, std::memory_order_relaxed);
-			lastCalculation = lastReset;
-		}
-
+		// CompilationSet::Add owns the matrix session clock. Auxiliary work
+		// may run long after FXC completion and must leave that interval intact.
 		// Matrix and standalone work share one priority order; demanded matrix shaders go before both.
 		const bool takeAux = !pendingAuxTasks.empty() && demandedTasks.empty() &&
 		                     (availableTasks.empty() || pendingAuxTasks.begin()->first > availableTasks.rbegin()->GetPriority());

@@ -9,6 +9,7 @@
 #include "NativeCamera.h"
 #include "DX12Resources.h"
 #include "NativeStats.h"
+#include "ShaderCache.h"
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
 #include "GraphicsBackend.h"
@@ -332,6 +333,8 @@ void DX12Control::OnRuntimeDisabled()
 	auto expected = SessionState::Active;
 	if (!session.compare_exchange_strong(expected, SessionState::Stopped, std::memory_order_acq_rel))
 		return;
+	if (globals::shaderCache)
+		globals::shaderCache->StopNativePipelineStartup();
 	ShutdownComposite();
 	if (services->textures)
 		services->textures->Reset();

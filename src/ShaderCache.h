@@ -638,6 +638,7 @@ namespace SIE
 			bool failed = false, compiling = false;
 		};
 		void BeginNativePipelineStartup();
+		void StopNativePipelineStartup();
 		void RequestNativePipelinePreparation();
 		bool IsNativePipelineReady() const;
 		NativePipelineProgress GetNativePipelineProgress() const;
@@ -1495,6 +1496,7 @@ namespace SIE
 		{
 			mutable std::mutex mutex;
 			std::atomic<NativePhase> phase{ NativePhase::Inactive };
+			std::atomic<bool> optionalPaused{ false };
 			uint64_t generation = 1;
 			uint32_t completed = 0, total = 0;
 			int64_t start = 0, fxcFinished = 0;
