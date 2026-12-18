@@ -2506,8 +2506,8 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 	transform[3] = geometry.world.translate.x;
 	transform[7] = geometry.world.translate.y;
 	transform[11] = geometry.world.translate.z;
-	const auto [first, last] = scene->inputs->casterSources.equal_range(live.geometry);
-	for (auto it = first; it != last; ++it) {
+	const auto [first, sourceEnd] = scene->inputs->casterSources.equal_range(live.geometry);
+	for (auto it = first; it != sourceEnd; ++it) {
 		const auto& shape = scene->inputs->geometry[it->second];
 		if (preparedReceiver ? (shape->runtimeObjectKey != 0 || !shape->primaryReceiver) : !shape->shadowCaster)
 			continue;

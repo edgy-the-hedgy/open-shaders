@@ -2730,22 +2730,22 @@ namespace DX12Native
 				// release it. Never infer unchanged poses from descriptor equality:
 				// an actor can update the referenced BLAS at the same address.
 				refit = next->allowMoverRefit && next->moverRefits < 16 && built.empty();
-				size_t first = instances.size(), last = 0;
+				size_t first = instances.size(), dirtyEnd = 0;
 				for (size_t i = 0; i < instances.size(); ++i) {
 					const auto& before = next->moverInstances[i];
 					const auto& after = instances[i];
 					if (std::memcmp(&before, &after, sizeof(after)) == 0)
 						continue;
 					first = std::min(first, i);
-					last = i + 1;
+					dirtyEnd = i + 1;
 					refit &= before.AccelerationStructure == after.AccelerationStructure &&
 						before.InstanceID == after.InstanceID && before.InstanceMask == after.InstanceMask &&
 						before.Flags == after.Flags;
 				}
-				if (first < last) {
+				if (first < dirtyEnd) {
 					Util::NativeUploadMapping mapping(next->instance.get());
 					mapping.Write(first * sizeof(instances.front()), instances.data() + first,
-						(last - first) * sizeof(instances.front()));
+						(dirtyEnd - first) * sizeof(instances.front()));
 				}
 			} else {
 				UpdateTable(next->instance.get(), instances);

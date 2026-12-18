@@ -61,19 +61,19 @@ namespace DX12Native::Stats
 	inline void ObserveFrame(uint32_t frame)
 	{
 		static thread_local uint32_t previous = UINT32_MAX;
-		static thread_local int64_t last = 0;
+		static thread_local int64_t previousFrameTicks = 0;
 		if (previous == frame)
 			return;
 		const auto now = Util::GetQpcTicks();
-		if (last && frame - previous == 1u) {
-			const double ms = Util::QpcElapsedUs(last, now, Util::GetQpcFrequency()) / 1000.0;
+		if (previousFrameTicks && frame - previous == 1u) {
+			const double ms = Util::QpcElapsedUs(previousFrameTicks, now, Util::GetQpcFrequency()) / 1000.0;
 			frameMs.store(ms, std::memory_order_relaxed);
 			TracyPlot("DX12.PreFG.FrameMs", ms);
 		} else {
 			frameMs.store(0.0, std::memory_order_relaxed);
 		}
 		previous = frame;
-		last = now;
+		previousFrameTicks = now;
 	}
 
 	struct EngineInterval

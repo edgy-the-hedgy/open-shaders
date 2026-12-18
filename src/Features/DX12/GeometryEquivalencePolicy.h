@@ -115,8 +115,8 @@ namespace DX12
 		{
 			try {
 				Build();
-				const auto [first, last] = entries.equal_range(TopologyKey{}(shape));
-				for (auto it = first; it != last; ++it)
+				const auto [first, rangeEnd] = entries.equal_range(TopologyKey{}(shape));
+				for (auto it = first; it != rangeEnd; ++it)
 					if (Equivalent{}(**it->second, shape))
 						return *it->second;
 				return Pointer{};
