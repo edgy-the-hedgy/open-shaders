@@ -1,4 +1,5 @@
 #pragma once
+#include "ReferencePlacement.h"
 #include "../NativeGeometry/NativeGeometryData.h"
 #include <array>
 #include <cstdint>
@@ -34,6 +35,7 @@ namespace DX12
 		AlphaBakeMaterial material;
 		bool primaryReceiver = true, shadowCaster = true;
 		NativeGeometry::MaterialSource renderingMaterial;
+		ReferencePlacement source;
 	};
 
 	struct AlphaBakeStats

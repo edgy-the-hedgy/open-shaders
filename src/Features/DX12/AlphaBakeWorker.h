@@ -504,6 +504,7 @@ namespace DX12
 					}
 					shape->primaryReceiver = input.primaryReceiver;
 					shape->shadowCaster = input.shadowCaster;
+					shape->source = input.source;
 					shapes.push_back(std::move(shape));
 					++stats.completed;
 					stats.reused += reused;

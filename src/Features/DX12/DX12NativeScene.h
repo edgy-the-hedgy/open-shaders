@@ -56,6 +56,11 @@ struct DX12NativeScene final
 		nativeSceneScope.store(0, std::memory_order_release);
 		return true;
 	}
+	void RejectRuntimeGeometry(uintptr_t object)
+	{
+		if (runtime)
+			runtime->geometryCapture.Reject(object);
+	}
 	void LoadSettings(json& a_input, bool legacyShadows);
 	static void SaveSettings(json& output, const DX12NativeScene* instance);
 	void OnOpaqueRasterReady();

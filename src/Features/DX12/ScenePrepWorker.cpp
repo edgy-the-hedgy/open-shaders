@@ -233,7 +233,7 @@ namespace DX12
 		}
 
 		void CaptureAttachedSubtree(
-			RE::NiAVObject* a_obj, uint32_t a_ownerFormID, std::string_view a_nifPath, uint32_t& a_shapeOrdinal, uint32_t a_depth, ScenePrepRequest& a_request, CaptureCache& a_cache)
+			RE::NiAVObject* a_obj, uint32_t a_ownerFormID, std::string_view a_nifPath, uint32_t& a_shapeOrdinal, uint32_t a_depth, ScenePrepRequest& a_request, CaptureCache& a_cache, const ReferencePlacement& a_source = {})
 		{
 			if (a_request.captureBudgetExceeded || !a_obj || a_obj->GetAppCulled())
 				return;
@@ -250,7 +250,7 @@ namespace DX12
 			}
 			if (auto* node = a_obj->AsNode()) {
 				ForEachDrawnChild(*node, [&](RE::NiAVObject* a_child) {
-					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache);
+					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache, a_source);
 				});
 				return;
 			}
@@ -320,14 +320,14 @@ namespace DX12
 					a_request.captureBudgetExceeded = true;
 					return;
 				}
-				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
+				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source });
 				return;
 			}
 			a_request.attachedShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
 				{ reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
 					reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 					extracted.stride, extracted.firstIndex },
-				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material) });
+				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source });
 		}
 
 		struct CachedDecodedMesh
@@ -615,7 +615,7 @@ namespace DX12
 				if (!request.consolidate && knownBounds && !bounds.MayOverlap(a_key.x, a_key.y, a_size))
 					return RE::BSContainer::ForEachResult::kContinue;
 				uint32_t ordinal = 0;
-				CaptureAttachedSubtree(root, refID, nifView, ordinal, 0, request, captureCache);
+				CaptureAttachedSubtree(root, refID, nifView, ordinal, 0, request, captureCache, ReadPlacement(*a_ref));
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 
@@ -639,7 +639,8 @@ namespace DX12
 			}
 			request.unattachedPlacements.push_back({ refID,
 				*nifPath,
-				*placement });
+				*placement,
+				ReadPlacement(*a_ref) });
 			return RE::BSContainer::ForEachResult::kContinue;
 		};
 
@@ -1058,7 +1059,8 @@ namespace DX12
 			uint64_t a_identity, const std::vector<float3>& a_positions,
 			const std::vector<uint32_t>& a_indices, const std::array<float, 12>& a_transform,
 			std::string_view a_nifPath, CasterSource a_source = {}, bool primaryReceiver = true, bool shadowCaster = true,
-			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes = {}, const NativeGeometry::MaterialSource& material = {})
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes = {}, const NativeGeometry::MaterialSource& material = {},
+			const ReferencePlacement& placement = {})
 		{
 			const auto& a_request = request;
 			auto& pub = result.publication;
@@ -1097,6 +1099,7 @@ namespace DX12
 			shape->casterSource = a_source;
 			shape->primaryReceiver = primaryReceiver;
 			shape->shadowCaster = shadowCaster;
+			shape->source = placement;
 			shape->positions = a_positions;
 			shape->indices = a_indices;
 			shape->attributes = std::move(attributes);
@@ -1320,7 +1323,7 @@ namespace DX12
 					rawCache.clear();
 					rawCacheBytes = 0;
 				}
-				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, decoded->attributes, attached.material);
+				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, decoded->attributes, attached.material, attached.source);
 			}
 			rawCache.clear();
 			a_request.attachedShapes.clear();
@@ -1426,7 +1429,7 @@ namespace DX12
 				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size() + alpha.renderingMaterial.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
-				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial });
+				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial, placement.source });
 			}
 			for (const auto& modelShape : extraction->shapes) {
 				const auto worldAffine = ComposeAffine(placement.transform, modelShape.toModel);
@@ -1442,7 +1445,7 @@ namespace DX12
 				EmitShape(
 					MakeShapeIdentity(placement.refFormID, modelShape.ordinal),
 					modelShape.mesh->positions, modelShape.mesh->indices, rows,
-					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, modelShape.mesh->attributes, modelShape.material);
+					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, modelShape.mesh->attributes, modelShape.material, placement.source);
 			}
 		}
 
@@ -1488,6 +1491,13 @@ namespace DX12
 			Finish();
 		}
 	};
+
+	ReferencePlacement ReadPlacement(const RE::TESObjectREFR& reference)
+	{
+		const auto position = reference.GetPosition();
+		const auto angle = reference.GetAngle();
+		return { reference.GetFormID(), { position.x, position.y, position.z, angle.x, angle.y, angle.z, reference.GetScale() } };
+	}
 
 	ScenePrepWorker::ScenePrepWorker()
 	{

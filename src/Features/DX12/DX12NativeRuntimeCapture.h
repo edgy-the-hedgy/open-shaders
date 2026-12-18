@@ -34,6 +34,7 @@ namespace DX12Native
 		NativeGeometry::AttributeLayout attributes;
 		NativeGeometry::MaterialSource material;
 		bool coalesceFrameObservations = false;
+		DX12::ReferencePlacement source;
 	};
 
 	// Bounded CPU-only SCM capture, with ordered native-pool conversion/publication.
@@ -70,6 +71,7 @@ namespace DX12Native
 			NativeGeometry::MaterialSource material;
 			std::weak_ptr<const DX12::Shape> covering;
 			bool recheck = false;
+			DX12::ReferencePlacement source;
 		};
 		struct CaptureResult
 		{

@@ -119,6 +119,7 @@ namespace NativeLLF
 				light.data.flags.any(static_cast<RE::TES_LIGHT_FLAGS>(LLFCommon::TES_LIGHT_FLAGS_EXT::kLinear)),
 				light.data.flags.any(RE::TES_LIGHT_FLAGS::kSpotShadow, RE::TES_LIGHT_FLAGS::kHemiShadow, RE::TES_LIGHT_FLAGS::kOmniShadow));
 			result.flickers = !light.GetNoFlicker();
+			result.portalStrict = light.data.flags.any(RE::TES_LIGHT_FLAGS::kPortalStrict);
 			result.movementAmplitude = light.data.flickerMovementAmplitude;
 			return result;
 		}
@@ -575,7 +576,7 @@ namespace NativeLLF
 				(referenceEntry != indices.end() && referenceEntry->second == index))
 				continue;
 
-			const float contribution = EvaluateEmitterLuminance(source, target, false);
+			const float contribution = EvaluateEmitterLuminance(source, target, particle && !source.prepared);
 			if (contribution > 0.0f) {
 				luminance += contribution;
 				++hits;
@@ -871,6 +872,9 @@ namespace NativeLLF
 			for (const auto& observed : input.prepared) {
 				const auto& light = observed.value;
 				if (!light.referenceID || !observed.enabled || observed.authored.spot || livePlaced.contains(light.referenceID))
+					continue;
+				// Room membership exists only on the engine light, so a strict light without one would leak through walls.
+				if (observed.authored.portalStrict)
 					continue;
 				if (!livePlaced.insert(light.referenceID).second)
 					continue;
@@ -1951,12 +1955,12 @@ namespace NativeLLF
 				observed.rest = observed.position;
 				observed.flickers = authored && authored->flickers;
 				if (observed.flickers && ni->parent) {
-					const auto& local = ni->local.translate;
-					if (ShadowCasterManager::WithinFlickerReach(local.x, local.y, local.z, authored->movementAmplitude)) {
-						const auto& rest = ni->parent->world.translate;
-						if (std::isfinite(rest.x) && std::isfinite(rest.y) && std::isfinite(rest.z))
-							observed.rest = float3{ rest.x, rest.y, rest.z };
-					}
+					const auto& parent = ni->parent->world;
+					const auto& rest = parent.translate;
+					// First-person parents sit near the world origin, far from the light they carry.
+					const auto offset = p - rest;
+					if (ShadowCasterManager::WithinFlickerReach(offset.x, offset.y, offset.z, authored->movementAmplitude * parent.scale))
+						observed.rest = float3{ rest.x, rest.y, rest.z };
 				}
 			}
 			append(std::move(observed));

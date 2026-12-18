@@ -11,6 +11,7 @@
 #include "Features/ReverseZ.h"
 #include "NativeGeometryPolicy.h"
 #include "ScenePrepMath.h"
+#include "ScenePrepWorker.h"
 #include "RE/B/BSMeshLODTriShape.h"
 #include "../NativeGeometry/NativePlacement.h"
 #include "RE/T/TESWorldSpace.h"
@@ -1157,7 +1158,8 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 		ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
 		return nullptr;
 	}
-	if (pass->shaderProperty->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get())
+	static const auto lightingVtable = RE::VTABLE_BSLightingShaderProperty[0].address();
+	if (*reinterpret_cast<const std::uintptr_t*>(pass->shaderProperty) != lightingVtable)
 		return nullptr;
 	ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
 	AuditCasterCoverage(*pass->geometry);
@@ -1358,6 +1360,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	candidate.objectIdentity = reinterpret_cast<std::uintptr_t>(&geometry);
 	candidate.parentIdentity = reinterpret_cast<uintptr_t>(geometry.parent);
 	candidate.propertyIdentity = reinterpret_cast<uintptr_t>(geometryRuntime.shaderProperty.get());
+	if (reference)
+		candidate.source = DX12::ReadPlacement(*reference);
 	candidate.primaryReceiver = participation.receiver;
 	candidate.shadowCaster = participation.caster;
 	candidate.heldKey = heldKey;
