@@ -181,7 +181,7 @@ namespace DX12Native
 
 			NativeComposite::ComputePasses composite;
 
-			explicit Pipeline(ID3D12Device5* device)
+			explicit Pipeline(ID3D12Device5* device, bool staticOnly = false)
 			{
 				D3D12_DESCRIPTOR_RANGE ranges[]{
 					{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kBaseImageUavCount, 1, 0, 0 },
@@ -228,7 +228,10 @@ namespace DX12Native
 				sampler.MaxLOD = D3D12_FLOAT32_MAX;
 				sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-				const D3D12_ROOT_SIGNATURE_DESC signature{ UINT(std::size(params)), params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+				// The early pass has its own compact root signature. It never references a
+				// descriptor heap, animation buffers, history, lights or texture residency.
+				const D3D12_ROOT_SIGNATURE_DESC signature{ staticOnly ? 3u : UINT(std::size(params)), params,
+					staticOnly ? 0u : 1u, staticOnly ? nullptr : &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 				winrt::com_ptr<ID3DBlob> serialized, errors;
 				const auto serializedResult = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put());
 				if (FAILED(serializedResult) && errors)
@@ -238,7 +241,7 @@ namespace DX12Native
 
 				const auto bytes = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / "NativePrimaryVisibility.dxil", kMaxBytecodeBytes);
 				const D3D12_EXPORT_DESC exports[]{
-					{ L"PrimaryRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
+					{ staticOnly ? L"StaticPrimaryRayGen" : L"PrimaryRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryMiss", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryClosestHit", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PrimaryAnyHit", nullptr, D3D12_EXPORT_FLAG_NONE },
@@ -249,12 +252,12 @@ namespace DX12Native
 					{ L"RecoverAmdCacheRayGen", nullptr, D3D12_EXPORT_FLAG_NONE },
 					{ L"PackRayRegenerationRayGen", nullptr, D3D12_EXPORT_FLAG_NONE }
 				};
-				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, UINT(std::size(exports)), exports };
+				const D3D12_DXIL_LIBRARY_DESC library{ { bytes.data(), bytes.size() }, staticOnly ? 3u : UINT(std::size(exports)), exports };
 				D3D12_HIT_GROUP_DESC hit{};
 				hit.HitGroupExport = L"PrimaryHitGroup";
 				hit.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
 				hit.ClosestHitShaderImport = L"PrimaryClosestHit";
-				hit.AnyHitShaderImport = L"PrimaryAnyHit";
+				hit.AnyHitShaderImport = staticOnly ? nullptr : L"PrimaryAnyHit";
 				const D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{ uint32_t(kPrimaryVisibilityRecordBytes), 2 * sizeof(float) };
 				const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{ root.get() };
 				const D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{ 1 };
@@ -269,9 +272,9 @@ namespace DX12Native
 				DX::ThrowIfFailed(device->CreateStateObject(&description, IID_PPV_ARGS(state.put())));
 				winrt::com_ptr<ID3D12StateObjectProperties> properties;
 				DX::ThrowIfFailed(state->QueryInterface(IID_PPV_ARGS(properties.put())));
-				const wchar_t* names[]{ L"PrimaryRayGen", L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
+				const wchar_t* names[]{ exports[0].Name, L"PrimaryMiss", L"PrimaryHitGroup", L"ReconstructRayGen", L"ClearSpatialCacheRayGen", L"ClearAmdCacheRayGen", L"ApplyAmdCacheRayGen", L"RecoverAmdCacheRayGen", L"PackRayRegenerationRayGen" };
 				std::array<std::byte, std::size(names) * kTableAlignment> records{};
-				for (size_t i = 0; i < std::size(names); ++i) {
+				for (size_t i = 0; i < (staticOnly ? 3u : std::size(names)); ++i) {
 					const auto* identifier = properties->GetShaderIdentifier(names[i]);
 					if (!identifier)
 						throw std::runtime_error("Native primary shader identifier unavailable");
@@ -280,7 +283,8 @@ namespace DX12Native
 				table = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
 					CD3DX12_RESOURCE_DESC::Buffer(records.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
 				Util::WriteNativeUpload(table.get(), records.data(), records.size());
-				composite.Initialize(device, root.get(), kMaxBytecodeBytes);
+				if (!staticOnly)
+					composite.Initialize(device, root.get(), kMaxBytecodeBytes);
 			}
 
 			void Dispatch(ID3D12GraphicsCommandList4* commands, uint32_t width, uint32_t height, PrimaryPass pass = PrimaryPass::Visibility) const
@@ -295,6 +299,76 @@ namespace DX12Native
 				rays.Depth = 1;
 				commands->SetPipelineState1(state.get());
 				commands->DispatchRays(&rays);
+			}
+		};
+
+		// Independent recording ownership lets the final command list use the
+		// same visibility allocation immediately, without resetting a live allocator.
+		struct StaticTraversal
+		{
+			Pipeline rays;
+			winrt::com_ptr<ID3D12CommandAllocator> allocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
+			winrt::com_ptr<ID3D12Resource> constants, target;
+			winrt::com_ptr<ID3D12Fence> fence;
+			std::shared_ptr<const TopLevel> scene;
+			NativeComposite::FrameIdentity identity{};
+			uint64_t cameraRevision = 0, geometryRevision = 0, producerValue = 0, readyValue = 0;
+			NativeComposite::Extent extent{};
+			bool failed = false;
+
+			StaticTraversal(ID3D12Device5* device, D3D12_COMMAND_LIST_TYPE type) : rays(device, true)
+			{
+				DX::ThrowIfFailed(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.put())));
+				DX::ThrowIfFailed(device->CreateCommandList(0, type, allocator.get(), nullptr, IID_PPV_ARGS(commands.put())));
+				DX::ThrowIfFailed(commands->Close());
+				DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())));
+				constants = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
+					CD3DX12_RESOURCE_DESC::Buffer(kConstantBytes), D3D12_RESOURCE_STATE_GENERIC_READ);
+			}
+
+			bool Matches(const NativeCameraSnapshot& camera, const std::shared_ptr<const TopLevel>& publication,
+				ID3D12Resource* buffer) const
+			{
+				return !failed && readyValue && target.get() == buffer && scene && scene == publication &&
+					producerValue == scene->producerValue && geometryRevision == scene->geometryRevision &&
+					NativeComposite::MatchesDiagnostic(identity, cameraRevision, extent, camera.identity, camera.revision, camera.renderExtent);
+			}
+
+			void Submit(ID3D12CommandQueue* queue, const NativeCameraSnapshot& camera,
+				std::shared_ptr<const TopLevel> publication, const winrt::com_ptr<ID3D12Resource>& buffer)
+			{
+				identity = camera.identity;
+				cameraRevision = camera.revision;
+				extent = camera.renderExtent;
+				target = buffer;
+				scene = std::move(publication);
+				producerValue = scene->producerValue;
+				geometryRevision = scene->geometryRevision;
+				Constants data{};
+				data.inverseProjection = camera.inverseProjection.Transpose();
+				data.inverseView = camera.inverseView.Transpose();
+				data.positionAdjust = float4(camera.entry.posAdjust.x, camera.entry.posAdjust.y, camera.entry.posAdjust.z, 0);
+				data.width = extent.width;
+				data.height = extent.height;
+				data.projectionMode = ProjectionMode(data.inverseProjection);
+				Util::WriteNativeUpload(constants.get(), &data, sizeof(data));
+				DX::ThrowIfFailed(allocator->Reset());
+				DX::ThrowIfFailed(commands->Reset(allocator.get(), nullptr));
+				commands->SetComputeRootSignature(rays.root.get());
+				commands->SetComputeRootConstantBufferView(0, constants->GetGPUVirtualAddress());
+				commands->SetComputeRootShaderResourceView(1, scene->acceleration->GetGPUVirtualAddress());
+				commands->SetComputeRootUnorderedAccessView(2, target->GetGPUVirtualAddress());
+				rays.Dispatch(commands.get(), extent.width, extent.height);
+				const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(target.get());
+				commands->ResourceBarrier(1, &ordered);
+				DX::ThrowIfFailed(commands->Close());
+				ID3D12CommandList* lists[]{ commands.get() };
+				const auto next = readyValue + 1;
+				readyValue = UINT64_MAX;
+				queue->ExecuteCommandLists(1, lists);
+				DX::ThrowIfFailed(queue->Signal(fence.get(), next));
+				readyValue = next;
 			}
 		};
 
@@ -904,6 +978,8 @@ namespace DX12Native
 	{
 		GraphicsBackend backend;
 		std::shared_ptr<Pipeline> pipeline;
+		std::shared_ptr<StaticTraversal> early;
+		std::atomic<uint64_t> staticOffers{ 0 }, staticReuses{ 0 }, staticSkips{ 0 };
 		std::shared_ptr<RadianceHistory> radiance;
 		winrt::com_ptr<ID3D12Resource> exposure;
 		std::optional<NativeComposite::FrameIdentity> exposureIdentity;
@@ -937,6 +1013,10 @@ namespace DX12Native
 		explicit State(const GraphicsBackend& value) : backend(value) {}
 		~State()
 		{
+			if (early && early->readyValue && !GpuFenceRetired(early->fence.get(), early->readyValue)) {
+				const auto dependency = FencePoint(early->fence.get(), early->readyValue);
+				RetireAfterFences(std::move(early), backend.d3d12Device, { dependency });
+			}
 			for (auto& slot : slots) {
 				if (slot && slot->readyValue && !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
 					const auto dependency = FencePoint(slot->ready.fence12.get(), slot->readyValue);
@@ -1045,7 +1125,8 @@ namespace DX12Native
 					}
 #endif
 					if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))) {
-						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal))
+						if (!available || (slot && slot->extent == camera.renderExtent && slot->format == format && slot->traversal == traversal &&
+							(!early || !early->target || !*available || early->target.get() != (*available)->visibility.get())))
 							available = &slot;
 					}
 				}
@@ -1071,6 +1152,11 @@ namespace DX12Native
 						winrt::com_ptr<ID3D12Device5> dxr;
 						DX::ThrowIfFailed(device->QueryInterface(IID_PPV_ARGS(dxr.put())));
 						pipeline = std::make_shared<Pipeline>(dxr.get());
+						try {
+							early = std::make_shared<StaticTraversal>(dxr.get(), backend.commandQueue->GetDesc().Type);
+						} catch (const std::exception& e) {
+							logger::warn("[NativeVisibility] Static overlap disabled: {}", e.what());
+						}
 					} catch (...) {
 						pipelineUnavailable = true; // Retry only after explicit diagnostic/session reset.
 						throw;
@@ -1282,6 +1368,12 @@ namespace DX12Native
 						camera.entry.viewData.previousViewProjMatrixUnjittered.Transpose(),
 						float4(camera.entry.previousPosAdjust.x, camera.entry.previousPosAdjust.y, camera.entry.previousPosAdjust.z, 0),
 						(camera.historyValid ? 1u : 0u) | (camera.reversedDepth ? 2u : 0u) };
+					// Queue order and the early UAV barrier make each hit available to
+					// the same pixel without blocking the CPU on GPU completion.
+					if (mode == kPrimaryRendered && early && early->Matches(camera, frame->scene, frame->visibility.get())) {
+						constants.guideFlags |= kNativeStaticVisibilityReady;
+						++staticReuses;
+					}
 					constants.guidePadding[0] = camera.identity.frame;
 					constants.guidePadding[1] = lighting.sampling.Pack();
 					constants.rayTuning = lighting.rayTuning;
@@ -1683,6 +1775,10 @@ namespace DX12Native
 				mailbox = std::move(output);
 				mailboxMode = mode;
 				submittedIdentity = camera.identity;
+				if (early && early->target && GpuFenceRetired(early->fence.get(), early->readyValue)) {
+					early->target = nullptr;
+					early->scene.reset();
+				}
 				++published;
 				if (const auto scheduler = DX12::PeekTaskScheduler())
 					scheduler->RecordPublication(DX12::TaskLane::SurfaceVisibility);
@@ -1698,6 +1794,52 @@ namespace DX12Native
 			}
 		}
 	};
+
+	void PrimaryVisibility::PrefetchStatic(const NativeCameraSnapshot& camera,
+		std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format)
+	{
+		// Never queue speculative work behind a previous recording or reserve
+		// another full-resolution image. Startup and saturation use the normal path.
+		const auto current = state.load(std::memory_order_acquire);
+		if (!current || !scene || !scene->acceleration || !scene->producerFence || !scene->inputs ||
+			!camera.renderExtent.Valid() || format == DXGI_FORMAT_UNKNOWN || globals::game::quitGame ||
+			!FenceValueCompleted(true, scene->producerFence->GetCompletedValue(), scene->producerValue) ||
+			current->busy.exchange(true, std::memory_order_acq_rel))
+			return;
+		struct Finish {
+			std::atomic<bool>& flag;
+			~Finish() { flag.store(false, std::memory_order_release); flag.notify_all(); }
+		} finish{ current->busy };
+		auto& early = current->early;
+		if (!early || early->failed || current->submittedIdentity == camera.identity ||
+			(early->readyValue && early->identity == camera.identity) ||
+			!GpuFenceRetired(early->fence.get(), early->readyValue))
+			return;
+		early->target = nullptr;
+		early->scene.reset();
+		if (GpuDeviceRemoved(current->backend.d3d12Device.get()) ||
+			!SameDevice(scene->acceleration.get(), current->backend.d3d12Device.get()))
+			return;
+		ZoneScopedN("NativeVisibility::PrefetchStatic");
+		for (const auto& slot : current->slots) {
+			if (!slot || !slot->traversal || !slot->visibility || slot->format != format ||
+				slot->extent != camera.renderExtent || !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue))
+				continue;
+			// A presentation lease reads color and guides only. The previous DXR
+			// producer must have retired and the final pass must own this slot.
+			if (slot.use_count() != 1)
+				continue;
+			try {
+				early->Submit(current->backend.commandQueue.get(), camera, std::move(scene), slot->visibility);
+				++current->staticOffers;
+			} catch (const std::exception& e) {
+				early->failed = true;
+				logger::warn("[NativeVisibility] Static overlap failed, retaining full traversal: {}", e.what());
+			}
+			return;
+		}
+		++current->staticSkips;
+	}
 
 	void PrimaryVisibility::Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 		std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
@@ -1770,6 +1912,7 @@ namespace DX12Native
 		if (!current)
 			return { { "active", false } };
 		return { { "active", true }, { "busy", current->busy.load() }, { "dispatches", current->dispatched.load() }, { "duplicateOffers", current->duplicateOffers.load() },
+			{ "staticOffers", current->staticOffers.load() }, { "staticReuses", current->staticReuses.load() }, { "staticSlotMisses", current->staticSkips.load() },
 			{ "clears", current->clears.load() }, { "published", current->published.load() }, { "taken", current->consumed.load() },
 			{ "stale", current->stale.load() }, { "busySkipped", current->busySkipped.load() }, { "schedulerRejected", current->rejected.load() },
 			{ "unavailableScene", current->unavailable.load() }, { "slotDeferred", current->slotDeferred.load() }, { "failures", current->failures.load() },

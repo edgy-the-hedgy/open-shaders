@@ -18,6 +18,8 @@ namespace DX12Native
 	class PrimaryVisibility
 	{
 	public:
+		// Opportunistic nonblocking static visibility. Only Offer may publish an image.
+		void PrefetchStatic(const NativeCameraSnapshot& camera, std::shared_ptr<const TopLevel> scene, DXGI_FORMAT format);
 		void Offer(const GraphicsBackend& backend, std::shared_ptr<const NativeCameraSnapshot> camera,
 			std::shared_ptr<const TopLevel> scene, std::shared_ptr<const CharacterCasterFrame> characters,
 			DXGI_FORMAT format, uint32_t mode, NativeTextures::DiffuseResolver diffuse = {}, NativeRays::LightingInputs lighting = {});

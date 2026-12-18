@@ -381,6 +381,22 @@ float3 WriteUpscaleGuides(uint2 pixel, PrimaryPayload hit, RayDesc ray, out floa
     return float3(motion, reactive);
 }
 
+// This pass only depends on the frozen camera and the static TLAS. Cutout
+// triangles here have already been baked, exactly as in TraceNative.
+[shader("raygeneration")]
+void StaticPrimaryRayGen()
+{
+    const uint2 pixel = DispatchRaysIndex().xy;
+    if (any(pixel >= Size)) return;
+    PrimaryPayload hit = { kPrimaryUnavailableSurface, 0u, 0u, -1.0f };
+    RayDesc ray;
+    float3 origin;
+    if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
+        PositionAdjust, ProjectionMode, ray, origin))
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE, kStaticReceivers, 0u, 0u, 0u, ray, hit);
+    Visibility[pixel.y * Size.x + pixel.x] = uint4(hit.surface, hit.primitive, hit.barycentrics, asuint(hit.distance));
+}
+
 [shader("raygeneration")]
 void PrimaryRayGen()
 {
@@ -394,7 +410,16 @@ void PrimaryRayGen()
     if (BuildNativePrimaryRay(pixel, Size, InverseProjection, InverseView,
         PositionAdjust, ProjectionMode, ray, origin))
     {
-        payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
+        // Each thread consumes its own static hit before replacing it with
+        // the nearest final hit. No secondary path ever reads the prefetched hit.
+        [branch] if ((GuideFlags & kNativeStaticVisibilityReady) != 0u)
+        {
+            const uint4 raw = Visibility[pixel.y * Size.x + pixel.x];
+            PrimaryPayload fixedHit = { raw.x, raw.y, raw.z, asfloat(raw.w) };
+            payload = MergeDynamicVisibility(ray, kDynamicReceiver | kDynamicViewModel, false, fixedHit);
+        }
+        else
+            payload = TraceNative(ray, kStaticReceivers, kDynamicReceiver | kDynamicViewModel, false);
     }
     Visibility[pixel.y * Size.x + pixel.x] = uint4(
         payload.surface, payload.primitive, payload.barycentrics, asuint(payload.distance));

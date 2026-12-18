@@ -31,12 +31,8 @@ bool NativeSignalActive(uint2 pixel, uint signal)
 #define NativeRayBias (TransportTuning.x)
 #define NativeSecondaryReach (max(RayTuning.x, 1.0f))
 
-PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
+PrimaryPayload MergeDynamicVisibility(RayDesc ray, uint movingMask, bool shadow, PrimaryPayload hit)
 {
-    PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
-    if ((SceneDomains & kPrimaryStaticScene) != 0u)
-        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | (shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0u),
-            staticMask, 0u, 0u, 0u, ray, hit);
     if ((SceneDomains & kPrimaryDynamicScene) != 0u && (!shadow || hit.distance < 0.0f))
     {
         if (hit.distance >= 0.0f)
@@ -52,6 +48,15 @@ PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool s
         }
     }
     return hit;
+}
+
+PrimaryPayload TraceNative(RayDesc ray, uint staticMask, uint movingMask, bool shadow)
+{
+    PrimaryPayload hit = { kPrimaryMissSurface, 0u, 0u, -1.0f };
+    if ((SceneDomains & kPrimaryStaticScene) != 0u)
+        TraceRay(Scene, RAY_FLAG_FORCE_OPAQUE | (shadow ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0u),
+            staticMask, 0u, 0u, 0u, ray, hit);
+    return MergeDynamicVisibility(ray, movingMask, shadow, hit);
 }
 
 RayDesc SecondaryRay(float3 p, float3 geometric, float3 direction, float reach)

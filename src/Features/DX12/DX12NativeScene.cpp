@@ -289,6 +289,9 @@ void DX12NativeScene::DrawEyeAdaptationSettings()
 void DX12NativeScene::DrawRaySettings()
 {
 	using namespace NativeRays;
+	bool overlap = overlapStatic.load(std::memory_order_relaxed);
+	if (ImGui::Checkbox("Trace static visibility early", &overlap))
+		overlapStatic.store(overlap, std::memory_order_relaxed);
 	bool reconstruction = nativeReconstruction.load(std::memory_order_relaxed);
 	if (ImGui::Checkbox("Native reconstruction", &reconstruction))
 		nativeReconstruction.store(reconstruction, std::memory_order_relaxed);
@@ -305,6 +308,9 @@ void DX12NativeScene::DrawRaySettings()
 	for (size_t i = 0; i < shadowPolicy.size(); ++i)
 		DrawTuning(shadowControls[i], shadowPolicy[i], false);
 	const auto gridStats = primaryVisibility.GetStatus();
+	if (overlap)
+		ImGui::TextDisabled("Static hits reused in %llu / %llu frames | No free buffer %llu",
+			gridStats.value("staticReuses", 0ull), gridStats.value("staticOffers", 0ull), gridStats.value("staticSlotMisses", 0ull));
 	ImGui::TextDisabled("Local lights %u | Saturated cells %u | Dropped memberships %u",
 		gridStats.value("clusteredLights", 0u), gridStats.value("overfullCells", 0u), gridStats.value("clusterOverflow", 0u));
 	ImGui::BeginDisabled(!reconstruction);
@@ -659,6 +665,7 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 	rtShadowsOverdrive.store(profile.value("RTShadowsOverdrive", SettingsDefaults::overdrive), std::memory_order_relaxed);
 	staticLightGuides.store(profile.value("StaticLightGuides", SettingsDefaults::staticLightGuides), std::memory_order_relaxed);
 	nativeReconstruction.store(profile.value("NativeReconstruction", true), std::memory_order_relaxed);
+	overlapStatic.store(profile.value("OverlapStaticVisibility", true), std::memory_order_relaxed);
 	for (size_t i = 0; i < shadowPolicy.size(); ++i) {
 		const auto& c = shadowControls[i];
 		const float v = profile.value(c.key, c.initial);
@@ -725,6 +732,7 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 		{ "StaticLightGuides", instance ? instance->staticLightGuides.load(std::memory_order_relaxed) : SettingsDefaults::staticLightGuides },
 		{ "ExperimentalRayRegeneration", instance && instance->experimentalRR.load(std::memory_order_relaxed) },
 		{ "NativeReconstruction", !instance || instance->nativeReconstruction.load(std::memory_order_relaxed) },
+		{ "OverlapStaticVisibility", !instance || instance->overlapStatic.load(std::memory_order_relaxed) },
 		{ "RadianceCacheMode", uint32_t(instance ? instance->radianceCache.load(std::memory_order_relaxed) : NativeRays::RadianceCacheMode::NativeSpatial) },
 		{ "SoftShadows", instance ? instance->softShadows.load(std::memory_order_relaxed) : SettingsDefaults::softShadows },
 		{ "ShadowSoftness", instance ? instance->shadowSoftness.load(std::memory_order_relaxed) : SettingsDefaults::shadowSoftness },
@@ -1123,10 +1131,14 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	// Harvest completed preparation only; never capture unfinished animation at camera publication.
 	if (scope && characterCasters)
 		characterCasters->HarvestForRendering(*backend, camera->identity.frame, scope, required);
-	// Early camera publications can harvest animation and upload textures, but
-	// only the final boundary owns the lighting, training and exposure clocks.
-	if (!required)
+	// Start only camera-dependent static traversal. Animation, late inputs,
+	// lighting, training and composition remain owned by the final offer.
+	if (!required) {
+		if (scene && overlapStatic.load(std::memory_order_relaxed) && IsNativeFrameReady() &&
+			EffectivePrimaryMode() == DX12Native::kPrimaryRendered)
+			primaryVisibility.PrefetchStatic(*camera, std::move(scene), format);
 		return;
+	}
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
