@@ -36,13 +36,18 @@ namespace NativeGeometry
 		copy(layout.color, kGeometryHasColor, &VertexAttributes::color);
 		if (layout.landWeights != AttributeLayout::Missing && stride >= 8u && layout.landWeights <= stride - 8u) {
 			result->landWeights.resize(count);
-			bool valid = true;
+			bool anyWeights = false;
 			for (uint32_t i = 0; i < count; ++i) {
 				auto& w = result->landWeights[i];
 				std::memcpy(w.data(), vertices + size_t(i) * stride + layout.landWeights, sizeof(w));
-				valid &= ValidPackedLandscapeWeights(w);
+				// A degenerate or unused vertex must not discard the snow
+				// weights on every other triangle in this quadrant.
+				if (ValidPackedLandscapeWeights(w))
+					anyWeights = true;
+				else
+					w = { 255u, 0u };
 			}
-			if (valid)
+			if (anyWeights)
 				result->flags |= kGeometryHasLandWeights;
 			else
 				result->landWeights.clear();

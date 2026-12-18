@@ -352,12 +352,19 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         }
         diffuse += max(color.rgb, 0.0f) * weight;
         total += weight;
-        float layerRoughness = 0.72f;
+        // On vanilla tiles the alpha channel is a gloss mask, not a
+        // standalone perceptual roughness. Mixed PBR tiles use 1 - gloss.
+        const bool legacy = s.pbrExtra.y < 0.0f;
+        const bool specularEnabled = (s.materialFeatures & 2048u) != 0u;
+        float layerGloss = 0.0f;
+        float layerRoughness = legacy && specularEnabled ? m.roughness : 1.0f;
         float4 normalTexel;
         if (MaterialMapLevel(s, normalIndex, layerUv, NativeMapMip(normalIndex, layerDx, layerDy), normalTexel))
         {
             normal += NativeTangentNormal(normalTexel.xyz) * weight;
-            layerRoughness = saturate(1.0f - normalTexel.a);
+            layerGloss = NativeNormalOnly(normalIndex) ? 0.0f : saturate(normalTexel.a);
+            if (!legacy)
+                layerRoughness = 1.0f - layerGloss;
             normalTotal += weight;
         }
         float4 packed;
@@ -372,7 +379,8 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
         {
             roughness += layerRoughness * weight;
             ao += weight;
-            if (s.pbrExtra.y < 0.0f) specular += 0.04f * weight;
+            if (legacy && specularEnabled)
+                specular += m.specular * layerGloss * weight;
         }
     }
     if (total + snowWeight <= 0.001f)
@@ -824,7 +832,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         else
             m.specular *= gloss;
     }
-    if (!landscape && (m.kind == MaterialPBR || m.kind == MaterialLandscape) &&
+    if (!landscape && m.kind == MaterialLandscape && !m.pbrSurface)
+        m.specular *= hasSpecular ? nativeSpecularMask : 0.0f;
+    if (!landscape && m.pbrSurface &&
         MaterialMapLevel(s, s.propertiesIndex, uv, NativeMapMip(s.propertiesIndex, dx, dy), texel))
     {
         m.roughness = clamp(texel.r * s.pbrScales.x, 0.045f, 1.0f);

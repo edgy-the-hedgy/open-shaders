@@ -264,6 +264,7 @@ public:
 	void DrawSettings() override;
 
 	void LoadSettings(json& o_json) override;
+	void LoadNativeHeightOffset(const json& values);
 	void SaveSettings(json& o_json) override;
 
 	void RestoreDefaultSettings() override;

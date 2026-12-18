@@ -52,10 +52,14 @@ namespace NativeMaterials
 			record.pbrCoat = material.pbr.coat;
 			record.pbrFuzz = material.pbr.fuzz;
 			record.pbrExtra = material.pbr.extra;
-			record.materialFeatures = material.features;
 			usesWaterFlow |= material.kind == Kind::Water && (material.features & kWaterFlow) != 0u;
-			record.translucency = material.translucency;
-			record.translucencyAlpha = (material.translucencyAlpha & 255u) | (material.blendCode << 8u) |
+			const bool opaqueGround = material.kind == Kind::Landscape || material.kind == Kind::Distant ||
+				((material.features & kAuthoredSnow) && material.kind != Kind::Effect && material.kind != Kind::Water);
+			// The high byte stores sheet refraction. Terrain paint and snow
+			// coverage must never request a destination ray.
+			record.materialFeatures = opaqueGround ? (material.features & 0x00ffffffu) : material.features;
+			record.translucency = opaqueGround ? 0u : material.translucency;
+			record.translucencyAlpha = opaqueGround ? 255u : (material.translucencyAlpha & 255u) | (material.blendCode << 8u) |
 				(material.ignoreVertexOpacity ? 0x10000u : 0u);
 			const auto unorm = [](float value, uint32_t scale) {
 				return uint32_t(std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f) * float(scale) + 0.5f);
@@ -118,9 +122,6 @@ namespace NativeMaterials
 				}
 			}
 			else if (material.landscape) {
-				// Paint, height and LOD weights must never open a hole in the terrain.
-				record.translucency = 0;
-				record.translucencyAlpha = 255;
 				// Terrain has no coat F0. Its fourth scale carries an exactly
 				// representable 24-bit integer for each of the six glint profiles.
 				const auto pack = [&](const std::array<float, 4>& glint) {

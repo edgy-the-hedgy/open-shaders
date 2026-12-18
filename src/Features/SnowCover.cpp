@@ -546,6 +546,13 @@ void SnowCover::Prepass()
 	}
 }
 
+void SnowCover::LoadNativeHeightOffset(const json& values)
+{
+	// Full Native reads world files separately. Do not activate the raster
+	// feature or its gameplay hooks while loading the shared user offset.
+	settings.SnowHeightOffset = Util::ClampFinite(values.value("SnowHeightOffset", 0.0f), -MaxHeightOffset, MaxHeightOffset, 0.0f);
+}
+
 void SnowCover::LoadSettings(json& o_json)
 {
 	settings = o_json;

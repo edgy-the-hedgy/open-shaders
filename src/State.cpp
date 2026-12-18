@@ -44,6 +44,7 @@
 #include "Features/SceneManager.h"
 #include "Features/SceneSelector.h"
 #include "Features/Skin.h"
+#include "Features/SnowCover.h"
 #include "Features/HairSpecular.h"
 #include "Features/FurShells.h"
 #include "Features/ExtendedTranslucency.h"
@@ -987,7 +988,9 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 					// the replaced features' shaders, hooks or D3D11 resources.
 					if (dx12.GetActiveMode() == DX12Native::RendererMode::FullNative) {
 						using namespace globals::features;
-						if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
+						if (feature == &snowCover)
+							snowCover.LoadNativeHeightOffset(settings.value(feature->GetName(), json::object()));
+						else if (feature == &skin || feature == &hairSpecular || feature == &truePBR ||
 							feature == &furShells || feature == &extendedTranslucency || feature == &lodBlending ||
 							feature == &vanillaFresnel || feature == &extendedMaterials || feature == &foliageLighting) {
 							auto values = settings.value(feature->GetName(), json::object());
