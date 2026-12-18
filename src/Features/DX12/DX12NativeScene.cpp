@@ -1127,11 +1127,11 @@ namespace
 			return;
 		const auto layers = std::min<uint32_t>(uint32_t(std::size(sky.clouds->clouds)), sky.clouds->numLayers);
 		environment.clouds.reserve(layers);
-		const double hours = globals::game::calendar ? EnvironmentValue(globals::game::calendar->GetHoursPassed(), 0.f) : 0.f;
-		const auto offset = [hours](int speed) { return float(std::fmod(double(speed) * hours / 1024.0, 1.0)); };
+		const double hours = globals::game::calendar ? globals::game::calendar->GetHoursPassed() : -1.0;
 		const auto enabled = [](const RE::TESWeather* source, uint32_t slot) {
 			return source && slot < 32u && !(source->cloudLayerDisabledBits & (1u << slot));
 		};
+		uint32_t usedSlots = 0;
 		for (uint32_t i = 0; i < layers; ++i) {
 			auto* geometry = sky.clouds->clouds[i].get();
 			if (!geometry || geometry->GetAppCulled()) continue;
@@ -1143,20 +1143,24 @@ namespace
 				EnvironmentValue(tint.blue, 1.f), std::min(EnvironmentValue(tint.alpha, 0.f), 1.f) };
 			// Live properties carry the actual TEXLERP pairing and fraction. Weather
 			// paths remain authoritative when either source was replaced by a dummy.
-			const bool currentEnabled = enabled(weather, i);
-			const bool previousEnabled = environment.sky[2] < 1.f && enabled(sky.lastWeather, i);
+			const auto authored = property->usCloudLayer;
+			const uint32_t slot = authored < 32u && !(usedSlots & (1u << authored)) ? authored : i;
+			usedSlots |= 1u << slot;
+			const bool currentEnabled = enabled(weather, slot);
+			const bool previousEnabled = environment.sky[2] < 1.f && enabled(sky.lastWeather, slot);
 			if (!currentEnabled && !previousEnabled) continue;
-			if (currentEnabled) layer.texture = texturePath(weather->cloudTextures[i].textureName.c_str());
-			if (previousEnabled) layer.previous = texturePath(sky.lastWeather->cloudTextures[i].textureName.c_str());
+			if (currentEnabled) layer.texture = texturePath(weather->cloudTextures[slot].textureName.c_str());
+			if (previousEnabled) layer.previous = texturePath(sky.lastWeather->cloudTextures[slot].textureName.c_str());
 			layer.blend = environment.sky[2];
-			const auto* primary = weather;
-			const auto* secondary = sky.lastWeather ? sky.lastWeather : weather;
+			const auto* from = previousEnabled ? sky.lastWeather : weather;
+			const auto* to = currentEnabled ? weather : from;
+			layer.uv = domes.CloudOffset(slot, hours, {
+				std::lerp(double(from->cloudLayerSpeedX[slot]), double(to->cloudLayerSpeedX[slot]), double(layer.blend)),
+				std::lerp(double(from->cloudLayerSpeedY[slot]), double(to->cloudLayerSpeedY[slot]), double(layer.blend)) });
 			const auto base = baseMap(property);
 			const auto blend = texturePath(property->pBlendTexture ? property->pBlendTexture->name.c_str() : nullptr);
 			if (currentEnabled && previousEnabled && !base.empty() && !blend.empty() && base != blend && std::isfinite(property->fBlendValue)) {
 				// Store base in the second binding and interpolate towards the blend map.
-				if (!layer.texture.empty() && base == layer.texture)
-					std::swap(primary, secondary);
 				layer.previous = base;
 				layer.texture = blend;
 				layer.blend = std::clamp(property->fBlendValue, 0.f, 1.f);
@@ -1164,8 +1168,6 @@ namespace
 				layer.texture = base;
 			}
 			if (layer.texture.empty() && layer.previous.empty()) continue;
-			layer.uv = { offset(primary->cloudLayerSpeedX[i]), offset(primary->cloudLayerSpeedY[i]),
-				offset(secondary->cloudLayerSpeedX[i]), offset(secondary->cloudLayerSpeedY[i]) };
 			layer.projection = domes.Capture(i + 1u, *geometry, sky.root->world.translate);
 			environment.clouds.push_back(std::move(layer));
 		}

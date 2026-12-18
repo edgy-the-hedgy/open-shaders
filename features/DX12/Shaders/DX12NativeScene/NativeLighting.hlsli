@@ -381,7 +381,7 @@ float3 SkyRadiance(float3 direction)
             float4 cloud, prior;
             const bool resident = SkyMap(layer.textures.x, uv, true, cloud);
             const float blend = saturate(asfloat(layer.textures.z));
-            if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, projected.xy + layer.uv.zw, true, prior))
+            if ((!resident || blend < 1.0f) && SkyMap(layer.textures.y, uv, true, prior))
                 cloud = resident ? lerp(prior, cloud, blend) : prior;
             else if (!resident) continue;
             const float alpha = saturate(layer.color.a * cloud.a * projected.z);

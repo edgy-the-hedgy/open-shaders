@@ -37,6 +37,13 @@ namespace NativeRays
 		std::array<Entry, 33> entries{};
 		unsigned builds = 0;
 
+		struct Drift
+		{
+			double hours = -1.0;
+			std::array<double, 2> phase{}, speed{};
+		};
+		std::array<Drift, 32> cloudMotion{};
+
 		static Point Cross(const Point& a, const Point& b)
 		{
 			return { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
@@ -130,6 +137,24 @@ namespace NativeRays
 
 	public:
 		void BeginFrame() { builds = 0; }
+
+		// TEXLERP uses one TexCoordOff for both maps. Integrate changes in
+		// weather velocity without changing the UV origin when a map swaps.
+		std::array<float, 4> CloudOffset(size_t slot, double hours, const std::array<double, 2>& velocity)
+		{
+			if (slot >= cloudMotion.size() || !std::isfinite(hours) || hours < 0.0)
+				return {};
+			auto& drift = cloudMotion[slot];
+			const bool restart = drift.hours < 0.0 || hours < drift.hours;
+			for (size_t axis = 0; axis < 2; ++axis) {
+				const double displacement = restart ? hours * velocity[axis] :
+					(hours - drift.hours) * 0.5 * (velocity[axis] + drift.speed[axis]);
+				drift.phase[axis] = std::fmod((restart ? 0.0 : drift.phase[axis]) + displacement / 1024.0, 1.0);
+			}
+			drift.hours = hours;
+			drift.speed = velocity;
+			return { float(drift.phase[0]), float(drift.phase[1]), 0.f, 0.f };
+		}
 
 		SkyDome Capture(size_t slot, RE::BSGeometry& geometry, const RE::NiPoint3& center)
 		{
