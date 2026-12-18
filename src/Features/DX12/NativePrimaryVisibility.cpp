@@ -1629,6 +1629,9 @@ namespace DX12Native
 				frame->readyValue = 0; // Slot ownership and prior producer completion were checked above.
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
+				// Particle snapshots can outlive both geometry inputs. Only the accepted
+				// scene or character publication can supply a texture and history scope.
+				const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
 				if (!temporalIdentity || *temporalIdentity != camera.identity) {
 					const bool continuous = temporalIdentity && temporalIdentity->generation == camera.identity.generation &&
@@ -1636,7 +1639,7 @@ namespace DX12Native
 					temporalPrevious = continuous ? std::move(temporalCurrent) : nullptr;
 					temporalIdentity = camera.identity;
 				}
-				frame->previousCharacters = camera.historyValid ? temporalPrevious : nullptr;
+				frame->previousCharacters = frame->characters && camera.historyValid ? temporalPrevious : nullptr;
 				auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
 				std::array<uint32_t, 8> winterIndices;
 				winterIndices.fill(UINT32_MAX);
@@ -1652,7 +1655,8 @@ namespace DX12Native
 						winterDefaults[i] = dynamicBindings.textures.Add(names[i], i != 0);
 				}
 				std::vector<std::array<uint32_t, 2>> particleTextures;
-				if (pipeline && pipeline->composite.HasParticles() && frame->particleLoads && lighting.particles) {
+				if (traversal && mode == kPrimaryRendered && frame->particleLoads && pipeline->composite.HasParticles() &&
+					lighting.particles && lighting.particles->scope == frameScope) {
 					dynamicBindings.textures.IndexExisting();
 					for (const auto& emitter : lighting.particles->emitters)
 						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0 || emitter.distortion),
@@ -1698,23 +1702,22 @@ namespace DX12Native
 					}
 				}
 				NativeTextures::DiffuseSnapshot diffuse;
-				if (resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
-					const auto scope = frame->scene ? frame->scene->scope : frame->characters->scope;
+				if (traversal && frameScope && resolveDiffuse && !dynamicBindings.textures.paths.empty()) {
 					if (mode >= kPrimaryRendered)
-						diffuse = resolveDiffuse(dynamicBindings.textures.paths, scope);
+						diffuse = resolveDiffuse(dynamicBindings.textures.paths, frameScope);
 					else if (mode == kPrimaryDiagnosticTextured) {
 						auto paths = dynamicBindings.textures.paths;
 						for (size_t i = 0; i < paths.size(); ++i)
 							if (dynamicBindings.textures.linear[i])
 								paths[i].clear();
-						diffuse = resolveDiffuse(paths, scope);
+						diffuse = resolveDiffuse(paths, frameScope);
 					}
 					else if (!dynamicBindings.alphaPaths.empty()) {
 						// Keep descriptor indices stable without requesting unrelated diffuse textures.
 						std::vector<std::string> coveragePaths(dynamicBindings.textures.paths.size());
 						for (const auto index : dynamicBindings.alphaPaths)
 							coveragePaths[index] = dynamicBindings.textures.paths[index];
-						diffuse = resolveDiffuse(coveragePaths, scope);
+						diffuse = resolveDiffuse(coveragePaths, frameScope);
 					}
 				}
 				if (frame->descriptorGeometry != geometry || frame->dynamicDescriptors || frame->characters || frame->diffuseTextures != diffuse || frame->linearTextures != dynamicBindings.textures.linear)
@@ -1794,7 +1797,6 @@ namespace DX12Native
 					if (radiance && radiance->bytes)
 						frame->radiance = radiance;
 					if (radiance && (!radiance->identity || *radiance->identity != camera.identity)) {
-						const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 						radiance->previousValid = radiance->valid && radiance->identity && radiance->scope == frameScope && radiance->transportTuning == lighting.transportTuning &&
 							radiance->samplingKey == (lighting.sampling.Pack() | (uint32_t(lighting.radianceCache) << 16)) &&
 							NativeRays::ConsecutiveRadianceFrame(radiance->identity->frame, radiance->identity->generation,
@@ -2335,7 +2337,7 @@ namespace DX12Native
 				const auto* rigid = frame->scene.get();
 				const auto* moving = frame->characters.get();
 				submittedFrame = camera.identity.frame;
-				submittedScope = rigid ? rigid->scope : moving ? moving->scope : 0u;
+				submittedScope = frameScope;
 				staticInstances = rigid ? uint32_t(rigid->inputs->geometry.size()) : 0u;
 				staticBlas = rigid ? uint32_t(rigid->bottoms.size()) : 0u;
 				staticBytes = rigid ? rigid->blasBytes : 0u;
