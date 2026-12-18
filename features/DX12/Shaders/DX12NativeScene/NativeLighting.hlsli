@@ -99,8 +99,7 @@ float VisibilityToLight(float3 p, float3 geometric, float3 direction, float reac
 
 float3 Fresnel(float3 f0, float cosine)
 {
-    const float a = 1.0f - saturate(cosine);
-    return f0 + (1.0f - f0) * (a * a * a * a * a);
+    return BRDF::F_Schlick(f0, saturate(cosine));
 }
 
 float3 NativeMaterialFresnel(MaterialSample m, float cosine)
@@ -109,16 +108,40 @@ float3 NativeMaterialFresnel(MaterialSample m, float cosine)
     return any(f0 > 0.0f) ? Fresnel(f0, cosine) : 0.0f;
 }
 
-float NativeSkinDistribution(float roughness, float nh)
-{
-    const float a2 = pow(roughness, 4.0f);
-    const float d = (1.0f - nh * nh) + nh * nh * a2;
-    return a2 / max(NativePi * d * d, 1e-14f);
-}
-
 float NativeReflectionRoughness(MaterialSample m)
 {
     return m.skinProfile ? lerp(m.roughness, m.skinSecondaryRoughness, m.skinSecondaryWeight) : m.roughness;
+}
+
+// The environment lobe integrates roughness over the reflected hemisphere.
+// A single Schlick sample at N.V makes rough snow mirror the sky at grazing angles.
+float3 NativeIndirectSpecular(MaterialSample m, float3 view)
+{
+    const float nv = saturate(dot(m.normal, view));
+    if (m.ior > 1.0f)
+        return NativeMaterialFresnel(m, nv);
+    const float rough = NativeReflectionRoughness(m);
+    const float3 f0 = lerp(m.specular * m.specularTint, m.baseColor, m.metallic);
+    const float2 ab = BRDF::EnvBRDF(rough, nv);
+    float3 reflected = any(f0 > 0.0f) ? saturate(f0 * ab.x + ab.y) : 0.0f;
+    if (m.skinProfile)
+    {
+        const float horizon = saturate(1.0f + dot(reflect(-view, m.normal), m.geometricNormal));
+        const float occlusion = SpecularAOLagarde(nv, m.ao, rough);
+        reflected *= (1.0f + f0 * (rcp(max(ab.x + ab.y, 1e-5f)) - 1.0f)) *
+            (horizon * horizon * MultiBounceAO(f0, occlusion).y);
+    }
+    else
+    {
+        if (m.coat > 0.0f)
+        {
+            const float2 coatAB = BRDF::EnvBRDF(m.coatRoughness, saturate(dot(m.coatNormal, view)));
+            const float coat = saturate((m.coatSpecular * coatAB.x + coatAB.y) * m.coat);
+            reflected = lerp(reflected, 1.0f, coat);
+        }
+        reflected *= SpecularOcclusion(nv, rough * rough, m.ao);
+    }
+    return saturate(reflected);
 }
 
 // Skin::SkinDirectLightInput evaluated along the sampled light direction.
@@ -132,32 +155,20 @@ float3 NativeSkinBRDF(MaterialSample m, float3 view, float3 light, out float3 di
     const float nh = saturate(dot(m.normal, h));
     const float vh = saturate(dot(view, h));
     const float rough = NativeReflectionRoughness(m);
-    const float a = rough * rough;
-    const float fd90 = 0.5f + 2.0f * vh * vh * rough;
-    const float burley = lerp(1.0f, fd90, pow(1.0f - nv, 5.0f)) * lerp(1.0f, fd90, pow(1.0f - nl, 5.0f)) / NativePi;
-    const float distribution = lerp(NativeSkinDistribution(m.roughness, nh),
-        NativeSkinDistribution(m.skinSecondaryRoughness, nh), m.skinSecondaryWeight);
-    const float visibility = 0.5f / max(nl * lerp(nv, 1.0f, a) + nv * lerp(nl, 1.0f, a), 1e-6f);
+    const float distribution = lerp(BRDF::D_GGX(m.roughness, nh),
+        BRDF::D_GGX(m.skinSecondaryRoughness, nh), m.skinSecondaryWeight);
+    const float visibility = BRDF::Vis_SmithJointApprox(rough, nv, nl);
     const float3 f = NativeMaterialFresnel(m, vh);
-    diffuseLobe = m.baseColor * (1.0f - f) * burley * nl;
-
-    // GGX multiscatter compensation from Common/BRDF.hlsli.
-    const float t = nv / (nv + 1.103665f * a);
-    const float x = 2.0f * t - 1.0f;
-    const float grazingLoss = 1.424916f + x * (0.341704f + x * (-0.646581f - 0.742605f * x)) -
-        rough * (0.847600f + 1.693598f * x);
-    const float roughnessLoss = 1.841562f + 0.210406f * nv - 0.899554f * rough;
-    const float energy = clamp(1.0f - t * ((1.0f - t) * grazingLoss + a * a * roughnessLoss), 1e-4f, 1.0f);
-    float3 specular = distribution * visibility * f * nl * (1.0f + m.specular * (rcp(energy) - 1.0f));
+    diffuseLobe = m.baseColor * (1.0f - f) * BRDF::Diffuse_Burley(rough, nv, nl, vh) * nl;
+    float3 specular = distribution * visibility * f * nl * BRDF::GGXEnergyCompensation(rough, nv, m.specular.xxx);
     if (m.fuzz > 0.0f && nl > 0.0f)
     {
         const float3 fuzzF = Fresnel(m.fuzzColor, vh);
-        const float invAlpha = pow(max(m.fuzzRoughness, 0.02f), -4.0f);
-        const float charlie = (2.0f + invAlpha) * pow(saturate(1.0f - nh * nh), invAlpha * 0.5f) / (2.0f * NativePi);
-        const float neubelt = 0.25f / max(nl + nv - nl * nv, 1e-6f);
+        const float charlie = BRDF::D_Charlie(max(m.fuzzRoughness, 0.02f), nh);
+        const float neubelt = BRDF::Vis_Neubelt(nv, nl);
         const float3 retained = 1.0f - saturate(fuzzF * m.fuzz);
-        // Sum of the two Lazarov coefficients. Their a004 terms cancel.
-        const float3 compensation = 1.0f + m.fuzzColor * (rcp(max(1.0f - 0.55f * m.fuzzRoughness, 1e-4f)) - 1.0f);
+        const float2 ab = BRDF::EnvBRDFApproxLazarov(m.fuzzRoughness, nv);
+        const float3 compensation = 1.0f + m.fuzzColor * (rcp(max(ab.x + ab.y, 1e-5f)) - 1.0f);
         diffuseLobe *= retained;
         specular = specular * retained + charlie * neubelt * fuzzF * nl * compensation * m.fuzz;
     }
@@ -244,7 +255,9 @@ float3 NativeDiffuseAlbedo(MaterialSample m)
         albedo = lerp(albedo, m.scatterColor, m.subsurfaceShare);
     else
         albedo += m.scatterColor * (m.subsurfaceShare / NativePi);
-    return (albedo + m.baseColor * (m.treeWeight * MaterialLighting.z)) * m.hairIndirect.x * m.ao;
+    if (m.coloredCoat) albedo += m.coatColor * m.coat;
+    const float3 ao = MultiBounceAO(m.baseColor, m.ao);
+    return albedo * m.hairIndirect.x * (m.skinProfile ? ao.yyy : ao) + m.baseColor * (m.treeWeight * MaterialLighting.z);
 }
 
 float3 NativeMaterialScattering(MaterialSample m, float3 view, float3 light, float3 f)
@@ -315,7 +328,7 @@ float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diff
     const float3 coatLobe = coatF * coatA2 / max(NativePi * coatD * coatD, 1e-12f) * coatGeometry / max(4.0f * coatNv * coatNl, 1e-4f);
     const float3 fuzzLobe = m.fuzzColor * m.fuzz * pow(1.0f - nv, lerp(6.0f, 1.0f, saturate(m.fuzzRoughness))) / NativePi;
     const float microShadow = m.pbrSurface ?
-        lerp(1.0f, saturate((nl + 0.1f) * rsqrt(1.0000001f - saturate(m.ao))), MaterialLighting.x) : 1.0f;
+        lerp(1.0f, ApproximateDirectOcculusion(saturate(m.ao), nl), MaterialLighting.x) : 1.0f;
     diffuseLobe = (diffuse * (1.0f - coatF) + fuzzLobe) * (nl * microShadow) + back;
     return diffuseLobe + (specular * (1.0f - coatF) * nl + coatLobe * coatNl) * microShadow;
 }
@@ -838,7 +851,7 @@ bool QueueAmdSample(PrimaryPayload hit, MaterialSample m, float3 q, float3 direc
         training.geometric = m.geometricNormal;
         training.fog = NativeAtmosphere(hit.distance, direction.z);
         training.throughput = NativeDiffuseAlbedo(m) *
-            (1.0f - NativeMaterialFresnel(m, saturate(dot(m.normal, -direction))));
+            (1.0f - NativeIndirectSpecular(m, -direction));
         training.pending = true;
         return false;
     }
@@ -1044,7 +1057,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.normal = m.normal;
     result.roughness = NativeReflectionRoughness(m);
     result.rrDiffuseAlbedo = saturate(m.baseColor * (1.0f - m.metallic));
-    const float3 specularFresnel = NativeMaterialFresnel(m, saturate(dot(m.normal, view)));
+    const float3 specularFresnel = NativeIndirectSpecular(m, view);
     result.rrSpecularAlbedo = saturate(specularFresnel);
     result.rrMaterial = m.kind == MaterialSkin || m.kind == MaterialHair ? 1u : (m.kind == MaterialWater ? 2u : (m.sheetOpacity < 0.999f ? 3u : 0u));
     result.parallaxPixels = m.parallaxPixels;

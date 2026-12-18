@@ -1,6 +1,9 @@
 #ifndef NATIVE_MATERIAL_EVALUATION_HLSLI
 #define NATIVE_MATERIAL_EVALUATION_HLSLI
 
+#include "Common/BRDF.hlsli"
+#include "Common/Shading.hlsli"
+
 // Matches NativeMaterials::Kind. The underlying authored maps remain immutable.
 static const uint MaterialPBR = 1u;
 static const uint MaterialComplex = 2u;
@@ -21,7 +24,7 @@ struct MaterialSample
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
     float3 coatColor, scatterColor, coatNormal, fuzzColor;
     float coatSpecular, fuzzRoughness, subsurfaceBalance, subsurfaceShare, treeWeight;
-    bool thinSurface, pbrSurface;
+    bool thinSurface, pbrSurface, coloredCoat;
     float skinSecondaryRoughness, skinSecondaryWeight;
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
@@ -76,10 +79,7 @@ float3 PoseModelNormal(uint2 basis, float3 localNormal)
 
 float3 NativeTangentNormal(float3 sampleValue)
 {
-    float3 normal = sampleValue * 2.0f - 1.0f;
-    if (sampleValue.z == 0.0f)
-        normal.z = sqrt(saturate(1.0f - dot(normal.xy, normal.xy)));
-    return normal;
+    return Math::ReconstructTwoChannelNormal(sampleValue) * 2.0f - 1.0f;
 }
 
 static const uint MaterialHeightAlpha = 256u;
@@ -930,7 +930,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.coatColor *= texel.rgb;
                 m.coat *= texel.a;
             }
-            if ((flags & 8192u) == 0u)
+            m.coloredCoat = (flags & 8192u) != 0u;
+            if (!m.coloredCoat)
                 m.coatColor = 1.0f;
             const float2 coatUv = (flags & 16384u) != 0u ? originalUv : uv;
             if (MaterialMapLevel(s, s.feature2Index, coatUv, NativeMapMip(s.feature2Index, dx, dy), texel))
