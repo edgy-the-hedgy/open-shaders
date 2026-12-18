@@ -59,8 +59,7 @@ float2 NativeProjectionPlane(float3 p, uint axis)
 
 // A per-reference single-pass material uses world-space projection. The
 // underlying mesh and texture set can be shared by differently painted statics.
-void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, float3 p, float vertexAlpha, float distance, bool primary,
-    float3 vertexNormal, float3 edge1, float3 edge2)
+void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, float3 p, float vertexAlpha, float3 vertexNormal)
 {
     const float4 axisSpec = asfloat(uint4(s.landNormal[0], s.landNormal[1], s.landNormal[2], s.landNormal[3]));
     const float4 falloff = asfloat(uint4(s.landHeight[0], s.landHeight[1], s.landHeight[2], s.landHeight[3]));
@@ -80,18 +79,8 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
         weights = face * step(0.4f, face);
     weights /= max(weights.x + weights.y + weights.z, 1e-8f);
 
-    // Reconstruct the screen-to-barycentric differential once. World-space
-    // projection is independent of the source mesh's texture parameterization.
-    NativeUvTriangle basis;
-    basis.e1 = edge1;
-    basis.e2 = edge2;
-    basis.uv1 = float2(1, 0);
-    basis.uv2 = float2(0, 1);
-    float2 bx = 0.0f, by = 0.0f;
-    const bool preciseFootprint = primary && NativeParallaxFootprint(basis, p, bx, by);
-    const float3 worldDx = (edge1 * bx.x + edge2 * bx.y) * scale;
-    const float3 worldDy = (edge1 * by.x + edge2 * by.y) * scale;
-    const float cone = max(1e-6f, scale * distance * 2.0f / max(float(Size.y), 1.0f));
+    const float3 worldDx = m.footprint.dx * scale;
+    const float3 worldDy = m.footprint.dy * scale;
     const uint colorMap = s.landProperties[4], normalMap = s.landNormal[4];
     float3 color = 0.0f, gradient = 0.0f;
     s.clampMode = 3u;
@@ -99,8 +88,8 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     {
         if (weights[i] <= 0.0f) continue;
         const float2 uv = NativeProjectionPlane(coord, i);
-        const float2 dx = preciseFootprint ? NativeProjectionPlane(worldDx, i) : float2(cone, 0);
-        const float2 dy = preciseFootprint ? NativeProjectionPlane(worldDy, i) : float2(0, cone);
+        const float2 dx = NativeProjectionPlane(worldDx, i);
+        const float2 dy = NativeProjectionPlane(worldDy, i);
         const float colorMip = NativeMapMip(colorMap, dx, dy);
         const float normalMip = NativeMapMip(normalMap, dx, dy);
         float4 texel;
@@ -127,14 +116,13 @@ void ApplyNativeProjection(inout MaterialSample m, NativeGeometrySurface s, floa
     LayerNativeGlints(glints, coverage, coverage, m);
 }
 
-void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, bool primary,
-    float3 vertexNormal, float3 edge1, float3 edge2)
+void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit, float3 p, float vertexAlpha, float3 vertexNormal)
 {
     if (m.kind == MaterialWater || m.kind == MaterialSkin || m.kind == MaterialHair || m.kind == MaterialEye)
         return;
     const bool projected = (s.flags & kGeometryHasProjection) != 0u;
     if (projected)
-        ApplyNativeProjection(m, s, p, vertexAlpha, hit.distance, primary, vertexNormal, edge1, edge2);
+        ApplyNativeProjection(m, s, p, vertexAlpha, vertexNormal);
     const bool authored = !projected && (s.materialFeatures & MaterialAuthoredSnow) != 0u;
     const bool terrain = m.kind == MaterialLandscape || m.kind == MaterialDistant;
     if (terrain || authored)
@@ -193,17 +181,9 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     if (coverage <= 0.0f)
         return;
 
-    NativeUvTriangle basis;
-    basis.e1 = edge1;
-    basis.e2 = edge2;
-    basis.uv1 = float2(1, 0);
-    basis.uv2 = float2(0, 1);
-    float2 bx, by;
-    NativeUvFootprint(basis, p, primary, hit.distance, bx, by);
-    const float3 dx = edge1 * bx.x + edge2 * bx.y;
-    const float3 dy = edge1 * by.x + edge2 * by.y;
+    const float3 dx = m.footprint.dx, dy = m.footprint.dy;
     NativeSnowSurface snow;
-    if (!NativeEvaluateSnowSurface(coverage, p, vertexNormal, NativeProceduralFootprint(dx, dy), primary, snow))
+    if (!NativeEvaluateSnowSurface(coverage, p, vertexNormal, NativeProceduralFootprint(dx, dy), m.footprint.valid, snow))
         return;
 
     m.snowCoverage = coverage;
@@ -273,7 +253,7 @@ float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplit
 // A cell contains 64x64 flow vectors. Decode each vector before filtering
 // so opposing currents cannot cancel or make the UV footprint collapse.
 // World Y grows north while DDS rows grow south.
-bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, out float2 slope, out float strength, out float3 rainFlow)
+bool NativeRiverSlope(NativeGeometrySurface s, float2 position, NativeFootprint footprint, out float2 slope, out float strength, out float3 rainFlow)
 {
     rainFlow = 0.0f;
     slope = 0.0f;
@@ -291,8 +271,8 @@ bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, 
     const float4 rate = float4(8.0f, 8.48f, 10.64f, 9.92f);
     const float4 shift = float4(0.0f, 0.62f, 0.27f, 0.0f);
     const float2 scrollPosition = float2(cell.x, -cell.y) * 64.0f;
-    const float footprint = max(1e-6f, distance / (32.0f * max(1.0f, float(Size.y))));
-    const float mip = NativeMapMip(normalMap, float2(footprint, 0), float2(0, footprint));
+    const float2 scrollDx = footprint.dx.xy * float2(1, -1) / 64.0f;
+    const float2 scrollDy = footprint.dy.xy * float2(1, -1) / 64.0f;
     float total = 0.0f, energy = 0.0f;
     [loop] for (uint tap = 0u; tap < 4u; ++tap)
     {
@@ -320,7 +300,10 @@ bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, 
         const float2 blend = lerp(1.0f - fraction, fraction, float2(neighbor));
         const float weight = blend.x * blend.y;
         float4 texel;
-        if (!MaterialMapLevel(s, normalMap, uv, max(0.0f, mip + log2(frequency)), texel)) continue;
+        const float2 axis = float2(rotation.x, -rotation.y);
+        const float2 du = float2(dot(scrollDx, axis), dot(scrollDx, rotation.yx)) * frequency;
+        const float2 dv = float2(dot(scrollDy, axis), dot(scrollDy, rotation.yx)) * frequency;
+        if (!MaterialMapLevel(s, normalMap, uv, NativeMapMip(normalMap, du, dv), texel)) continue;
         slope += weight * (0.5f - texel.xy);
         strength += weight * flow.b;
         // Match Water.hlsl's world-space flow direction. Alpha controls
@@ -337,7 +320,7 @@ bool NativeRiverSlope(NativeGeometrySurface s, float2 position, float distance, 
 }
 
 void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 p, float distance,
-    float2 meshUV, float3 tangent, float3 bitangent)
+    float2 meshUV, float3 tangent, float3 bitangent, float2 meshDx, float2 meshDy)
 {
     const float t = FlowGrid.w;
     const bool objectUV = (s.materialFeatures & 8u) != 0u && (s.materialFeatures & 2u) == 0u &&
@@ -361,7 +344,9 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
         const float2 offset = maps[layer] == WaterNormalMaps[layer] ? WaterMotion[layer].xy : velocity * (t / 6.2831853f);
         const float2 uv = (objectUV ? meshUV * (1000.0f / 4096.0f) : p.xy / 4096.0f) * scale + offset;
         float4 texel;
-        if (!MaterialMapLevel(s, maps[layer], uv, max(0.0f, log2(max(distance * scale, 1.0f) / 2048.0f)), texel))
+        const float2 du = (objectUV ? meshDx * 1000.0f : m.footprint.dx.xy) * (scale / 4096.0f);
+        const float2 dv = (objectUV ? meshDy * 1000.0f : m.footprint.dy.xy) * (scale / 4096.0f);
+        if (!MaterialMapLevel(s, maps[layer], uv, NativeMapMip(maps[layer], du, dv), texel))
             continue;
         detail += (texel.xy * 2.0f - 1.0f) * min(s.pbrExtra[layer], 1.0f);
         textured = true;
@@ -370,7 +355,7 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     float2 river;
     float current;
     float3 rainFlow = 0.0f;
-    if (fade > 0.0f && NativeRiverSlope(s, p.xy, distance, river, current, rainFlow))
+    if (fade > 0.0f && NativeRiverSlope(s, p.xy, m.footprint, river, current, rainFlow))
     {
         const float blend = (s.materialFeatures & 4u) != 0u ? current : 1.0f;
         slope = lerp(slope, river, fade * blend);

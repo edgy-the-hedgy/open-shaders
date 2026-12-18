@@ -27,8 +27,11 @@ static const uint MaterialLandscape = 9u;
 static const uint MaterialDistant = 10u;
 static const uint MaterialEffect = 11u;
 
+#include "NativeFootprints.hlsli"
+
 struct MaterialSample
 {
+    NativeFootprint footprint;
     float3 baseColor, normal, geometricNormal, tangent, emission, specularTint;
     float roughness, metallic, ao, specular, transmission, sheetOpacity;
     float coat, coatRoughness, fuzz, ior, parallaxPixels;
@@ -66,17 +69,6 @@ bool MaterialMapLevel(NativeGeometrySurface surface, uint index, float2 uv, floa
 {
     surface.materialIndex = index;
     return SampleSourceDiffuseLevel(surface, uv, mip, texel);
-}
-
-bool MaterialMap(NativeGeometrySurface surface, uint index, float2 uv, out float4 texel)
-{
-    return MaterialMapLevel(surface, index, uv, 0.0f, texel);
-}
-
-float3 SafeNormal(float3 v, float3 fallback)
-{
-    const float len = dot(v, v);
-    return all(isfinite(v)) && len > 1e-12f ? v * rsqrt(len) : fallback;
 }
 
 float3 UnpackPaletteAxis(uint packed)
@@ -131,12 +123,6 @@ float NativeMeshHeight(NativeGeometrySurface surface, float2 uv, float mip, bool
 #define NATIVE_MESH_MARCH_SAMPLE(UV,MIP) NativeMeshHeight(surface, UV, MIP, alpha)
 #include "Common/NativeMeshParallaxMarch.hlsli"
 
-struct NativeUvTriangle
-{
-    float2 uv1, uv2;
-    float3 e1, e2;
-};
-
 bool DeriveUvFrame(NativeUvTriangle uvTriangle, float3 normal, out float3 tangent, out float3 bitangent)
 {
     tangent = bitangent = 0.0f;
@@ -153,39 +139,10 @@ bool DeriveUvFrame(NativeUvTriangle uvTriangle, float3 normal, out float3 tangen
     return true;
 }
 
-bool NativeParallaxFootprint(NativeUvTriangle uvTriangle, float3 position, out float2 dx, out float2 dy)
-{
-    dx = dy = 0.0f;
-    const float4 clip = mul(UnjitteredViewProjection, float4(position - PositionAdjust.xyz, 1.0f));
-    if (!all(isfinite(clip)) || clip.w <= 1e-6f)
-        return false;
-    const float2 ndc = clip.xy / clip.w;
-    const float4 edge1 = mul(UnjitteredViewProjection, float4(uvTriangle.e1, 0.0f));
-    const float4 edge2 = mul(UnjitteredViewProjection, float4(uvTriangle.e2, 0.0f));
-    const float2 screenScale = float2(Size) * 0.5f / clip.w;
-    const float2 p1 = (edge1.xy - ndc * edge1.w) * screenScale;
-    const float2 p2 = (edge2.xy - ndc * edge2.w) * screenScale;
-    const float determinant = p1.x * p2.y - p1.y * p2.x;
-    if (!isfinite(determinant) || abs(determinant) <= 1e-8f)
-        return false;
-    dx = (uvTriangle.uv1 * p2.y - uvTriangle.uv2 * p1.y) / determinant;
-    dy = (uvTriangle.uv2 * p1.x - uvTriangle.uv1 * p2.x) / determinant;
-    return all(isfinite(dx)) && all(isfinite(dy));
-}
-
 float NativeParallaxMip(float2 dx, float2 dy, float2 dimensions)
 {
     const float2 x = dx * dimensions, y = dy * dimensions;
     return max(0.0f, 0.5f * log2(max(1.0f, max(dot(x, x), dot(y, y)))));
-}
-
-void NativeUvFootprint(NativeUvTriangle tri, float3 position, bool primary, float distance, out float2 dx, out float2 dy)
-{
-    if (primary && NativeParallaxFootprint(tri, position, dx, dy))
-        return;
-    const float cone = max(distance, 1.0f) / max(float(Size.y), 1.0f);
-    dx = tri.uv1 * cone / max(length(tri.e1), 1e-4f);
-    dy = tri.uv2 * cone / max(length(tri.e2), 1e-4f);
 }
 
 float NativeMapMip(uint index, float2 dx, float2 dy)
@@ -203,14 +160,14 @@ float3 NativeDecodeColor(float3 c)
 }
 
 float2 MaterialParallaxUV(NativeGeometrySurface surface, NativeUvTriangle uvTriangle, float2 uv,
-    float3 view, float3 geometricNormal, float3 smoothNormal, float3 position, bool cameraFootprint, float rayDistance, out float materialMip, out float parallaxPixels, out float2 contact)
+    float3 view, float3 geometricNormal, float3 smoothNormal, NativeFootprint footprint, out float materialMip, out float parallaxPixels, out float2 contact)
 {
     materialMip = parallaxPixels = 0.0f;
     contact = 0.0f;
     if (!NativeTextureReady(surface.heightIndex))
         return uv;
     float2 dx, dy;
-    NativeUvFootprint(uvTriangle, position, cameraFootprint, rayDistance, dx, dy);
+    NativeUvFootprint(uvTriangle, footprint, dx, dy);
     uint width, height, levels;
     const uint heightIndex = NonUniformResourceIndex(surface.heightIndex);
     DiffuseTextures[heightIndex].GetDimensions(0u, width, height, levels);
@@ -308,7 +265,7 @@ void PrepareNativeGlints(uint2 pixel, float2 uv, float2 dx, float2 dy, float3 bi
 }
 
 bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2 uv,
-    float3 tangent, float3 bitangent, NativeUvTriangle layerTriangle, bool relief, float3 view, float3 position, bool primary, inout MaterialSample m)
+    float3 tangent, float3 bitangent, NativeUvTriangle layerTriangle, bool relief, float3 view, inout MaterialSample m)
 {
     if ((s.flags & (kGeometryHasLandWeights | kGeometryAlphaBaked)) != kGeometryHasLandWeights ||
         s.landWeightOffset == 0xffffffffu)
@@ -331,7 +288,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
     const float2 last = UnpackRGBA(a.y).xy * bary.x + UnpackRGBA(b.y).xy * bary.y + UnpackRGBA(c.y).xy * bary.z;
     const float weights[6] = { first.x, first.y, first.z, first.w, last.x, last.y };
     float2 layerDx, layerDy;
-    NativeUvFootprint(layerTriangle, position, primary, hit.distance, layerDx, layerDy);
+    NativeUvFootprint(layerTriangle, m.footprint, layerDx, layerDy);
     float3 diffuse = 0.0f, normal = 0.0f;
     float4 glints = 0.0f;
     float glintWeight = 0.0f;
@@ -360,7 +317,7 @@ bool EvaluateLandscapeLayers(PrimaryPayload hit, NativeGeometrySurface s, float2
             NativeGeometrySurface layerSurface = s;
             layerSurface.heightIndex = heightIndex;
             layerSurface.pbrScales = scales;
-            layerUv = MaterialParallaxUV(layerSurface, layerTriangle, uv, view, m.geometricNormal, m.normal, position, primary, hit.distance, layerMip, offsetPixels, contact);
+            layerUv = MaterialParallaxUV(layerSurface, layerTriangle, uv, view, m.geometricNormal, m.normal, m.footprint, layerMip, offsetPixels, contact);
             m.parallaxPixels = max(m.parallaxPixels, offsetPixels);
         }
         float4 heightTexel = 0.0f;
@@ -467,18 +424,22 @@ float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
 }
 
 void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float3 view,
-    float2 uv, float4 vertex)
+    float2 uv, float4 vertex, float2 dx, float2 dy)
 {
     m.effectSoftDepth = s.pbrScales.z;
     if (s.pbrExtra.y > 0.5f)
     {
         const float3 relative = (position - s.pbrCoat.xyz) * s.pbrCoat.w;
-        uv = NativeEffectProjection(relative, m.normal, (s.flags & kGeometryHasNormal) != 0u) * s.uvTransform.xy + s.uvTransform.zw;
+        const bool planar = (s.flags & kGeometryHasNormal) != 0u;
+        const float2 projected = NativeEffectProjection(relative, m.normal, planar);
+        dx = (NativeEffectProjection(relative + m.footprint.dx * s.pbrCoat.w, m.normal, planar) - projected) * s.uvTransform.xy;
+        dy = (NativeEffectProjection(relative + m.footprint.dy * s.pbrCoat.w, m.normal, planar) - projected) * s.uvTransform.xy;
+        uv = projected * s.uvTransform.xy + s.uvTransform.zw;
     }
     float4 texel = 1.0f;
     if (s.pbrScales.y < 0.5f)
     {
-        if (!SampleSourceDiffuse(s, uv, texel))
+        if (!SampleSourceDiffuseLevel(s, uv, NativeMapMip(s.materialIndex, dx, dy), texel))
         {
             m.sheetOpacity = 0.0f;
             m.blendCode = 0u;
@@ -555,7 +516,7 @@ void ApplyActorFur(inout MaterialSample m, NativeGeometrySurface s, NativeUvTria
     m.parallaxPixels = max(m.parallaxPixels, pixels * density * (1.0f - remaining));
 }
 
-void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 uv, float3 view)
+void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 uv, float3 view, float2 dx, float2 dy)
 {
     const uint flags = s.landProperties[3];
     if (m.kind == MaterialLandscape || flags == 0xffffffffu) return;
@@ -563,20 +524,23 @@ void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 
     if (fill.a <= 0.0f && rim.a <= 0.0f) return;
     const float4 transform = asfloat(uint4(s.landNormal[0], s.landNormal[1], s.landNormal[2], s.landNormal[3]));
     const float angle = saturate(abs(dot(m.normal, view)));
-    float2 layerUV = uv;
+    float2 layerUV = uv, layerDx = dx, layerDy = dy;
     if ((flags & 8u) != 0u)
     {
         const float3 right = SafeNormal(cross(view, float3(0, 0, 1)), float3(1, 0, 0));
-        layerUV = 0.5f + 0.5f * float2(dot(m.normal, right), dot(m.normal, cross(view, right)));
+        const float3 up = cross(view, right);
+        layerUV = 0.5f + 0.5f * float2(dot(m.normal, right), dot(m.normal, up));
+        layerDx = 0.5f * float2(dot(m.footprint.normalX, right), dot(m.footprint.normalX, up));
+        layerDy = 0.5f * float2(dot(m.footprint.normalY, right), dot(m.footprint.normalY, up));
     }
     layerUV = layerUV * transform.xy + transform.zw;
     s.clampMode = s.landProperties[4];
     float4 mask = 1.0f;
     if (s.landProperties[2] != 0xffffffffu)
-        if (!MaterialMap(s, s.landProperties[2], uv, mask)) return;
+        if (!MaterialMapLevel(s, s.landProperties[2], uv, NativeMapMip(s.landProperties[2], dx, dy), mask)) return;
     float4 texel = 1.0f;
     if (s.landProperties[0] != 0xffffffffu)
-        if (!MaterialMap(s, s.landProperties[0], layerUV, texel)) return;
+        if (!MaterialMapLevel(s, s.landProperties[0], layerUV, NativeMapMip(s.landProperties[0], layerDx * transform.xy, layerDy * transform.xy), texel)) return;
     if ((flags & 4u) != 0u) texel.a = 1.0f;
     const float4 layer = NativeEffectColor(texel, fill, s.landProperties[1], flags & 3u);
     const float edge = pow(1.0f - angle, max(asfloat(s.landNormal[4]), 0.001f));
@@ -586,7 +550,7 @@ void ApplyActorMembrane(inout MaterialSample m, NativeGeometrySurface s, float2 
 #include "NativeSkin.hlsli"
 #include "NativeWetSurfaces.hlsli"
 
-MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax, uint2 pixel)
+MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPosition, bool primary, bool allowParallax, uint2 pixel, NativeRayDifferential path)
 {
     MaterialSample m = (MaterialSample)0;
     m.baseColor = 0.5f;
@@ -612,6 +576,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     m.scatterColor = 0.5f;
     float3 geometric, edge1, edge2;
     const bool validTriangle = GeometricFrame(hit, geometric, edge1, edge2);
+    if (validTriangle)
+        m.footprint = NativeHitFootprint(worldPosition, -view, hit.distance, edge1, edge2, path);
     m.geometricNormal = validTriangle ? geometric : view;
     if (dot(m.geometricNormal, view) < 0.0f)
         m.geometricNormal = -m.geometricNormal;
@@ -619,7 +585,8 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     NativeGeometrySurface s;
     uint4 a, b, c;
     float3 w;
-    if (!ReadAttributes(hit, kGeometryHasUV, s, a, b, c, w))
+    float4 chart;
+    if (!ReadAttributes(hit, kGeometryHasUV, s, a, b, c, w, chart))
     {
         uint primitive, firstVertex, indexBuffer;
         if (ResolveSurface(hit, s, primitive, firstVertex, indexBuffer))
@@ -630,12 +597,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if (m.kind != MaterialLandscape && s.emissionIndex == 0xffffffffu && s.landPbrScales[0].w > 0.0f)
                 m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
-                ApplyWaterMaterial(m, s, worldPosition, hit.distance, 0.0f, 0.0f, 0.0f);
+                ApplyWaterMaterial(m, s, worldPosition, hit.distance, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
             else if (m.kind == MaterialEffect)
             {
                 m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
                 if (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f)
-                    EvaluateNativeEffect(m, s, worldPosition, view, float2(0, 0), float4(1, 1, 1, 1));
+                    EvaluateNativeEffect(m, s, worldPosition, view, float2(0, 0), float4(1, 1, 1, 1), 0.0f, 0.0f);
                 else
                 {
                     m.blendCode = 0u;
@@ -648,9 +615,9 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 if ((s.translucency & 255u) == 6u)
                     m.sheetOpacity = float(s.translucencyAlpha & 255u) / 255.0f;
                 m.sheetRefraction = float(s.materialFeatures >> 24u) / 255.0f;
-                ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, primary, m.geometricNormal, edge1, edge2);
+                ApplyNativeWinter(m, s, hit, worldPosition, 1.0f, m.geometricNormal);
                 m.glintWeight = 0.0f; // No usable UV chart.
-                ApplyNativeWetSurface(m, s, hit, worldPosition, m.geometricNormal, edge1, edge2,
+                ApplyNativeWetSurface(m, s, hit, worldPosition, m.geometricNormal,
                     0.0f, 0.0f, 0.0f, primary);
             }
         }
@@ -658,20 +625,21 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     }
     m.kind = s.materialKind;
     m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
+    const float2 raw1 = UnpackUV(b.x) - UnpackUV(a.x), raw2 = UnpackUV(c.x) - UnpackUV(a.x);
+    NativeUvTriangle uvTriangle;
+    uvTriangle.e1 = edge1;
+    uvTriangle.e2 = edge2;
+    uvTriangle.uv1 = NativeChartUV(raw1, raw2, chart.xy);
+    uvTriangle.uv2 = NativeChartUV(raw1, raw2, chart.zw);
+    float2 meshDx, meshDy;
+    NativeUvFootprint(uvTriangle, m.footprint, meshDx, meshDy);
     if (m.kind == MaterialWater)
     {
         const float2 uv0 = UnpackUV(a.x), uv1 = UnpackUV(b.x), uv2 = UnpackUV(c.x);
         float3 waterT = 0.0f, waterB = 0.0f;
-        if (validTriangle && (s.materialFeatures & 8u) != 0u && (s.flags & kGeometryAlphaBaked) == 0u)
-        {
-            NativeUvTriangle tri;
-            tri.e1 = edge1;
-            tri.e2 = edge2;
-            tri.uv1 = uv1 - uv0;
-            tri.uv2 = uv2 - uv0;
-            if (!DeriveUvFrame(tri, m.geometricNormal, waterT, waterB)) waterT = waterB = 0.0f;
-        }
-        ApplyWaterMaterial(m, s, worldPosition, hit.distance, uv0 * w.x + uv1 * w.y + uv2 * w.z, waterT, waterB);
+        if (validTriangle && (s.materialFeatures & 8u) != 0u &&
+            !DeriveUvFrame(uvTriangle, m.geometricNormal, waterT, waterB)) waterT = waterB = 0.0f;
+        ApplyWaterMaterial(m, s, worldPosition, hit.distance, uv0 * w.x + uv1 * w.y + uv2 * w.z, waterT, waterB, meshDx, meshDy);
         return m;
     }
     if (m.kind == MaterialPBR)
@@ -687,14 +655,18 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     const bool posedModel = modelSpace && (s.flags & kGeometryModelPalette) != 0u;
     float3 smoothNormal;
     if (!posedModel && (s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
+    {
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
+        m.footprint.normalX = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.bx), smoothNormal, m.normal);
+        m.footprint.normalY = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.by), smoothNormal, m.normal);
+    }
     const float3 projectionNormal = m.normal;
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
     if (m.kind == MaterialEffect)
     {
         const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
             UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
-        EvaluateNativeEffect(m, s, worldPosition, view, uv, vertex);
+        EvaluateNativeEffect(m, s, worldPosition, view, uv, vertex, meshDx * s.uvTransform.xy, meshDy * s.uvTransform.xy);
         return m;
     }
     const bool tangentValid = !posedModel && (s.flags & (kGeometryHasTangent | kGeometryHasHandedness)) == (kGeometryHasTangent | kGeometryHasHandedness) &&
@@ -717,20 +689,18 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         (s.normalIndex != 0xffffffffu || m.kind == MaterialLandscape || m.kind == MaterialHair || m.kind == MaterialSkin ||
          m.kind == MaterialPBR || (s.flags & kGeometryHasProjection) != 0u);
     float materialMip = 0.0f;
-    NativeUvTriangle uvTriangle = (NativeUvTriangle)0;
     const bool terrainRelief = allowParallax && m.kind == MaterialLandscape &&
         (s.pbrExtra.y >= 0.0f ? MaterialOptions.y != 0u : MaterialOptions.z != 0u);
-    uvTriangle.e1 = edge1;
-    uvTriangle.e2 = edge2;
-    uvTriangle.uv1 = (UnpackUV(b.x) - UnpackUV(a.x)) * s.uvTransform.xy;
-    uvTriangle.uv2 = (UnpackUV(c.x) - UnpackUV(a.x)) * s.uvTransform.xy;
-    const bool hasTriangle = validTriangle && (s.flags & kGeometryAlphaBaked) == 0u &&
+    uvTriangle.uv1 *= s.uvTransform.xy;
+    uvTriangle.uv2 *= s.uvTransform.xy;
+    const bool hasTriangle = validTriangle && m.footprint.valid &&
         all(isfinite(uvTriangle.uv1)) && all(isfinite(uvTriangle.uv2));
+    const bool canDisplace = hasTriangle && (s.flags & kGeometryAlphaBaked) == 0u;
     if (hasTriangle)
     {
         if (missingFrame && !DeriveUvFrame(uvTriangle, m.normal, tangent, bitangent))
             tangent = bitangent = 0.0f;
-        if (parallax)
+        if (parallax && canDisplace)
         {
             float3 reliefView = view;
             if (m.kind == MaterialPBR && (s.materialFeatures & 16384u) != 0u)
@@ -739,7 +709,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 float4 coatMask;
                 float strength = s.pbrCoat.w;
                 float2 coatDx, coatDy;
-                NativeUvFootprint(uvTriangle, worldPosition, primary, hit.distance, coatDx, coatDy);
+                NativeUvFootprint(uvTriangle, m.footprint, coatDx, coatDy);
                 if (MaterialMapLevel(s, s.featureIndex, originalUv, NativeMapMip(s.featureIndex, coatDx, coatDy), coatMask))
                     strength *= coatMask.a;
                 const float eta = lerp(1.0f, (1.0f - f) / (1.0f + f), saturate(strength));
@@ -756,7 +726,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 reliefView = SafeNormal(-refract(-view, entryNormal, eta), view);
             }
             float2 contact;
-            uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, worldPosition, primary, hit.distance, materialMip, m.parallaxPixels, contact);
+            uv = MaterialParallaxUV(s, uvTriangle, uv, reliefView, m.geometricNormal, m.normal, m.footprint, materialMip, m.parallaxPixels, contact);
             if (contact.y > 0.0f) m.surfaceHeight = float2(saturate(contact.x), 1.0f);
             if ((MaterialOptions.w & 2u) != 0u && contact.y > 0.0f && DeriveUvFrame(uvTriangle, m.geometricNormal, m.reliefTangent, m.reliefBitangent))
             {
@@ -775,14 +745,14 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float2 dx = 0.0f, dy = 0.0f;
     if (hasTriangle)
     {
-        NativeUvFootprint(uvTriangle, worldPosition, primary, hit.distance, dx, dy);
+        NativeUvFootprint(uvTriangle, m.footprint, dx, dy);
         materialMip = NativeMapMip(s.materialIndex, dx, dy);
     }
     m.tangent = (m.kind == MaterialHair || (m.kind == MaterialPBR && (s.materialFeatures & 16u) != 0u)) ? bitangent : tangent;
     float4 texel;
     m.treeWeight = (s.materialFeatures & 2097152u) != 0u ? 1.0f : 0.0f;
     m.pbrSurface = m.kind == MaterialPBR || (m.kind == MaterialLandscape && s.pbrExtra.y >= 0.0f);
-    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && hasTriangle, view, worldPosition, primary, m);
+    const bool landscape = m.kind == MaterialLandscape && EvaluateLandscapeLayers(hit, s, uv, tangent, bitangent, uvTriangle, terrainRelief && canDisplace, view, m);
     if (!landscape && m.kind == MaterialLandscape)
         m.paintedSnow = float(uint(s.pbrExtra.x) & 1u);
     float textureAlpha = 1.0f;
@@ -1045,7 +1015,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
             if (width > 32u && height > 32u && any(texel.xy > 0.0f))
                 m.tangent = SafeNormal(tangent * (2.0f * texel.x - 1.0f) + bitangent * (2.0f * texel.y - 1.0f), bitangent);
         }
-        if (m.hairMode < 0.5f && MaterialMap(s, s.featureIndex, uv, texel))
+        if (m.hairMode < 0.5f && MaterialMapLevel(s, s.featureIndex, uv, NativeMapMip(s.featureIndex, dx, dy), texel))
         {
             m.hairShift = s.pbrExtra.x + texel.r - 0.5f;
             m.hairShift2 = s.pbrExtra.y + texel.r - 0.5f;
@@ -1123,12 +1093,12 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     else if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&
         (s.flags & (kGeometryHasLandWeights | kGeometryFurRoot | kGeometryHasProjection)) == 0u)
         ApplyActorFur(m, s, uvTriangle, originalUv, dx, dy, view, hit.distance, primary);
-    ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, primary, projectionNormal, edge1, edge2);
+    ApplyNativeWinter(m, s, hit, worldPosition, useVertexColor ? vertexAlpha : 1.0f, projectionNormal);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
-        ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view);
-    ApplyNativeWetSurface(m, s, hit, worldPosition, projectionNormal, edge1, edge2, uv - originalUv, dx, dy, primary);
+        ApplyActorMembrane(m, s, UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z, view, meshDx, meshDy);
+    ApplyNativeWetSurface(m, s, hit, worldPosition, projectionNormal, uv - originalUv, dx, dy, primary);
     // The baseline uses the original, pre-displacement UV chart for glints
-    // on all layers. Secondary rays use the same chart with a cone footprint.
+    // on all layers. Secondary rays transport the chart derivatives through their lobe.
     [branch] if (m.glintWeight > 0.0f)
         PrepareNativeGlints(pixel, originalUv, dx, dy, bitangent, m);
     if (SkinDiffusionMode != 0u && m.kind == MaterialSkin && !furShell && primary)

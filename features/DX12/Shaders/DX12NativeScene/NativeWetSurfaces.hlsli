@@ -1,22 +1,6 @@
 #ifndef NATIVE_WET_SURFACES_HLSLI
 #define NATIVE_WET_SURFACES_HLSLI
 
-// Screen-space changes in the barycentric coordinates of this hit.
-// Ray cones cover secondary paths, where neighboring camera rays do not
-// describe the visible face.
-void NativeSurfaceGradients(float3 p, float3 e1, float3 e2, float distance, bool primary,
-    out float3 worldDx, out float3 worldDy, out float2 bx, out float2 by)
-{
-    NativeUvTriangle basis;
-    basis.e1 = e1;
-    basis.e2 = e2;
-    basis.uv1 = float2(1, 0);
-    basis.uv2 = float2(0, 1);
-    NativeUvFootprint(basis, p, primary, distance, bx, by);
-    worldDx = e1 * bx.x + e2 * bx.y;
-    worldDy = e1 * by.x + e2 * by.y;
-}
-
 float NativeHeightWidth(MaterialSample m, NativeGeometrySurface s, float2 dx, float2 dy)
 {
     if (m.reliefIndex == 0xffffffffu || m.surfaceHeight.y <= 0.0f) return 0.01f;
@@ -106,7 +90,7 @@ void ApplyNativeCharacterRain(inout MaterialSample m, PrimaryPayload hit, float3
 }
 
 void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, PrimaryPayload hit,
-    float3 p, float3 vertexNormal, float3 e1, float3 e2, float2 offset, float2 dx, float2 dy, bool primary)
+    float3 p, float3 vertexNormal, float2 offset, float2 dx, float2 dy, bool primary)
 {
     if (!NativeWetness.EnableWetnessEffects || m.snowCoverage >= 1.0f ||
         m.kind == MaterialWater || m.kind == MaterialEye || m.kind == MaterialEffect ||
@@ -142,9 +126,8 @@ void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, Prim
     const bool puddles = !skinned && !skin && !hair && m.treeWeight <= 0.0f;
     const float overrideWet = character || skin ? 0.0f : (hair ? NativeWetness.HairWetness * NativeWetness.Wetness : -1.0f);
     const bool detail = primary && weather && viewDepth < NativeWetness.RaindropFxRange && NativeWetness.EnableRaindropFx;
-    float3 worldDx, worldDy;
-    float2 bx, by;
-    NativeSurfaceGradients(p, e1, e2, hit.distance, primary, worldDx, worldDy, bx, by);
+    const float3 worldDx = m.footprint.dx, worldDy = m.footprint.dy;
+    const float2 bx = m.footprint.bx, by = m.footprint.by;
     if (coat)
         ApplyNativeCharacterRain(m, hit, relative, vertexNormal, exterior ? exposure : 0.0f,
             (s.flags & kGeometryHeldWeapon) != 0u, worldDx, worldDy, bx, by);

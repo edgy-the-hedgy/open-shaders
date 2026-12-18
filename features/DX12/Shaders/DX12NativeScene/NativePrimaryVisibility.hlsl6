@@ -194,8 +194,9 @@ float3 DecodeBarycentrics(uint packed)
 }
 
 bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
-    out uint4 a, out uint4 b, out uint4 c, out float3 weights)
+    out uint4 a, out uint4 b, out uint4 c, out float3 weights, out float4 chart)
 {
+    chart = float4(1, 0, 0, 1);
     a = b = c = 0u;
     weights = 0.0f;
     uint3 indices;
@@ -212,9 +213,11 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
         const uint4 provenance = GeometryBuffers[attributes].Load4(address);
         const uint last = GeometryBuffers[attributes].Load(address + 16u);
         indices = uint3(provenance.x & 65535u, provenance.x >> 16u, provenance.y);
-        weights = DecodeBarycentrics(provenance.z) * weights.x +
-            DecodeBarycentrics(provenance.w) * weights.y +
-            DecodeBarycentrics(last) * weights.z;
+        const float3 v0 = DecodeBarycentrics(provenance.z);
+        const float3 v1 = DecodeBarycentrics(provenance.w);
+        const float3 v2 = DecodeBarycentrics(last);
+        chart = float4(v1.yz - v0.yz, v2.yz - v0.yz);
+        weights = v0 * weights.x + v1 * weights.y + v2 * weights.z;
     }
     if (any(indices < firstVertex))
         return false;
@@ -225,6 +228,13 @@ bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface
     b = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.y * 16u);
     c = GeometryBuffers[attributes].Load4(surface.attributeOffset + indices.z * 16u);
     return true;
+}
+
+bool ReadAttributes(PrimaryPayload hit, uint required, out NativeGeometrySurface surface,
+    out uint4 a, out uint4 b, out uint4 c, out float3 weights)
+{
+    float4 chart;
+    return ReadAttributes(hit, required, surface, a, b, c, weights, chart);
 }
 
 float4 UnpackRGBA(uint value)
@@ -678,7 +688,7 @@ void DiagnosticRayGen()
             RayDesc probe = ray;
             [loop] for (uint n = 0u; n <= limit; ++n)
             {
-                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false, pixel);
+                const MaterialSample m = EvaluateMaterial(current, -ray.Direction, ray.Origin + ray.Direction * current.distance, n == 0u, false, pixel, (NativeRayDifferential)0);
                 if (DiagnosticMode == kPrimaryDiagnosticOpacity)
                 {
                     color = m.sheetOpacity.xxx;

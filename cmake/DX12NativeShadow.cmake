@@ -71,6 +71,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/WetnessEffectsSettings.hlsli"
                 "${_native_source_dir}/NativeCompositionShared.hlsli"
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
+                "${_native_source_dir}/NativeFootprints.hlsli"
                 "${_native_source_dir}/NativeLighting.hlsli"
                 "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
                 "${_native_source_dir}/NativeProceduralMaterials.hlsli"

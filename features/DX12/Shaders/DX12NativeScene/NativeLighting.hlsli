@@ -861,6 +861,7 @@ void StoreAmdInput(RWByteAddressBuffer buffer, uint slot, float3 position, Mater
 // throughput in the invocation instead of recursing or issuing a second pass.
 struct DiffuseTraining
 {
+    NativeRayDifferential bouncePath;
     float3 position, normal, geometric, throughput, light;
     float4 fog;
     uint slot;
@@ -912,7 +913,7 @@ float NativeEffectFade(float softDepth, float t, float opaqueT, float3 direction
     return saturate((opaqueT - t) * (viewScale > 1e-6f ? viewScale : 1.0f) / softDepth);
 }
 
-float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
+float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
     uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance, out PrimaryPayload backdrop)
 {
     backdrop.surface = kPrimaryUnavailableSurface;
@@ -946,7 +947,7 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
             break;
         }
         const float3 q = ray.Origin + direction * hit.distance;
-        const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows, pixel);
+        const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows, pixel, path);
         float3 local = m.emission;
         if (m.kind != MaterialEffect)
         {
@@ -963,6 +964,8 @@ float3 LayeredRadiance(RayDesc ray, bool shadows, float startDistance, bool came
                 const float3 direct = DirectLighting(m, q, -direction, shadows || training.pending);
                 if (training.pending)
                 {
+                    const float3 next = Hemisphere(m.normal, PixelRandom(pixel, 113u));
+                    training.bouncePath = NativeDiffusePath(m.footprint, m.normal, next);
                     training.light = m.emission + direct;
                     return 0.0f;
                 }
@@ -1040,7 +1043,9 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDista
             DiffuseTraining request;
             PrimaryPayload unusedBackdrop;
             float distance;
-            value = LayeredRadiance(pathRay, second, 0.0f, false, true, pixel,
+            NativeRayDifferential differential = training.bouncePath;
+            if (!second) differential = NativeDiffusePath(m.footprint, n, bounce);
+            value = LayeredRadiance(pathRay, differential, second, 0.0f, false, true, pixel,
                 useAmd && i == 0u && !second, request, distance, unusedBackdrop);
             if (!second && (i == 0u || hitDistance < 0.0f)) hitDistance = distance;
             if (request.pending)
@@ -1090,7 +1095,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     }
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const float3 view = -ray.Direction;
-    const MaterialSample m = EvaluateMaterial(hit, view, p, true, true, pixel);
+    const MaterialSample m = EvaluateMaterial(hit, view, p, true, true, pixel, (NativeRayDifferential)0);
     result.emission = m.emission;
     result.normal = NativeReflectionNormal(m);
     const float rough = m.film.roughness < 1.0f ? m.film.roughness : NativeReflectionRoughness(m);
@@ -1184,6 +1189,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         const bool camera = !reflection && straight;
         const bool shadows = reflection ? m.kind == MaterialWater : !optical;
         RayDesc continuation;
+        NativeRayDifferential differential = (NativeRayDifferential)0;
         if (camera)
         {
             continuation = ray;
@@ -1197,25 +1203,35 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         else
         {
             float3 direction;
+            float3 scatter = 0.0f;
+            float spread = 0.0f;
+            float ratio = 0.0f;
             if (reflection)
             {
-                direction = SafeNormal(lerp(reflect(ray.Direction, result.normal),
-                    Hemisphere(result.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f))), result.roughness * result.roughness), result.normal);
+                scatter = Hemisphere(result.normal, frac(PixelRandom(pixel, i) + float2(0.37f, 0.61f)));
+                spread = result.roughness * result.roughness;
+                direction = SafeNormal(lerp(reflect(ray.Direction, result.normal), scatter, spread), result.normal);
                 if (dot(direction, m.geometricNormal) <= 0.0f) continue;
             }
             else
             {
-                const float3 ideal = optical ? normalize(transmitted) :
-                    refract(ray.Direction, m.normal, rcp(1.0f + 0.5f * m.sheetRefraction));
-                const float spread = m.roughness * m.roughness * (optical ? 1.0f : m.sheetRefraction);
-                direction = transmitCount == 1u ? ideal : SafeNormal(lerp(ideal,
-                    Hemisphere(-m.normal, PixelRandom(pixel, i + 17u)), spread), ideal);
+                ratio = optical ? eta : rcp(1.0f + 0.5f * m.sheetRefraction);
+                const float3 ideal = optical ? normalize(transmitted) : refract(ray.Direction, m.normal, ratio);
+                if (transmitCount > 1u)
+                {
+                    spread = m.roughness * m.roughness * (optical ? 1.0f : m.sheetRefraction);
+                    scatter = Hemisphere(-m.normal, PixelRandom(pixel, i + 17u));
+                }
+                direction = transmitCount == 1u ? ideal : SafeNormal(lerp(ideal, scatter, spread), ideal);
                 if (dot(direction, m.geometricNormal) >= 0.0f || dot(direction, direction) < 1e-6f)
                 {
                     if (optical) continue;
                     direction = ray.Direction;
+                    ratio = 0.0f;
                 }
             }
+            differential = NativeLobePath(m.footprint, p, ray.Direction, direction,
+                reflection ? result.normal : m.normal, reflection, ratio, scatter, spread);
             const float reach = reflection && m.kind == MaterialWater ? NativeSecondaryReach * 8.0f : NativeSecondaryReach;
             continuation = SecondaryRay(p, m.geometricNormal, direction, reach);
         }
@@ -1223,7 +1239,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
         float distance;
         DiffuseTraining unused;
         PrimaryPayload backdrop;
-        float3 value = LayeredRadiance(continuation, shadows, camera ? hit.distance : 0.0f,
+        float3 value = LayeredRadiance(continuation, differential, shadows, camera ? hit.distance : 0.0f,
             camera, false, pixel, false, unused, distance, backdrop);
         if (camera && emissionOnly && backdrop.surface != kPrimaryUnavailableSurface)
         {
