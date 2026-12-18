@@ -1,5 +1,7 @@
 #include "FurShells.h"
 #include "NativeGeometry/NativeGeometryData.h"
+#include "WetnessEffects.h"
+#include "RE/S/Sky.h"
 
 #include <mutex>
 #include <optional>
@@ -1070,6 +1072,88 @@ float3 FurShells::GetWind(const RE::NiPoint3& a_position) const
 	velocity.z = 0.0f;
 	const float speed = velocity.Length();
 	return speed > MaxWindSpeed ? velocity * (MaxWindSpeed / speed) : velocity;
+}
+
+void FurShells::ResetNativeMotion()
+{
+	if (!nativeMotionFrame)
+		return;
+	nativeMotionFrame.reset();
+	nativeWetness = 0.f;
+	inertiaStates.clear();
+	dentMemory.Clear();
+	touchSelections.clear();
+}
+
+std::shared_ptr<const NativeGeometry::FurMotion> FurShells::CaptureNativeMotion(RE::BSGeometry* geometry,
+	float length, float droop, float fadeStart, float fadeEnd, float minPixels, float shellCount)
+{
+	if (!geometry || !globals::state || !globals::game::shadowState || !settings.Enabled || !CanDrawShells(geometry))
+		return {};
+	const float distance = Util::GetPassDistance(*geometry);
+	if (!std::isfinite(distance) || distance >= fadeEnd)
+		return {};
+	const float fade = std::clamp((fadeEnd - distance) / std::max(fadeEnd - fadeStart, 1.f), 0.f, 1.f);
+	const float pixels = GetFurPixels(length, distance);
+	const float density = fade * (minPixels > 0.f ? std::clamp(pixels / minPixels, 0.f, 1.f) : 1.f);
+	if (!(density > 0.f) || !std::isfinite(density))
+		return {};
+
+	const auto* skin = geometry->GetGeometryRuntimeData().skinInstance.get();
+	const float scale = skin && skin->rootParent ? skin->rootParent->world.scale : geometry->world.scale;
+	if (!std::isfinite(scale))
+		return {};
+	const float worldLength = FurInertia::GetWorldLength(length, std::abs(scale));
+	// Full Native does not run the raster feature's Reset or draw hooks.
+	// Advance CPU simulation once, only when at least one mesh needs fur.
+	const auto frame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+	if (!nativeMotionFrame || *nativeMotionFrame != frame) {
+		if (nativeMotionFrame && frame - *nativeMotionFrame > InertiaExpireFrames)
+			ResetNativeMotion();
+		nativeMotionFrame = frame;
+		frameIndex = frame;
+		std::erase_if(inertiaStates, [this](const auto& entry) { return frameIndex - entry.second.frame > InertiaExpireFrames; });
+		touchSelections.clear();
+		touchNearestGap = FLT_MAX;
+		if (IsTouchActive()) {
+			Util::BodyCapsules::GetTracker().Update(TouchActorRange);
+			dentMemory.Advance();
+		} else {
+			dentMemory.Clear();
+		}
+		nativeWetness = settings.WetStrength > 0.f ?
+			globals::features::wetnessEffects.GetCommonBufferData().CharacterRetainedWetness : 0.f;
+	}
+	auto wind = GetWind(geometry->worldBound.center);
+	if (!globals::features::wind.loaded && settings.WindStrength > 0.f && !Util::IsInterior()) {
+		if (const auto* sky = globals::game::sky; sky && std::isfinite(sky->windSpeed) && std::isfinite(sky->windAngle)) {
+			const auto speed = std::clamp(sky->windSpeed * settings.WindStrength, 0.f, MaxWindSpeed);
+			wind = float3(std::cos(sky->windAngle) * speed, std::sin(sky->windAngle) * speed, 0.f);
+		}
+	}
+	const auto inertia = GetInertia(geometry, length, droop);
+	const float wet = std::clamp(nativeWetness, 0.f, 1.f) * settings.WetStrength;
+	const float layers = std::clamp(pixels / PixelsPerShell, 1.f, std::clamp(shellCount, 1.f, float(MaxShells)));
+	PerPass pass{};
+	pass.Length = length;
+	if (IsTouchActive())
+		FillTouch(pass, geometry);
+	static_assert(FurInteractors::MaxCapsulesPerPass == 12);
+	auto motion = std::make_shared<NativeGeometry::FurMotion>();
+	auto& rows = motion->palette;
+	rows[0] = { worldLength, droop, wet, density, wind.x, wind.y, wind.z, layers,
+		inertia.x, inertia.y, inertia.z, pass.TouchStrength };
+	rows[1][0] = pass.TouchCount;
+	for (size_t i = 0; i < FurInteractors::MaxCapsulesPerPass; ++i) {
+		std::copy_n(pass.TouchA[i], 4, rows[2+i].begin());
+		std::copy_n(pass.TouchB[i], 4, rows[2+i].begin() + 4);
+		std::copy_n(pass.TouchMove[i], 4, rows[2+i].begin() + 8);
+	}
+	for (const auto& row : rows)
+		for (const auto value : row)
+			if (!std::isfinite(value))
+				return {};
+	return motion;
 }
 
 void FurShells::BeginOverlayPass(RE::BSShader* a_shader, RE::BSRenderPass* a_pass, const FrameBody& a_body)

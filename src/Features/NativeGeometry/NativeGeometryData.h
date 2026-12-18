@@ -69,6 +69,16 @@ namespace NativeGeometry
 		uint64_t Bytes() const { return uint64_t(triangles.size()) * sizeof(AlphaTriangleProvenance); }
 	};
 
+	// Snapshot of render-thread-only fur inputs, laid out as fourteen 3x4
+	// palette rows. CharacterSkinning reads this after the actual bone transforms.
+	struct FurMotion
+	{
+		std::array<std::array<float, 12>, 14> palette{};
+		float Layers() const { return palette[0][7]; }
+		float Density() const { return palette[0][3]; }
+		float Wetness() const { return palette[0][2]; }
+	};
+
 	struct MaterialSource
 	{
 		uint64_t identity = 0;

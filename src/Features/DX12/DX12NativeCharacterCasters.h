@@ -1,6 +1,7 @@
 #pragma once
 #include "NativeResourceUpload.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
+#include "../FurShells.h"
 
 #include "../../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "AdaptiveWorkloadBudget.h"
@@ -66,6 +67,8 @@ namespace DX12Native
 		std::array<float, 12> sourcePose{};
 		uint32_t actorIdentity = 0, equipmentSlot = UINT32_MAX;
 		uint64_t localTopology = 0;
+		uint32_t shellIndex = 0, shellCount = 0;
+		std::shared_ptr<const NativeGeometry::FurMotion> furMotion;
 		bool activeEquipment = false;
 		uint32_t firstPrimitive = 0, primitiveCount = 0, firstVertex = 0, vertexCount = 0;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
@@ -74,7 +77,7 @@ namespace DX12Native
 		bool alphaTest = false, vertexAlpha = false;
 		uint32_t alphaComparison = 6u;
 		float alphaThreshold = 0, materialAlpha = 1;
-		uint64_t Bytes() const { return sizeof(CharacterPart) + (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
+		uint64_t Bytes() const { return sizeof(CharacterPart) + (furMotion ? sizeof(NativeGeometry::FurMotion) : 0) + (attributes ? attributes->Bytes() : 0) + material.Bytes(); }
 	};
 
 	struct CharacterAttributes
@@ -369,6 +372,19 @@ namespace DX12Native
 			std::vector<uint32_t> indices;
 			std::vector<BoundPart> boundParts;
 			std::vector<CharacterPart> partRecords;
+			size_t rootParts = 0, rootVertices = 0, rootIndices = 0, rootBones = 0;
+			double furMargin = 0.0;
+
+			void DropShells()
+			{
+				partRecords.resize(rootParts);
+				vertices.resize(rootVertices);
+				indices.resize(rootIndices);
+				bones.resize(rootBones);
+				for (auto& part : partRecords)
+					part.shellCount = 0;
+				furMargin = 0.0;
+			}
 			uint64_t MetadataBytes() const {
 				uint64_t bytes = 0;
 				for (const auto& part : partRecords)
@@ -389,6 +405,10 @@ namespace DX12Native
 					for (uint32_t i = 0; i < part.boneCount; ++i)
 						if (part.validBones.empty() || part.validBones[i])
 							bounds.Include(CasterBounds::Transform(local, bones[part.firstBone + i]));
+				}
+				for (size_t axis = 0; axis < 3; ++axis) {
+					bounds.lower[axis] -= furMargin;
+					bounds.upper[axis] += furMargin;
 				}
 				return bounds;
 			}
@@ -1095,6 +1115,13 @@ namespace DX12Native
 							return needsMore();
 						}
 					}
+					// Resolve engine state before handing the immutable snapshot to the worker.
+					if (part.valid && metadata && metadata->material.fur && !metadata->material.translucency &&
+						!metadata->material.blendCode && metadata->attributes && (metadata->attributes->flags & NativeGeometry::kGeometryHasUV)) {
+						const auto& fur = *metadata->material.fur;
+						metadata->furMotion = globals::features::furShells.CaptureNativeMotion(geometry,
+							fur.shape[0], fur.shape[1], fur.fade[0], fur.fade[1], fur.color[2], fur.color[3]);
+					}
 					const auto bytes = part.Bytes();
 					// Flush only at the existing admitted-size scale; preserve ordered admission rather than dropping excess candidates.
 					if (bytes > kStagingBytes - stagedBytes) {
@@ -1666,6 +1693,133 @@ namespace DX12Native
 			}
 		}
 
+		// Model-space body maps often omit the mesh normal. Reconstruct the
+		// growth axis from validated bind-pose triangles in that case, while
+		// retaining the canonical posed axes used by the normal-map shader.
+		static std::vector<uint32_t> ShellNormals(const Snapshot& snapshot, const CharacterPart& part)
+		{
+			std::vector<uint32_t> normals(part.vertexCount);
+			const bool authored = (part.attributes->flags & NativeGeometry::kGeometryHasNormal) != 0;
+			std::vector<std::array<float, 3>> accumulated;
+			if (!authored)
+				accumulated.resize(part.vertexCount);
+			const auto begin = size_t(part.firstPrimitive) * 3;
+			const auto end = begin + size_t(part.primitiveCount) * 3;
+			for (size_t t = begin; t < end; t += 3) {
+				const auto* indices = snapshot.indices.data() + t;
+				for (size_t j = 0; j < 3; ++j)
+					if (indices[j] - part.firstVertex >= part.vertexCount)
+						return {};
+				if (authored)
+					continue;
+				const auto& a = snapshot.vertices[indices[0]].position;
+				const auto& b = snapshot.vertices[indices[1]].position;
+				const auto& c = snapshot.vertices[indices[2]].position;
+				for (size_t axis = 0; axis < 3; ++axis) {
+					const auto u = (axis + 1) % 3, v = (axis + 2) % 3;
+					const float component = (b[u]-a[u])*(c[v]-a[v]) - (b[v]-a[v])*(c[u]-a[u]);
+					for (size_t j = 0; j < 3; ++j)
+						accumulated[indices[j] - part.firstVertex][axis] += component;
+				}
+			}
+			for (uint32_t j = 0; j < part.vertexCount; ++j) {
+				if (authored) {
+					normals[j] = part.attributes->vertices[j].normal & 0x00ffffffu;
+					continue;
+				}
+				const auto& normal = accumulated[j];
+				const float length = std::sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2]);
+				if (!(length > 1e-8f) || !std::isfinite(length))
+					continue;
+				for (uint32_t axis = 0; axis < 3; ++axis)
+					normals[j] |= uint32_t(std::clamp(normal[axis]/length * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) << (axis*8u);
+			}
+			// A zero growth direction on all three corners would duplicate a root
+			// triangle. Fall back to the virtual path for that source instead.
+			for (size_t t = begin; t < end; t += 3)
+				if (!(normals[snapshot.indices[t]-part.firstVertex] | normals[snapshot.indices[t+1]-part.firstVertex] |
+					normals[snapshot.indices[t+2]-part.firstVertex]))
+					return {};
+			return normals;
+		}
+
+		// Spread complete layers across the surviving actor parts. Never
+		// duplicate a TLAS instance or remove an original triangle to fit fur.
+		static void AppendFurShells(Snapshot& snapshot)
+		{
+			auto& parts = snapshot.partRecords;
+			if (std::ranges::none_of(parts, [](const auto& p) { return bool(p.furMotion); }))
+				return;
+			snapshot.rootParts = parts.size();
+			snapshot.rootVertices = snapshot.vertices.size();
+			snapshot.rootIndices = snapshot.indices.size();
+			snapshot.rootBones = snapshot.bones.size();
+			size_t vertices = std::min<size_t>(kMaxVertices / 2, kMaxVertices - snapshot.rootVertices);
+			size_t indices = std::min<size_t>(kMaxIndices / 2, kMaxIndices - snapshot.rootIndices);
+			size_t extra = 0;
+			for (uint32_t level = 0; level < 32u && extra < kMaxParts; ++level) {
+				const auto before = extra;
+				for (auto& part : parts) {
+					if (extra >= kMaxParts)
+						break;
+					if (!part.furMotion || part.furMotion->Layers() <= float(level) || !part.attributes ||
+						part.attributes->vertices.size() != part.vertexCount || part.vertexCount > vertices ||
+						size_t(part.primitiveCount)*3 > indices ||
+						!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, uint32_t(snapshot.rootVertices)) ||
+						!NativeGeometry::ValidDynamicRange(part.firstPrimitive, part.primitiveCount, uint32_t(snapshot.rootIndices/3)))
+						continue;
+					vertices -= part.vertexCount;
+					indices -= size_t(part.primitiveCount)*3;
+					++part.shellCount;
+					++extra;
+				}
+				if (before == extra)
+					break;
+			}
+			if (!extra)
+				return;
+
+			parts.reserve(snapshot.rootParts + extra);
+			for (size_t i = 0; i < snapshot.rootParts; ++i) {
+				auto& root = parts[i];
+				if (!root.shellCount)
+					continue;
+				const auto normals = ShellNormals(snapshot, root);
+				if (normals.empty()) {
+					root.shellCount = 0;
+					continue;
+				}
+				// Upper halves are free on the four bind-pose bone indices.
+				// Only the native shader reads them. No vertex stride change.
+				static_assert(kMaxBones + 14u*kMaxParts < 65535u);
+				const uint32_t motion = uint32_t(snapshot.bones.size());
+				const auto& palette = root.furMotion->palette;
+				snapshot.bones.insert(snapshot.bones.end(), palette.begin(), palette.end());
+				// Growth, droop, wind/inertia, contact compression and bounded touch push.
+				snapshot.furMargin = std::max(snapshot.furMargin, 4.0 * double(palette[0][0]) + 3.0);
+				for (uint32_t layer = 1; layer <= root.shellCount; ++layer) {
+					CharacterPart shell = root;
+					shell.shellIndex = layer;
+					shell.firstVertex = uint32_t(snapshot.vertices.size());
+					shell.firstPrimitive = uint32_t(snapshot.indices.size() / 3);
+					const auto height = uint32_t((float(layer) - 0.5f) * 65535.f / float(root.shellCount) + 0.5f);
+					for (uint32_t j = 0; j < root.vertexCount; ++j) {
+						auto vertex = snapshot.vertices[root.firstVertex + j];
+						vertex.bones[0] |= motion << 16u;
+						vertex.bones[1] |= height << 16u;
+						vertex.bones[2] |= normals[j] << 16u;
+						vertex.bones[3] |= normals[j] & 0xffff0000u;
+						snapshot.vertices.push_back(vertex);
+					}
+					const auto first = size_t(root.firstPrimitive)*3;
+					for (size_t j = 0; j < size_t(root.primitiveCount)*3; ++j)
+						snapshot.indices.push_back(shell.firstVertex + (snapshot.indices[first+j] - root.firstVertex));
+					parts.push_back(std::move(shell));
+				}
+			}
+			TracyPlot("DX12.Characters.FurLayers", int64_t(parts.size() - snapshot.rootParts));
+		}
+
 		static void RunActorWork(NativeCharacterCasters* owner, const std::shared_ptr<ActorWork>& work) noexcept
 		{
 			if (work->started.exchange(true, std::memory_order_acq_rel))
@@ -1688,6 +1842,9 @@ namespace DX12Native
 							} else if (group == 0u) {
 								TracyPlot("DX12.Characters.NPCDuplicatesRemoved", int64_t(status.removed));
 							}
+							if (input.viewModel)
+								ApplyViewModelProjection(snapshot, input.projectionCorrection);
+							AppendFurShells(snapshot);
 							// Hash connectivity relative to this mesh on the preparation
 							// worker. Changes elsewhere in the BLAS do not change this key.
 							for (auto& part : snapshot.partRecords) {
@@ -1704,10 +1861,10 @@ namespace DX12Native
 									}
 									key = (key ^ local) * 1099511628211ull;
 								}
+								if (part.shellIndex && key)
+									key = (key ^ (uint64_t(part.shellIndex) << 32) ^ part.shellCount) * 1099511628211ull;
 								part.localTopology = key;
 							}
-							if (input.viewModel)
-								ApplyViewModelProjection(snapshot, input.projectionCorrection);
 						}
 						input.rejected = input.snapshot.rejected;
 						if (!input.snapshot.vertices.empty() && !input.snapshot.indices.empty())
@@ -1812,7 +1969,7 @@ namespace DX12Native
 				D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 				geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
 				const bool nonOpaque = renderingMetadata && std::ranges::any_of(snapshot.partRecords,
-					[](const CharacterPart& part) { return part.alphaTest || part.material.translucency != 0u; });
+					[](const CharacterPart& part) { return part.shellIndex != 0u || part.alphaTest || part.material.translucency != 0u; });
 				geometry.Flags = nonOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 				geometry.Triangles.VertexCount = UINT(snapshot.vertices.size());
 				geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
@@ -1896,6 +2053,12 @@ namespace DX12Native
 					const auto allowance = budget.Query(device.get(), tracked);
 					if (!allowance.localBudget || required > allowance.effectiveBytes ||
 						tracked > allowance.effectiveBytes - required) {
+						if (snapshot.furMargin > 0.0) {
+							// The root actor always takes priority over optional silhouette geometry.
+							snapshot.DropShells();
+							RecordActor(backend, frame, scope, group, input);
+							return;
+						}
 						input.failure = "Character caster DXGI budget deferred";
 						return;
 					}

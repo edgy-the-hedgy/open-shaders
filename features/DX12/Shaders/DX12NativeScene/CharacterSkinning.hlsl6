@@ -26,6 +26,59 @@ bool NormalizeDirection(inout float3 direction)
 	return true;
 }
 
+// NativeGeometry::FurMotion occupies fourteen palette rows after all actual
+// bones. Only shell vertices carry a nonzero row index. Their growth axis
+// remains independent of the model-space normal map's canonical posed basis.
+float3 DisplaceFur(float3 position, uint4 bones, float3 r0, float3 r1, float3 r2)
+{
+	const uint address = (bones.x >> 16u) * 48u;
+	const float h = float(bones.y >> 16u) / 65535.0f;
+	const uint packed = (bones.z >> 16u) | (bones.w & 0xffff0000u);
+	const float3 localNormal = DecodeDirection(packed);
+	const float3 c0 = cross(r1, r2), c1 = cross(r2, r0), c2 = cross(r0, r1);
+	float3 n = float3(dot(c0, localNormal), dot(c1, localNormal), dot(c2, localNormal)) * sign(dot(r0, c0));
+	if (!packed || !NormalizeDirection(n))
+		return position;
+	const float4 shape = asfloat(SkinPalette.Load4(address));
+	const float3 velocity = asfloat(SkinPalette.Load3(address + 16u));
+	const float4 inertia = asfloat(SkinPalette.Load4(address + 32u));
+	const float wet = saturate(shape.z);
+	const float extent = shape.x * (1.0f - 0.35f * wet);
+	const float speed = length(velocity);
+	const float3 direction = velocity / max(speed, 1e-4f);
+	const float exposure = lerp(0.25f, 1.0f, saturate(-dot(n, direction)));
+	float3 bend = direction * (saturate(speed * speed) * exposure * 0.6f * shape.x);
+	bend += inertia.xyz * (1.0f - 0.6f * wet);
+	bend *= min(1.0f, extent / max(length(bend), 1e-4f)) * h * h;
+	float3 offset = n * (extent * h);
+	offset.z -= min(shape.y * (1.0f + 1.5f * wet) * h * h, extent * h);
+	const uint count = min(uint(asfloat(SkinPalette.Load(address + 48u))), 12u);
+	float3 touch = 0.0f;
+	float press = 0.0f;
+	const float margin = max(extent * 0.25f, 0.3f);
+	[loop] for (uint i = 0u; i < count; ++i)
+	{
+		const uint capsule = address + 96u + i * 48u;
+		const float4 a = asfloat(SkinPalette.Load4(capsule));
+		const float3 axis = asfloat(SkinPalette.Load3(capsule + 16u)) - a.xyz;
+		const float4 move = asfloat(SkinPalette.Load4(capsule + 32u));
+		const float3 delta = position + offset - a.xyz;
+		const float3 gap = delta - axis * saturate(dot(delta, axis) / max(dot(axis, axis), 1e-4f));
+		const float distance = length(gap);
+		const float influence = saturate((a.w + margin - distance) / margin) * move.w;
+		const float penetration = max(a.w - distance, 0.0f) * move.w;
+		const float stable = saturate(distance / max(a.w * 0.5f, 1e-3f));
+		touch += gap * ((influence * extent * 0.5f + penetration) * stable / max(distance, 1e-4f));
+		touch += move.xyz * (influence * 0.8f);
+		press = max(press, influence);
+	}
+	touch *= inertia.w;
+	touch *= min(1.0f, 3.0f / max(length(touch), 1e-4f)) * h * h;
+	touch -= n * (extent * h * saturate(press) * 0.7f * saturate(inertia.w));
+	const float3 displaced = position + offset + bend + touch;
+	return all(isfinite(displaced)) ? displaced : position;
+}
+
 uint4 PoseAttributes(uint4 attributes, float3 r0, float3 r1, float3 r2)
 {
 	const float3 c0 = cross(r1, r2), c1 = cross(r2, r0), c2 = cross(r0, r1);
@@ -67,7 +120,7 @@ cbuffer Inputs : register(b0) { uint VertexCount; };
 	{
 		if (weights[i] <= 0.0)
 			continue;
-		uint offset = bones[i] * 48;
+		uint offset = (bones[i] & 0xffffu) * 48u;
 		float4 x = asfloat(SkinPalette.Load4(offset));
 		float4 y = asfloat(SkinPalette.Load4(offset + 16));
 		float4 z = asfloat(SkinPalette.Load4(offset + 32));
@@ -78,6 +131,10 @@ cbuffer Inputs : register(b0) { uint VertexCount; };
 		r2 += weights[i] * z.xyz;
 #endif
 	}
+#ifdef NATIVE_POSED_ATTRIBUTES
+	if ((bones.x >> 16u) != 0u)
+		result = DisplaceFur(result, bones, r0, r1, r2);
+#endif
 	Positions.Store3(id.x * 12, asuint(result));
 #ifdef NATIVE_POSED_ATTRIBUTES
 	PosedAttributes.Store4(id.x * 16u, PoseAttributes(BindAttributes.Load4(id.x * 16u), r0, r1, r2));

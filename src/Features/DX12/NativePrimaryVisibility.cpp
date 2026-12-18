@@ -595,12 +595,9 @@ namespace DX12Native
 				key = (key ^ slot) * 0xd6e8feb86659fd93ull;
 				return (key ^ (uint64_t(shell) << 8u) ^ uint64_t(domain)) * 0x9e3779b97f4a7c15ull;
 			}
-			static ActorHistoryKey From(const CharacterSurface& surface, const auto& mesh)
+			static ActorHistoryKey From(const CharacterSurface& surface, const CharacterPart& mesh)
 			{
-				ActorHistoryKey key{ mesh.objectIdentity, mesh.actorIdentity, mesh.equipmentSlot, 0u, surface.kind };
-				if constexpr (requires { mesh.shellIndex; })
-					key.shell = mesh.shellIndex;
-				return key;
+				return { mesh.objectIdentity, mesh.actorIdentity, mesh.equipmentSlot, mesh.shellIndex, surface.kind };
 			}
 		};
 
@@ -741,6 +738,10 @@ namespace DX12Native
 					}
 					if (source.kind == CharacterSurface::Kind::RigidMover)
 						record.flags |= kGeometryRigidMover;
+					if (part.shellIndex)
+						record.flags |= kGeometryFurShell;
+					else if (part.shellCount)
+						record.flags |= kGeometryFurRoot;
 					record.materialIdentityLow = uint32_t(part.material.identity);
 					record.materialIdentityHigh = uint32_t(part.material.identity >> 32);
 					record.materialKind = uint32_t(part.material.kind);
@@ -761,6 +762,16 @@ namespace DX12Native
 							record.landWeightOffset = record.attributeOffset + uint32_t(part.attributes->VertexBytes());
 						}
 						result.textures.Bind(record, part.material);
+						if (part.shellIndex && part.shellCount && part.furMotion && record.landDiffuse[4] != UINT32_MAX) {
+							// Physical shells share path/shape with the root. Their distance
+							// fade is camera-relative even when intersected by shadow rays.
+							const auto unorm = [](float x) { return uint32_t(std::clamp(x, 0.f, 1.f) * 255.f + 0.5f); };
+							const float h = (float(part.shellIndex) - 0.5f) / float(part.shellCount);
+							const float weight = std::clamp(part.furMotion->Layers() - float(part.shellIndex - 1u), 0.f, 1.f);
+							record.landWeightOffset = unorm(h) | (unorm(weight * part.furMotion->Density()) << 8u) |
+								(unorm(part.furMotion->Wetness()) << 16u);
+							result.alphaPaths.push_back(record.landDiffuse[4]);
+						}
 						if (part.material.kind == NativeMaterials::Kind::Eye && source.kind != CharacterSurface::Kind::RigidMover) {
 							// Posed vertex positions are already in world space.
 							const auto toWorld = [&](std::array<float, 4>& center) {

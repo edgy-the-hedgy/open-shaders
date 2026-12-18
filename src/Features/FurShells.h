@@ -3,6 +3,10 @@
 #include "FurShells/InertiaSpring.h"
 #include "FurShells/Interactors.h"
 #include "Utils/LastUpload.h"
+#include <memory>
+#include <optional>
+
+namespace NativeGeometry { struct FurMotion; }
 
 struct FurShells : Feature
 {
@@ -66,6 +70,9 @@ struct FurShells : Feature
 	};
 
 	ShellOverride GetGlobalValues(bool a_skin) const;
+	void ResetNativeMotion();
+	std::shared_ptr<const NativeGeometry::FurMotion> CaptureNativeMotion(RE::BSGeometry* geometry,
+		float length, float droop, float fadeStart, float fadeEnd, float minPixels, float shellCount);
 
 	virtual bool SupportsVR() override { return true; }
 
@@ -280,6 +287,8 @@ private:
 	};
 	ankerl::unordered_dense::map<const RE::BSGeometry*, InertiaState> inertiaStates;
 	uint32_t frameIndex = 0;
+	std::optional<uint32_t> nativeMotionFrame;
+	float nativeWetness = 0.f;
 	float maxInertia = 0.0f;
 	float lastMaxInertia = 0.0f;
 	RE::NiSourceTexture* lastDiffuse = nullptr;

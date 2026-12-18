@@ -2,6 +2,7 @@
 #include "AlphaBakeCapture.h"
 #include "../Upscaling.h"
 #include "../SnowCoverMath.h"
+#include "../FurShells.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../NativeMaterials/ProjectedMaterial.h"
@@ -2059,6 +2060,9 @@ void DX12NativeScene::ResetNativeFrameState()
 	nativeWeatherSnow = 0.0f;
 	nativeWinterScope = 0;
 	nativeWinter = {};
+	nativeFlow.reset();
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative)
+		globals::features::furShells.ResetNativeMotion();
 	nativeReadyFrame.store(UINT32_MAX, std::memory_order_release);
 	nativeSceneScope.store(0, std::memory_order_release);
 	publishedCharacters.store({}, std::memory_order_release);

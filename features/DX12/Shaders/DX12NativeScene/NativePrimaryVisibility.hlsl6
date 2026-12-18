@@ -218,6 +218,33 @@ float2 UnpackUV(uint value)
 
 #include "NativeCompositionShared.hlsli"
 
+// Same clump coordinates for coverage and shading. Keep thinning stable in
+// texture space across camera, secondary and shadow rays.
+float2 NativeFurUv(float2 uv, float height, float wet)
+{
+    if (wet <= 0.0f) return uv;
+    const float2 cell = floor(uv * 48.0f);
+    const float2 hash = frac(sin(float2(dot(cell, float2(127.1f, 311.7f)), dot(cell, float2(269.5f, 183.3f)))) * 43758.5453f);
+    return lerp(uv, (cell + lerp(0.2f, 0.8f, hash)) / 48.0f, saturate(wet * 0.7f * height));
+}
+
+bool NativeFurCovered(NativeGeometrySurface surface, float2 uv)
+{
+    const float3 layer = UnpackRGBA(surface.landWeightOffset).xyz;
+    if (layer.y <= 0.0f) return false;
+    surface.materialIndex = surface.landDiffuse[4];
+    const float2 lookup = NativeFurUv(uv, layer.x, layer.z);
+    float4 shell;
+    if (!SampleSourceDiffuse(surface, lookup, shell)) return false;
+    const float2 threshold = UnpackRGBA(surface.landHeight[4]).zw;
+    if (!(shell.a > lerp(threshold.x, threshold.y, layer.x))) return false;
+    if (layer.y >= 1.0f) return true;
+    const uint2 cell = uint2(frac(lookup) * 4096.0f);
+    uint seed = cell.x * 1597334677u ^ cell.y * 3812015801u ^ (surface.landWeightOffset & 255u);
+    seed = (seed ^ (seed >> 16u)) * 2246822519u;
+    return float(seed >> 8u) * (1.0f / 16777216.0f) < layer.y;
+}
+
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
@@ -230,20 +257,37 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         IgnoreHit();
         return;
     }
-    if (part.alphaTest == 0u) return;
+    const bool fur = (part.surface.flags & kGeometryFurShell) != 0u;
+    if (part.alphaTest == 0u && !fur) return;
     const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
     NativeGeometrySurface surface;
     uint4 a, b, c;
     float3 weights;
     if (!ReadAttributes(candidate, kGeometryHasUV, surface, a, b, c, weights))
+    {
+        if (fur) IgnoreHit();
         return;
+    }
     const float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
         UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
+    if (fur)
+    {
+        // An unavailable shell texture must never inflate the opaque mesh.
+        if (!NativeFurCovered(surface, uv))
+        {
+            IgnoreHit();
+            return;
+        }
+        if (part.alphaTest == 0u) return;
+    }
     float4 texel;
     // A nonresident texture is conservative opaque until the source arrives; never drop the entire part.
     if (!SampleSourceDiffuse(surface, uv, texel))
+    {
+        if (fur) IgnoreHit();
         return;
+    }
     const float vertexAlpha = part.vertexAlpha != 0u
         ? dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
     float coverage = texel.a * vertexAlpha * part.materialAlpha;

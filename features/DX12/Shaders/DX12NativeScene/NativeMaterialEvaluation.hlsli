@@ -415,8 +415,7 @@ void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float
     m.specular = 0.0f;
 }
 
-// March shells on the camera side of the existing triangle. Coverage affects
-// reflectance only, so an actor has one intersection for all ray types.
+// Budget fallback for actors without an admitted extruded shell range.
 void ApplyActorFur(inout MaterialSample m, NativeGeometrySurface s, NativeUvTriangle tri,
     float2 uv, float2 dx, float2 dy, float3 view, float rayDistance, bool primary)
 {
@@ -661,6 +660,20 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     {
         m.baseColor = max(texel.rgb, 0.0f);
         textureAlpha = saturate(texel.a);
+    }
+    const bool furShell = (s.flags & kGeometryFurShell) != 0u;
+    if (furShell)
+    {
+        // The any-hit shader already evaluated strand coverage and root cuts.
+        // Apply the authored shell color before vertex, skin and material tint.
+        const float3 layer = UnpackRGBA(s.landWeightOffset).xyz;
+        const float2 shellUV = NativeFurUv(originalUv, layer.x, layer.z);
+        float4 shell;
+        if (MaterialMapLevel(s, s.landDiffuse[4], shellUV, NativeMapMip(s.landDiffuse[4], dx, dy), shell))
+            m.baseColor = lerp(m.baseColor, max(shell.rgb, 0.0f), float(s.translucencyAlpha >> 24u) / 255.0f);
+        const float root = float((s.translucencyAlpha >> 17u) & 127u) / 127.0f;
+        const float facing = saturate(dot(view, m.normal));
+        m.baseColor *= lerp(1.0f, lerp(root, 1.0f, layer.x), smoothstep(0.0f, 0.5f, facing)) * (1.0f - 0.5f * layer.z);
     }
     const float3 vertexColor = (s.flags & kGeometryHasColor) != 0u ?
         UnpackRGBA(a.w).rgb * w.x + UnpackRGBA(b.w).rgb * w.y + UnpackRGBA(c.w).rgb * w.z : 1.0f;
@@ -1001,8 +1014,17 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
         }
         m.sheetOpacity = saturate(lerp(alpha, modeled, strength));
     }
-    if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&
-        (s.flags & kGeometryHasLandWeights) == 0u)
+    if (furShell)
+    {
+        // A surviving strand is an opaque cutout. Never trace a second
+        // character through the underlying skin or an adjacent strand.
+        m.sheetOpacity = 1.0f;
+        m.sheetRefraction = 0.0f;
+        m.transmission = 0.0f;
+        m.blendCode = 0u;
+    }
+    else if (hasTriangle && m.kind != MaterialLandscape && s.landDiffuse[4] != 0xffffffffu &&
+        (s.flags & (kGeometryHasLandWeights | kGeometryFurRoot | kGeometryHasProjection)) == 0u)
         ApplyActorFur(m, s, uvTriangle, originalUv, dx, dy, view, hit.distance, primary);
     ApplyNativeWinter(m, s, hit, worldPosition, vertexAlpha, primary);
     if (m.kind != MaterialLandscape && (s.flags & kGeometryHasProjection) == 0u && s.landProperties[3] != 0xffffffffu)
