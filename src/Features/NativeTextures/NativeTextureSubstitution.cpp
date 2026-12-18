@@ -173,7 +173,9 @@ namespace NativeTextures
 		{
 			auto* catalog = globals::features::dx12Control.GetNativeTextures();
 			if (!catalog || loadingDummy || protectedLoad || slot >= kAuthoredSlots ||
-				(globals::state && globals::state->isMainMenuOpen && !landscapeLoad) ||
+				// Loading-screen models can reference ordinary world texture paths. Preserve
+				// these requests even without a recognisable menu model path.
+				(globals::state && globals::state->IsMainOrLoadingMenuOpen() && !landscapeLoad) ||
 				!Util::IsValidTexturePath(path) || !MaterialCandidate(path, 1u << slot, true) ||
 				PreserveSkinSource(path, slot) || (slot <= kNormalSlot && loadContext.material &&
 					(loadContext.material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint ||

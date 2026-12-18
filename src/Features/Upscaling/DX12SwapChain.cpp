@@ -706,7 +706,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	}
 	// The prior slot's scene lease and descriptor can be reused only after its present fence.
 	inFlightNativeScenes[frameIndex].reset();
-	const bool nativeScene = HasNativeScenePresentation() && pendingNativeScene.has_value();
+	// A menu may open after pre-upscale; never present a queued world image over it.
+	const bool nativeScene = HasNativeScenePresentation() && pendingNativeScene.has_value() && !upscaling.IsNativeCompatibilityView();
 	if (nativeScene) {
 		if (!globals::game::graphicsState || pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount()) {
 			pendingNativeScene = NativeSceneImage{};

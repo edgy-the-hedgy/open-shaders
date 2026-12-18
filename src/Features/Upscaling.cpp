@@ -1748,7 +1748,7 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 bool Upscaling::IsNativeCompatibilityView() const
 {
 	const auto* state = globals::state;
-	return !state || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
+	return !state || state->IsMainOrLoadingMenuOpen() || state->IsFullScreenMenuOpen() || state->IsPausedOrMenuOpen(globals::game::ui);
 }
 
 bool Upscaling::UseNativeWorldPresentation() const
@@ -2901,6 +2901,9 @@ bool Upscaling::ShouldPrepareFrameGeneration() const
 
 bool Upscaling::ShouldUseFrameGenerationThisFrame() const
 {
+	// Menu transitions can occur after preparation and before the proxy present.
+	if (globals::features::dx12Control.GetExecutionPolicy().fullNative && IsNativeCompatibilityView())
+		return false;
 	return frameGenerationPrepared;
 }
 
