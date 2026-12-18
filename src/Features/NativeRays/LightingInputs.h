@@ -78,6 +78,8 @@ namespace NativeRays
 		WinterInputs winter;
 		EnvironmentInputs environment;
 		RadianceCacheMode radianceCache = RadianceCacheMode::NativeSpatial;
+		uint32_t cacheLogSize = 16, cacheReset = 0, amdCacheMode = 0;
+		bool measureCache = false, cacheOverlay = false;
 		bool UsesSpatialCache() const { return radianceCache == RadianceCacheMode::NativeSpatial; }
 		std::array<float, 3> shadowPolicy{ 0.01f, 0.5f, 1.f };
 		SamplingPolicy sampling;

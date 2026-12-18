@@ -258,7 +258,7 @@ namespace
 		{ "CacheAge", "Maximum sample age", 7.f, 0.f, 32.f },
 		{ "CacheRefreshPeriod", "Refresh period", 8.f, 1.f, 32.f },
 		{ "AmdTrainingPeriod", "Training sample period", 32.f, 8.f, 128.f },
-		{ "AmdWarmupFrames", "Warm-up frames", 16.f, 0.f, 120.f },
+		{ "AmdWarmupFrames", "Warm-up frames", 16.f, 1.f, 120.f },
 		{ "AmdHalfExtent", "Cache volume half extent", 32768.f, 4096.f, 131072.f }
 	};
 	void DrawTuning(const NativeTuningControl& c, std::atomic<float>& value, bool integer)
@@ -335,20 +335,62 @@ void DX12NativeScene::DrawRadianceCacheSettings()
 	const char* modes[]{ "Off", "Native spatial cache", "AMD FSR" };
 	if (ImGui::Combo("Radiance cache provider", &cache, modes, int(std::size(modes))))
 		radianceCache.store(SanitizeCacheMode(uint32_t(cache)), std::memory_order_relaxed);
+	const auto info = primaryVisibility.GetStatus();
+	if (cache != int(RadianceCacheMode::Off)) {
+		if (!nativeSamples[1].load(std::memory_order_relaxed))
+			ImGui::TextWrapped("Indirect rays are disabled. The cache and its overlay are inactive.");
+		else if (cache == int(RadianceCacheMode::NativeSpatial) && experimentalRR.load(std::memory_order_relaxed) && nativeReconstruction.load(std::memory_order_relaxed))
+			ImGui::TextWrapped("Ray Regeneration requires hit distances and bypasses spatial reuse on the signals it handles.");
+		if (ImGui::Button("Reset radiance cache"))
+			cacheReset.fetch_add(1, std::memory_order_relaxed);
+		bool overlay = cacheOverlay.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("Visualize cache activity", &overlay))
+			cacheOverlay.store(overlay, std::memory_order_relaxed);
+		if (overlay) {
+			ImGui::TextWrapped("Dark gray shows bypassed or unsampled pixels. Particles and eye adaptation are hidden in this view.");
+			if (cache == int(RadianceCacheMode::NativeSpatial))
+				ImGui::TextWrapped("Green shows reuse, blue shows a trace, yellow shows a deferred miss and red shows a slot collision.");
+			else
+				ImGui::TextWrapped("Green shows predictions, blue shows training targets and red shows native recovery.");
+		}
+		bool measure = measureCache.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("Sample cache counters every 30 frames", &measure))
+			measureCache.store(measure, std::memory_order_relaxed);
+		ImGui::TextDisabled("Cache memory budget %.2f MiB (includes AMD model reserve)",
+			double(info.value("cacheAllocationBytes", uint64_t{})) / (1024.0 * 1024.0));
+		if (measure && info.value("cacheSampleMode", 0u) == uint32_t(cache)) {
+			if (cache == int(RadianceCacheMode::NativeSpatial))
+				ImGui::Text("Reused %u | Misses %u | Refreshed %u | Collisions %u",
+					info.value("cacheHits", 0u), info.value("cacheMisses", 0u),
+					info.value("cacheRefreshes", 0u), info.value("cacheCollisions", 0u));
+			else
+				ImGui::Text("Inference requests %u | Training samples %u",
+					info.value("cacheQueries", 0u), info.value("cacheTargets", 0u));
+		}
+	}
 	if (cache == int(RadianceCacheMode::NativeSpatial)) {
 		for (size_t i = 0; i < 3; ++i)
 			DrawTuning(cacheControls[i], cacheTuning[i], i != 0);
 		for (size_t i = 4; i < 8; ++i)
 			DrawTuning(transportControls[i], transportTuning[i], false);
 		DrawTransportSwitch(11, transportTuning[11]);
-		ImGui::TextDisabled("Cache entries: 65536");
+		const char* capacities[]{ "16 K", "32 K", "64 K", "128 K", "256 K", "512 K", "1 M" };
+		int capacity = int(cacheLogSize.load(std::memory_order_relaxed)) - 14;
+		if (ImGui::Combo("Spatial cache entries", &capacity, capacities, int(std::size(capacities))))
+			cacheLogSize.store(uint32_t(capacity + 14), std::memory_order_relaxed);
+		ImGui::TextDisabled("Resident entries %u", info.value("spatialEntries", 0u));
 	} else if (cache == int(RadianceCacheMode::AmdFsr)) {
 		for (size_t i = 3; i < std::size(cacheControls); ++i)
 			DrawTuning(cacheControls[i], cacheTuning[i], true);
 		for (size_t i = 8; i < 11; ++i)
 			DrawTuning(transportControls[i], transportTuning[i], false);
-		const auto info = primaryVisibility.GetStatus();
+		const char* strategies[]{ "Train and infer", "Training only", "Freeze trained model" };
+		int strategy = int(amdCacheMode.load(std::memory_order_relaxed));
+		if (ImGui::Combo("AMD model mode", &strategy, strategies, int(std::size(strategies))))
+			amdCacheMode.store(uint32_t(strategy), std::memory_order_relaxed);
 		ImGui::Text("AMD model epochs: %u", info.value("amdCacheFrames", 0u));
+		if (strategy == 2 && !info.value("amdFrozen", false))
+			ImGui::TextWrapped("Completing warm-up before freezing inference weights.");
 		if (!info.value("amdCacheActive", false))
 			ImGui::TextWrapped("AMD cache pending or unavailable; native ray lighting remains active.");
 	}
@@ -643,6 +685,8 @@ void DX12NativeScene::LoadSettings(json& input, bool legacyShadows)
 		const float v = profile.value(c.key, c.initial);
 		cacheTuning[i].store(std::isfinite(v) ? std::clamp(v, c.low, c.high) : c.initial, std::memory_order_relaxed);
 	}
+	cacheLogSize.store(uint32_t(std::clamp(profile.value("CacheLogSize", 16), 14, 20)), std::memory_order_relaxed);
+	amdCacheMode.store(uint32_t(std::clamp(profile.value("AmdCacheMode", 0), 0, 2)), std::memory_order_relaxed);
 	const auto legacyCache = profile.value("RadianceCache", true) ? NativeRays::RadianceCacheMode::NativeSpatial : NativeRays::RadianceCacheMode::Off;
 	radianceCache.store(NativeRays::SanitizeCacheMode(profile.value("RadianceCacheMode", uint32_t(legacyCache))), std::memory_order_relaxed);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
@@ -692,6 +736,8 @@ void DX12NativeScene::SaveSettings(json& output, const DX12NativeScene* instance
 	}
 	for (size_t i = 0; i < std::size(shadowControls); ++i)
 		output[shadowControls[i].key] = instance ? instance->shadowPolicy[i].load(std::memory_order_relaxed) : shadowControls[i].initial;
+	output["CacheLogSize"] = instance ? instance->cacheLogSize.load(std::memory_order_relaxed) : 16u;
+	output["AmdCacheMode"] = instance ? instance->amdCacheMode.load(std::memory_order_relaxed) : 0u;
 	output["NativeEyeAdaptation"] = instance && instance->EyeAdaptationEnabled();
 	for (size_t i = 0; i < std::size(exposureControls); ++i)
 		output[exposureControls[i].key] = instance ? instance->exposureTuning[i].load(std::memory_order_relaxed) : exposureControls[i].initial;
@@ -1044,6 +1090,10 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		lighting.rayTuning[i] = rayTuning[i].load(std::memory_order_relaxed);
 	for (size_t i = 0; i < lighting.cacheTuning.size(); ++i)
 		lighting.cacheTuning[i] = cacheTuning[i].load(std::memory_order_relaxed);
+	lighting.cacheLogSize = cacheLogSize.load(std::memory_order_relaxed);
+	lighting.cacheReset = cacheReset.load(std::memory_order_relaxed);
+	lighting.amdCacheMode = amdCacheMode.load(std::memory_order_relaxed);
+	lighting.measureCache = measureCache.load(std::memory_order_relaxed);
 	lighting.radianceCache = NativeRays::EffectiveCacheMode(radianceCache.load(std::memory_order_relaxed), NativeRays::kAmdRadianceCacheImplemented);
 	for (size_t i = 0; i < nativeSamples.size(); ++i) {
 		lighting.sampling.counts[i] = nativeSamples[i].load(std::memory_order_relaxed);
@@ -1058,6 +1108,7 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	}
 	if (lighting.sampling.counts[1] == 0)
 		lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
+	lighting.cacheOverlay = cacheOverlay.load(std::memory_order_relaxed) && lighting.radianceCache != NativeRays::RadianceCacheMode::Off;
 	if (mode == DX12Native::kPrimaryRendered) {
 		{
 			std::scoped_lock lock(particleMutex);
@@ -1941,8 +1992,11 @@ json DX12NativeScene::GetStatus() const
 		{ "perLightVisibility", globals::features::dx12Control.ExecutesLegacyShadows() } };
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {
 		const auto requested = radianceCache.load(std::memory_order_relaxed);
+		const auto cacheInfo = primaryVisibility.GetStatus();
+		const bool active = requested == NativeRays::RadianceCacheMode::NativeSpatial ?
+			cacheInfo.value("spatialEntries", 0u) != 0u : cacheInfo.value("amdCacheActive", false);
 		status["radianceCache"] = { { "requested", NativeRays::CacheName(requested) },
-			{ "effective", NativeRays::CacheName(NativeRays::EffectiveCacheMode(requested, primaryVisibility.GetStatus().value("amdCacheActive", false))) },
+			{ "effective", NativeRays::CacheName(active ? requested : NativeRays::RadianceCacheMode::Off) },
 			{ "amdImplemented", NativeRays::kAmdRadianceCacheImplemented } };
 	}
 	if (const auto scheduler = DX12::PeekTaskScheduler()) {

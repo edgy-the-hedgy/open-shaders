@@ -248,6 +248,7 @@ void RecoverAmdPixel(uint2 pixel)
     const float3 p = ray.Origin + ray.Direction * hit.distance;
     const MaterialSample m = EvaluateMaterial(hit, -ray.Direction, p, true, true);
     float distance;
+    MarkCachePixel(pixel, float3(1.0f, 0.04f, 0.02f));
     RawRadiance.Store(NativeSignalAddress(pixel, 2u), PackRadiance(SampleDiffuse(m, p, pixel, distance, false)));
 }
 
@@ -267,6 +268,7 @@ void ApplyAmdCacheRayGen()
     const float3 current = UnpackRadiance(RawRadiance.Load(raw));
     // Replace just the queried secondary sample and keep its existing path throughput.
     const float3 delta = (min(estimate, AmdTuning.z) - original) * weight;
+    MarkCachePixel(pixel, float3(0.05f, 0.9f, 0.12f));
     RawRadiance.Store(raw, PackRadiance(max(current + delta, 0.0f)));
 }
 
@@ -396,7 +398,8 @@ void ReconstructRayGen()
     {
         if (center.isEffect && (GuideFlags & kNativeFilterEnabled) != 0u)
             StoreNativeHistory(CurrentRadiance, NativeHistoryAddress(pixel), center);
-        Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
+        if ((GuideFlags & kNativeCacheOverlay) == 0u)
+            Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
         return;
     }
     float3 rrResults[4];
@@ -558,6 +561,7 @@ void ReconstructRayGen()
             if (signal == 2u) center.lighting.indirectWeight = 1.0f;
             if (signal == 3u) center.lighting.reflectedWeight = 1.0f;
         }
-    Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
+    if ((GuideFlags & kNativeCacheOverlay) == 0u)
+        Diagnostic[pixel] = float4(CompositeNativeRadiance(center.lighting), 1.0f);
 }
 #endif

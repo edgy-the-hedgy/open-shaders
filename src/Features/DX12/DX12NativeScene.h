@@ -149,6 +149,8 @@ private:
 	std::array<std::atomic<float>, 6> exposureTuning{ 0.f, 0.125f, 8.f, 1.5f, 3.f, 0.05f };
 	std::array<std::atomic<float>, 4> rayTuning{ 8192.f, 0.025f, 0.05f, 8.f };
 	std::array<std::atomic<float>, 6> cacheTuning{ 16.f, 7.f, 8.f, 32.f, 16.f, 32768.f };
+	std::atomic<uint32_t> cacheLogSize{ 16 }, cacheReset{ 0 }, amdCacheMode{ 0 };
+	std::atomic<bool> measureCache{ false }, cacheOverlay{ false };
 	std::atomic<NativeRays::RadianceCacheMode> radianceCache{ NativeRays::RadianceCacheMode::NativeSpatial };
 	std::array<std::atomic<bool>, 4> nativeCheckerboard{}, nativeQuarter{};
 	std::atomic<bool> snowOverride{ false };

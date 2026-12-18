@@ -567,6 +567,14 @@ float3 Hemisphere(float3 n, float2 u)
 
 // The pinned AMD SDK uses normalized spherical directions with an elevation
 // remapping, and 44-byte structured records. Bounds remain fixed over model epochs.
+// The cache overlay writes the native display UAV only. Reconstruction
+// still consumes unmodified transport and continues warming its histories.
+void MarkCachePixel(uint2 pixel, float3 color)
+{
+    if ((GuideFlags & kNativeCacheOverlay) != 0u)
+        Diagnostic[pixel] = float4(color, 1.0f);
+}
+
 float2 AmdCacheDirection(float3 d)
 {
     d = SafeNormal(d, float3(0, 0, 1));
@@ -601,13 +609,15 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
     const float3 position = (q - AmdCacheOrigin.xyz) * AmdCacheOrigin.w + 0.5f;
     // Keep fine specular transport, emissive geometry, and out-of-volume samples analytic.
     bool query = false;
-    if (all(position >= 0.0f) && all(position <= 1.0f) && m.roughness >= AmdTuning.x &&
+    if ((hit.surface & kPrimaryDynamicSurfaceBit) == 0u &&
+        all(position >= 0.0f) && all(position <= 1.0f) && m.roughness >= AmdTuning.x &&
         m.metallic <= AmdTuning.y && m.ior <= 1.0f && !m.hair && !any(m.emission > 0.0f) &&
         all(isfinite(local)))
     {
         const uint pixelIndex = pixel.x + pixel.y * Size.x;
         uint slot;
-        if (((pixelIndex + GuidePadding.x) % max(uint(CacheTuning.w), 1u)) == 0u)
+        if ((GuideFlags & kNativeAmdCacheTrain) != 0u &&
+            (pixelIndex % max(uint(CacheTuning.w), 1u)) == (GuidePadding.x % max(uint(CacheTuning.w), 1u)))
         {
             // Sparse two-bounce training: use real shadowed lighting and a
             // further diffuse gather instead of the ambient approximation.
@@ -618,16 +628,15 @@ float3 AmdCacheGather(float3 p, float3 geometric, float3 direction, uint2 pixel,
             const float3 throughput = m.baseColor * (1.0f - m.metallic) * (1.0f - m.transmission) * m.ao *
                 (1.0f - Fresnel(m.specular * m.specularTint, saturate(dot(m.normal, -direction))));
             local = m.emission + DirectLighting(m, q, -direction, true) + incoming * throughput;
+            MarkCachePixel(pixel, float3(0.06f, 0.35f, 1.0f));
             AmdSampleCounters.InterlockedAdd(4u, 1u, slot);
             StoreAmdInput(AmdTrainInput, slot, position, m, -direction);
             AmdTrainTarget.Store3(slot * 12u, asuint(all(isfinite(local)) ? clamp(local, 0.0f, AmdTuning.z) : 0.0f));
             return local * atmosphere.w + atmosphere.rgb;
         }
-        else
+        else if ((GuideFlags & kNativeAmdCachePredict) != 0u)
         {
             query = true;
-            if ((GuideFlags & kNativeAmdCachePredict) == 0u)
-                local += DirectLighting(m, q, -direction, false);
             AmdSampleCounters.InterlockedAdd(0u, 1u, slot);
             StoreAmdInput(AmdPredictionInput, slot, position, m, -direction);
             const uint address = pixelIndex * 20u;
@@ -754,7 +763,7 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     {
         if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
             result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
-        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u || NativeSignalLayout(2u) != 0u || (RRSignalMask & 4u) != 0u)
+        else if ((GuideFlags & kNativeAmdCacheEnabled) != 0u || (RRSignalMask & 4u) != 0u)
         {
             result.indirect = SampleDiffuse(m, p, pixel, result.diffuseDistance);
             result.indirectSampled = 1u;

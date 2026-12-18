@@ -404,6 +404,7 @@ void PrimaryRayGen()
     {
         if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
             AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
+        MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
         const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
         float2 rrDepth;
         float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
@@ -425,8 +426,9 @@ void PrimaryRayGen()
             PublishRayRegenerationGuides(pixel, radiance, guides, rrDepth);
         if ((GuideFlags & kNativeReconstruct) != 0u)
             StoreNativeRawRadiance(pixel, payload, radiance, guides);
-        else
+        else if ((GuideFlags & kNativeCacheOverlay) == 0u)
             Diagnostic[pixel] = float4(CompositeNativeRadiance(radiance), 1.0f);
+        if ((GuideFlags & kNativeCacheOverlay) != 0u) UpscaleReactive[pixel] = 1.0f;
         return;
     }
     else if (payload.surface == kPrimaryUnavailableSurface)

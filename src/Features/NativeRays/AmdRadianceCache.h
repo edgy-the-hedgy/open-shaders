@@ -85,9 +85,9 @@ namespace NativeRays
 			}
 		}
 
-		bool Dispatch(ID3D12GraphicsCommandList* commands)
+		bool Dispatch(ID3D12GraphicsCommandList* commands, bool train, bool infer)
 		{
-			if (!context || failed) return false;
+			if (!context || failed || (!train && !infer)) return false;
 			const auto resource = [&](Buffer index, uint32_t stride) {
 				auto value = ffxApiGetResourceDX12(buffers[index].get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 				value.description.stride = stride;
@@ -102,15 +102,16 @@ namespace NativeRays
 			dispatch.trainTargets = resource(TrainTarget, sizeof(AmdCacheOutput));
 			dispatch.sampleCounters = resource(Counters, sizeof(uint32_t));
 			dispatch.sampleCounters.description.format = FFX_API_SURFACE_FORMAT_R32_UINT;
-			dispatch.flags = FFX_RADIANCE_CACHE_DISPATCH_INFERENCE | FFX_RADIANCE_CACHE_DISPATCH_TRAINING |
-				FFX_RADIANCE_CACHE_CLEAR_ALL_COUNTERS;
+			dispatch.flags = FFX_RADIANCE_CACHE_CLEAR_ALL_COUNTERS;
+			if (train) dispatch.flags |= FFX_RADIANCE_CACHE_DISPATCH_TRAINING;
+			if (infer) dispatch.flags |= FFX_RADIANCE_CACHE_DISPATCH_INFERENCE;
 			if (reset) dispatch.flags |= FFX_RADIANCE_CACHE_RESET;
 			if (api.Dispatch(&context, &dispatch.header) != FFX_API_RETURN_OK) {
 				failed = true;
 				return false;
 			}
 			reset = false;
-			++frames;
+			if (train && frames < UINT32_MAX) ++frames;
 			return true;
 		}
 
