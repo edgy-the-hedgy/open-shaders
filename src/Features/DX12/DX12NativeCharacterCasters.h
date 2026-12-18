@@ -567,7 +567,7 @@ namespace DX12Native
 				DX12::CaptureAlphaBakeMaterial(*alpha, *static_cast<const RE::BSLightingShaderMaterialBase*>(material), desc, true) : std::nullopt;
 			part.material = NativeGeometry::CaptureMaterial(material, coverage ? std::string_view(coverage->path) : std::string_view{},
 				property, skinTextures, actorMaterial, skinGeometry, geometry);
-			if (part.material.kind == NativeMaterials::Kind::Water)
+			if (part.material.kind == NativeMaterials::Kind::Water || NativeMaterials::IsTerrain(property))
 				return;
 			if (part.material.kind == NativeMaterials::Kind::Effect) {
 				if (alpha && alpha->GetAlphaTesting() && (flags & NativeGeometry::kGeometryHasUV)) {

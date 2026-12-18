@@ -2239,7 +2239,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	auto placement = fullNative ? NativeGeometry::ClassifyPlacement(reference) : NativeGeometry::Placement::Unknown;
 	// Blended material state and transforms stay live even on fixed references.
 	using ShaderFlag = RE::BSShaderProperty::EShaderPropertyFlag;
-	if (fullNative && (geometry.AsDynamicTriShape() ||
+	const bool terrain = fullNative && NativeMaterials::IsTerrain(geometryRuntime.shaderProperty.get());
+	if (fullNative && !terrain && (geometry.AsDynamicTriShape() ||
 		geometryRuntime.shaderProperty->flags.any(ShaderFlag::kDecal, ShaderFlag::kDynamicDecal, ShaderFlag::kSoftEffect,
 			ShaderFlag::kScreendoorAlphaFade, ShaderFlag::kRefraction, ShaderFlag::kTempRefraction) ||
 		(geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaBlending())))
@@ -2304,7 +2305,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (fullNative && placement == NativeGeometry::Placement::Fixed) {
 		if (characterCasters)
 			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
-		if (geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting()) {
+		if (!terrain && geometryRuntime.alphaProperty && geometryRuntime.alphaProperty->GetAlphaTesting()) {
 			// A prepared cutout was already accepted by CasterInTlas above.
 			// Keep uncovered cutouts visible while static alpha baking is pending.
 			const auto scope = nativeSceneScope.load(std::memory_order_acquire);
@@ -2518,11 +2519,12 @@ bool DX12NativeScene::CasterInTlas(RE::BSGeometry& geometry, bool preparedReceiv
 			continue;
 		}
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
-		const bool dynamicCoverage = rt.shaderProperty && rt.shaderProperty->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect,
+		const bool terrain = NativeMaterials::IsTerrain(rt.shaderProperty.get());
+		const bool dynamicCoverage = !terrain && rt.shaderProperty && rt.shaderProperty->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect,
 			Flag::kScreendoorAlphaFade, Flag::kRefraction, Flag::kTempRefraction);
-		bool coverageMatches = !shape->alphaBaked && (!rt.alphaProperty ||
+		bool coverageMatches = !shape->alphaBaked && (terrain || !rt.alphaProperty ||
 			(!rt.alphaProperty->GetAlphaTesting() && !rt.alphaProperty->GetAlphaBlending()));
-		if (sameSource && shape->bakedCoverage && rt.alphaProperty && !rt.alphaProperty->GetAlphaBlending() &&
+		if (!terrain && sameSource && shape->bakedCoverage && rt.alphaProperty && !rt.alphaProperty->GetAlphaBlending() &&
 			!rt.alphaProperty->GetControllers() && rt.shaderProperty && !rt.shaderProperty->GetControllers()) {
 			const auto* material = rt.shaderProperty->material;
 			if (material && material->GetType() == RE::BSShaderMaterial::Type::kLighting) {

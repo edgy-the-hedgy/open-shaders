@@ -159,16 +159,17 @@ namespace DX12
 				a_outReason = "skinned geometry";
 				return GeometryInspectResult::Rejected;
 			}
-			const auto participation = DX12Native::ClassifyGeometry(a_geom, true);
+			const bool terrain = fullNative && NativeMaterials::IsTerrain(runtime.shaderProperty.get());
+			const auto participation = DX12Native::ClassifyGeometry(a_geom, true, false, UINT32_MAX, terrain);
 			if (!participation)
 				return GeometryInspectResult::SkippedNonShadow;
 			a_out.primaryReceiver = participation.receiver;
 			a_out.shadowCaster = participation.caster;
 			const auto* property = runtime.shaderProperty.get();
-			if (fullNative && runtime.alphaProperty && (runtime.alphaProperty->GetAlphaBlending() ||
+			if (fullNative && !terrain && runtime.alphaProperty && (runtime.alphaProperty->GetAlphaBlending() ||
 				runtime.alphaProperty->GetControllers() || runtime.shaderProperty->GetControllers()))
 				return GeometryInspectResult::SkippedNonShadow; // Blended and controller-driven coverage stays on the dynamic TLAS.
-			if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
+			if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
 				if (!property->material ||
 					property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
 					a_outReason = "unsupported alpha material";
@@ -180,7 +181,7 @@ namespace DX12
 					a_outReason = "unsupported alpha material";
 					return GeometryInspectResult::Rejected;
 				}
-			} else if (runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending()) {
+			} else if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending()) {
 				a_outReason = "alpha-blended geometry (not binary coverage)";
 				return GeometryInspectResult::Rejected;
 			}

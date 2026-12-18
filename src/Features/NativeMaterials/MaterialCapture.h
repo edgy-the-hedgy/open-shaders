@@ -2,6 +2,7 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "CharacterMaterialCapture.h"
+#include "Terrain.h"
 #include "../ExtendedTranslucency.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSEffectShaderProperty.h"
@@ -424,8 +425,9 @@ namespace NativeMaterials
 		result.kind = Classify(result.diffusePath, result.propertiesPath, result.heightPath);
 		// Full Native leaves TruePBR's material replacement inactive, so this is
 		// the original six-layer landscape layout (base plus five additional tiles).
-		if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend) {
-			const auto& landscape = *static_cast<const RE::BSLightingShaderMaterialLandscape*>(material);
+		if (IsLayeredTerrain(feature)) {
+			const auto* landscape = feature == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend ?
+				static_cast<const RE::BSLightingShaderMaterialLandscape*>(material) : nullptr;
 			result.kind = Kind::Landscape;
 			if (!PackedPbr(result.propertiesPath)) {
 				result.propertiesPath.clear();
@@ -437,8 +439,10 @@ namespace NativeMaterials
 					const auto name = texture ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
 					return validSource(name) ? name : std::string{};
 				};
-				layers->diffuse[layer] = path(landscape.landscapeDiffuseTexture[layer]);
-				layers->normal[layer] = path(landscape.landscapeNormalTexture[layer]);
+				if (landscape) {
+					layers->diffuse[layer] = path(landscape->landscapeDiffuseTexture[layer]);
+					layers->normal[layer] = path(landscape->landscapeNormalTexture[layer]);
+				}
 			}
 			if (const auto authored = NativeTextures::GetLandscapeSource(geometry, material)) {
 				if (!authored->diffuse[0].empty()) result.diffusePath = authored->diffuse[0];
@@ -455,11 +459,13 @@ namespace NativeMaterials
 				}
 			}
 			result.landscape = std::move(layers);
+		} else if (IsTerrain(property)) {
+			result.kind = Kind::Distant;
 		}
 		// TruePBR uses the original NIF MenuScreen marker before converting the material.
 		// Only interpret its slots on world geometry with a valid packed-map source.
-		const auto authoredPbr = result.kind != Kind::Landscape ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
-		if (result.kind != Kind::Landscape && (authoredPbr || (property && property->flags.any(Flag::kMenuScreen))) && validSource(authoredPaths[kPbrPropertiesSlot]))
+		const auto authoredPbr = !IsTerrain(property) ? NativeTextures::GetAuthoredPbr(lighting.textureSet.get()) : std::nullopt;
+		if (!IsTerrain(property) && (authoredPbr || (property && property->flags.any(Flag::kMenuScreen))) && validSource(authoredPaths[kPbrPropertiesSlot]))
 			result.kind = Kind::PBR;
 		if (result.kind == Kind::PBR) {
 			if (validSource(authoredPaths[kPbrPropertiesSlot]) && (authoredPbr || PackedPbr(authoredPaths[kPbrPropertiesSlot]) || (property && property->flags.any(Flag::kMenuScreen)) || result.propertiesPath.empty()))
@@ -643,7 +649,7 @@ namespace NativeMaterials
 			add(uint8_t(result.features >> shift));
 		// Match the baseline admission rule: alpha blended geometry with an explicit
 		// model override or the configured default. Do not treat cutout hair as glass.
-		if (geometry && property && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+		if (geometry && property && !IsTerrain(property) && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 			const auto& runtime = geometry->GetGeometryRuntimeData();
 			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
 				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;

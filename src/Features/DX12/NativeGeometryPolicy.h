@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Globals.h"
+#include "../NativeMaterials/Terrain.h"
 #include "RE/B/BSGeometry.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/N/NiAlphaProperty.h"
@@ -74,6 +75,8 @@ namespace DX12Native
 		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+		if (nativeTransparency && !actor && NativeMaterials::IsTerrain(property))
+			return { true, property->flags.any(Flag::kCastShadows, Flag::kZBufferWrite), GeometryRejection::None };
 		// Only explicit world refraction is optical. Actor fading uses the
 		// original camera ray, even when temporary refraction flags are present.
 		if (nativeTransparency && (property->flags.any(Flag::kScreendoorAlphaFade) ||

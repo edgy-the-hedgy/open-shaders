@@ -333,9 +333,10 @@ namespace NativeTextures
 				return;
 			for (uint32_t quad = 0; quad < 4; ++quad) {
 				auto mesh = land->loadedData->mesh[quad];
-				if (!mesh || mesh->GetChildren().empty() || mesh->GetChildren()[0] == nullptr)
-					continue;
-				auto* geometry = mesh->GetChildren()[0]->AsGeometry();
+				auto* geometry = mesh && !mesh->GetChildren().empty() && mesh->GetChildren()[0] ?
+					mesh->GetChildren()[0]->AsGeometry() : nullptr;
+				if (!geometry && land->loadedData->geom[quad])
+					geometry = land->loadedData->geom[quad]->AsGeometry();
 				if (!geometry)
 					continue;
 				const auto& property = geometry->GetGeometryRuntimeData().shaderProperty;

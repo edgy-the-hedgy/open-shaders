@@ -118,6 +118,9 @@ namespace NativeMaterials
 				}
 			}
 			else if (material.landscape) {
+				// Paint, height and LOD weights must never open a hole in the terrain.
+				record.translucency = 0;
+				record.translucencyAlpha = 255;
 				// Terrain has no coat F0. Its fourth scale carries an exactly
 				// representable 24-bit integer for each of the six glint profiles.
 				const auto pack = [&](const std::array<float, 4>& glint) {
