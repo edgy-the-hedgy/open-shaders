@@ -110,6 +110,13 @@ float3 NativeLobeDelta(float3 I, float3 dP, float invRange, float3 N, float3 dN,
     return SafeNormal(lerp(ideal, other, spread), outgoing) - outgoing;
 }
 
+float NativeCameraInvRange(float3 p)
+{
+    const float3 eye = mul(InverseView, float4(0, 0, 0, 1)).xyz;
+    return abs(InverseProjection[3][2]) > 1e-8f ?
+        rcp(max(length(p - PositionAdjust.xyz - eye), 1e-5f)) : 0.0f;
+}
+
 NativeRayDifferential NativeLobePath(NativeFootprint f, float3 p, float3 incident, float3 outgoing,
     float3 n, bool mirror, float eta, float3 randomDirection, float spread)
 {
@@ -118,9 +125,7 @@ NativeRayDifferential NativeLobePath(NativeFootprint f, float3 p, float3 inciden
     if (!f.valid) return path;
     path.originX = f.dx;
     path.originY = f.dy;
-    const float3 eye = mul(InverseView, float4(0, 0, 0, 1)).xyz;
-    const float invRange = abs(InverseProjection[3][2]) > 1e-8f ?
-        rcp(max(length(p - PositionAdjust.xyz - eye), 1e-5f)) : 0.0f;
+    const float invRange = NativeCameraInvRange(p);
     path.directionX = NativeLobeDelta(incident, f.dx, invRange, n, f.normalX, outgoing, mirror, eta, randomDirection, spread);
     path.directionY = NativeLobeDelta(incident, f.dy, invRange, n, f.normalY, outgoing, mirror, eta, randomDirection, spread);
     return path;
