@@ -79,8 +79,10 @@ public:
 	 * @brief Presents the current frame, optionally performing FidelityFX frame generation.
 	 * @param a_useFrameGeneration Whether to enable frame generation for this present call.
 	 * @param a_isHDR Whether HDR output is active, affecting color space configuration.
+	 * @param a_deferUI Register UI separately after its conversion command list is submitted.
 	 */
-	void Present(bool a_useFrameGeneration, bool a_isHDR = false);
+	void Present(bool a_useFrameGeneration, bool a_isHDR = false, bool a_deferUI = false);
+	void RegisterFrameGenerationUI(bool a_useFrameGeneration);
 
 	/** @brief Creates FSR3 upscaling resources including scratch buffers and context. */
 	void CreateFSRResources();

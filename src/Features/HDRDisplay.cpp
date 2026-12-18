@@ -851,7 +851,7 @@ void HDRDisplay::SetupResources()
 	UpdateHDRData();
 
 	// Native presentation only needs these shaders for legacy fallbacks, capture
-	// previews or FSR's independent UI resource. Compile on first use in that mode.
+	// previews or unsupported typed UAVs. Compile on first use in that mode.
 	if (!nativeMenuHDR) {
 		GetHDROutputCS();
 		GetUIBrightnessCS();

@@ -183,14 +183,31 @@ void FidelityFX::SetupFrameGeneration()
 		logger::critical("[FidelityFX] Failed to create frame generation context!");
 }
 
-/**
- * @brief Presents the current frame, optionally performing frame generation using FidelityFX.
- *
- * Configures and dispatches FidelityFX frame generation for the current swap chain frame if enabled. Sets up frame pacing, prepares resources, and issues dispatches for both frame generation parameters and camera information. Increments the internal frame ID after each call.
- *
- * @param a_useFrameGeneration If true, enables frame generation and dispatches the necessary workloads; otherwise, presents without frame generation.
- */
-void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
+void FidelityFX::RegisterFrameGenerationUI(bool a_useFrameGeneration)
+{
+	if (!swapChainContext || !frameGenContext)
+		return;
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	// Register UI buffer with FidelityFX only when FG is active
+	// On non-interpolated frames the presentation path has already drawn the UI.
+	ffx::ConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiConfig{};
+	if (a_useFrameGeneration) {
+		uiConfig.uiResource = ffxApiGetResourceDX12(swapChain.uiBufferWrapped->resource.get());
+		// Use both premultiplied alpha and double buffering for consistent blending
+		uiConfig.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
+		                 FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
+	} else {
+		// No UI resource when FG is disabled - backbuffer already has UI composited
+		uiConfig.uiResource = FfxApiResource({});
+		uiConfig.flags = 0;
+	}
+
+	if (ffx::Configure(swapChainContext, uiConfig) != ffx::ReturnCode::Ok) {
+		logger::critical("[FidelityFX] Failed to configure UI composition!");
+	}
+}
+
+void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI)
 {
 	if (!swapChainContext || !frameGenContext)
 		return;
@@ -303,24 +320,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 		logger::critical("[FidelityFX] Failed to configure frame generation!");
 	}
 
-	// Register UI buffer with FidelityFX only when FG is active
-	// When paused, UI is composited in HDROutputCS to avoid flickering from inconsistent FidelityFX compositing
-	ffx::ConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 uiConfig{};
-	if (a_useFrameGeneration) {
-		uiConfig.uiResource = ffxApiGetResourceDX12(swapChain.uiBufferWrapped->resource.get());
-		// Use both premultiplied alpha and double buffering for consistent blending
-		uiConfig.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |
-		                 FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
-	} else {
-		// No UI resource when FG is disabled - backbuffer already has UI composited
-		uiConfig.uiResource = FfxApiResource({});
-		uiConfig.flags = 0;
-	}
-
-	if (ffx::Configure(swapChainContext, uiConfig) != ffx::ReturnCode::Ok) {
-		logger::critical("[FidelityFX] Failed to configure UI composition!");
-	}
-
+	if (!a_deferUI)
+		RegisterFrameGenerationUI(a_useFrameGeneration);
 	if (a_useFrameGeneration) {
 		ffx::DispatchDescFrameGenerationPrepare dispatchParameters{};
 

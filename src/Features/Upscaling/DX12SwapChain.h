@@ -154,7 +154,8 @@ public:
 		float paperWhite = 203.f, peakNits = 1000.f, uiBrightness = 1.f, sceneLinear = 1.f;
 		float sceneBT2020 = 0.f, autoHDR = 0.f, skipUI = 0.f, inputPQ = 0.f;
 		float blackBackground = 0.f;
-		float padding[3]{};
+		float tweenMenu = 0.f;
+		float padding[2]{};
 	};
 	static_assert(sizeof(HDRTransform) == 12 * sizeof(float));
 	bool HasNativeHDRPresentation() const { return HasNativeScenePresentation() && nativeHDRPipeline && nativeHDRHeap; }
@@ -224,6 +225,9 @@ private:
 	winrt::com_ptr<ID3D12DescriptorHeap> nativeUiSrvHeap, nativeUiRtvHeap, nativeSceneSrvHeap;
 	winrt::com_ptr<ID3D12PipelineState> nativeHDRPipeline;
 	winrt::com_ptr<ID3D12DescriptorHeap> nativeHDRHeap;
+	winrt::com_ptr<ID3D12RootSignature> nativeFGUIRoot;
+	winrt::com_ptr<ID3D12DescriptorHeap> nativeFGUIHeap;
+	winrt::com_ptr<ID3D12PipelineState> nativeFGUIPipeline;
 	struct HDRMenu
 	{
 		winrt::com_ptr<ID3D12Resource> scene;
@@ -265,6 +269,8 @@ private:
 	void CacheNativeWorld(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, const NativeSceneImage& image);
 	void CreateNativeUIComposition(DXGI_FORMAT format);
+	void CreateNativeFrameGenerationUI();
+	void EncodeNativeFrameGenerationUI(ID3D12GraphicsCommandList* commands, const HDRTransform& transform);
 	void CompositeNativeUI(ID3D12GraphicsCommandList* commands, ID3D12Resource* target, bool menu = false);
 	std::unique_ptr<AMD::AntiLag2DX12::Context> antiLag2Context;
 	bool antiLag2Enabled = false;

@@ -43,7 +43,8 @@ cbuffer NativeHDR : register(b0)
 	float skipUI;
 	float inputPQ;
 	float blackBackground;
-	float3 padding;
+	float tweenMenu;
+	float2 padding;
 };
 
 float3 SignedGamma(float3 color, float exponent)
@@ -63,12 +64,40 @@ float3 DecodePQ(float3 encoded)
 	return 10000.0f * pow(max(y - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * y), 16384.0f / 2610.0f);
 }
 
-float4 HDRPS(FullscreenVertex vertex) : SV_Target0
-{
-	const float3x3 to2020 = float3x3(
+static const float3x3 to2020 = float3x3(
 		0.627403915f, 0.329283029f, 0.043313067f,
 		0.069097288f, 0.919540405f, 0.011362315f,
 		0.016391439f, 0.088013306f, 0.895595253f);
+
+#ifdef NATIVE_FG_UI
+// FidelityFX composites premultiplied display-space UI after interpolation.
+// Match UIBrightnessCS, including additive coverage and the TweenMenu AA band.
+RWTexture2D<float4> frameUI : register(u0);
+
+[numthreads(8, 8, 1)]
+void FrameGenerationUI(uint3 id : SV_DispatchThreadID)
+{
+	uint width, height;
+	frameUI.GetDimensions(width, height);
+	if (id.x >= width || id.y >= height)
+		return;
+	const float4 pixel = frameUI[id.xy];
+	const float coverage = saturate(max(max(pixel.r, pixel.g), max(pixel.b, pixel.a)));
+	if (coverage <= 0.001f)
+		return;
+	float alpha = coverage;
+	if (tweenMenu > 0.5f) {
+		const float band = smoothstep(0.3f, 0.35f, coverage) * (1.0f - smoothstep(0.55f, 0.6f, coverage));
+		alpha = saturate(alpha + 0.12f * band);
+	}
+	const float3 linear709 = pow(max(pixel.rgb / coverage, 0.0f), 2.2f);
+	const float3 nits = mul(to2020, linear709) * max(paperWhite, 1.0f) * uiBrightness;
+	frameUI[id.xy] = float4(EncodePQ(nits) * alpha, alpha);
+}
+#endif
+
+float4 HDRPS(FullscreenVertex vertex) : SV_Target0
+{
 	const float3x3 to709 = float3x3(
 		1.660490990f, -0.587641120f, -0.072849862f,
 		-0.124550477f, 1.132899880f, -0.008349422f,

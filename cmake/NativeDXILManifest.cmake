@@ -15,6 +15,7 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     NativeScenePS
     NativeMenuPS
     NativeHDRPS
+    NativeFrameGenerationUI
 )
 set(NATIVE_DXIL_RELATIVE_PATHS)
 foreach(_native_name IN LISTS NATIVE_DXIL_OUTPUT_NAMES)
