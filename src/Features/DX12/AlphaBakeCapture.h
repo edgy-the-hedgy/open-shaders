@@ -5,13 +5,13 @@
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiSourceTexture.h"
 #include "RE/V/VertexDesc.h"
-#include <algorithm>
-#include <cctype>
+#include "Utils/StringUtils.h"
 #include <cmath>
 #include <optional>
 
 namespace DX12
 {
+	/** @brief Captures alpha-test material parameters for a drawn geometry when baking is possible. */
 	inline std::optional<AlphaBakeMaterial> CaptureAlphaBakeMaterial(const RE::NiAlphaProperty& alpha,
 		const RE::BSLightingShaderMaterialBase& material, RE::BSGraphics::VertexDesc desc)
 	{
@@ -25,22 +25,21 @@ namespace DX12
 		}
 		if (result.path.empty() && material.diffuseTexture)
 			result.path = material.diffuseTexture->name.c_str();
-		std::ranges::replace(result.path, '/', '\\');
-		std::ranges::transform(result.path, result.path.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+		result.path = Util::ToGameAssetPath(result.path);
 		if (result.path.starts_with("data\\"))
 			result.path.erase(0, 5);
 		if (result.path.empty() || result.path.find("..") != std::string::npos ||
 			result.path.find(':') != std::string::npos || result.path.front() == '\\')
 			return std::nullopt;
-		if (!result.path.starts_with("textures\\"))
-			result.path.insert(0, "textures\\");
+		const std::string texturePrefix = std::string(Util::kTextureFolder) + '\\';
+		if (!result.path.starts_with(texturePrefix))
+			result.path.insert(0, texturePrefix);
 		result.scaleU = material.texCoordScale[0].x;
 		result.scaleV = material.texCoordScale[0].y;
 		result.offsetU = material.texCoordOffset[0].x;
 		result.offsetV = material.texCoordOffset[0].y;
 		result.materialAlpha = material.materialAlpha;
 		result.threshold = float(alpha.alphaThreshold) / 255.0f;
-		// Lighting.hlsl uses alpha >= AlphaTestRefRS; blending above the cutoff is approximated as opaque.
 		result.comparison = 6u;
 		result.clampMode = uint32_t(material.textureClampMode) & 3u;
 		result.uvOffset = desc.GetAttributeOffset(Vertex::VA_TEXCOORD0);

@@ -1,4 +1,5 @@
 #include "DX12NativeRuntimeCapture.h"
+#include "DX12Control.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
 #include "SystemMemoryBudget.h"
@@ -149,7 +150,6 @@ namespace DX12Native
 			Invalidate();
 			return true;
 		} catch (...) {
-			// Preserve the tracked record so the next observation can retry eviction.
 			return false;
 		}
 	}
@@ -285,6 +285,7 @@ namespace DX12Native
 			packet.stride = candidate.stride;
 			packet.vertexCount = candidate.vertexCount;
 			packet.recheck = recheck;
+			packet.source = candidate.source;
 			if (recheck) {
 				packet.covering = std::move(covering);
 			} else {
@@ -299,7 +300,6 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				if (closing || generation != admittedGeneration || activeCenter != center || activeSize != grid->size)
 					return;
-				// Borrowed engine arrays have already been copied; only immutable packets enter the batch.
 				staged.push_back(std::move(packet));
 				transferred = true;
 				flush = staged.size() >= kPacketsPerBatch;
@@ -307,7 +307,6 @@ namespace DX12Native
 			if (flush)
 				Flush();
 		} catch (...) {
-			// The reservation guard releases failed/canceled observations.
 		}
 	}
 
@@ -366,7 +365,7 @@ namespace DX12Native
 				} else if (!it->second.identity) {
 					captured.erase(it);
 				} else {
-					it->second.covering.reset();  // The next observation copies the shape.
+					it->second.covering.reset();
 				}
 			}
 		}
@@ -400,6 +399,7 @@ namespace DX12Native
 		shape->primaryReceiver = packet.primaryReceiver;
 		shape->shadowCaster = packet.shadowCaster;
 		shape->transform = packet.transform;
+		shape->source = packet.source;
 		if (!DX12::IsInvertibleTransform3x4(shape->transform))
 			return {};
 		shape->positions.reserve(packet.vertexCount);
@@ -427,7 +427,6 @@ namespace DX12Native
 		}
 		std::weak_ptr<const DX12::Shape> covering;
 		const bool prepared = grid->preparedGeometryRevision && DX12::ContainsPreparedGeometry(*grid, *shape, &covering);
-		// Serialize the final revision check with reset. The resource grid owns the immutable residency/geometry revision and its own publication lock.
 		std::scoped_lock lock(mutex);
 		if (closing || packet.generation != generation || canceled.contains(packet.objectKey))
 			return {};
@@ -441,7 +440,6 @@ namespace DX12Native
 			if (const auto scheduler = DX12::PeekTaskScheduler())
 				scheduler->RecordPublication(DX12::TaskLane::RuntimeGeometry);
 		}
-		// A shape under no requested tile is kept too, so it is not copied again before the tiles change; the one seen under a tile before goes.
 		if (publication == DX12::RuntimeShapePublication::OutsideTiles)
 			return { globals::features::dx12Resources().RemoveRuntimeShape(packet.casterSource.geometry, packet.sourceCenter.scope), 0 };
 		return { published, 0 };

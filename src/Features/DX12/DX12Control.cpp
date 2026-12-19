@@ -12,13 +12,13 @@
 #include "Utils/UI.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <d3d12.h>
 #include <dxgi1_2.h>
 
 namespace
 {
-	// Skyrim makes its device on the DXGI factory's adapter 0 (index cleared at start, no INI override), so the probe uses the same.
 	LUID ProbeEngineAdapter()
 	{
 		winrt::com_ptr<IDXGIFactory1> factory;
@@ -173,6 +173,22 @@ std::vector<std::pair<std::string_view, std::string_view>> DX12Control::GetShade
 	return { { "NATIVE_LLF", "1" } };
 }
 
+std::vector<std::string_view> DX12Control::GetPixelOnlyShaderDefines()
+{
+	return { "NATIVE_LLF" };
+}
+
+std::string_view DX12Control::GetPixelShaderCacheSuffix(RE::BSShader::Type a_type)
+{
+	const auto stateDefines = globals::state->GetDefines();
+	bool nativeDefine = false;
+	for (const auto& define : *stateDefines)
+		nativeDefine |= define.first == "NATIVE_LLF";
+	if (!nativeDefine && !(loaded && HasShaderDefine(a_type)))
+		return {};
+	return a_type == RE::BSShader::Type::Lighting ? "-NativeLLF-Od" : "-NativeLLF";
+}
+
 void DX12Control::LoadSettings(json& input)
 {
 	const Settings defaults{};
@@ -233,6 +249,11 @@ void DX12Control::OnRuntimeDisabled()
 	DX12::ShutdownTaskScheduler();
 }
 
+void DX12Control::OnGameWindowClose()
+{
+	DX12::ShutdownTaskScheduler();
+}
+
 void DX12Control::RegisterUxActions()
 {
 	if (!IsActive())
@@ -284,7 +305,6 @@ void DX12Control::SetupResources()
 
 void DX12Control::OnPreShadowMapsComplete()
 {
-	// Every native producer hook has run; primary DXR no longer needs the depth prepass.
 	if (UsesNativeLLF())
 		Scene().DispatchNativeVisibility();
 }
@@ -333,6 +353,25 @@ void DX12Control::PreShadowMaps()
 		Resources().PreShadowMaps();
 		Scene().PreShadowMaps();
 	}
+}
+
+bool DX12Control::ShouldSkipRenderPass(const RE::BSRenderPass* pass)
+{
+	// Native lighting replaces the Light Limit Fix guards that unlink such passes, so the draw dereferences dead memory.
+	using enum RE::BSShaderAccumulator::RENDER_MODE;
+	const auto* accumulator = *globals::game::currentAccumulator.get();
+	if (!pass || !accumulator)
+		return false;
+	const auto mode = accumulator->GetRuntimeData().renderMode;
+	if (mode != kShadowMapPlain && mode != kShadowMapClamped && mode != kShadowMapPb && mode != kShadowMapCube)
+		return false;
+	const bool freed = Util::IsRenderPassFreed(pass);
+	if (freed) {
+		static std::atomic<uint32_t> skipped{ 0 };
+		if (const auto count = skipped.fetch_add(1, std::memory_order_relaxed) + 1; count <= 3 || count % 1000 == 0)
+			logger::warn("[DX12] Skipped a shadow draw with freed geometry (total {})", count);
+	}
+	return freed;
 }
 
 std::function<void()> DX12Control::OnRenderPassBegin(const RE::BSRenderPass* pass)

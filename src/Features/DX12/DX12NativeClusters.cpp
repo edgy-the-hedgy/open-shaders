@@ -44,7 +44,6 @@ namespace DX12Native
 		static_assert(kClusterLightLimit <= 65536u);
 		static_assert(sizeof(Constants) <= kSphereOffset);
 		static_assert(ClusteredLighting::kMaxLights == kClusterLightLimit);
-		static_assert(WorldClusters::kThreadGroupSize == kClusterThreads);
 
 	}
 
@@ -93,7 +92,6 @@ namespace DX12Native
 
 		~State()
 		{
-			// A reset invalidates publication immediately. The task retains this state and submitted GPU objects retire without blocking the caller.
 			for (auto& slot : slots) {
 				if (!slot)
 					continue;
@@ -184,12 +182,15 @@ namespace DX12Native
 				D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeLLF::WorldClusterUpload");
 			const D3D12_DESCRIPTOR_HEAP_DESC descriptors{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 			DX::ThrowIfFailed(native->CreateDescriptorHeap(&descriptors, IID_PPV_ARGS(next->descriptors.put())));
+			next->descriptors->SetName(L"NativeLLF::WorldClusterDescriptors");
 			D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 			view.Format = DXGI_FORMAT_R32_UINT;
 			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 			native->CreateUnorderedAccessView(next->texture->resource.get(), nullptr, &view, next->descriptors->GetCPUDescriptorHandleForHeapStart());
 			DX::ThrowIfFailed(native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
+			next->allocator->SetName(L"NativeLLF::WorldClusterAllocator");
 			DX::ThrowIfFailed(native->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), pipeline.get(), IID_PPV_ARGS(next->commands.put())));
+			next->commands->SetName(L"NativeLLF::WorldClusterCommands");
 			DX::ThrowIfFailed(next->commands->Close());
 			return next;
 		}
@@ -215,7 +216,6 @@ namespace DX12Native
 				invalidInputs.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
-			// Two 16-bit indices per word, with capacity rounded in 32-light increments for slot reuse.
 			const uint32_t directStride = ((uint32_t(envelopes.size()) + 31u) / 32u) * 16u;
 			const auto fits = [&](const auto& slot) {
 				return slot && slot->clusterCapacity >= grid->Count() && slot->directStride >= directStride;
@@ -286,7 +286,6 @@ namespace DX12Native
 
 				auto& slot = *building;
 				const auto& grid = slot.grid;
-				// A residency-only change with identical indexed membership may republish the completed, unborrowed texture without GPU work.
 				if (!slot.workCount) {
 					auto submission = std::make_shared<const Submission>(Submission{ building, slot.produced, true });
 					building.reset();
@@ -360,7 +359,6 @@ namespace DX12Native
 					logger::warn("[NativeLLF] World cluster preparation failed");
 				failureLogged = true;
 				dispatchFailures.fetch_add(1, std::memory_order_relaxed);
-				// Retain submitted/untracked resources and discard failed open command lists.
 				if (building) {
 					for (auto& slot : slots) {
 						if (slot != building)
@@ -376,7 +374,6 @@ namespace DX12Native
 			return {};
 		}
 
-		// Only the winner of the submitted-slot CAS may publish completion and release the next batch. A fence notification never occupies a BS worker.
 		void Advance(std::shared_ptr<const Submission> submission = {})
 		{
 			if (!submission)
@@ -396,7 +393,6 @@ namespace DX12Native
 			Kick();
 		}
 
-		// Yield only between bounded submissions. The existing immutable conservative cluster remains usable while maintenance is deferred.
 		bool YieldToSurface()
 		{
 			const auto pending = PendingSurfaceVisibilityDeadline();
@@ -421,7 +417,6 @@ namespace DX12Native
 			const auto published = completed.load(std::memory_order_acquire);
 			if (!wanted || (published && published->membership == wanted && !inProgress.load(std::memory_order_acquire))) {
 				scheduled.store(false, std::memory_order_release);
-				// Close the mailbox race without scheduling redundant work.
 				if (requested.load(std::memory_order_acquire) != wanted)
 					Kick();
 				return;

@@ -14,6 +14,7 @@
 
 namespace DX12Native
 {
+	/** @brief Built bottom-level acceleration structure for one mesh. */
 	struct BottomLevel
 	{
 		std::shared_ptr<const DX12::Shape> shape;
@@ -21,6 +22,7 @@ namespace DX12Native
 		uint64_t offset = 0;
 	};
 
+	/** @brief Completed top-level acceleration structure and retained inputs. */
 	struct TopLevel
 	{
 		std::shared_ptr<const SceneInputs> inputs;
@@ -35,20 +37,21 @@ namespace DX12Native
 		uint32_t scope = 0;
 	};
 
-	// Asynchronously advances rigid BLAS/TLAS builds on the native DX12 queue.
+	/** @brief Advances rigid BLAS and TLAS builds on the native DX12 queue. */
 	class AccelerationScene
 	{
 		friend class AccelerationWorker;
 
 	public:
+		/** @brief Retires pending builds and releases resources. */
 		~AccelerationScene();
-		// Retains the shared device and the native scene's direct queue.
+		/** @brief Retains the shared device and direct queue for acceleration builds. */
 		bool Initialize(const GraphicsBackend& a_backend);
-		// Invalidates the visible scene while letting submitted GPU work retire.
+		/** @brief Invalidates the visible scene while letting submitted GPU work retire. */
 		void Reset();
-		// Returns only a GPU-completed TLAS, with all rigid casters retained.
+		/** @brief Returns the newest GPU-completed TLAS with all rigid casters retained. */
 		std::shared_ptr<const TopLevel> GetScene() const { return published; }
-		// Submitted builds still need GPU retirement even after scene reset.
+		/** @brief Reports whether submitted builds still need GPU retirement. */
 		bool HasPendingBuilds() const
 		{
 			for (const auto& build : builds)
@@ -56,12 +59,12 @@ namespace DX12Native
 					return true;
 			return false;
 		}
-		// Reports an actual DX12 creation or submission error.
+		/** @brief Returns the last DX12 creation or submission error. */
 		const std::string& Failure() const { return failure; }
+		/** @brief Reports whether a build was deferred for memory budget. */
 		bool BudgetDeferred() const { return budgetDeferred; }
 
 	private:
-		// Only the serialized acceleration task may allocate or submit native AS work.
 		void Advance(std::shared_ptr<const SceneInputs> a_inputs);
 		struct Build
 		{
@@ -70,13 +73,11 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> sourceUpload;
 			winrt::com_ptr<ID3D12Resource> scratch;
 			std::vector<std::shared_ptr<BottomLevel>> bottomLevels;
-			// Set on a compaction submission, where bottomLevels[i] replaces compacted[i].
 			std::vector<std::shared_ptr<const BottomLevel>> compacted;
 			winrt::com_ptr<ID3D12Resource> compactedSizes, compactedSizeReadback;
 			std::shared_ptr<TopLevel> top;
 			uint64_t fence = 0, generation = 0;
 		};
-		// One built batch and the sizes its bottom levels compact to.
 		struct Compaction
 		{
 			std::vector<std::shared_ptr<const BottomLevel>> sources;
@@ -87,16 +88,11 @@ namespace DX12Native
 		void Begin(Build& a_build);
 		void Submit(Build& a_build);
 		void Retire();
-		// Batch valid leading meshes within DXGI and transient budgets.
 		bool BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes);
 		bool BuildTop(Build& a_build);
-		// Compact live BLAS only when allocation pages are saved.
 		bool BuildCompaction(Build& a_build, const Compaction& a_compaction);
-		// Reads a completed batch's compacted sizes and holds it for compaction.
 		void QueueCompaction(const Build& a_build);
-		// Swaps in the compacted copies of bottom levels still in use.
 		void ApplyCompaction(const Build& a_build);
-		// True while this bottom level is still the one its mesh resolves to.
 		bool IsLive(const std::shared_ptr<const BottomLevel>& a_bottom) const;
 
 		GraphicsBackend backend;
@@ -106,7 +102,6 @@ namespace DX12Native
 		std::array<Build, 2> builds;
 		std::unordered_map<Util::ContentHash::Hash128, std::shared_ptr<const BottomLevel>, DX12::MeshKeyHash> bottoms;
 		std::vector<Compaction> compactions;
-		// The published TLAS still points at bottom levels that compacted copies have replaced.
 		bool topStale = false;
 		std::shared_ptr<const SceneInputs> target;
 		std::shared_ptr<const TopLevel> published;
@@ -117,28 +112,32 @@ namespace DX12Native
 		bool budgetDeferred = false;
 	};
 
-	// Coordinate acceleration builds on the native pool; consumers never build inline.
+	/** @brief Coordinates acceleration builds on the native task pool so consumers never build inline. */
 	class AccelerationWorker
 	{
 	public:
+		/** @brief Creates an idle acceleration worker. */
 		AccelerationWorker();
+		/** @brief Stops the worker and releases its state. */
 		~AccelerationWorker();
+		/** @brief Disables copying an acceleration worker. */
 		AccelerationWorker(const AccelerationWorker&) = delete;
+		/** @brief Disables assigning an acceleration worker. */
 		AccelerationWorker& operator=(const AccelerationWorker&) = delete;
 
-		// Captures device references lazily; initialization runs on the shared pool.
+		/** @brief Captures device references lazily without initializing on the caller thread. */
 		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context);
-		// Build only the newest unpublished grid.
+		/** @brief Requests a build of the newest unpublished grid. */
 		void Request(std::shared_ptr<const DX12::Grid> a_grid);
-		// Builds a destination grid without exposing it to gameplay consumers.
+		/** @brief Requests a build of a destination grid without exposing it to consumers. */
 		void RequestStaged(std::shared_ptr<const DX12::Grid> a_grid);
-		// Cancels eligibility without interrupting previously submitted GPU work.
+		/** @brief Cancels pending eligibility without interrupting submitted GPU work. */
 		void Reset();
-		// Ends the session without waiting for queued CPU or GPU work.
+		/** @brief Ends the session without waiting for queued CPU or GPU work. */
 		void Stop();
-		// Acquire the newest GPU-completed scene without waiting.
+		/** @brief Acquires the newest GPU-completed scene without waiting. */
 		std::shared_ptr<const TopLevel> GetScene() const;
-		// True when the matching whole-cell build exceeded available DXGI budget.
+		/** @brief Reports whether the matching whole-cell build exceeded available DXGI budget. */
 		bool WholeCellBudgetDeferred(uint64_t revision) const;
 
 	private:
