@@ -780,6 +780,7 @@ void FidelityFX::DestroyRuntimeUpscalerContexts(bool a_waitForIdle)
 	runtimeUpscalerMaxDisplayHeight = 0;
 	runtimeUpscalerRequestedVersion = 0;
 	runtimeLastNativeDispatch = runtimeLastCompatibilityDispatch = false;
+	runtimeLastNativeIdentity = {};
 }
 
 void FidelityFX::DestroyRuntimeUpscalerResources(bool a_waitForIdle)
@@ -1424,9 +1425,11 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			dispatchParameters.sharpness = a_sharpness;
 			dispatchParameters.frameTimeDelta = native ? native->temporal.frameTimeMs : *globals::game::deltaTime * 1000.f;
 			dispatchParameters.preExposure = native ? native->temporal.preExposure : globals::state->preExposure;
-			// Our repo has no ShouldResetHistoryThisFrame(); mirror Upscale()'s existing
-			// menu-reset predicate (menus produce no fresh motion vectors/depth).
-			dispatchParameters.reset = a_compatibility || (native && native->resetHistory) ||
+			// A continuous camera does not imply a continuous upscaler. A
+			// missing dispatch or a raw presentation breaks FSR reprojection.
+			const bool nativeGap = native && (a_native->identity.generation != runtimeLastNativeIdentity.generation ||
+				a_native->identity.frame - runtimeLastNativeIdentity.frame != 1u);
+			dispatchParameters.reset = a_compatibility || nativeGap || (native && native->resetHistory) ||
 				runtimeLastNativeDispatch != (native != nullptr) || runtimeLastCompatibilityDispatch != a_compatibility ||
 				(state->IsMainOrLoadingMenuOpen() && !upscaling.menuCameraMVsValid);
 			dispatchParameters.cameraNear = native ? native->temporal.nearPlane : *globals::game::cameraNear;
@@ -1550,6 +1553,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	}
 	if (dispatchOk) {
 		runtimeLastNativeDispatch = native != nullptr;
+		runtimeLastNativeIdentity = native ? a_native->identity : NativeComposite::FrameIdentity{};
 		runtimeLastCompatibilityDispatch = a_compatibility;
 	}
 	return dispatchOk;

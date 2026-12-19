@@ -207,6 +207,12 @@ void FidelityFX::RegisterFrameGenerationUI(bool a_useFrameGeneration)
 	}
 }
 
+bool FidelityFX::MatchesNativeFrameGeneration(uint32_t frame, uint64_t generation) const
+{
+	return nativeFGFrame && nativeFGFrame->upscale && !nativeFGFrame->upscale->resetHistory &&
+		nativeFGFrame->identity.frame == frame && (!generation || nativeFGFrame->identity.generation == generation);
+}
+
 void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI)
 {
 	if (!swapChainContext || !frameGenContext)
@@ -238,7 +244,10 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 	if (nativeFrame && (!nativeFGFrame || !nativeFGFrame->upscale))
 		a_useFrameGeneration = false;
 	const bool nativeResume = a_useFrameGeneration && !isFrameGenActive && nativeFrame;
-	needsReset.store(hdrParamsChanged || nativeResume, std::memory_order_seq_cst);
+	// An asynchronous callback may still be waiting for this reset when
+	// the next real frame arrives. Only that callback consumes the request.
+	if (hdrParamsChanged || nativeResume)
+		needsReset.store(true, std::memory_order_seq_cst);
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 

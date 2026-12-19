@@ -46,7 +46,7 @@ namespace DX12Native
 		CameraMatrix inverseView, projection, inverseProjection, unjitteredProjection, inverseUnjitteredProjection;
 		NativeComposite::Extent renderExtent, outputExtent;
 		float jitterX = 0, jitterY = 0, previousJitterX = 0, previousJitterY = 0;
-		bool reversedDepth = false, historyValid = false;
+		bool reversedDepth = false, historyValid = false, historyReset = false;
 		NativeComposite::TemporalParameters temporal;
 	};
 

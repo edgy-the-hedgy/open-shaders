@@ -1423,6 +1423,7 @@ namespace DX12Native
 		std::shared_ptr<RadianceHistory> radiance;
 		winrt::com_ptr<ID3D12Resource> exposure;
 		std::optional<NativeComposite::FrameIdentity> exposureIdentity;
+		uint32_t exposureScope = 0;
 		NativeWeatherField weatherField;
 		// Two normal slots plus one budget-admitted spill slot when presentation
 		// or FG still owns both. Prefer a retired matching allocation every time.
@@ -1433,7 +1434,7 @@ namespace DX12Native
 		uint32_t mailboxMode = 0;
 		std::optional<NativeComposite::FrameIdentity> submittedIdentity;
 		std::atomic<uint64_t> duplicateOffers{ 0 };
-		std::shared_ptr<const CharacterCasterFrame> temporalCurrent, temporalPrevious;
+		std::shared_ptr<const CharacterCasterFrame> temporalCurrent;
 		std::optional<NativeComposite::FrameIdentity> temporalIdentity;
 		std::shared_ptr<const NativeRays::LightGrid> lightGrid;
 		uint64_t lightGridSerial = 0;
@@ -1607,11 +1608,17 @@ namespace DX12Native
 				}
 				TracyPlot("NativeVisibility.LeasedSlots", int64_t(leased));
 				TracyPlot("NativeVisibility.ExecutingSlots", int64_t(executing));
+				if (camera.historyReset)
+					exposureIdentity.reset();
 				// Only explicit diagnostics may publish a clear. A world miss must
-				// leave display color, exposure and temporal identities untouched.
-				if (!traversal && mode == kPrimaryRendered)
-					return;
-				if (!available) {
+				// leave the last display color and exposure untouched.
+				if ((!traversal && mode == kPrimaryRendered) || !available) {
+					// Only in-flight slots still need these pose leases. Retaining
+					// them across a gap can exhaust the character preparation pool.
+					temporalCurrent.reset();
+					temporalIdentity.reset();
+					if (!traversal && mode == kPrimaryRendered)
+						return;
 					++slotDeferred;
 					TracyPlot("NativeVisibility.SlotMisses", int64_t(slotDeferred.load()));
 					return;
@@ -1644,13 +1651,12 @@ namespace DX12Native
 				// scene or character publication can supply a texture and history scope.
 				const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
-				if (!temporalIdentity || *temporalIdentity != camera.identity) {
-					const bool continuous = temporalIdentity && temporalIdentity->generation == camera.identity.generation &&
-						camera.identity.frame - temporalIdentity->frame == 1u && camera.historyValid;
-					temporalPrevious = continuous ? std::move(temporalCurrent) : nullptr;
-					temporalIdentity = camera.identity;
-				}
-				frame->previousCharacters = frame->characters && camera.historyValid ? temporalPrevious : nullptr;
+				// Advance history only on successful submission. Each slot retains
+				// its own previous pose until its GPU work retires.
+				const bool continuous = temporalIdentity && temporalIdentity->generation == camera.identity.generation &&
+					camera.identity.frame - temporalIdentity->frame == 1u && camera.historyValid;
+				frame->previousCharacters = continuous && frame->characters && temporalCurrent &&
+					temporalCurrent->scope == frameScope ? temporalCurrent : nullptr;
 				auto dynamicBindings = CollectDynamicBindings(geometry.get(), frame->characters.get(), frame->previousCharacters.get());
 				std::array<uint32_t, 8> winterIndices;
 				winterIndices.fill(UINT32_MAX);
@@ -1853,8 +1859,11 @@ namespace DX12Native
 				}
 				if (!frame->exposure) exposureIdentity.reset();
 				const bool repeatExposure = frame->exposure && exposureIdentity && *exposureIdentity == camera.identity;
-				const bool exposureContinuous = frame->exposure && exposureIdentity && camera.historyValid &&
-					exposureIdentity->generation == camera.identity.generation && camera.identity.frame - exposureIdentity->frame == 1u;
+				// Exposure is a scene scalar. A missing image breaks reprojection,
+				// but should not snap brightness straight to the metered target.
+				const bool exposureContinuous = frame->exposure && exposureIdentity &&
+					exposureScope == frameScope && exposureIdentity->generation == camera.identity.generation &&
+					NativeComposite::FrameAfter(camera.identity.frame, exposureIdentity->frame);
 				if (traversal) {
 					auto handle = frame->descriptors->GetCPUDescriptorHandleForHeapStart();
 					const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2329,7 +2338,10 @@ namespace DX12Native
 				frame->readyValue = ready;
 				weatherField = std::move(nextWeather);
 				if (seedGlints) pipeline->glintNoiseReady.store(true, std::memory_order_release);
-				if (frame->exposure) exposureIdentity = camera.identity;
+				if (frame->exposure) {
+					exposureIdentity = camera.identity;
+					exposureScope = frameScope;
+				}
 				if (frame->radiance) {
 					frame->radiance->valid = true;
 					frame->radiance->cacheInitialized = lighting.UsesSpatialCache() && bool(frame->radiance->cache[0]);
@@ -2404,7 +2416,7 @@ namespace DX12Native
 					for (size_t i = 0; i < frame->guides.size(); ++i)
 						inputs.resources[i + 1] = frame->guides[i];
 					inputs.ready = frame->ready.fence12;
-					inputs.resetHistory = !camera.historyValid || previousCacheOverlay != cacheOverlay;
+					inputs.resetHistory = !continuous || previousCacheOverlay != cacheOverlay;
 					previousCacheOverlay = cacheOverlay;
 					inputs.temporal = camera.temporal;
 					inputs.eyeAdapted = bool(frame->exposure);
@@ -2417,6 +2429,7 @@ namespace DX12Native
 				TracyPlot("NativeVisibility.slotBytes", int64_t(frame->allocationBytes));
 				std::scoped_lock lock(mutex);
 				temporalCurrent = frame->characters;
+				temporalIdentity = camera.identity;
 				mailbox = std::move(output);
 				mailboxMode = mode;
 				submittedIdentity = camera.identity;

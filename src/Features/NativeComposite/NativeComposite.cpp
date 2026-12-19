@@ -294,6 +294,10 @@ namespace NativeComposite
 						slot->extent == engineInputs->extent && slot->format == engineInputs->color.format &&
 						swapChain.PublishNativeScene(identity.frame, slot->nativeColor.get(), slot->nativeReady.get(),
 						slot->fenceValue, slot->lifetime, nativeGuides)) {
+						// A repeated world has no new motion/depth pair. Warm FSR with
+						// the next actual image and suppress FG for that boundary.
+						if (nativeGuides && swapChain.NativeWorldHistoryInterrupted())
+							slot->upscale->resetHistory = true;
 						if (captureFrameGeneration && nativeGuides)
 							frameGenerationFrame = *slot;
 						if (preferNativeUpscale && nativeGuides)

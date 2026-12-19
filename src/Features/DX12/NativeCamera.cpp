@@ -131,7 +131,7 @@ namespace DX12Native
 		// raster pass or its projection conversion. Fall back to the early world pose.
 		auto entry = GetWorldCameraStateEntry();
 		if (!entry)
-			if (const auto early = GetPose(); early && early->identity.frame == frame)
+			if (const auto early = GetPose(); early && early->identity == NativeComposite::FrameIdentity{ frame, generation })
 				entry = early->entry;
 		if (!entry)
 			return;
@@ -162,8 +162,9 @@ namespace DX12Native
 		next->jitterY = jitterY;
 		next->reversedDepth = globals::features::reverseZ.IsActive();
 		const auto& previous = previousFrame;
+		next->historyReset = globals::state->ShouldResetHistory();
 		next->historyValid = previous && CameraHistoryCompatible(previous->identity, identity, previous->renderExtent, renderExtent,
-			globals::state->ShouldResetHistory()) && previous->outputExtent == outputExtent && previous->reversedDepth == next->reversedDepth;
+			next->historyReset) && previous->outputExtent == outputExtent && previous->reversedDepth == next->reversedDepth;
 		next->previousJitterX = next->historyValid ? previous->jitterX : jitterX;
 		next->previousJitterY = next->historyValid ? previous->jitterY : jitterY;
 		next->inverseView = entry->viewData.viewMat.Invert();

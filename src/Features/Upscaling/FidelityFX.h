@@ -102,6 +102,7 @@ public:
 	/** @brief Prepare FG from an exact NC publication independently of upscaling. */
 	bool PrepareNativeFrameGeneration(const NativeComposite::Output& a_native);
 	void DiscardStaleNativeFrameGeneration(uint32_t frame);
+	bool MatchesNativeFrameGeneration(uint32_t frame, uint64_t generation) const;
 	bool HasNativeFrameGenerationLease() const { return bool(nativeFGFrame); }
 	void RetireNativeFrameGeneration(ID3D12Fence* fence, uint64_t value);
 
@@ -190,6 +191,7 @@ private:
 	bool runtimeNativeOnlyResources = false;
 	bool runtimeDirectOutputResources = false;
 	bool runtimeLastNativeDispatch = false, runtimeLastCompatibilityDispatch = false;
+	NativeComposite::FrameIdentity runtimeLastNativeIdentity{};
 	ffx::Context runtimeUpscalerContexts[2]{};
 
 	SharedFence runtimeFence;

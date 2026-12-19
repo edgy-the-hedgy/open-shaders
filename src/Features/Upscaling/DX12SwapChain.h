@@ -164,6 +164,7 @@ public:
 	void CancelNativeSceneFrame();
 	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell);
 	bool IsNativeSceneFramePending(uint32_t frame) const;
+	bool NativeWorldHistoryInterrupted() const;
 	bool PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
 		std::shared_ptr<const void> lease = {}, bool validWorld = true);
 

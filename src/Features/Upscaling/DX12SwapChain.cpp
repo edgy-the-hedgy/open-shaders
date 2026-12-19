@@ -595,6 +595,13 @@ bool DX12SwapChain::CanReplayWorld(const NativeSceneImage& image) const
 		age < 0x80000000u;
 }
 
+bool DX12SwapChain::NativeWorldHistoryInterrupted() const
+{
+	if (!pendingNativeScene || !pendingNativeScene->generation || !nativeLastWorld || !pendingNativeScene->cell)
+		return false;
+	return worldReplays != 0 || !CanReplayWorld(*pendingNativeScene) || pendingNativeScene->frame - lastWorldFrame != 1u;
+}
+
 bool DX12SwapChain::IsNativeSceneFramePending(uint32_t frame) const
 {
 	return pendingNativeScene && pendingNativeScene->frame == frame;
@@ -980,7 +987,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	if ((globals::features::dx12Control.GetExecutionPolicy().fullNative && HasNativeScenePresentation() && !pendingNativeScene) || pendingHDRMenu ||
 		(pendingNativeScene && (!pendingNativeScene->color || !globals::game::graphicsState ||
 			pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount() ||
-			pendingNativeScene->previewRevision != State::NativePreviewRevision())))
+			pendingNativeScene->previewRevision != State::NativePreviewRevision() ||
+			(!useDLSSG && !upscaling.fidelityFX.MatchesNativeFrameGeneration(pendingNativeScene->frame, pendingNativeScene->generation)))))
 		upscaling.frameGenerationPrepared = false;
 
 	auto* hdr = globals::features::hdrDisplay.loaded ? &globals::features::hdrDisplay : nullptr;
