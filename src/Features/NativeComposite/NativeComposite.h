@@ -125,7 +125,6 @@ namespace NativeComposite
 		bool RefreshInputsLocked();
 		void AcquireOutputs(FrameIdentity identity, uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration);
 		bool ConsumeDiagnostic(Output& output, bool count = true);
-		void ClearUnavailableLocked();
 
 		mutable std::mutex mutex;
 		FrameTracker tracker;

@@ -148,11 +148,10 @@ namespace NativeComposite
 		if (!upscaling.ShouldUseNativeFsrInputRoute() || !globals::game::graphicsState || !globals::game::renderer || !globals::state)
 			return false;
 		auto native = menu ? std::optional<Output>{} : TakeUpscaleFrame(globals::game::graphicsState->GetFrameCount());
-		// A clear/unavailable diagnostic image has already been published to the
-		// engine target by NC. Use neutral DX12 guides, never raster guides.
+		// Menus and explicit diagnostic clears use neutral DX12 guides.
 		const bool direct = upscaling.dx12SwapChain.IsNativeSceneFramePending(globals::game::graphicsState->GetFrameCount());
 		if (direct && !native)
-			return false; // Raw DX12 color (or an explicit clear) is already scheduled.
+			return false; // Presentation owns raw color, replay and explicit diagnostic clears.
 		const bool neutral = menu || !native;
 		const auto display = globals::state->screenSize;
 		const auto render = Util::ConvertToDynamic(display, true);
@@ -169,7 +168,7 @@ namespace NativeComposite
 		if (native && !direct) {
 			std::scoped_lock lock(mutex);
 			if (!stats.stopped && !stats.loading && !compatibility && engineInputs && native->identity == stats.identity) {
-				ClearUnavailableLocked();
+				// Leave the existing target intact if the raw copy cannot be issued.
 				(void)ConsumeDiagnostic(*native, false);
 			}
 		}
@@ -365,18 +364,6 @@ namespace NativeComposite
 		return !stats.stopped && !stats.loading && !compatibility && stats.resourcesReady && tracker.CanPublish(identity);
 	}
 
-	void Composite::ClearUnavailableLocked()
-	{
-		if (!engineInputs)
-			return;
-		auto* destination = reinterpret_cast<ID3D11Texture2D*>(engineInputs->color.address);
-		winrt::com_ptr<ID3D11RenderTargetView> target;
-		if (SUCCEEDED(globals::d3d::device->CreateRenderTargetView(destination, nullptr, target.put()))) {
-			const float unavailable[]{ 1.0f, 0.0f, 1.0f, 1.0f };
-			globals::d3d::context->ClearRenderTargetView(target.get(), unavailable);
-		}
-	}
-
 	bool Composite::Execute(uint64_t cameraRevision, bool allowDiagnostic, bool preferNativeUpscale, bool captureFrameGeneration)
 	{
 		ZoneScopedN("NativeComposite::Execute");
@@ -401,11 +388,10 @@ namespace NativeComposite
 		++stats.executions;
 		const auto previous = stats.consumedOutputs;
 		AcquireOutputs(stats.identity, cameraRevision, allowDiagnostic, preferNativeUpscale, captureFrameGeneration);
-		if (stats.consumedOutputs == previous) {
+		// Keep the compatibility target intact on a miss. Explicit debug
+		// views provide their own color through the visibility producer.
+		if (stats.consumedOutputs == previous)
 			++stats.skipped;
-			if (allowDiagnostic && !globals::features::upscaling.dx12SwapChain.IsNativeSceneFramePending(frame))
-				ClearUnavailableLocked();
-		}
 		return true;
 	}
 }
