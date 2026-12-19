@@ -675,6 +675,10 @@ namespace DX12Native
 					return;
 				++actors;
 				Util::ForEachGeometryWhile(root.get(), [&](RE::BSGeometry* geometry) {
+					for (auto* node = geometry->parent; node; node = node->parent) {
+						if (node->GetAppCulled())
+							return true;
+					}
 					if (input.pendingParts.size() >= kMaxParts) {
 						DecodeActorParts(input, cache);
 						stagedBytes = 0;
@@ -1484,7 +1488,6 @@ namespace DX12Native
 				input.result = std::move(next);
 				input.failure.clear();
 			} catch (const std::exception& e) {
-				// A failed recording may leave the reused command list open. The old GPU work has retired; discard that slot rather than reset it again.
 				if (reusedUnsubmitted && selected)
 					selected->reset();
 				input.failure = e.what();
