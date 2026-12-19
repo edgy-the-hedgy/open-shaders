@@ -2802,7 +2802,7 @@ void Upscaling::FrameLimiter()
 			int64_t targetFrameTimeNS = int64_t(static_cast<double>(kNanosecondsPerSecond) / (refreshRate * frameRateScale));
 			int64_t targetFrameTicks = (targetFrameTimeNS * qpf.QuadPart) / kNanosecondsPerSecond;
 
-			// Fixed cadence: a late frame is repaid next frame instead of drifting
+			// Track the deadline in QPC ticks across changes in the FG multiplier.
 			static int64_t nextFrame = 0;
 			// FG toggles with menus; rebase the pending deadline onto the new interval
 			static int64_t lastFrameTicks = 0;
@@ -2815,8 +2815,15 @@ void Upscaling::FrameLimiter()
 				ZoneScopedN("DX12SwapChain::FrameLimitSleep");
 				TimerSleepQPC(nextFrame, qpf.QuadPart);
 			}
-			// Over a whole interval behind (hitch, limiter re-enabled): restart from now
-			nextFrame = timeNow.QuadPart < nextFrame + targetFrameTicks ? nextFrame + targetFrameTicks : timeNow.QuadPart + targetFrameTicks;
+			if (UseNativeWorldPresentation()) {
+				// Don't compensate a late real frame with a shorter interval.
+				// Include any timer overshoot in the next pacing deadline.
+				QueryPerformanceCounter(&timeNow);
+				nextFrame = timeNow.QuadPart + targetFrameTicks;
+			} else {
+				// Preserve the existing fixed cadence for raster and menus.
+				nextFrame = timeNow.QuadPart < nextFrame + targetFrameTicks ? nextFrame + targetFrameTicks : timeNow.QuadPart + targetFrameTicks;
+			}
 		}
 	}
 }

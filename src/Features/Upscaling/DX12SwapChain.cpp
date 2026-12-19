@@ -2,6 +2,7 @@
 
 #include <FidelityFX/api/include/dx12/ffx_api_dx12.hpp>
 #include <algorithm>
+#include <chrono>
 #include <dxgi1_6.h>
 #include <utility>
 
@@ -1018,16 +1019,42 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		lastWorldHDR = isHDR;
 	}
 
-	// Wait for D3D11 to finish (includes ApplyHDR scene encoding AND UIBrightnessCS)
+	// DXR and any upscaler for this frame have already been submitted. Let
+	// them overlap the prior present, but don't queue two real presents in
+	// a burst and then stall for both on back-buffer reuse.
+	const bool paceWorld = presenting && pendingNativeScene && !pendingHDRMenu && !useDLSSG &&
+		!(Flags & DXGI_PRESENT_DO_NOT_WAIT) && upscaling.UseNativeWorldPresentation();
+	const auto reuseFence = frameFenceValues[frameIndex];
+	const auto waitFence = paceWorld ?
+		*std::max_element(std::begin(frameFenceValues), std::end(frameFenceValues)) : reuseFence;
+
+	// Make the UI signal visible to the DX12 queue before any CPU wait.
 	const uint64_t d3d11SignalValue = interopFence.Next();
 	DX::ThrowIfFailed(d3d11Context->Signal(interopFence.fence11.get(), d3d11SignalValue));
+	if (paceWorld)
+		d3d11Context->Flush();
 	DX::ThrowIfFailed(commandQueue->Wait(interopFence.fence12.get(), d3d11SignalValue));
 
-	// New frame, reset
-	if (frameFenceValues[frameIndex]) {
+	if (waitFence) {
 		ZoneScopedN("DX12SwapChain::WaitForBackBuffer");
 		DWORD waitError = 0;
-		const auto outcome = interopFence.CpuWaitOutcome(frameFenceValues[frameIndex], kFrameFenceTimeoutMs, &waitError);
+#ifdef TRACY_ENABLE
+		const auto waitStart = std::chrono::steady_clock::now();
+#endif
+		auto outcome = interopFence.CpuWaitOutcome(waitFence, kFrameFenceTimeoutMs, &waitError);
+#ifdef TRACY_ENABLE
+		TracyPlot("DX12.Present.WaitMs", (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count()));
+		TracyPlot("DX12.Present.PacingFence", int64_t(waitFence != reuseFence));
+#endif
+		// An optional pacing deadline may expire. Only the allocator's
+		// own fence is mandatory for recording into this back buffer.
+		if (outcome == SharedFence::WaitOutcome::kTimeout && waitFence != reuseFence) {
+			const auto completed = interopFence.fence12->GetCompletedValue();
+			if (completed == UINT64_MAX)
+				return DXGI_ERROR_DEVICE_REMOVED;
+			if (completed >= reuseFence)
+				outcome = SharedFence::WaitOutcome::kComplete;
+		}
 		TracyPlot("DX12.Present.BackBufferTimeout", int64_t(outcome == SharedFence::WaitOutcome::kTimeout));
 		if (outcome == SharedFence::WaitOutcome::kTimeout) {
 			static bool timeoutLogged = false;
