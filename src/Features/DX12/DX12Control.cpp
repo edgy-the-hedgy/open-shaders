@@ -478,6 +478,21 @@ void DX12Control::PublishNativeCamera(bool required)
 	}
 }
 
+// Display continuity belongs to the current world, even when the camera
+// producer missed this frame. Temporal consumers still require exact guides.
+void DX12Control::BindNativeWorldContext(uint32_t frame)
+{
+	const auto* composite = GetComposite();
+	if (!composite || Scene().EffectivePrimaryMode() != DX12Native::kPrimaryRendered)
+		return;
+	const auto stats = composite->GetStatistics();
+	if (stats.loading || stats.stopped)
+		return;
+	const auto* cell = Util::GetPlayerCell();
+	globals::features::upscaling.dx12SwapChain.SetNativeWorldContext(frame, stats.identity.generation,
+		cell ? cell->GetFormID() : 0u);
+}
+
 void DX12Control::OnPreUpscale()
 {
 	auto& upscaling = globals::features::upscaling;
@@ -506,11 +521,8 @@ void DX12Control::OnPreUpscale()
 			PublishNativeCamera(true);
 		const auto* nativeCamera = GetNativeCamera();
 		const auto view = nativeCamera ? nativeCamera->Get() : nullptr;
-		if (diagnostic && view && Scene().EffectivePrimaryMode() == DX12Native::kPrimaryRendered) {
-			const auto* cell = Util::GetPlayerCell();
-			upscaling.dx12SwapChain.SetNativeWorldContext(view->identity.frame, view->identity.generation,
-				cell ? cell->GetFormID() : 0u, view->historyValid);
-		}
+		if (diagnostic && globals::game::graphicsState)
+			BindNativeWorldContext(globals::game::graphicsState->GetFrameCount());
 		// Resolve frame-generation eligibility while the visibility worker records.
 		const bool prepareFG = upscaling.loaded && upscaling.ShouldPrepareFrameGeneration() &&
 			!upscaling.dx12SwapChain.useDLSSG;

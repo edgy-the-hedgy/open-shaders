@@ -779,6 +779,9 @@ struct IDXGISwapChain_Present
 {
 	static HRESULT WINAPI thunk(IDXGISwapChain* This, UINT SyncInterval, UINT Flags)
 	{
+		// A DXGI visibility probe consumes no world frame or overlay state.
+		if ((Flags & DXGI_PRESENT_TEST) && nativeWorldDrawHooksInstalled)
+			return func(This, SyncInterval, Flags);
 		const bool armStartupMenuBlurSource =
 			!globals::state->startupMenuBlurSourceReady &&
 			globals::state->startupMenuInitializationComplete.load(std::memory_order_acquire);

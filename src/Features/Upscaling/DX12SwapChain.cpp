@@ -577,22 +577,22 @@ void DX12SwapChain::CancelNativeSceneFrame()
 	lastWorldGeneration = 0;
 }
 
-void DX12SwapChain::SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous)
+void DX12SwapChain::SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell)
 {
 	if (!IsNativeSceneFramePending(frame))
 		return;
 	pendingNativeScene->generation = generation;
 	pendingNativeScene->cell = cell;
-	pendingNativeScene->continuous = continuous;
 }
 
 bool DX12SwapChain::CanReplayWorld(const NativeSceneImage& image) const
 {
-	// Bound by engine frames, including counter wrap. A replay never refreshes this timestamp.
-	constexpr uint32_t maxGap = 2;
+	// This is an independent display copy. Missing several producer frames
+	// invalidates temporal history, but does not invalidate this world's color.
 	const uint32_t age = image.frame - lastWorldFrame;
-	return nativeLastWorld && image.continuous && image.generation && image.generation == lastWorldGeneration &&
-		image.previewRevision == lastWorldPreviewRevision && image.cell && image.cell == lastWorldCell && age && age <= maxGap && worldReplays < maxGap;
+	return nativeLastWorld && image.generation && image.generation == lastWorldGeneration &&
+		image.previewRevision == lastWorldPreviewRevision && image.cell && image.cell == lastWorldCell &&
+		age < 0x80000000u;
 }
 
 bool DX12SwapChain::IsNativeSceneFramePending(uint32_t frame) const
@@ -947,9 +947,23 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	ZoneNamedN(presentZone, "DX12SwapChain::PresentImpl", true);
 	const bool worldRendered = globals::state->worldRenderedThisFrame;
 	const bool loadingScreen = presenting && !worldRendered && ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+	if (pendingHDRMenu && pendingHDRMenu->frame != globals::state->frameCount)
+		pendingHDRMenu.reset();
+	// Some world frames bypass Main_PostProcessing. Never sample the
+	// suppressed DX11 world or reuse a previous frame's generation guides.
+	if (presenting && !loadingScreen && globals::game::graphicsState && !pendingHDRMenu && (worldRendered || lastWorldGeneration) &&
+		upscaling.UseNativeWorldPresentation()) {
+		const auto frame = globals::game::graphicsState->GetFrameCount();
+		if (!IsNativeSceneFramePending(frame)) {
+			BeginNativeSceneFrame(frame);
+			globals::features::dx12Control.BindNativeWorldContext(frame);
+			upscaling.frameGenerationPrepared = false;
+		}
+	}
 	if (presenting && lastPresentWasLoadingScreen && worldRendered && ui) {
 		const auto fader = ui->GetMenu<RE::FaderMenu>();
 		if (fader && fader->GetRuntimeData().isActive) {
+			lastWorldGeneration = 0;
 			// The outgoing world can reach the proxy before the first black fade is drawn.
 			constexpr float black[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
 			d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, black);
@@ -963,9 +977,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 
 	// Do not convert Scaleform to the FG UI transfer function when this frame
 	// will display a replay or a compatibility view with a live overlay.
-	if (pendingHDRMenu && pendingHDRMenu->frame != globals::state->frameCount)
-		pendingHDRMenu.reset();
-	if (pendingHDRMenu || (pendingNativeScene && (!pendingNativeScene->color || !globals::game::graphicsState ||
+	if ((globals::features::dx12Control.GetExecutionPolicy().fullNative && HasNativeScenePresentation() && !pendingNativeScene) || pendingHDRMenu ||
+		(pendingNativeScene && (!pendingNativeScene->color || !globals::game::graphicsState ||
 			pendingNativeScene->frame != globals::game::graphicsState->GetFrameCount() ||
 			pendingNativeScene->previewRevision != State::NativePreviewRevision())))
 		upscaling.frameGenerationPrepared = false;
@@ -1089,6 +1102,12 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			const auto release = CD3DX12_RESOURCE_BARRIER::Transition(fakeSwapChain, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 			commandLists[frameIndex]->ResourceBarrier(1, &release);
 		}
+#ifdef TRACY_ENABLE
+		if (nativeScene) {
+			TracyPlot("DX12.Present.WorldReplays", int64_t(lastWorldGeneration ? worldReplays : 0u));
+			TracyPlot("DX12.Present.WorldUnavailable", int64_t(!lastWorldGeneration && !inFlightNativeScenes[frameIndex]->color));
+		}
+#endif
 		if (!nativeMenu && overlaySeparate && HasNativeUIComposition() && !upscaling.ShouldUseFrameGenerationThisFrame())
 			CompositeNativeUI(commandLists[frameIndex].get(), realSwapChain);
 		const auto finish = CD3DX12_RESOURCE_BARRIER::Transition(realSwapChain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);

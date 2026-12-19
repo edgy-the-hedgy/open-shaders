@@ -162,7 +162,7 @@ public:
 	bool PublishNativeHDRMenu(ID3D12Resource* scene, const HDRTransform& transform);
 	void BeginNativeSceneFrame(uint32_t frame);
 	void CancelNativeSceneFrame();
-	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell, bool continuous);
+	void SetNativeWorldContext(uint32_t frame, uint64_t generation, uint32_t cell);
 	bool IsNativeSceneFramePending(uint32_t frame) const;
 	bool PublishNativeScene(uint32_t frame, ID3D12Resource* color, ID3D12Fence* ready, uint64_t value,
 		std::shared_ptr<const void> lease = {}, bool validWorld = true);
@@ -247,7 +247,6 @@ private:
 		std::shared_ptr<const void> lease;
 		uint64_t generation = 0;
 		uint32_t cell = 0;
-		bool continuous = false;
 	};
 	// Independent of the DXR output slots. Only the presentation queue reads or writes this image.
 	winrt::com_ptr<ID3D12Resource> nativeLastWorld;

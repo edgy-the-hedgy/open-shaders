@@ -89,6 +89,7 @@ struct DX12Control final : OverlayFeature
 	void ObserveNativeCamera(const DX12Native::CameraStateEntry& entry);
 	void PublishNativeCamera(bool required = false);
 	/** @brief Invokes the shared pre-upscaling boundary. */
+	void BindNativeWorldContext(uint32_t frame);
 	void OnPreUpscale();
 	/** @brief Stops the compositor before renderer shutdown. */
 	void ShutdownComposite();
