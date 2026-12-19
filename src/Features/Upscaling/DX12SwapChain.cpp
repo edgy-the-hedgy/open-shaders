@@ -736,8 +736,7 @@ void DX12SwapChain::RecordNativeHDRWorld(ID3D12GraphicsCommandList* commands, ID
 	const NativeSceneImage& image, HDRTransform transform)
 {
 	auto& upscaling = globals::features::upscaling;
-	if (image.color && image.ready && image.ready->GetCompletedValue() != UINT64_MAX &&
-		SUCCEEDED(commandQueue->Wait(image.ready.get(), image.value))) {
+	if (image.color) {
 		const bool cache = nativeLastWorld && image.generation && image.cell;
 		const bool externalUI = upscaling.ShouldUseFrameGenerationThisFrame() && !upscaling.UsesDLSSGFrameGen();
 		transform.skipUI = (cache || externalUI) ? 1.f : 0.f;
@@ -771,8 +770,7 @@ void DX12SwapChain::RecordNativeScene(ID3D12GraphicsCommandList* commands, ID3D1
 	d3d12Device->CreateRenderTargetView(target, nullptr, rtv);
 	const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
 	commands->ResourceBarrier(1, &begin);
-	if (image.color && image.ready && image.ready->GetCompletedValue() != UINT64_MAX &&
-		SUCCEEDED(commandQueue->Wait(image.ready.get(), image.value))) {
+	if (image.color) {
 		const auto step = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		const auto cpu = CD3DX12_CPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetCPUDescriptorHandleForHeapStart(), INT(frameIndex * 2), step);
 		const auto gpu = CD3DX12_GPU_DESCRIPTOR_HANDLE(nativeSceneSrvHeap->GetGPUDescriptorHandleForHeapStart(), INT(frameIndex * 2), step);
@@ -1087,8 +1085,14 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 			upscaling.frameGenerationPrepared = false;
 		}
 		inFlightNativeScenes[frameIndex] = std::exchange(pendingNativeScene, std::nullopt);
-		if (!inFlightNativeScenes[frameIndex]->color)
+		// Accept the color fence before configuring interpolation or choosing
+		// who composites UI. Keep the producer lease through retirement.
+		auto& image = *inFlightNativeScenes[frameIndex];
+		if (!image.color || !image.ready || image.ready->GetCompletedValue() == UINT64_MAX ||
+			FAILED(commandQueue->Wait(image.ready.get(), image.value))) {
+			image.color = nullptr;
 			upscaling.frameGenerationPrepared = false;
+		}
 	} else {
 		CancelNativeSceneFrame();
 		if (menu)
@@ -1105,6 +1109,22 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 	DX::ThrowIfFailed(commandAllocators[frameIndex]->Reset());
 	DX::ThrowIfFailed(commandLists[frameIndex]->Reset(commandAllocators[frameIndex].get(), nullptr));
 	ReleaseRetiredDLSSGInputCopies();
+
+	const auto prepareFidelityFX = [&](bool deferUI) {
+		if constexpr (WithAntiLag2)
+			PublishAntiLag2SwapChainData();
+		ZoneScopedN("DX12SwapChain::FidelityFXPresent");
+		upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR, deferUI);
+	};
+	// Native FG preparation reads only the producer's depth/motion. Decide
+	// whether it succeeded while the world can still receive the live HUD.
+	const bool nativeFidelityFX = nativeScene && !useDLSSG;
+	if (nativeFidelityFX) {
+		prepareFidelityFX(nativeFGUI && upscaling.ShouldUseFrameGenerationThisFrame());
+		if (!upscaling.fidelityFX.isFrameGenActive)
+			upscaling.frameGenerationPrepared = false;
+		TracyPlot("DX12.Present.FGActive", int64_t(upscaling.frameGenerationPrepared));
+	}
 
 	// Copy shared texture to swap chain buffer
 	{
@@ -1177,11 +1197,8 @@ HRESULT DX12SwapChain::PresentImpl(UINT SyncInterval, UINT Flags)
 		} else {
 			streamlineDX12.ConfigureDLSSG(false);
 		}
-	} else {
-		if constexpr (WithAntiLag2)
-			PublishAntiLag2SwapChainData();
-		ZoneScopedN("DX12SwapChain::FidelityFXPresent");
-		upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR, convertFGUI);
+	} else if (!nativeFidelityFX) {
+		prepareFidelityFX(convertFGUI);
 	}
 
 	DX::ThrowIfFailed(commandLists[frameIndex]->Close());

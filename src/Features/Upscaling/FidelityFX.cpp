@@ -215,8 +215,10 @@ bool FidelityFX::MatchesNativeFrameGeneration(uint32_t frame, uint64_t generatio
 
 void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI)
 {
-	if (!swapChainContext || !frameGenContext)
+	if (!swapChainContext || !frameGenContext) {
+		isFrameGenActive = false;
 		return;
+	}
 	auto& upscaling = globals::features::upscaling;
 	auto& swapChain = globals::features::upscaling.dx12SwapChain;
 
@@ -325,11 +327,14 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 	configParameters.generationRect.width = swapChain.swapChainDesc.Width;
 	configParameters.generationRect.height = swapChain.swapChainDesc.Height;
 
+	const bool requestedNativeFG = nativeFrame && a_useFrameGeneration;
 	if (ffx::Configure(frameGenContext, configParameters) != ffx::ReturnCode::Ok) {
 		logger::critical("[FidelityFX] Failed to configure frame generation!");
+		if (nativeFrame)
+			a_useFrameGeneration = false;
 	}
 
-	if (!a_deferUI)
+	if (!nativeFrame && !a_deferUI)
 		RegisterFrameGenerationUI(a_useFrameGeneration);
 	if (a_useFrameGeneration) {
 		ffx::DispatchDescFrameGenerationPrepare dispatchParameters{};
@@ -399,6 +404,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 
 		if (ffx::Dispatch(frameGenContext, dispatchParameters, cameraConfig) != ffx::ReturnCode::Ok) {
 			logger::critical("[FidelityFX] Failed to dispatch frame generation!");
+			if (nativeFrame)
+				a_useFrameGeneration = false;
 		}
 		if (nativeFrame) {
 			for (auto& barrier : nativeGuideBarriers)
@@ -406,6 +413,20 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 			swapChain.commandLists[swapChain.frameIndex]->ResourceBarrier(static_cast<UINT>(nativeGuideBarriers.size()), nativeGuideBarriers.data());
 		}
 	}
+
+	if (requestedNativeFG && !a_useFrameGeneration) {
+		// An enable can succeed before prepare fails. Explicitly withdraw
+		// interpolation and any prior UI resource for this real frame.
+		configParameters.frameGenerationEnabled = false;
+		configParameters.onlyPresentGenerated = false;
+		configParameters.frameGenerationCallback = nullptr;
+		configParameters.frameGenerationCallbackUserContext = nullptr;
+		if (ffx::Configure(frameGenContext, configParameters) != ffx::ReturnCode::Ok)
+			logger::error("[FidelityFX] Failed to withdraw native frame generation");
+		needsReset.store(true, std::memory_order_seq_cst);
+	}
+	if (nativeFrame && (!a_deferUI || !a_useFrameGeneration))
+		RegisterFrameGenerationUI(a_useFrameGeneration);
 
 	frameID++;
 
