@@ -49,11 +49,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <optional>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <stdexcept>
 #include <unordered_map>
@@ -1575,19 +1578,42 @@ namespace DX12Native
 					return actor;
 			return nullptr;
 		}
-		// Render-owner handoff: accept already submitted worker results without touching engine animation.
-		void HarvestForRendering(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool finalOffer)
+		// The early offer can overlap the worker. At the final offer an isolated
+		// actor is not a substitute for the scene that includes the room's movers.
+		bool HarvestForRendering(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool finalOffer, bool requireScene)
 		{
 			if (!renderingMetadata || !scope)
-				return;
+				return true;
 			HarvestActorWork(scope);
 			HarvestMovers(frame, scope);
-			if (finalOffer && (combinedMoversVersion != moverRevision || combinedActorsVersion != actorRevision || !combined ||
-				!combined->Submitted(frame, scope))) {
-				// Reassemble from the latest submitted groups. Do not recapture
-				// animation or publish an isolated player over a complete scene.
+			if (!finalOffer)
+				return true;
+			if (combinedMoversVersion != moverRevision || combinedActorsVersion != actorRevision || !combined ||
+				!combined->Submitted(frame, scope))
+				PublishMovers(backend, frame, scope);
+			if (!requireScene || HasSceneCoverage(frame, scope))
+				return true;
+
+			// Wait only for CPU submission, never for GPU execution. An early
+			// snapshot superseded by late draws gets one retry within the same budget.
+			ZoneScopedN("DX12::Characters::AwaitSceneSubmission");
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+			for (unsigned attempt = 0; attempt < 2 && pendingMovers; ++attempt) {
+				const auto work = pendingMovers;
+				const bool superseded = work->moversVersion != moverRevision || work->actorsVersion != actorRevision;
+				{
+					std::unique_lock lock(work->completionMutex);
+					if (!work->submittedEvent.wait_until(lock, deadline, [&] { return work->done.load(std::memory_order_acquire); }))
+						break;
+				}
+				HarvestMovers(frame, scope);
+				if (HasSceneCoverage(frame, scope))
+					return true;
+				if (attempt != 0 || !superseded || std::chrono::steady_clock::now() >= deadline)
+					break;
 				PublishMovers(backend, frame, scope);
 			}
+			return HasSceneCoverage(frame, scope);
 		}
 		int64_t PoseAge(uint32_t group, uint32_t frame, uint32_t scope) const
 		{
@@ -1703,6 +1729,21 @@ namespace DX12Native
 		}
 
 	private:
+		bool HasSceneCoverage(uint32_t frame, uint32_t scope) const
+		{
+			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
+			const auto active = [&](size_t i) { return actorFrames[i] && actorFrames[i]->Submitted(frame, scope); };
+			const bool npc = active(0), player = active(1), body = active(kWorldBodyGroup);
+			if (!hasMovers && !(npc && player) && !(body && (npc || player)))
+				return true;
+			if (!combined || !combined->Submitted(frame, scope) || (npc && !combined->actorSource) ||
+				(player && !combined->playerSource) || (body && !combined->worldBodySource))
+				return false;
+			// A current snapshot can legitimately contain only actors when every
+			// observed mover was reconciled with an actor surface.
+			return !hasMovers || combined->rigidInstances || combinedMoversVersion == moverRevision;
+		}
+
 		void BeginMoverFrame(uint32_t frame, uint32_t scope)
 		{
 			if (renderingMetadata && moverFrame != frame && pendingMovers)
@@ -2454,6 +2495,9 @@ namespace DX12Native
 			std::atomic<bool> canceled{ false }, done{ false };
 			std::string failure;
 
+			std::mutex completionMutex;
+			std::condition_variable submittedEvent;
+
 			~MoverWork()
 			{
 				// If the renderer was destroyed while work was running, this job
@@ -2794,7 +2838,11 @@ namespace DX12Native
 			} catch (...) {
 				try { work->failure = "Rigid acceleration recording failed"; } catch (...) {}
 			}
-			work->done.store(true, std::memory_order_release);
+			{
+				std::scoped_lock lock(work->completionMutex);
+				work->done.store(true, std::memory_order_release);
+			}
+			work->submittedEvent.notify_one();
 		}
 
 		void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope)

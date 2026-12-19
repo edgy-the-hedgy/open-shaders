@@ -1607,6 +1607,10 @@ namespace DX12Native
 				}
 				TracyPlot("NativeVisibility.LeasedSlots", int64_t(leased));
 				TracyPlot("NativeVisibility.ExecutingSlots", int64_t(executing));
+				// Only explicit diagnostics may publish a clear. A world miss must
+				// leave display color, exposure and temporal identities untouched.
+				if (!traversal && mode == kPrimaryRendered)
+					return;
 				if (!available) {
 					++slotDeferred;
 					TracyPlot("NativeVisibility.SlotMisses", int64_t(slotDeferred.load()));

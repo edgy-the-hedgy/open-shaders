@@ -1433,22 +1433,28 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 	auto scene = GetPublishedScene();
 	if (!scope || (scene && scene->scope != scope))
 		scene.reset();
-	// Harvest completed preparation only; never capture unfinished animation at camera publication.
-	if (scope && characterCasters)
-		characterCasters->HarvestForRendering(*backend, camera->identity.frame, scope, required);
+	const auto mode = EffectivePrimaryMode();
+	const bool complete = !scope || !characterCasters ||
+		characterCasters->HarvestForRendering(*backend, camera->identity.frame, scope, required, mode == DX12Native::kPrimaryRendered);
 	// Start only camera-dependent static traversal. Animation, late inputs,
 	// lighting, training and composition remain owned by the final offer.
 	if (!required) {
 		if (scene && overlapStatic.load(std::memory_order_relaxed) && IsNativeFrameReady() &&
-			EffectivePrimaryMode() == DX12Native::kPrimaryRendered)
+			mode == DX12Native::kPrimaryRendered)
 			primaryVisibility.PrefetchStatic(camera, std::move(scene), format);
+		return;
+	}
+	TracyPlot("DX12.Characters.IncompleteScene", int64_t(!complete));
+	if (!complete) {
+		// Give visibility a chance to release retired BLAS references even
+		// during a miss. Keep partial scene data out of color and history.
+		primaryVisibility.Offer(*backend, camera, {}, {}, format, mode, {}, {});
 		return;
 	}
 	auto characters = scope && characterCasters ? characterCasters->Get(camera->identity.frame, scope) : GetPublishedCharacters();
 	if (!scope || (characters && !characters->Submitted(camera->identity.frame, scope)))
 		characters.reset();
 	NativeTextures::DiffuseResolver diffuse;
-	const auto mode = EffectivePrimaryMode();
 	if (mode != DX12Native::kPrimaryDiagnosticClear)
 		if (auto* catalog = globals::features::dx12Control.GetNativeTextures())
 			diffuse = catalog->CaptureDiffuseResolver();
