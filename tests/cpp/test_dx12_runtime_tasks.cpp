@@ -33,7 +33,6 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
-#include <unordered_set>
 #include <vector>
 
 namespace
@@ -437,6 +436,51 @@ TEST_CASE("Native grouping keeps a carried light out of every group", "[dx12][sh
 			{ .position = { 310, 0, 0 }, .runtimeIdentity = 3, .carried = true }, { .position = { 320, 0, 0 }, .runtimeIdentity = 4 } });
 	CHECK(grouping.preparedRuntime == Groups{ {} });
 	CHECK(grouping.runtimeGroups == Groups{ { 0 }, { 1, 3 }, { 2 } });
+}
+
+TEST_CASE("Native lights retain their portal membership across consolidation and room attachment", "[dx12][native-llf]")
+{
+	using Groups = std::vector<std::vector<size_t>>;
+	using namespace NativeLLF::SpatialPolicy;
+	Signature ready;
+	ready.runtime = { { .runtimeIdentity = 1, .rooms = { 1 } }, { .runtimeIdentity = 2, .rooms = { 0, 0, 0, 1 } },
+		{ .runtimeIdentity = 3, .rooms = { 1 } }, { .runtimeIdentity = 4 } };
+	const auto grouped = BuildTestGrouping(64, 128, { { .referenceID = 5 } }, ready.runtime);
+	CHECK(grouped.preparedRuntime == Groups{ { 3 } });
+	CHECK(grouped.runtimeGroups == Groups{ { 0, 2 }, { 1 } });
+
+	auto attached = ready;
+	attached.frame = ready.frame + 1;
+	attached.runtime.back().rooms[0] = 1;
+	CHECK_FALSE(CanReuseGrouping(ready, attached, DX12Native::kDefaultLightObservationFrames));
+}
+
+TEST_CASE("Native room admission is retried when the engine attaches a room", "[dx12][native-llf]")
+{
+	using NativeLLF::Policy::AwaitingRoom;
+	CHECK(AwaitingRoom(true, false, true, false, false));
+	CHECK(AwaitingRoom(true, false, false, true, false));
+	CHECK_FALSE(AwaitingRoom(true, false, true, true, true));
+	CHECK_FALSE(AwaitingRoom(true, true, false, true, false));
+	CHECK_FALSE(AwaitingRoom(false, false, false, false, false));
+}
+
+TEST_CASE("The equipped torch selects one valid emitter after a load", "[dx12][native-llf]")
+{
+	using NativeLLF::Policy::EquippedLights;
+	const EquippedLights active{ 1, 2 }, loading{ 1, 2, true }, shared{ 1, 1 };
+	CHECK_FALSE(active.Contains(0));
+	CHECK_FALSE(active.Contains(3));
+	CHECK(active.Contains(1));
+	CHECK(active.Contains(2));
+	CHECK(active.Select(true, true) == 1);
+	CHECK(active.Select(false, true) == 2);
+	CHECK(active.Select(true, false) == 1);
+	CHECK(loading.Select(true, true) == 2);
+	CHECK(loading.Select(true, false) == 1);
+	CHECK(loading.Select(false, false) == 0);
+	CHECK(shared.Select(true, true) == 1);
+	CHECK(EquippedLights{}.Select(false, false) == 0);
 }
 
 TEST_CASE("Parallel grouping preserves transitive membership and prepared anchor boundaries", "[dx12][shadow]")

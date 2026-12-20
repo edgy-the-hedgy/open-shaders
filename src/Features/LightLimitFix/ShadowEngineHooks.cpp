@@ -865,6 +865,16 @@ namespace ShadowCasterManager
 		}
 	}
 
+	// Fires where the engine has picked the list a queued light goes into (R15). It asks IsShadowLight, so a
+	// converted light that is added again would land in activeLights too, and its removal leaves that entry lit.
+	static void Hook_QueuedLightList(CONTEXT& ctx)
+	{
+		auto* ssn = reinterpret_cast<RE::ShadowSceneNode*>(REL::Module::IsAE() ? ctx.Rsi : ctx.Rbp);
+		auto* light = reinterpret_cast<RE::BSLight*>(ctx.R14);
+		auto* shadowLights = &ssn->GetRuntimeData().activeShadowLights;
+		ctx.R15 = reinterpret_cast<std::uintptr_t>(ReaddedLightList(IsShadowLightType(light), reinterpret_cast<decltype(shadowLights)>(ctx.R15), shadowLights));
+	}
+
 	// Detours ShadowSceneNode::RemoveLight(BSLight) (ID 99698/106332); the NiLight overload calls it.
 	struct Hook_ConvertLights_Remove
 	{
@@ -884,8 +894,8 @@ namespace ShadowCasterManager
 		static void thunk(RE::ShadowSceneNode* a_ssn, std::uint64_t a_2, std::uint64_t a_3, std::uint64_t a_4)
 		{
 			if (a_ssn == GetShadowSceneNode()) {
-				s_pendingSessionReset.store(true, std::memory_order_release);
 				s_teardownWaiting.store(true, std::memory_order_release);
+				s_pendingSessionReset.store(true, std::memory_order_release);
 				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
 				while (s_shadowFlushReaders.load(std::memory_order_acquire) > 0) {
 					if (std::chrono::steady_clock::now() > deadline) {
@@ -895,6 +905,7 @@ namespace ShadowCasterManager
 					std::this_thread::yield();
 				}
 				func(a_ssn, a_2, a_3, a_4);
+				s_pendingSessionReset.store(true, std::memory_order_release);
 				s_teardownWaiting.store(false, std::memory_order_release);
 				return;
 			}
@@ -1111,6 +1122,14 @@ namespace ShadowCasterManager
 		auto* light = reinterpret_cast<RE::BSShadowLight*>(ctx.Rcx);
 		if (s_stealthDetectionTmp.find(reinterpret_cast<uint64_t>(light)) == s_stealthDetectionTmp.end())
 			ctx.Rip += 0x16;
+	}
+
+	void InstallShadowSceneHooks()
+	{
+		if (long rc = stl::detour_thunk<Hook_ClearLightArrays>(REL::RelocationID(99704, 106338)))
+			logger::error("[SCM] Failed to install Hook_ClearLightArrays ({})", rc);
+		if (long rc = stl::detour_thunk<Hook_ResetScene>(REL::RelocationID(99741, 106385)))
+			logger::error("[SCM] Hook_ResetScene detour FAILED (DetourTransactionCommit={})", rc);
 	}
 
 	void Install(const Settings& settings)
@@ -1427,20 +1446,20 @@ namespace ShadowCasterManager
 		}
 
 		{
-			// ShadowSceneNode::ClearLightArrays -- bulk shadow-light teardown.
-			// Full detour (not a prologue context hook): the thunk must
-			// bracket the engine's frees to wait out in-flight shadow renders.
-			if (long rc = stl::detour_thunk<Hook_ClearLightArrays>(REL::RelocationID(99704, 106338)))
-				logger::error("[SCM] Failed to install Hook_ClearLightArrays ({})", rc);
+			// ShadowSceneNode's add queue: SE / VR empty it through a function of its own, AE inside the light pass.
+			// The address library does not cover that function on VR.
+			const auto adder = REL::Module::IsVR() ? REL::Offset(0x12F70E0).address() : REL::RelocationID(99694, 106335).address();
+			const auto list = adder + REL::Relocate(0x68, 0xD0);
+			const bool known = REL::Module::IsAE() ? REL::verify_code(list, REL::make_pattern<"45 8B 47 10 45 85 C0">()) :
+			                                         REL::verify_code(list, REL::make_pattern<"48 8D 94 24 88 00 00 00">());
+			const int size = REL::Module::IsAE() ? 7 : 8;
+			if (!known)
+				logger::error("[SCM] Hook_QueuedLightList not installed: unexpected code in the add queue");
+			else if (!SKSE::stl::install_context_hook(list, size, Hook_QueuedLightList, -size))
+				logger::error("[SCM] Failed to install Hook_QueuedLightList");
 		}
 
-		{
-			// ShadowSceneNode::ResetScene -- the portalGraph setter; the coc-time nuller
-			// (via ResetCellGrid). Exclusive lock so it can't swap portalGraph while the
-			// render-thread AccumulateLight holds it shared (crash#1 TOCTOU).
-			if (long rc = stl::detour_thunk<Hook_ResetScene>(REL::RelocationID(99741, 106385)))
-				logger::error("[SCM] Hook_ResetScene detour FAILED (DetourTransactionCommit={})", rc);
-		}
+		InstallShadowSceneHooks();
 
 		{
 			// ShadowSceneNode::AccumulateLight -- hold s_portalGraphMutex shared across

@@ -40,6 +40,32 @@ namespace NativeLLF::Policy
 		return current - lastSeen > kMetadataRetentionFrames;
 	}
 
+	/// A missing portal graph alone is common outside. Only a restricted, placed light waits for room assignment.
+	constexpr bool AwaitingRoom(bool interior, bool carried, bool authoredStrict, bool engineStrict, bool hasRooms) noexcept
+	{
+		return !hasRooms && !carried && (authoredStrict || (interior && engineStrict));
+	}
+
+	/** @brief The two engine views of the equipped light share one world emitter. */
+	struct EquippedLights
+	{
+		uint64_t first = 0, third = 0;
+		bool supplemental = false;
+
+		[[nodiscard]] constexpr bool Contains(uint64_t id) const noexcept
+		{
+			return id && (id == first || id == third);
+		}
+
+		/** @brief Prefer an active first-person emitter, then the active body, then the attached fallback. */
+		[[nodiscard]] constexpr uint64_t Select(bool firstValid, bool thirdValid) const noexcept
+		{
+			if (third && thirdValid && (!first || !firstValid || supplemental))
+				return third;
+			return firstValid ? first : 0;
+		}
+	};
+
 	/// The lodDimmer a light is lit with: a shadow light's zero marks it outside the engine's shadow maps, not a fade.
 	template <class IsShadowLight>
 	inline constexpr float LitLodDimmer(float a_lodDimmer, IsShadowLight&& a_isShadowLight)

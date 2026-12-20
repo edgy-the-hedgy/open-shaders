@@ -9,6 +9,7 @@
 #include "DX12Control.h"
 #include "DX12NativeScene.h"
 #include "DX12TaskScheduler.h"
+#include "Features/LightLimitFix/ShadowCasterManager.h"
 #include "Globals.h"
 #include "GpuPass.h"
 #include "Menu/ThemeManager.h"
@@ -328,7 +329,7 @@ namespace DX12
 		std::scoped_lock lock(mutex);
 		const auto current = snapshot.load(std::memory_order_acquire);
 		const auto center = current->requested.front();
-		if (!center.scope || current->wholeCell)
+		if (!center.scope || (current->wholeCell && !(wholeInterior && current->NeedsWholeCellRefresh())))
 			return std::nullopt;
 
 		if (wholeInterior) {
@@ -470,6 +471,8 @@ namespace DX12
 				tile->state = Tile::State::Incomplete;
 			}
 		}
+		if (current->wholeCell && !consolidate)
+			return false;
 		auto next = std::make_shared<Grid>(*current);
 		if (publication.memoryDeferred) {
 			recentTiles.clear();
@@ -556,7 +559,7 @@ namespace DX12
 		return false;
 	}
 
-	RuntimeShapePublication ResourceGrid::PublishRuntimeShape(std::shared_ptr<const Shape> shape, uint32_t expectedScope)
+	RuntimeShapePublication ResourceGrid::PublishRuntimeShape(std::shared_ptr<const Shape> shape, const PreparationBounds& bounds, uint32_t expectedScope)
 	{
 		if (!shape || !shape->identity || shape->positions.empty() || shape->indices.empty() ||
 			shape->indices.size() % 3)
@@ -565,15 +568,6 @@ namespace DX12
 		                            uint64_t(shape->indices.size()) * sizeof(uint32_t);
 		if (!shapeBytes || !IsInvertibleTransform3x4(shape->transform))
 			return RuntimeShapePublication::Refused;
-		PreparationBounds bounds;
-		const auto& t = shape->transform;
-		for (const auto& p : shape->positions) {
-			const double x = double(t[0]) * p.x + double(t[1]) * p.y + double(t[2]) * p.z + t[3];
-			const double y = double(t[4]) * p.x + double(t[5]) * p.y + double(t[6]) * p.z + t[7];
-			if (!std::isfinite(x) || !std::isfinite(y))
-				return RuntimeShapePublication::Refused;
-			bounds.Include(x, y);
-		}
 		std::scoped_lock lock(mutex);
 		const auto current = snapshot.load(std::memory_order_acquire);
 		if (!current->requested.front().scope || (expectedScope && current->requested.front().scope != expectedScope))
@@ -748,28 +742,47 @@ namespace DX12
 		return true;
 	}
 
-	void ResourceGrid::EvictPrepared(std::span<const ReferencePlacement> stale)
+	void ResourceGrid::EvictPlacements(std::span<const ReferencePlacement> stale)
 	{
 		if (stale.empty())
 			return;
 		std::scoped_lock lock(mutex);
 		auto next = std::make_shared<Grid>(*snapshot.load(std::memory_order_acquire));
 		const auto isStale = [&](const auto& shape) { return shape && shape->source.formID && std::ranges::contains(stale, shape->source); };
+		const auto hasStaleAlpha = [&](const Tile& tile) {
+			return tile.alphaInputs && std::ranges::any_of(std::span{ *tile.alphaInputs }.subspan(tile.alphaCursor),
+										   [&](const auto& input) { return std::ranges::contains(stale, input.source); });
+		};
+		std::erase_if(recentTiles, [&](const auto& tile) {
+			return tile && (std::ranges::any_of(tile->shapes, isStale) || hasStaleAlpha(*tile));
+		});
 		const auto evict = [&](auto& tiles) {
 			bool changed = false;
 			for (auto& tile : tiles) {
-				if (!tile || std::ranges::none_of(tile->shapes, isStale))
+				if (!tile)
+					continue;
+				bool refresh = hasStaleAlpha(*tile);
+				if (!refresh && std::ranges::none_of(tile->shapes, isStale))
 					continue;
 				auto kept = std::make_shared<Tile>(*tile);
 				std::erase_if(kept->shapes, [&](const auto& shape) {
 					if (!isStale(shape))
 						return false;
+					refresh |= shape->alphaBaked || bool(shape->source.switchPath);
 					kept->bytes -= std::min(kept->bytes, uint64_t(shape->positions.size()) * sizeof(float3) +
 															 uint64_t(shape->indices.size()) * sizeof(uint32_t));
 					kept->eligibleShapes -= std::min(kept->eligibleShapes, 1u);
 					return true;
 				});
-				if (kept->shapes.empty() && kept->lights.empty() && !kept->alphaInputs) {
+				if (refresh) {
+					kept->alphaInputs.reset();
+					kept->alphaCursor = 0;
+					kept->alphaStats = {};
+					kept->state = Tile::State::Requested;
+					kept->preparationAttempts = 0;
+					kept->retryAfterQpc = 0;
+					kept->failureReason.clear();
+				} else if (kept->shapes.empty() && kept->lights.empty() && !kept->alphaInputs) {
 					if (kept->state == Tile::State::Ready)
 						kept->state = Tile::State::Empty;
 					else if (kept->state == Tile::State::ReadyPartial)
@@ -780,7 +793,13 @@ namespace DX12
 			}
 			return changed;
 		};
-		const bool residentChanged = evict(next->resident);
+		const auto runtimeRemoved = std::erase_if(next->runtimeShapes, [&](const auto& observed) {
+			if (!isStale(observed.shape))
+				return false;
+			next->runtimeBytes -= observed.bytes;
+			return true;
+		});
+		const bool residentChanged = evict(next->resident) || runtimeRemoved != 0;
 		if (!evict(next->predictiveResident) && !residentChanged)
 			return;
 		if (residentChanged)
@@ -1144,6 +1163,8 @@ RE::BSEventNotifyControl DX12Resources::ProcessEvent(const RE::TESObjectLoadedEv
 	RE::BSTEventSource<RE::TESObjectLoadedEvent>*)
 {
 	if (event) {
+		if (!event->loaded)
+			ShadowCasterManager::InvalidateEngineShadowBatches();
 		DX12::WorkloadBudget().InvalidateObservations();
 		InvalidateCapturedReference(event->formID);
 	}
@@ -1154,6 +1175,7 @@ RE::BSEventNotifyControl DX12Resources::ProcessEvent(const RE::TESFormDeleteEven
 	RE::BSTEventSource<RE::TESFormDeleteEvent>*)
 {
 	if (event) {
+		ShadowCasterManager::InvalidateEngineShadowBatches();
 		DX12::WorkloadBudget().InvalidateObservations();
 		InvalidateCapturedReference(event->formID);
 	}
@@ -1653,7 +1675,8 @@ DX12Resources::CaptureSelection DX12Resources::SelectCaptureRequest(DX12::Resour
 {
 	CaptureSelection selection;
 	const auto before = target.Snapshot();
-	bool requestWhole = settings.ConsolidateInterior && !world && !before->wholeCell && inFlight.empty() && cell && cell->IsAttached();
+	bool requestWhole = settings.ConsolidateInterior && !world && (!before->wholeCell || before->NeedsWholeCellRefresh()) &&
+	                    inFlight.empty() && cell && cell->IsAttached();
 	if (requestWhole && attemptScope == scope) {
 		requestWhole = !retry.deadline || !Util::QpcDeadlinePending(Util::GetQpcTicks(), retry.deadline);
 		if (requestWhole && (retry.cpuBlocked || retry.gpuBlocked)) {
@@ -2065,47 +2088,18 @@ void DX12Resources::EvictStalePlacements()
 {
 	ZoneScopedN("DX12::Preparation::EvictStalePlacements");
 	const auto current = grid->Snapshot();
-	size_t total = current->runtimeShapes.size();
-	const auto count = [&](const auto& tiles) {
-		for (const auto& tile : tiles)
-			total += tile ? tile->shapes.size() : 0;
-	};
-	count(current->resident);
-	count(current->predictiveResident);
-	const auto at = [&](size_t index) -> const DX12::ReferencePlacement& {
-		static constexpr DX12::ReferencePlacement none{};
-		if (index < current->runtimeShapes.size()) {
-			const auto& shape = current->runtimeShapes[index].shape;
-			return shape ? shape->source : none;
-		}
-		index -= current->runtimeShapes.size();
-		const auto find = [&](const auto& tiles) -> const DX12::ReferencePlacement* {
-			for (const auto& tile : tiles) {
-				const size_t size = tile ? tile->shapes.size() : 0;
-				if (index < size)
-					return tile->shapes[index] ? &tile->shapes[index]->source : &none;
-				index -= size;
-			}
-			return nullptr;
-		};
-		if (const auto* resident = find(current->resident))
-			return *resident;
-		const auto* predictive = find(current->predictiveResident);
-		return predictive ? *predictive : none;
-	};
 	std::vector<DX12::ReferencePlacement> stale;
-	DX12::SweepPlacements(placementCursor, total, DX12::kPlacementShapesPerFrame, DX12::kPlacementLookupsPerFrame, at,
+	DX12::SweepPlacements(placementCursor, *current, DX12::kPlacementShapesPerFrame, DX12::kPlacementLookupsPerFrame,
 		[&](const DX12::ReferencePlacement& placement) {
-			const auto* reference = RE::TESForm::LookupByID<RE::TESObjectREFR>(placement.formID);
-			if (reference && (reference->IsDisabled() || reference->IsDeleted() || DX12::ReadPlacement(*reference) != placement))
+			if (!DX12::PlacementCurrent(placement))
 				stale.push_back(placement);
 		});
 	if (stale.empty())
 		return;
-	for (const auto& observed : current->runtimeShapes)
-		if (observed.shape && std::ranges::contains(stale, observed.shape->source))
-			globals::features::dx12NativeScene().RejectRuntimeGeometry(observed.shape->casterSource.geometry);
-	grid->EvictPrepared(stale);
+	for (const auto& placement : stale)
+		InvalidateCapturedReference(placement.formID);
+	globals::features::dx12NativeScene().RejectRuntimePlacements(stale);
+	grid->EvictPlacements(stale);
 }
 
 void DX12Resources::PreShadowMaps()
