@@ -93,7 +93,7 @@ void ApplyNativeWetSurface(inout MaterialSample m, NativeGeometrySurface s, Prim
     float3 p, float3 vertexNormal, float2 offset, float2 dx, float2 dy, bool primary)
 {
     if (!NativeWetness.EnableWetnessEffects || m.snowCoverage >= 1.0f ||
-        m.kind == MaterialWater || m.kind == MaterialEye || m.kind == MaterialEffect ||
+        m.kind == MaterialWater || m.kind == MaterialEye ||
         m.additiveEffect || m.sheetRefraction > 0.0f) return;
     const bool character = (s.flags & kGeometryCharacterRain) != 0u && NativeWetness.EnableCharacterRainSpots != 0u;
     if ((s.flags & kGeometryFurShell) != 0u && !character) return;

@@ -25,7 +25,6 @@ static const uint MaterialFoliage = 7u;
 static const uint MaterialWater = 8u;
 static const uint MaterialLandscape = 9u;
 static const uint MaterialDistant = 10u;
-static const uint MaterialEffect = 11u;
 
 #include "NativeFootprints.hlsli"
 
@@ -43,12 +42,7 @@ struct MaterialSample
     float hairGloss, hairSpecular, hairDiffuse, hairMode, hairShift, hairShift2;
     float3 hairAbsorption;
     float3 waterShallow;
-    float waterFogDistance, waterFoam, sheetRefraction, effectSoftDepth, paintedSnow;
-    // Until the destination is known, a soft sheet stores the pre-fade
-    // BaseColor alpha in sheetOpacity and defers the property and palette.
-    float effectProperty, effectLighting;
-    uint effectPaletteKey, effectAlphaTest;
-    bool effectDiscard;
+    float waterFogDistance, waterFoam, sheetRefraction, paintedSnow;
     float snowCoverage, skyExposure;
     float2 surfaceHeight;
     WetnessEffects::SurfaceWetnessState film;
@@ -406,68 +400,6 @@ bool EvaluateLandscapeLayers(uint3 indices, float3 bary, NativeGeometrySurface s
 
 #include "NativeProceduralMaterials.hlsli"
 
-void EvaluateNativeEffect(inout MaterialSample m, NativeGeometrySurface s, float3 position, float falloff,
-    float2 uv, float4 vertex, float2 dx, float2 dy)
-{
-    if ((s.materialFeatures & 3u) != 0u && !NativeTextureReady(s.featureIndex))
-    {
-        m.emission = 0.0f;
-        m.sheetOpacity = 0.0f;
-        m.blendCode = 0u;
-        return;
-    }
-    if (s.pbrExtra.y > 0.5f)
-    {
-        const float3 relative = (position - s.pbrCoat.xyz) * s.pbrCoat.w;
-        const bool planar = (s.flags & kGeometryHasNormal) != 0u;
-        const float2 projected = NativeEffectProjection(relative, m.normal, planar);
-        dx = (NativeEffectProjection(relative + m.footprint.dx * s.pbrCoat.w, m.normal, planar) - projected) * s.uvTransform.xy;
-        dy = (NativeEffectProjection(relative + m.footprint.dy * s.pbrCoat.w, m.normal, planar) - projected) * s.uvTransform.xy;
-        uv = projected * s.uvTransform.xy + s.uvTransform.zw;
-    }
-    float4 texel = 1.0f;
-    if (s.pbrScales.y < 0.5f)
-    {
-        if (!SampleSourceDiffuseLevel(s, uv, NativeMapMip(s.materialIndex, dx, dy), texel))
-        {
-            m.sheetOpacity = 0.0f;
-            m.blendCode = 0u;
-            return;
-        }
-    }
-    if (s.pbrExtra.z < 0.5f) vertex.rgb = 1.0f;
-    const float base = NativeEffectBaseAlpha(s, texel.a, vertex.a, falloff);
-    const float4 tint = float4(vertex.rgb * UnpackRGBA(s.materialTint).rgb, base * s.pbrScales.w);
-    const float4 shaded = NativeEffectColor(texel, tint, s.featureIndex, s.materialFeatures & 1u);
-    m.emission = max(shaded.rgb * s.pbrScales.x, 0.0f);
-    if (m.blendCode == 1u) m.emission *= falloff;
-    if (Ambient.w < 0.5f && s.pbrFuzz.x > 0.0f)
-    {
-        if (s.pbrFuzz.y > 0.5f)
-            m.effectLighting = s.pbrFuzz.x;
-        else if (s.pbrFuzz.z > 0.5f)
-            m.emission *= lerp(1.0f.xxx, max(Ambient.rgb, 0.0f), s.pbrFuzz.x);
-    }
-    m.sheetOpacity = saturate(tint.a);
-    m.effectSoftDepth = s.pbrScales.z;
-    if (m.effectSoftDepth > 0.0f)
-    {
-        m.sheetOpacity = base;
-        m.effectProperty = s.pbrScales.w;
-        m.effectAlphaTest = s.translucencyAlpha >> 16u;
-        m.effectDiscard = NativeSoftDiscardEnabled(s, m.blendCode);
-        // A shader-visible texture index fits in 20 bits. Reserve zero for
-        // regular opacity, leaving 11 bits for the grayscale coordinate.
-        if ((s.materialFeatures & 2u) != 0u)
-            m.effectPaletteKey = 0x80000000u | (uint(round(saturate(texel.a) * 2047.0f)) << 20u) | s.featureIndex;
-    }
-    else if ((s.materialFeatures & 2u) != 0u)
-        m.sheetOpacity = NativeEffectPaletteAlpha(s.featureIndex, texel.a, m.sheetOpacity);
-    m.additiveEffect = (s.translucency & 255u) == 5u;
-    m.baseColor = 0.0f;
-    m.specular = 0.0f;
-}
-
 // Budget fallback for actors without an admitted extruded shell range.
 void ApplyActorFur(inout MaterialSample m, NativeGeometrySurface s, NativeUvTriangle tri,
     float2 uv, float2 dx, float2 dy, float3 view, float rayDistance, bool primary)
@@ -604,8 +536,7 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     float3 w;
     float4 chart;
     bool hasAttributes = false;
-    const bool generatedUV = s.materialKind == MaterialEffect && (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f);
-    if (indexed && ((s.flags & kGeometryHasUV) != 0u || generatedUV))
+    if (indexed && (s.flags & kGeometryHasUV) != 0u)
         hasAttributes = LoadAttributes(hit, s, indices, firstVertex, a, b, c, w, chart);
     if (!hasAttributes)
     {
@@ -618,22 +549,6 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
                 m.emission = s.landPbrScales[0].rgb;
             if (m.kind == MaterialWater)
                 ApplyWaterMaterial(m, s, worldPosition, hit.distance, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-            else if (m.kind == MaterialEffect)
-            {
-                m.blendCode = (s.translucencyAlpha >> 8u) & 255u;
-                if (s.pbrExtra.y > 0.5f || s.pbrScales.y > 0.5f)
-                {
-                    const float mask = s.pbrExtra.x > 0.5f ?
-                        NativeEffectAngularMask(s.pbrSubsurface, worldPosition - PositionAdjust.xyz, m.normal) : 1.0f;
-                    EvaluateNativeEffect(m, s, worldPosition, mask, float2(0, 0), float4(1, 1, 1, 1), 0.0f, 0.0f);
-                }
-                else
-                {
-                    m.blendCode = 0u;
-                    m.sheetOpacity = 0.0f;
-                    m.emission = 0.0f;
-                }
-            }
             else
             {
                 if ((s.translucency & 255u) == 6u)
@@ -681,22 +596,11 @@ MaterialSample EvaluateMaterial(PrimaryPayload hit, float3 view, float3 worldPos
     if (!posedModel && (s.flags & kGeometryHasNormal) != 0u && InterpolatedNormal(s, a, b, c, w, smoothNormal))
     {
         m.normal = dot(smoothNormal, m.geometricNormal) < 0.0f ? -smoothNormal : smoothNormal;
-        if (m.kind != MaterialEffect)
-        {
-            m.footprint.normalX = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.bx), smoothNormal, m.normal);
-            m.footprint.normalY = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.by), smoothNormal, m.normal);
-        }
+        m.footprint.normalX = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.bx), smoothNormal, m.normal);
+        m.footprint.normalY = NativeNeighborNormal(s, a, b, c, w, NativeChartDelta(chart, m.footprint.by), smoothNormal, m.normal);
     }
     const float3 projectionNormal = m.normal;
     float2 uv = (UnpackUV(a.x) * w.x + UnpackUV(b.x) * w.y + UnpackUV(c.x) * w.z) * s.uvTransform.xy + s.uvTransform.zw;
-    if (m.kind == MaterialEffect)
-    {
-        const float4 vertex = (s.flags & kGeometryHasColor) != 0u ?
-            UnpackRGBA(a.w) * w.x + UnpackRGBA(b.w) * w.y + UnpackRGBA(c.w) * w.z : 1.0f;
-        const float mask = NativeEffectMask(s, a, b, c, w, worldPosition, m.geometricNormal, edge1, edge2);
-        EvaluateNativeEffect(m, s, worldPosition, mask, uv, vertex, meshDx * s.uvTransform.xy, meshDy * s.uvTransform.xy);
-        return m;
-    }
     const bool tangentValid = !posedModel && (s.flags & (kGeometryHasTangent | kGeometryHasHandedness)) == (kGeometryHasTangent | kGeometryHasHandedness) &&
         all(((uint3(a.z, b.z, c.z) >> 24u) == 0u) | ((uint3(a.z, b.z, c.z) >> 24u) == 255u));
     float3 tangent = 0.0f, bitangent = 0.0f;

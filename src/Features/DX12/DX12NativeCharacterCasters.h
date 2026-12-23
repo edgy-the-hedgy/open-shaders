@@ -581,16 +581,6 @@ namespace DX12Native
 				property, skinTextures, actorMaterial, geometry);
 			if (part.material.kind == NativeMaterials::Kind::Water || NativeMaterials::IsTerrain(property))
 				return;
-			if (part.material.kind == NativeMaterials::Kind::Effect) {
-				if (alpha && alpha->GetAlphaTesting() && (flags & NativeGeometry::kGeometryHasUV)) {
-					part.alphaTest = true;
-					part.alphaComparison = (uint32_t(alpha->alphaFlags) >> 10u) & 7u;
-					part.alphaThreshold = float(alpha->alphaThreshold) / 255.f;
-					part.vertexAlpha = (flags & NativeGeometry::kGeometryHasColor) != 0;
-					part.materialAlpha = float(part.material.translucencyAlpha) / 255.f * part.material.pbr.scales[3];
-				}
-				return;
-			}
 			if (!coverage || part.material.diffusePath.empty())
 				return;
 			part.alphaTest = true;
@@ -2370,8 +2360,7 @@ namespace DX12Native
 							for (uint32_t axis = 0; axis < 3; ++axis)
 								packed |= uint32_t(std::clamp(delta[axis] / len * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) << (axis * 8u);
 						}
-					} else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
-						part.material.kind != NativeMaterials::Kind::Effect) {
+					} else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal)) {
 						for (uint32_t j = 0; j < part.vertexCount; ++j)
 							attributes[part.firstVertex + j].tangent = 127u << 24u;
 					}
@@ -2673,8 +2662,7 @@ namespace DX12Native
 			}
 			std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
 			instances.reserve(work.inputs.size() + kActorGroupCount);
-			// Effect draws can reach the mover queue before scene-owner classification.
-			// Only suppress objects actually present in a submitted actor BLAS.
+			// A mover can join an actor between observation and submission.
 			std::unordered_set<uintptr_t> actorObjects;
 			uint32_t duplicateMovers = 0;
 			for (const auto& actor : { npc, player, worldBody }) {

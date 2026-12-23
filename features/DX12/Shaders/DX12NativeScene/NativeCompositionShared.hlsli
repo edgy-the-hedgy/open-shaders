@@ -34,8 +34,8 @@ bool SampleSourceDiffuse(NativeGeometrySurface surface, float2 uv, out float4 sa
     return SampleSourceDiffuseLevel(surface, uv, 0.0f, sampleColor);
 }
 
-// Effect palette coordinates follow Effect.hlsl. A pending palette keeps
-// the original texture visible until both native descriptors are resident.
+// Actor membranes use Effect.hlsl palette coordinates and retain the original
+// texture until the palette is resident.
 float4 NativeEffectColor(float4 texel, float4 tint, uint palette, uint flags)
 {
     float4 value = texel * tint;

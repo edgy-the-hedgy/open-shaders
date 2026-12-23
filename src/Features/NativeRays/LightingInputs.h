@@ -9,6 +9,7 @@
 #include "RadianceCachePolicy.h"
 
 namespace NativeLLF { struct Frame; }
+namespace NativeComposite { struct EffectLayer; }
 
 namespace NativeRays
 {
@@ -25,43 +26,6 @@ namespace NativeRays
 		std::array<std::string, 7> textures; // Main and alternate snow maps, then elevation.
 		float summerHeight = 20000, winterHeight = -20000, snowSpeed = 1, meltSpeed = 1;
 		unsigned summerMonth = 6, winterMonth = 0;
-	};
-
-	struct Particle
-	{
-		std::array<float, 4> positionRadius{}, color{};
-		float angle = 0.f;
-		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
-	};
-	// Render-thread snapshots. No Ni pointers survive particle capture.
-	struct ParticleStripPoint
-	{
-		std::array<float, 4> positionRadius{}, color{};
-		float along = 0.f;
-		std::array<float, 3> halfEdge{}; // Validated world-space cross-section, zero when unavailable.
-	};
-	struct ParticleStrip
-	{
-		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
-		std::vector<ParticleStripPoint> points;
-	};
-	struct ParticleEmitter
-	{
-		std::string texture, palette;
-		std::array<float, 4> uvTransform{ 1, 1, 0, 0 };
-		float aspect = 1.f, softDepth = 0.f;
-		uint32_t alphaTest = 0;
-		uint32_t paletteFlags = 0, clampMode = 0;
-		bool textureless = false, distortion = false;
-		uint32_t blendCode = 0;
-		std::vector<Particle> particles;
-		std::vector<ParticleStrip> strips;
-	};
-	struct ParticleFrame
-	{
-		static constexpr uint32_t MaxParticles = 8192;
-		uint32_t frame = UINT32_MAX, scope = 0, count = 0;
-		std::vector<ParticleEmitter> emitters;
 	};
 
 	struct SkyDome
@@ -130,7 +94,7 @@ namespace NativeRays
 	struct LightingInputs
 	{
 		std::shared_ptr<const NativeLLF::Frame> inventory;
-		std::shared_ptr<const ParticleFrame> particles;
+		std::shared_ptr<const NativeComposite::EffectLayer> effects;
 		std::array<float, 4> sunDirection{ 0, 0, 1, 0 };
 		std::array<float, 4> sunColor{};
 		std::array<float, 4> ambient{ 0.035f, 0.035f, 0.035f, 0 };

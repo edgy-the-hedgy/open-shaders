@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NativeCompositeTypes.h"
+#include "BaselineEffects.h"
 
 #include <array>
 #include <cstddef>
@@ -73,6 +74,8 @@ namespace NativeComposite
 	class Composite
 	{
 	public:
+		BaselineEffects effects;
+
 		/** @brief Consumes compatible diagnostic color before upscaling and frame-generation input capture. */
 		bool Execute(uint64_t cameraRevision = 0, bool allowDiagnostic = false, bool preferNativeUpscale = false, bool captureFrameGeneration = false);
 		// Refresh the resource epoch before camera-dependent producers publish.

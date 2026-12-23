@@ -98,7 +98,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeMeshParallaxMarch.hlsli"
                 "${_native_common_dir}/NativeParallaxStability.hlsli"
             )
-        elseif(_name MATCHES "^(DiffuseNativeSkinHorizontal|CompositeNativeLighting|CompositeNativeParticles|MeterNativeExposure|ApplyNativeExposure)$")
+        elseif(_name MATCHES "^(DiffuseNativeSkinHorizontal|CompositeNativeLighting|CompositeBaselineEffects|MeterNativeExposure|ApplyNativeExposure)$")
             set(_source_name "NativeComposite")
             set(_entry -E ${_name})
             set(_contracts

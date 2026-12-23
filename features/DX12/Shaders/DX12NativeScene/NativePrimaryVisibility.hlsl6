@@ -309,82 +309,6 @@ bool InterpolatedNormal(NativeGeometrySurface surface, uint4 a, uint4 b, uint4 c
     return all(isfinite(normal));
 }
 
-// The per-draw projected UV basis only exists in the engine's vertex constants.
-// Use the live mesh bound as a projector and keep wrapping in material space.
-float2 NativeEffectProjection(float3 relative, float3 normal, bool planar)
-{
-    if (!planar)
-    {
-        float angle = dot(relative.xy, relative.xy) > 1e-10f ? atan2(relative.x, relative.y) : 0.0f;
-        return float2(abs(angle) * 0.318309886f, 0.5f + relative.z);
-    }
-    const float3 n = abs(normal);
-    return 0.5f + (n.z >= max(n.x, n.y) ? relative.xy : (n.y > n.x ? relative.xz : relative.yz));
-}
-
-float NativeEffectAngularMask(float4 curve, float3 relative, float3 normal)
-{
-    const float d2 = dot(relative, relative);
-    if (!isfinite(d2) || d2 < 1e-12f) return 0.0f;
-    const float cosine = saturate(abs(dot(relative, normal)) * rsqrt(d2));
-    const float width = curve.y - curve.x;
-    const float phase = abs(width) > 1e-5f ? saturate((cosine - curve.x) / width) : step(curve.x, cosine);
-    return saturate(lerp(curve.z, curve.w, phase * phase * (3.0f - 2.0f * phase)));
-}
-
-float NativeEffectVertexMask(NativeGeometrySurface s, uint4 vertex, float3 relative, float3 geometric)
-{
-    float3 normal;
-    if ((s.flags & kGeometryHasNormal) == 0u ||
-        !InterpolatedNormal(s, vertex, vertex, vertex, float3(1, 0, 0), normal))
-        normal = geometric;
-    return NativeEffectAngularMask(s.pbrSubsurface, relative, normal);
-}
-
-float NativeEffectMask(NativeGeometrySurface s, uint4 a, uint4 b, uint4 c, float3 weights,
-    float3 position, float3 geometric, float3 edge1, float3 edge2)
-{
-    // Effect.hlsl stores the original U in TexCoord0.z before projection.
-    if (s.pbrExtra.y > 0.5f && (s.flags & (kGeometryHasNormal | kGeometryHasUV)) == kGeometryHasUV)
-        return saturate(dot(float3(UnpackUV(a.x).x, UnpackUV(b.x).x, UnpackUV(c.x).x), weights));
-    if (s.pbrExtra.x < 0.5f) return 1.0f;
-    const float3 relative = position - PositionAdjust.xyz;
-    if ((s.flags & kGeometryAlphaBaked) != 0u)
-        return NativeEffectAngularMask(s.pbrSubsurface, relative, geometric);
-    // The raster VS evaluates the curve at the three vertices. Evaluating it
-    // at a ray hit can create a bright lobe in the middle of a large card.
-    const float3 v0 = relative - weights.y * edge1 - weights.z * edge2;
-    return dot(weights, float3(NativeEffectVertexMask(s, a, v0, geometric),
-        NativeEffectVertexMask(s, b, v0 + edge1, geometric),
-        NativeEffectVertexMask(s, c, v0 + edge2, geometric)));
-}
-
-float NativeEffectBaseAlpha(NativeGeometrySurface s, float texelAlpha, float vertexAlpha, float mask)
-{
-    const float source = (s.materialFeatures & 2u) != 0u ? 1.0f : texelAlpha;
-    return source * mask * (s.pbrExtra.w > 0.5f ? vertexAlpha : 1.0f) *
-        (float(s.translucencyAlpha & 255u) / 255.0f);
-}
-
-float NativeEffectPaletteAlpha(uint palette, float u, float opacity)
-{
-    NativeGeometrySurface lookup = (NativeGeometrySurface)0;
-    lookup.materialIndex = palette;
-    float4 value;
-    return SampleSourceDiffuse(lookup, float2(u, opacity), value) ? saturate(value.a) : 0.0f;
-}
-
-bool NativeMultiplyBlend(uint blend)
-{
-    // DEST_COLOR/ZERO, ZERO/SRC_COLOR and DEST_COLOR/SRC_COLOR.
-    return blend == 0x15u || blend == 0x22u || blend == 0x25u;
-}
-
-bool NativeSoftDiscardEnabled(NativeGeometrySurface s, uint blend)
-{
-    return s.pbrScales.z > 0.0f && !(s.pbrExtra.x > 0.5f && NativeMultiplyBlend(blend));
-}
-
 #ifndef NATIVE_LIGHTING_COMPUTE
 [shader("anyhit")]
 void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttributes attributes)
@@ -395,30 +319,14 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         return;
     // The final destination query bypasses extra blended sheets but still
     // tests foliage, hair and other cutouts. Closest-hit writes the real index.
-    if (payload.primitive == 1u && part.surface.translucency != 0u &&
-        (part.alphaTest == 0u || part.surface.materialKind == 11u))
-    {
-        IgnoreHit();
-        return;
-    }
-    if (part.surface.translucency != 0u && part.alphaTest == 0u && (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0u)
+    if (part.surface.translucency != 0u && part.alphaTest == 0u &&
+        (payload.primitive == 1u || (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0u))
     {
         IgnoreHit();
         return;
     }
     const bool fur = (part.surface.flags & kGeometryFurShell) != 0u;
-    const uint effectBlend = (part.surface.translucencyAlpha >> 8u) & 255u;
-    const bool effectCard = part.surface.materialKind == 11u;
-    if (part.alphaTest == 0u && !fur && !effectCard) return;
-    if (effectCard && (part.surface.materialFeatures & 3u) != 0u)
-    {
-        // A grayscale source is an index, never a substitute for its palette.
-        if (!NativeTextureReady(part.surface.featureIndex))
-        {
-            IgnoreHit();
-            return;
-        }
-    }
+    if (part.alphaTest == 0u && !fur) return;
     const uint2 bary = uint2(round(saturate(attributes.barycentrics) * 65535.0f));
     PrimaryPayload candidate = { InstanceIndex() | kPrimaryDynamicSurfaceBit, PrimitiveIndex(), bary.x | (bary.y << 16u), RayTCurrent() };
     // The part was already found for the coverage and terminal-ray rules.
@@ -427,18 +335,16 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
     uint4 a, b, c;
     float3 weights;
     float4 chart;
-    const bool projected = effectCard && surface.pbrExtra.y > 0.5f;
-    const bool textureless = effectCard && surface.pbrScales.y > 0.5f;
     bool readable = LoadTriangleIndices(surface, candidate.primitive - part.firstPrimitive, part.indexBuffer,
-        projected || textureless ? 0u : kGeometryHasUV, indices);
+        kGeometryHasUV, indices);
     if (readable)
         readable = LoadAttributes(candidate, surface, indices, part.firstVertex, a, b, c, weights, chart);
     if (!readable)
     {
-        if (fur || (effectCard && !projected && !textureless)) IgnoreHit();
+        if (fur) IgnoreHit();
         return;
     }
-    float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
+    const float2 uv = (UnpackUV(a.x) * weights.x + UnpackUV(b.x) * weights.y +
         UnpackUV(c.x) * weights.z) * surface.uvTransform.xy + surface.uvTransform.zw;
     if (fur)
     {
@@ -450,51 +356,10 @@ void PrimaryAnyHit(inout PrimaryPayload payload, BuiltInTriangleIntersectionAttr
         }
         if (part.alphaTest == 0u) return;
     }
-    float mask = 1.0f;
-    if (effectCard && (projected || surface.pbrExtra.x > 0.5f))
+    float4 texel;
+    if (!SampleSourceDiffuse(surface, uv, texel))
     {
-        const float3 position = WorldRayOrigin() + WorldRayDirection() * candidate.distance;
-        float3 normal, edge1, edge2;
-        if (!GeometricFrame(surface, indices, normal, edge1, edge2)) return;
-        mask = NativeEffectMask(surface, a, b, c, weights, position, normal, edge1, edge2);
-        if (projected)
-        {
-            const bool planar = (surface.flags & kGeometryHasNormal) != 0u;
-            float3 smoothNormal;
-            if (planar && InterpolatedNormal(surface, a, b, c, weights, smoothNormal)) normal = smoothNormal;
-            const float3 relative = (position - surface.pbrCoat.xyz) * surface.pbrCoat.w;
-            uv = NativeEffectProjection(relative, normal, planar) * surface.uvTransform.xy + surface.uvTransform.zw;
-        }
-    }
-    float4 texel = 1.0f;
-    if (!textureless)
-    {
-        if (!SampleSourceDiffuse(surface, uv, texel))
-        {
-            if (fur || effectCard) IgnoreHit();
-            return;
-        }
-    }
-    if (effectCard)
-    {
-        const float vertex = (surface.flags & kGeometryHasColor) != 0u ?
-            dot(float3(UnpackRGBA(a.w).a, UnpackRGBA(b.w).a, UnpackRGBA(c.w).a), weights) : 1.0f;
-        const float base = NativeEffectBaseAlpha(surface, texel.a, vertex, mask);
-        const bool paletteAlpha = (surface.materialFeatures & 2u) != 0u;
-        float alpha = base * surface.pbrScales.w;
-        // A soft palette's final lookup depends on the opaque destination.
-        // Only reject coverage here when fading cannot bring it back.
-        const bool deferred = surface.pbrScales.z > 0.0f &&
-            (RayFlags() & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) == 0u;
-        if (paletteAlpha && !deferred)
-            alpha = NativeEffectPaletteAlpha(surface.featureIndex, texel.a, alpha);
-        const bool alphaBlend = effectBlend == 0u || effectBlend == 0x77u || effectBlend == 7u;
-        const bool emptyAdd = effectBlend == 1u &&
-            (mask <= 0.0f || ((surface.materialFeatures & 1u) == 0u && all(texel.rgb == 0.0f)));
-        if (emptyAdd || (alphaBlend && (!deferred || !paletteAlpha) && alpha <= 0.0f) ||
-            (NativeSoftDiscardEnabled(surface, effectBlend) && base < 0.003f) ||
-            (!deferred && part.alphaTest != 0u && !NativeAlphaPass(alpha, part.alphaThreshold, part.alphaTest >> 1u)))
-            IgnoreHit();
+        if (fur) IgnoreHit();
         return;
     }
     const float vertexAlpha = part.vertexAlpha != 0u
@@ -652,18 +517,10 @@ void PrimaryRayGen()
     if ((GuideFlags & kNativeAmdCacheEnabled) != 0u)
         AmdPixelMapping.Store((pixel.x + pixel.y * Size.x) * 20u, 0xffffffffu);
     MarkCachePixel(pixel, float3(0.035f, 0.035f, 0.035f));
-    PrimaryPayload guideHit;
-    float effectCoverage;
-    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel, guideHit, effectCoverage);
+    const NativeRadiance radiance = EvaluateNativeRadiance(payload, ray, pixel);
     float2 rrDepth;
-    float3 guides = WriteUpscaleGuides(pixel, guideHit, ray, rrDepth);
-    if (effectCoverage >= 0.0f)
-    {
-        guides.z = max(guides.z, effectCoverage);
-        UpscaleReactive[pixel] = guides.z;
-        UpscaleComposition[pixel] = effectCoverage;
-    }
-    else if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
+    float3 guides = WriteUpscaleGuides(pixel, payload, ray, rrDepth);
+    if (radiance.blendCode != 0u || radiance.opticalTransmission > 0.0f || any(radiance.transmittedWeight > 0.0f))
     {
         // Primary depth cannot describe the refracted background.
         guides.z = 1.0f;

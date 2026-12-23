@@ -10,16 +10,16 @@ namespace NativeComposite
 	// They never invoke traversal, update reconstruction history or train caches.
 	class ComputePasses
 	{
-		winrt::com_ptr<ID3D12PipelineState> lighting, particles, meter, apply, skinHorizontal;
+		winrt::com_ptr<ID3D12PipelineState> lighting, effects, meter, apply, skinHorizontal;
 
 	public:
 		static constexpr uint32_t Count = 5;
 
 		void InitializePass(ID3D12Device* device, ID3D12RootSignature* signature, uint64_t rootHash, size_t limit, uint32_t index)
 		{
-			constexpr const char* files[]{ "CompositeNativeLighting.dxil", "CompositeNativeParticles.dxil",
+			constexpr const char* files[]{ "CompositeNativeLighting.dxil", "CompositeBaselineEffects.dxil",
 				"MeterNativeExposure.dxil", "ApplyNativeExposure.dxil", "DiffuseNativeSkinHorizontal.dxil" };
-			winrt::com_ptr<ID3D12PipelineState>* passes[]{ &lighting, &particles, &meter, &apply, &skinHorizontal };
+			winrt::com_ptr<ID3D12PipelineState>* passes[]{ &lighting, &effects, &meter, &apply, &skinHorizontal };
 			static_assert(std::size(files) == Count && std::size(passes) == Count);
 			if (index >= Count)
 				throw std::out_of_range("NativeComposite pass");
@@ -41,11 +41,11 @@ namespace NativeComposite
 			commands->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 		}
 
-		bool HasParticles() const { return bool(particles); }
+		bool HasEffects() const { return bool(effects); }
 		bool HasExposure() const { return meter && apply; }
 
 		void Record(ID3D12GraphicsCommandList* commands, uint32_t width, uint32_t height,
-			bool drawParticles, bool adapt, bool alreadyMetered) const
+			bool drawEffects, bool adapt, bool alreadyMetered) const
 		{
 			const auto dispatch = [&](ID3D12PipelineState* pass, bool singleGroup) {
 				const auto order = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
@@ -53,8 +53,8 @@ namespace NativeComposite
 				commands->SetPipelineState(pass);
 				commands->Dispatch(singleGroup ? 1u : (width + 7u) / 8u, singleGroup ? 1u : (height + 7u) / 8u, 1u);
 			};
-			if (drawParticles && HasParticles())
-				dispatch(particles.get(), false);
+			if (drawEffects && HasEffects())
+				dispatch(effects.get(), false);
 			if (adapt && HasExposure()) {
 				if (!alreadyMetered)
 					dispatch(meter.get(), true);

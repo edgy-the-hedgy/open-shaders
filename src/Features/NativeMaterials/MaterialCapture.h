@@ -2,15 +2,12 @@
 
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "CharacterMaterialCapture.h"
-#include "Utils/ExternalEmittance.h"
 #include "Terrain.h"
 #include "../SnowCover.h"
 #include "../Skylighting.h"
 #include "../ExtendedTranslucency.h"
 #include "../LODBlending.h"
 #include "RE/B/BSLightingShaderProperty.h"
-#include "RE/B/BSEffectShaderProperty.h"
-#include "RE/B/BSEffectShaderMaterial.h"
 #include "TruePBR.h"
 #include "RE/N/NiFloatsExtraData.h"
 #include "RE/N/NiAlphaProperty.h"
@@ -49,11 +46,6 @@ namespace NativeMaterials
 	{
 		const auto* rtti = property ? property->GetRTTI() : nullptr;
 		return rtti && rtti->GetName() && std::string_view(rtti->GetName()) == "BSWaterShaderProperty";
-	}
-
-	inline bool IsEffectProperty(const RE::BSShaderProperty* property)
-	{
-		return property && property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get();
 	}
 
 	// Zero denotes no hardware blend. Pack both NiAlphaProperty factors
@@ -113,120 +105,6 @@ namespace NativeMaterials
 			return layer;
 		}
 		return {};
-	}
-
-	// Capture the original effect asset and authored tint, rather than a DX11 render target.
-	inline NativeGeometry::MaterialSource CaptureEffectMaterial(const RE::BSShaderProperty* property, const RE::BSGeometry* geometry)
-	{
-		NativeGeometry::MaterialSource result;
-		result.kind = Kind::Effect;
-		const auto* effect = static_cast<const RE::BSEffectShaderProperty*>(property);
-		auto material = const_cast<RE::BSEffectShaderProperty*>(effect)->GetMaterial();
-		if (!material)
-			return result;
-		result.diffusePath = Util::NormalizeTexturePath(material->sourceTexturePath.c_str());
-		if (!Util::IsValidTexturePath(result.diffusePath))
-			result.diffusePath.clear();
-		using EffectFlag = RE::BSShaderProperty::EShaderPropertyFlag;
-		if (property->flags.any(EffectFlag::kGrayscaleToPaletteColor)) result.features |= 1u;
-		if (property->flags.any(EffectFlag::kGrayscaleToPaletteAlpha)) result.features |= 2u;
-		if (result.features) {
-			auto palette = material->greyscaleTexturePath.empty() ? std::string{} : Util::NormalizeTexturePath(material->greyscaleTexturePath.c_str());
-			if (!Util::IsValidTexturePath(palette) && material->greyscaleTexture && material->greyscaleTexture->name.c_str())
-				palette = Util::NormalizeTexturePath(material->greyscaleTexture->name.c_str());
-			if (Util::IsValidTexturePath(palette) && !palette.starts_with(NativeTextures::kDummyPrefix))
-				result.featurePath = std::move(palette);
-			else if (material->greyscaleTexturePath.empty() && !material->greyscaleTexture)
-				result.features = 0u;  // No palette was authored. The source is ordinary color.
-		}
-		// The palette bits remain isolated in features so ordinary effects retain
-		// their color sampling mode. The effect-only PBR lanes carry falloff,
-		// projection and vertex-selection data without adding any GPU buffers.
-		result.clampMode = EffectAddressMode(material->effectClampMode);
-		const bool projected = property->flags.any(EffectFlag::kProjectedUV);
-		const bool falloff = property->flags.any(EffectFlag::kFalloff);
-		result.pbr.subsurface = { material->falloffStartAngle, material->falloffStopAngle,
-			material->falloffStartOpacity, material->falloffStopOpacity };
-		const bool validFalloff = falloff && std::ranges::all_of(result.pbr.subsurface, [](float x) { return std::isfinite(x); });
-		if (!validFalloff) result.pbr.subsurface = { 0.f, 1.f, 1.f, 1.f };
-		result.pbr.extra = { validFalloff ? 1.f : 0.f, 0.f,
-			!projected && property->flags.any(EffectFlag::kVertexColors) ? 1.f : 0.f,
-			!projected && property->flags.any(EffectFlag::kVertexColors, EffectFlag::kVertexAlpha) ? 1.f : 0.f };
-		// Effect.hlsl uses the distance from the card to opaque scene depth.
-		// Effects do not use the third PBR scale, so keep the surface ABI intact.
-		result.pbr.scales[2] = property->flags.any(EffectFlag::kSoftEffect) &&
-			std::isfinite(material->softFalloffDepth) && material->softFalloffDepth > 0.f ?
-			std::min(material->softFalloffDepth, 65504.f) : 0.f;
-		if (projected && geometry) {
-			const auto& bound = geometry->worldBound;
-			if (std::isfinite(bound.radius) && bound.radius > 0.f && std::isfinite(bound.center.x) &&
-				std::isfinite(bound.center.y) && std::isfinite(bound.center.z)) {
-				result.pbr.coat = { bound.center.x, bound.center.y, bound.center.z, 0.5f / bound.radius };
-				result.pbr.extra[1] = 1.f;
-			}
-		}
-		// Preserve the distinction between an untextured effect and a missing asset.
-		result.pbr.scales[1] = material->sourceTexturePath.empty() && !material->sourceTexture ? 1.f : 0.f;
-		if (result.diffusePath.empty() && material->sourceTexture && material->sourceTexture->name.c_str()) {
-			auto path = Util::NormalizeTexturePath(material->sourceTexture->name.c_str());
-			if (Util::IsValidTexturePath(path) && !path.starts_with(NativeTextures::kDummyPrefix))
-				result.diffusePath = std::move(path);
-		}
-		result.uvTransform = { material->texCoordScale[0].x, material->texCoordScale[0].y,
-			material->texCoordOffset[0].x, material->texCoordOffset[0].y };
-		if (!std::ranges::all_of(result.uvTransform, [](float x) { return std::isfinite(x); }))
-			result.uvTransform = { 1.f, 1.f, 0.f, 0.f };
-		result.tint = { material->baseColor.red, material->baseColor.green, material->baseColor.blue };
-		// Mirror the raster pass rule while the placement is still available.
-		// An explicit ExtraEmittanceSource keeps its own color.
-		const bool suppressWeather = geometry && ExternalEmittance::ShouldSuppress(property, geometry);
-		const bool sceneLit = property->flags.any(EffectFlag::kEffectLighting) &&
-			(!property->flags.any(EffectFlag::kExternalEmittance) || suppressWeather);
-		// Same lighting influence byte as NativeParticleImport. Effects have
-		// no fuzz lobe, so these lanes remain local to the effect material.
-		result.pbr.fuzz = { float(material->unk81) / 255.f, sceneLit ? 1.f : 0.f, suppressWeather ? 1.f : 0.f, 0.f };
-		if (auto emittance = effect->emittanceColor; emittance && !suppressWeather) {
-			result.tint[0] *= emittance->red;
-			result.tint[1] *= emittance->green;
-			result.tint[2] *= emittance->blue;
-		}
-		// The material ABI stores tint as UNORM; keep HDR emittance in the
-		// floating-point scale instead of clipping the hue or intensity.
-		for (auto& channel : result.tint)
-			channel = std::isfinite(channel) ? std::max(channel, 0.f) : 0.f;
-		const float tintScale = std::max({ 1.f, result.tint[0], result.tint[1], result.tint[2] });
-		for (auto& channel : result.tint)
-			channel /= tintScale;
-		result.pbr.scales[0] = tintScale * (std::isfinite(material->baseColorScale) ? std::max(material->baseColorScale, 0.f) : 1.f);
-		result.translucencyAlpha = uint32_t(std::clamp(std::isfinite(material->baseColor.alpha) ? material->baseColor.alpha : 1.f, 0.f, 1.f) * 255.f + 0.5f);
-		// Effect.hlsl applies PropertyColor.w after the soft discard and before
-		// the alpha palette. Keep it separate from BaseColor.a in the effect ABI.
-		result.pbr.scales[3] = std::isfinite(property->alpha) ? std::clamp(property->alpha, 0.f, 1.f) : 1.f;
-		result.translucency = 4u;
-		if (geometry) {
-			const auto& runtime = geometry->GetGeometryRuntimeData();
-			auto* alphaProperty = runtime.alphaProperty && runtime.alphaProperty->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() ?
-				static_cast<RE::NiAlphaProperty*>(runtime.alphaProperty.get()) : nullptr;
-			result.blendCode = BlendCode(alphaProperty);
-			if (alphaProperty && alphaProperty->GetAlphaBlending() &&
-				alphaProperty->GetDestBlendMode() == RE::NiAlphaProperty::AlphaFunction::kOne)
-				result.translucency = 5u;
-		}
-		uint64_t hash = 14695981039346656037ull;
-		const auto add = [&](uint32_t value) { hash = (hash ^ value) * 1099511628211ull; };
-		for (unsigned char ch : result.diffusePath) add(ch);
-		for (unsigned char ch : result.featurePath) add(ch);
-		for (float uv : result.uvTransform) add(std::bit_cast<uint32_t>(uv));
-		add(result.features);
-		for (float tint : result.tint) add(std::bit_cast<uint32_t>(tint));
-		add(result.clampMode);
-		for (const auto* values : { &result.pbr.scales, &result.pbr.subsurface, &result.pbr.coat, &result.pbr.fuzz, &result.pbr.extra })
-			for (float value : *values) add(std::bit_cast<uint32_t>(value));
-		add(result.translucency);
-		add(result.translucencyAlpha);
-		add(result.blendCode);
-		result.identity = hash;
-		return result;
 	}
 
 	// Reuse the material parameter block for water (disjoint from lighting PBR).
@@ -349,8 +227,6 @@ namespace NativeMaterials
 		const RE::BSShaderProperty* property = nullptr, RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, const RE::BSGeometry* geometry = nullptr)
 	{
 		NativeGeometry::MaterialSource result;
-		if (IsEffectProperty(property))
-			return CaptureEffectMaterial(property, geometry);
 		if (IsWaterProperty(property)) {
 			result.kind = Kind::Water;
 			// Optical defaults are independent of texture residency. The water property
@@ -361,7 +237,7 @@ namespace NativeMaterials
 			if (flags.any(WaterFlag::kBlendNormals)) result.features |= kWaterBlendNormals;
 			if (flags.any(WaterFlag::kVertexUV)) result.features |= kWaterVertexUV;
 			result.identity = 0x5741544552ull ^ result.features;
-			if (material)
+			if (material && material->GetType() == RE::BSShaderMaterial::Type::kWater)
 				CaptureWaterProfile(result, *static_cast<const RE::BSWaterShaderMaterial*>(material));
 			return result;
 		}
@@ -648,7 +524,7 @@ namespace NativeMaterials
 				result.feature2Path = authoredOrLive(7u, lighting.specularBackLightingTexture);
 		}
 		if (actorMaterial && !result.diffusePath.empty() && result.kind != Kind::Eye &&
-			result.kind != Kind::Landscape && result.kind != Kind::Water && result.kind != Kind::Effect)
+			result.kind != Kind::Landscape && result.kind != Kind::Water)
 			result.fur = FindNativeFur(result.diffusePath, skinMaterial);
 		if (property && !terrain)
 			result.features |= WinterMaterialFeatures(uint64_t(property->flags.underlying()), property->flags.any(Flag::kProjectedUV), actorMaterial);

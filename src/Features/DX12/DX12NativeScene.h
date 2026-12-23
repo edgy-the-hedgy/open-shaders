@@ -14,11 +14,9 @@
 #include <array>
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include "../NativeRays/LightingInputs.h"
 #include "../NativeRays/SkyDome.h"
 #include <vector>
@@ -102,6 +100,8 @@ struct DX12NativeScene final
 	void PublishPrimaryDiagnostic(const DX12Native::NativeCameraSnapshot& camera, NativeComposite::Composite& composite);
 	uint32_t EffectivePrimaryMode() const;
 	bool WantsPrimaryDiagnostic() const;
+	/** @brief Devices for the baseline effect layer while rendering a native world frame. */
+	const GraphicsBackend* EffectBackend() const;
 	void ResetPrimaryDiagnostic() { primaryVisibility.Reset(); }
 	/** @brief Reports whether the native frame is ready for dispatch. */
 	bool IsNativeFrameReady() const;
@@ -138,10 +138,6 @@ private:
 	bool requestWinter = false;
 	NativeRays::WinterInputs nativeWinter;
 	std::shared_ptr<const NativeRays::WaterFlowGrid> nativeFlow;
-	std::mutex particleMutex;
-	NativeRays::ParticleFrame particleFrame;
-	std::unordered_set<uintptr_t> capturedEmitters;
-	void CaptureParticles(RE::BSGeometry& geometry, uint32_t frame);
 	uint32_t primaryDiagnosticMode = 0;
 	bool EnsureGeometryBackend();
 	std::atomic<std::shared_ptr<const std::string>> backendFailure;

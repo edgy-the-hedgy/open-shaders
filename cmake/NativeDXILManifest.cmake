@@ -14,7 +14,7 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     UpdateNativeWeather
     DiffuseNativeSkinHorizontal
     CompositeNativeLighting
-    CompositeNativeParticles
+    CompositeBaselineEffects
     MeterNativeExposure
     ApplyNativeExposure
     NativeUIVS

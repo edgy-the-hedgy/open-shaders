@@ -30,6 +30,7 @@
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
 #include "Features/LightLimitFix.h"
+#include "Features/NativeComposite/BaselineEffects.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
 #include "Features/RainRefraction.h"
@@ -154,8 +155,20 @@ namespace
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* context, Args... args)
 		{
-			if (!SuppressNativeRasterSubmission() || context != globals::d3d::context)
-				func(context, args...);
+			if (context == globals::d3d::context) {
+				if (SuppressNativeRasterSubmission())
+					return;
+				const auto* state = globals::state;
+				if (nativeAuxiliaryRasterPass == Hooks::NativeAuxiliaryRasterPass::None && state && state->currentShader) {
+					const auto type = state->currentShader->shaderType.get();
+					if (type == RE::BSShader::Type::Effect || type == RE::BSShader::Type::Particle) {
+						NativeComposite::BaselineEffects::Draw effects(context);
+						func(context, args...);
+						return;
+					}
+				}
+			}
+			func(context, args...);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};

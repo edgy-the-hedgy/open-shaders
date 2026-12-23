@@ -358,13 +358,6 @@ float3 EvaluateDryBRDF(MaterialSample m, float3 view, float3 light, out float3 d
 
 float3 EvaluateBRDF(MaterialSample m, float3 view, float3 light, out float3 diffuseLobe)
 {
-    // Effect.hlsl uses half the incident local light, independent of the
-    // orientation of the plane used to draw the volume.
-    if (m.kind == MaterialEffect)
-    {
-        diffuseLobe = 0.5f;
-        return diffuseLobe;
-    }
     const float3 dry = EvaluateDryBRDF(m, view, light, diffuseLobe);
     if ((m.film.roughness >= 1.0f && m.dropWeight <= 0.0f) || dot(view + light, view + light) < 1e-8f)
         return dry;
@@ -810,13 +803,6 @@ float3 DirectLighting(MaterialSample m, float3 p, float3 view, bool shadows)
     return DirectLightingLobes(m, p, view, shadows, diffuse, 3u);
 }
 
-float3 LitInteriorEffect(MaterialSample m, float3 direct)
-{
-    const float3 illumination = max(Ambient.rgb + direct, 0.0f);
-    const float authored = NativeMultiplyBlend(m.blendCode) ? 1.0f : saturate(dot(illumination, float3(0.2126f, 0.7152f, 0.0722f)));
-    return m.emission * lerp(authored.xxx, illumination, m.effectLighting);
-}
-
 // A straight continuation must keep the original pixel ray. A normal offset
 // shifts the background laterally at grazing angles, especially through hair.
 float NextLayerT(float t)
@@ -918,55 +904,15 @@ bool QueueAmdSample(PrimaryPayload hit, MaterialSample m, float3 q, float3 direc
     return true;
 }
 
-// T is absolute along the original normalized ray. Project the separation
-// onto view depth, as the raster soft-effect shader does with scene depth.
-float NativeEffectFade(float softDepth, float t, float opaqueT, float3 direction)
-{
-    if (softDepth <= 0.0f || opaqueT < 0.0f) return 1.0f;
-    const float viewScale = abs(mul(ViewProjection, float4(direction, 0.0f)).w);
-    return saturate((opaqueT - t) * (viewScale > 1e-6f ? viewScale : 1.0f) / softDepth);
-}
-
-// Effect.hlsl fades and clips the base mask before applying the live
-// property and indexing the grayscale palette. Scaling the palette output
-// instead can leave a bright card at the intersection with opaque geometry.
-void ResolveSoftEffect(float fade, bool clipBase, float propertyAlpha, uint paletteKey, uint alphaTest,
-    inout float3 source, inout float opacity, inout uint blend)
-{
-    opacity *= fade;
-    bool clipped = clipBase && opacity < 0.003f;
-    if (!clipped)
-    {
-        opacity *= propertyAlpha;
-        if (paletteKey != 0u)
-            opacity = NativeEffectPaletteAlpha(paletteKey & 0xfffffu, float((paletteKey >> 20u) & 2047u) / 2047.0f, opacity);
-        clipped = !NativeAlphaPass(opacity, float(alphaTest & 255u) / 255.0f, (alphaTest >> 8u) & 7u);
-    }
-    if (clipped)
-    {
-        // Even ONE/ONE or ONE/ZERO must leave the entire destination intact.
-        source = 0.0f;
-        opacity = 0.0f;
-        blend = 0x77u;
-        return;
-    }
-    if (blend == 1u) source *= fade;
-}
-
 float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, float startDistance, bool cameraContinuation, bool diffuseGather,
-    uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance, out PrimaryPayload backdrop)
+    uint2 pixel, bool cacheGather, out DiffuseTraining training, out float distance)
 {
-    backdrop.surface = kPrimaryUnavailableSurface;
-    backdrop.primitive = 0u;
-    backdrop.barycentrics = 0u;
-    backdrop.distance = -1.0f;
     training = (DiffuseTraining)0;
     const float3 direction = ray.Direction;
     // Only transparent hits need deferred evaluation. RGB blend factors
     // can depend on the resolved destination, so evaluate from back to front.
     // Retain up to 17 layers and reserve one final trace for the opaque destination.
     uint4 layers[17];
-    uint softPalettes[17];
     uint count = 0u;
     float remainingLight = 1.0f;
     float traveled = startDistance;
@@ -983,46 +929,36 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         if (layer == 0u) distance = hit.surface == kPrimaryUnavailableSurface ? -2.0f : hit.distance;
         if (hit.distance < 0.0f || hit.surface == kPrimaryUnavailableSurface)
         {
-            backdrop = hit;
             reachedSky = hit.surface == kPrimaryMissSurface;
             break;
         }
         const float3 q = ray.Origin + direction * hit.distance;
         const MaterialSample m = EvaluateMaterial(hit, -direction, q, false, shadows, pixel, path);
-        float3 local = m.emission;
-        const bool meshEffect = m.kind == MaterialEffect;
-        if (!meshEffect || m.effectLighting > 0.0f)
+        const float3 ambientNormal = m.treeWeight > 0.0f && MaterialLighting.w > 0.0f && dot(m.normal, -direction) < 0.0f ?
+            -m.normal : m.normal;
+        float3 local = m.emission + NativeDiffuseAlbedo(m) * EnvironmentIrradiance(ambientNormal);
+        // Transparent first hits continue on this same ray. No repeat TLAS
+        // lookup or repeated material decode when the cache is ineligible.
+        bool query = false;
+        if (cacheGather && layer == 0u && m.blendCode == 0u && m.sheetOpacity >= 1.0f)
+            query = QueueAmdSample(hit, m, q, direction, pixel, local, training);
+        if (!query)
         {
-            if (!meshEffect)
+            const float3 direct = DirectLighting(m, q, -direction, shadows || training.pending);
+            if (training.pending)
             {
-                const float3 ambientNormal = m.treeWeight > 0.0f && MaterialLighting.w > 0.0f && dot(m.normal, -direction) < 0.0f ?
-                    -m.normal : m.normal;
-                local += NativeDiffuseAlbedo(m) * EnvironmentIrradiance(ambientNormal);
+                const float3 next = Hemisphere(m.normal, PixelRandom(pixel, 113u));
+                training.bouncePath = NativeDiffusePath(m.footprint, m.normal, next);
+                training.light = m.emission + direct;
+                return 0.0f;
             }
-            // Transparent first hits continue on this same ray. No repeat TLAS
-            // lookup or repeated material decode when the cache is ineligible.
-            bool query = false;
-            if (!meshEffect && cacheGather && layer == 0u && m.blendCode == 0u && m.sheetOpacity >= 1.0f)
-                query = QueueAmdSample(hit, m, q, direction, pixel, local, training);
-            if (!query)
-            {
-                const float3 direct = DirectLighting(m, q, -direction, shadows || training.pending);
-                if (training.pending)
-                {
-                    const float3 next = Hemisphere(m.normal, PixelRandom(pixel, 113u));
-                    training.bouncePath = NativeDiffusePath(m.footprint, m.normal, next);
-                    training.light = m.emission + direct;
-                    return 0.0f;
-                }
-                local = meshEffect ? LitInteriorEffect(m, direct) : local + direct;
-            }
+            local += direct;
         }
         traveled = hit.distance;
         const float opacity = saturate(m.sheetOpacity);
         const uint code = m.blendCode == 0u ? 0x77u : m.blendCode;
-        if (m.effectSoftDepth <= 0.0f && (code == 0x11u || (code == 0x77u && opacity >= 1.0f)))
+        if (code == 0x11u || (code == 0x77u && opacity >= 1.0f))
         {
-            backdrop = hit;
             background = local;
             break;
         }
@@ -1030,22 +966,9 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         // eighteenth layer or promote a remaining transparent card to opaque.
         if (terminal) break;
         const float3 rgb = clamp(local, 0.0f, 65504.0f);
-        uint metadata = code;
-        if (m.effectSoftDepth > 0.0f)
-        {
-            // Soft depth is non-negative. Its unused sign bit selects the clip rule.
-            metadata |= (uint(round(m.effectProperty * 255.0f)) << 8u) |
-                (max(1u, f32tof16(m.effectSoftDepth)) << 16u) | (m.effectDiscard ? 0x80000000u : 0u);
-            softPalettes[count] = m.effectPaletteKey;
-            // Use the composite HDR packing to fit the comparison and threshold
-            // alongside opacity without growing the layer stack.
-            layers[count++] = uint4(PackRadiance(rgb), m.effectAlphaTest | (f32tof16(opacity) << 16u),
-                asuint(traveled), metadata);
-        }
-        else
-            layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
-                f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), metadata);
-        if (code == 0x77u && m.effectSoftDepth <= 0.0f) remainingLight *= 1.0f - opacity;
+        layers[count++] = uint4(f32tof16(rgb.x) | (f32tof16(rgb.y) << 16u),
+            f32tof16(rgb.z) | (f32tof16(opacity) << 16u), asuint(traveled), code);
+        if (code == 0x77u) remainingLight *= 1.0f - opacity;
         if (remainingLight <= TransportTuning.z) break;
         ray.TMin = NextLayerT(hit.distance);
         if (ray.TMin >= ray.TMax) break;
@@ -1057,18 +980,8 @@ float3 LayeredRadiance(RayDesc ray, NativeRayDifferential path, bool shadows, fl
         const uint4 data = layers[--count];
         const float4 nearFog = NativeAtmosphere(asfloat(data.z), direction.z);
         const float3 dst = (background * farFog.w + max(farFog.rgb - nearFog.rgb, 0.0f)) / max(nearFog.w, 1e-5f);
-        float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
-        uint blend = data.w & 255u;
-        float alpha = f16tof32(data.y >> 16u);
-        if ((data.w >> 16u) != 0u)
-        {
-            src = UnpackRadiance(data.x);
-            const float softDepth = f16tof32((data.w >> 16u) & 32767u);
-            const float fade = NativeEffectFade(softDepth, asfloat(data.z), backdrop.distance, direction);
-            ResolveSoftEffect(fade, (data.w & 0x80000000u) != 0u, float((data.w >> 8u) & 255u) / 255.0f,
-                softPalettes[count], data.y & 65535u, src, alpha, blend);
-        }
-        background = NativeBlend(src, dst, alpha, blend);
+        const float3 src = float3(f16tof32(data.x & 65535u), f16tof32(data.x >> 16u), f16tof32(data.y & 65535u));
+        background = NativeBlend(src, dst, f16tof32(data.y >> 16u), data.w);
         farFog = nearFog;
     }
     const float4 firstFog = NativeAtmosphere(startDistance, direction.z);
@@ -1079,7 +992,6 @@ bool NeedsDestination(MaterialSample m)
 {
     // NiAlpha ONE/ZERO overwrites its destination. Default coverage and
     // SRC_ALPHA/INV_SRC_ALPHA overwrite only when fully opaque.
-    if (m.effectSoftDepth > 0.0f) return true;
     if (m.blendCode == 0x11u) return false;
     if (m.blendCode == 0u || m.blendCode == 0x77u) return m.sheetOpacity < 1.0f;
     return true;
@@ -1107,12 +1019,11 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDista
         {
             const RayDesc pathRay = SecondaryRay(second ? training.position : p, geometric, bounce, NativeSecondaryReach);
             DiffuseTraining request;
-            PrimaryPayload unusedBackdrop;
             float distance;
             NativeRayDifferential differential = training.bouncePath;
             if (!second) differential = NativeDiffusePath(m.footprint, n, bounce);
             value = LayeredRadiance(pathRay, differential, second, 0.0f, false, true, pixel,
-                useAmd && i == 0u && !second, request, distance, unusedBackdrop);
+                useAmd && i == 0u && !second, request, distance);
             if (!second && (i == 0u || hitDistance < 0.0f)) hitDistance = distance;
             if (request.pending)
             {
@@ -1135,11 +1046,8 @@ float3 SampleDiffuse(MaterialSample m, float3 p, uint2 pixel, out float hitDista
 
 #include "NativeSpatialRadianceCache.hlsli"
 
-NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel,
-    out PrimaryPayload guideHit, out float effectCoverage)
+NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pixel)
 {
-    guideHit = hit;
-    effectCoverage = -1.0f;
     NativeRadiance result = (NativeRadiance)0;
     result.transmittance = 1.0f;
     result.reflectionDistance = -2.0f;
@@ -1174,62 +1082,49 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
     result.opticalTransmission = m.ior > 1.0f ? m.transmission : 0.0f;
     [unroll] for (uint signal = 0u; signal < 4u; ++signal)
         if (NativeSignalActive(pixel, signal)) result.sampleMask |= 1u << signal;
-    const bool emissionOnly = m.kind == MaterialEffect;
-    const bool optical = !emissionOnly && m.transmission > 0.0f && m.ior > 1.0f;
+    const bool optical = m.transmission > 0.0f && m.ior > 1.0f;
     const float eta = m.kind == MaterialWater && ray.Direction.z > 0.0f ? m.ior : rcp(max(m.ior, 1.0f));
     const float3 transmitted = optical ? refract(ray.Direction, m.normal, eta) : 0.0f;
     const bool totalInternalReflection = optical && dot(transmitted, transmitted) < 1e-6f;
     const float3 f = totalInternalReflection ? 1.0f : specularFresnel;
     const bool destination = !optical && NeedsDestination(m);
-    if (emissionOnly)
-        result.sampleMask = 0u;
-    // Keep effect lighting in the blended foreground, outside opaque
-    // reconstruction. Reuse the same cluster walk and shadow budget.
-    const uint directLobes = m.effectLighting > 0.0f ? 1u : (result.sampleMask & 3u);
+    const uint directLobes = result.sampleMask & 3u;
     if (directLobes != 0u)
     {
         float3 diffuse;
         const float3 total = DirectLightingLobes(m, p, view, true, diffuse, directLobes);
-        if (emissionOnly)
-            result.emission = LitInteriorEffect(m, total);
-        else
-        {
-            result.direct = diffuse;
-            result.directSpecular = max(total - diffuse, 0.0f);
-        }
+        result.direct = diffuse;
+        result.directSpecular = max(total - diffuse, 0.0f);
     }
-    if (!emissionOnly)
+    result.indirectWeight = NativeDiffuseAlbedo(m) * (1.0f - f);
+    // The raster SSS albedo includes vertex tint, AO and diffuse lobe
+    // weighting. Capture it even when indirect ray sampling is disabled.
+    if (m.skinMask != 0u && !destination && !optical && (GuideFlags & kNativeCompositeLighting) != 0u)
     {
-        result.indirectWeight = NativeDiffuseAlbedo(m) * (1.0f - f);
-        // The raster SSS albedo includes vertex tint, AO and diffuse lobe
-        // weighting. Capture it even when indirect ray sampling is disabled.
-        if (m.skinMask != 0u && !destination && !optical && (GuideFlags & kNativeCompositeLighting) != 0u)
-        {
-            const uint3 rgb = uint3(round(saturate(result.indirectWeight) * 255.0f));
-            result.skinGuide = m.skinMask | rgb.x | (rgb.y << 8u) | (rgb.z << 16u);
-        }
-        if (NativeSamples(1u) == 0u)
-        {
-            result.indirectWeight = 0.0f;
-            result.indirectSampled = 1u;
-            result.sampleMask |= 4u;
-        }
-        else if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
-        {
-            if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
-                result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
-            else
-                result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled, result.diffuseDistance);
-        }
-        if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
-        result.reflectedWeight = NativeSamples(2u) != 0u ? f * m.hairIndirect.y : 0.0f;
-        if (NativeSamples(2u) == 0u) result.sampleMask |= 8u;
+        const uint3 rgb = uint3(round(saturate(result.indirectWeight) * 255.0f));
+        result.skinGuide = m.skinMask | rgb.x | (rgb.y << 8u) | (rgb.z << 16u);
     }
+    if (NativeSamples(1u) == 0u)
+    {
+        result.indirectWeight = 0.0f;
+        result.indirectSampled = 1u;
+        result.sampleMask |= 4u;
+    }
+    else if ((result.sampleMask & 4u) != 0u && any(result.indirectWeight > 0.0f))
+    {
+        if (NativeSamples(1u) <= 1u && dot(Hemisphere(m.normal, PixelRandom(pixel, 0u)), m.geometricNormal) <= 0.0f)
+            result.indirectSampled = 1u; // Preserve the single-ray path's known zero contribution.
+        else
+            result.indirect = NativeCachedDiffuse(hit, m, p, pixel, result.indirectSampled, result.diffuseDistance);
+    }
+    if (any(result.indirectWeight > 0.0f) && result.indirectSampled == 0u) result.sampleMask &= ~4u;
+    result.reflectedWeight = NativeSamples(2u) != 0u ? f * m.hairIndirect.y : 0.0f;
+    if (NativeSamples(2u) == 0u) result.sampleMask |= 8u;
 
     const bool reflectSurface = (result.sampleMask & 8u) != 0u && any(result.reflectedWeight > 0.0f);
     const uint reflectCount = reflectSurface ? ((NativeSignalLayout(3u) & 2u) != 0u ? 1u : NativeSamples(2u)) : 0u;
     const uint samples = NativeSamples(3u);
-    const bool refractSheet = destination && !emissionOnly && m.sheetRefraction > 0.0f && samples != 0u && !m.additiveEffect;
+    const bool refractSheet = destination && m.sheetRefraction > 0.0f && samples != 0u && !m.additiveEffect;
     const bool straight = destination && !refractSheet;
     uint transmitCount = 0u;
     if (optical && !totalInternalReflection)
@@ -1241,16 +1136,13 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
             // The infinite-depth limit of the same absorbing medium, without a ray.
             result.transmitted = m.baseColor * EnvironmentIrradiance(float3(0, 0, 1));
     }
-    if (emissionOnly || destination)
+    if (destination)
     {
         result.blendCode = m.blendCode != 0u ? m.blendCode : 0x77u;
         result.blendOpacity = m.sheetOpacity;
-        if (destination)
-        {
-            result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
-            transmitCount = straight || m.roughness <= 0.05f ? 1u : samples;
-            if (refractSheet) result.opticalTransmission = m.sheetRefraction;
-        }
+        result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - m.sheetOpacity;
+        transmitCount = straight || m.roughness <= 0.05f ? 1u : samples;
+        if (refractSheet) result.opticalTransmission = m.sheetRefraction;
     }
 
     // Keep the lobe sample order and random sequences. One rolled call site
@@ -1311,27 +1203,8 @@ NativeRadiance EvaluateNativeRadiance(PrimaryPayload hit, RayDesc ray, uint2 pix
 
         float distance;
         DiffuseTraining unused;
-        PrimaryPayload backdrop;
         float3 value = LayeredRadiance(continuation, differential, shadows, camera ? hit.distance : 0.0f,
-            camera, false, pixel, false, unused, distance, backdrop);
-        if (camera && emissionOnly)
-        {
-            if (m.effectSoftDepth > 0.0f)
-            {
-                const float fade = NativeEffectFade(m.effectSoftDepth, hit.distance, backdrop.distance, ray.Direction);
-                ResolveSoftEffect(fade, m.effectDiscard, m.effectProperty, m.effectPaletteKey, m.effectAlphaTest,
-                    result.emission, result.blendOpacity, result.blendCode);
-                result.transmittedWeight = m.additiveEffect ? 1.0f : 1.0f - result.blendOpacity;
-            }
-            // Keep the actual hit for shading and history classification. The
-            // upscaler follows the receiver visible through the effect sheet.
-            if (backdrop.surface != kPrimaryUnavailableSurface && (m.additiveEffect || result.blendOpacity < 1.0f))
-            {
-                guideHit = backdrop;
-                const float3 change = abs(NativeBlend(result.emission, value, result.blendOpacity, result.blendCode) - value);
-                effectCoverage = saturate(max(change.r, max(change.g, change.b)));
-            }
-        }
+            camera, false, pixel, false, unused, distance);
         if (reflection)
         {
             result.reflected += value;

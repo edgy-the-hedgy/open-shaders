@@ -6,7 +6,7 @@
 
 namespace NativeMaterials
 {
-	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant, Effect };
+	enum class Kind : uint32_t { Legacy, PBR, Complex, Parallax, Skin, Hair, Eye, Foliage, Water, Landscape, Distant };
 	inline constexpr uint32_t kSubsurface = 1u, kCoat = 2u, kFuzz = 4u, kThin = 8u, kHair = 16u, kFaceTint = 32u, kHairTint = 64u, kModelSpaceNormal = 128u;
 	// Water owns a disjoint interpretation of the feature bits.
 	inline constexpr uint32_t kWaterProfile = 1u, kWaterFlow = 2u, kWaterBlendNormals = 4u, kWaterVertexUV = 8u;

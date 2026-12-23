@@ -26,8 +26,8 @@
 #include "NativeStats.h"
 #include "Utils/FileSystem.h"
 #include "Utils/TracyZones.h"
+#include "../NativeComposite/BaselineEffects.h"
 #include "../NativeComposite/ComputePasses.h"
-#include "../NativeComposite/ParticleStrips.h"
 
 #include <algorithm>
 #include <DirectXTex.h>
@@ -112,134 +112,6 @@ namespace DX12Native
 			~size_t(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
 
 		enum class PrimaryPass : uint32_t { Visibility = 0, Diagnostic = 3, WeatherDepth = 4 };
-
-		// Per-tile lists have a separate frame-owned upload from the light inventory. Offsets
-		// are absolute bytes. A tile retains its nearest layers on overflow.
-		bool AppendParticles(std::vector<uint32_t>& words, Constants& c, const NativeRays::ParticleFrame& frame,
-			const std::vector<std::array<uint32_t, 2>>& textures, bool distortionReady)
-		{
-			constexpr uint32_t tileSize = 32, maxLayers = 64;
-			struct Sprite {
-				float x, y, rx, ry, depth, radius;
-				uint32_t texture, blendCode;
-				std::array<float, 4> color, uvTransform;
-				uint32_t palette, flags;
-				float cosine, sine, softDepth;
-				uint32_t alphaTest;
-				uint32_t stripIndex = UINT32_MAX;  // CPU only
-				float HalfWidth() const { return stripIndex != UINT32_MAX ? rx : std::abs(cosine) * rx + std::abs(sine) * ry; }
-				float HalfHeight() const { return stripIndex != UINT32_MAX ? ry : std::abs(sine) * rx + std::abs(cosine) * ry; }
-			};
-			static_assert(offsetof(Sprite, stripIndex) == 88 && sizeof(Sprite) == 92);
-			std::vector<NativeComposite::StripQuad> quads;
-			float matrix[4][4];
-			static_assert(sizeof(matrix) == sizeof(c.viewProjection));
-			std::memcpy(matrix, &c.viewProjection, sizeof(matrix));
-			const auto axisScale = [&](unsigned i) {
-				return std::sqrt(matrix[i][0] * matrix[i][0] + matrix[i][1] * matrix[i][1] + matrix[i][2] * matrix[i][2]);
-			};
-			const float sx = 0.5f * c.width * axisScale(0), sy = 0.5f * c.height * axisScale(1);
-			std::vector<Sprite> sprites;
-			sprites.reserve(frame.count);
-			for (size_t i = 0; i < frame.emitters.size(); ++i) {
-				const auto& emitter = frame.emitters[i];
-				if (!emitter.textureless && textures[i][0] >= c.diffuseCount) continue;
-				const uint32_t flags = (emitter.paletteFlags & 3u) | ((emitter.clampMode & 3u) << 2u) |
-					(emitter.textureless ? 16u : 0u) | (emitter.distortion && distortionReady ? 32u : 0u);
-				for (const auto& strip : emitter.strips) {
-					NativeComposite::ProjectStrip(strip, matrix, { c.positionAdjust.x, c.positionAdjust.y, c.positionAdjust.z },
-						float(c.width), float(c.height), sy, [&](const NativeComposite::StripQuad& quad, const auto& tint,
-							const auto& uv, const auto& side) {
-							const auto& a = quad.start;
-							const auto& b = quad.end;
-							const float left = std::min({ a[0], a[2], b[0], b[2] }), right = std::max({ a[0], a[2], b[0], b[2] });
-							const float top = std::min({ a[1], a[3], b[1], b[3] }), bottom = std::max({ a[1], a[3], b[1], b[3] });
-							if (!std::isfinite(left + right + top + bottom) || right < 0.f || bottom < 0.f ||
-								left >= c.width || top >= c.height || right <= left || bottom <= top)
-								return;
-							sprites.push_back({ (left + right) * 0.5f, (top + bottom) * 0.5f,
-								(right - left) * 0.5f, (bottom - top) * 0.5f, (quad.depth[0] + quad.depth[1] + quad.depth[2] + quad.depth[3]) * 0.25f,
-								0.f, textures[i][0], emitter.blendCode, tint, uv, textures[i][1], flags | 64u,
-								side[0], side[1], emitter.softDepth, emitter.alphaTest, uint32_t(quads.size()) });
-							quads.push_back(quad);
-						});
-				}
-				for (const auto& particle : emitter.particles) {
-					const auto& pos = particle.positionRadius;
-					const float x = pos[0] - c.positionAdjust.x, y = pos[1] - c.positionAdjust.y, z = pos[2] - c.positionAdjust.z;
-					const auto clip = [&](unsigned j) { return matrix[j][0]*x + matrix[j][1]*y + matrix[j][2]*z + matrix[j][3]; };
-					const float w = clip(3);
-					if (!(w > 0.001f)) continue;
-					const float px = (0.5f + 0.5f * clip(0) / w) * c.width, py = (0.5f - 0.5f * clip(1) / w) * c.height;
-					const float rx = sx * pos[3] * emitter.aspect / w, ry = sy * pos[3] / w;
-					if (!std::isfinite(px + py + rx + ry) || rx < 0.25f || ry < 0.25f) continue;
-					const float depth = clip(2) / w;
-					if (!(depth >= 0.f && depth <= 1.f)) continue;
-					const Sprite sprite{ px, py, rx, ry, depth, pos[3], textures[i][0], emitter.blendCode, particle.color,
-						particle.uvTransform, textures[i][1], flags, std::cos(particle.angle), std::sin(particle.angle),
-						emitter.softDepth, emitter.alphaTest };
-					const float hx = sprite.HalfWidth(), hy = sprite.HalfHeight();
-					if (px + hx >= 0 && px - hx < c.width && py + hy >= 0 && py - hy < c.height)
-						sprites.push_back(sprite);
-				}
-			}
-			TracyPlot("NativeComposite.StripSegments", int64_t(quads.size()));
-			TracyPlot("NativeComposite.Billboards", int64_t(sprites.size() - quads.size()));
-			if (sprites.empty()) return false;
-			const bool reverse = (c.guideFlags & 2u) != 0;
-			std::stable_sort(sprites.begin(), sprites.end(), [reverse](const Sprite& a, const Sprite& b) {
-				return reverse ? a.depth > b.depth : a.depth < b.depth;
-			});
-			const uint32_t cols = (c.width + tileSize - 1) / tileSize, rows = (c.height + tileSize - 1) / tileSize;
-			const size_t tileCount = size_t(cols) * rows;
-			// Keep one contiguous scratch list. No allocation or growth per covered tile.
-			auto lists = std::make_unique_for_overwrite<uint32_t[]>(tileCount * maxLayers);
-			std::vector<uint8_t> counts(tileCount);
-			std::vector<uint32_t> fullColumns(rows);
-			words.reserve(sprites.size() * (offsetof(Sprite, stripIndex) / 4) +
-				quads.size() * (sizeof(NativeComposite::StripQuad) / 4) + tileCount * 2);
-			size_t references = 0;
-			for (const auto& s : sprites) {
-				const float hx = s.HalfWidth(), hy = s.HalfHeight();
-				const auto address = uint32_t(words.size() * 4);
-				const auto packed = std::bit_cast<std::array<uint32_t, sizeof(Sprite) / 4>>(s);
-				words.insert(words.end(), packed.begin(), packed.end() - 1);
-				if (s.stripIndex != UINT32_MAX) {
-					const auto quad = std::bit_cast<std::array<uint32_t, sizeof(NativeComposite::StripQuad) / 4>>(quads[s.stripIndex]);
-					words.insert(words.end(), quad.begin(), quad.end());
-				}
-				const auto tile = [](float p, uint32_t extent) { return uint32_t(std::clamp(p, 0.f, float(extent - 1))) / tileSize; };
-				const auto x0 = tile(s.x - hx, c.width), x1 = tile(s.x + hx, c.width);
-				const auto y0 = tile(s.y - hy, c.height), y1 = tile(s.y + hy, c.height);
-				for (auto y = y0; y <= y1; ++y) {
-					if (fullColumns[y] == cols)
-						continue;
-					for (auto x = x0; x <= x1; ++x) {
-						const size_t index = size_t(y) * cols + x;
-						auto& count = counts[index];
-						if (count == maxLayers)
-							continue;
-						lists[index * maxLayers + count++] = address;
-						++references;
-						if (count == maxLayers)
-							++fullColumns[y];
-					}
-				}
-			}
-			const size_t table = words.size();
-			words.reserve(table + tileCount * 2 + references);
-			words.resize(table + tileCount * 2);
-			c.padding[0] = uint32_t(table * 4);
-			c.padding[1] = cols;
-			c.padding[2] = tileSize;
-			for (size_t i = 0; i < tileCount; ++i) {
-				words[table + i * 2] = uint32_t(words.size() * 4);
-				words[table + i * 2 + 1] = counts[i];
-				for (size_t j = counts[i]; j; --j)
-					words.push_back(lists[i * maxLayers + j - 1]);
-			}
-			return distortionReady && std::ranges::any_of(sprites, [](const auto& sprite) { return (sprite.flags & 32u) != 0u; });
-		}
 
 		struct Pipeline
 		{
@@ -824,12 +696,12 @@ namespace DX12Native
 		{
 			NativeComposite::Extent extent;
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-			bool traversal = false, particleLoads = false;
+			bool traversal = false, effectLoads = false;
 			uint64_t allocationBytes = 0, readyValue = 0;
 			SharedFence ready, consumed;
 			std::unique_ptr<WrappedResource> color;
 			winrt::com_ptr<ID3D11Texture2D> texture11;
-			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, effectTiles, exposure, weatherField, distortionSource;
+			winrt::com_ptr<ID3D12Resource> visibility, constants, diffuseReady, lightingGrid, exposure, weatherField;
 			std::array<winrt::com_ptr<ID3D12Resource>, kGuideCount> guides;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors, clearDescriptors;
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -838,13 +710,14 @@ namespace DX12Native
 			std::shared_ptr<RadianceHistory> radiance;
 			std::shared_ptr<const TopLevel> scene;
 			std::shared_ptr<const CharacterCasterFrame> characters, previousCharacters;
+			std::shared_ptr<const NativeComposite::EffectLayer> effects;
 			std::shared_ptr<const NativeGeometry::Publication> descriptorGeometry;
 			bool dynamicDescriptors = false;
 			winrt::com_ptr<ID3D12Resource> dynamicPartTable;
 			uint32_t dynamicPartCount = 0, geometryBufferCount = 0;
 			NativeTextures::DiffuseSnapshot diffuseTextures;
 			std::vector<uint8_t> linearTextures;
-			uint64_t lightGridSerial = 0, gridAllocation = 0, effectAllocation = 0;
+			uint64_t lightGridSerial = 0, gridAllocation = 0;
 			std::array<float, 3> shadowPolicy{};
 			uint32_t skyMeshStart = 0;
 			std::array<NativeRays::SkyDome::Mesh, 33> skyMeshes{};
@@ -967,6 +840,36 @@ namespace DX12Native
 		{
 			winrt::com_ptr<ID3D12Device> owner;
 			return child && expected && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(owner.put()))) && owner.get() == expected;
+		}
+
+		void BindEffects(ID3D12Device* device, Frame& frame, const NativeComposite::FrameIdentity& identity,
+			const std::shared_ptr<const NativeComposite::EffectLayer>& effects)
+		{
+			if (!effects || effects->identity != identity || effects->extent != frame.extent || !effects->color ||
+				!effects->readyValue || effects->readyValue == UINT64_MAX || !SameDevice(effects->ready.fence12.get(), device))
+				return;
+			auto* color = effects->color->resource.get();
+			if (!SameDevice(color, device))
+				return;
+			// The DX11 target can be larger than the active viewport to match the engine DSV.
+			const auto desc = color->GetDesc();
+			if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				(desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS) ||
+				desc.Width < frame.extent.width || desc.Height < frame.extent.height || desc.DepthOrArraySize != 1 ||
+				desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+				return;
+			// The last SRV in the heap follows the material textures, outside their readiness table.
+			const size_t index = kImageUavCount + std::max<size_t>(1, frame.geometryBufferCount) +
+				std::max<size_t>(1, frame.diffuseTextures.size());
+			auto handle = frame.descriptors->GetCPUDescriptorHandleForHeapStart();
+			handle.ptr += index * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+			view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			view.Texture2D.MipLevels = 1;
+			device->CreateShaderResourceView(color, &view, handle);
+			frame.effects = effects;
 		}
 
 		struct DynamicBindings
@@ -1165,8 +1068,7 @@ namespace DX12Native
 							}
 							if (part.material.kind == NativeMaterials::Kind::Eye && (record.flags & kGeometryHasEye))
 								record.flags |= kGeometryHasNormal;
-							else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
-								part.material.kind != NativeMaterials::Kind::Effect) {
+							else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal)) {
 								record.flags |= kGeometryModelPalette;
 								record.flags &= ~(kGeometryHasNormal | kGeometryHasTangent | kGeometryHasHandedness);
 							}
@@ -1190,13 +1092,6 @@ namespace DX12Native
 							entry.vertexAlpha = part.vertexAlpha ? 1u : 0u;
 							entry.alphaThreshold = part.alphaThreshold;
 							entry.materialAlpha = part.materialAlpha;
-							if (part.material.kind == NativeMaterials::Kind::Effect && record.pbrScales[2] > 0.f) {
-								// Soft coverage is resolved after tracing the destination.
-								// Effect records use only the low two bytes for alpha and blend.
-								const uint32_t threshold = uint32_t(std::clamp(part.alphaThreshold, 0.f, 1.f) * 255.f + 0.5f);
-								record.translucencyAlpha = (record.translucencyAlpha & 0xffffu) |
-									((threshold | ((part.alphaComparison & 7u) << 8u)) << 16u);
-							}
 							result.alphaPaths.push_back(record.materialIndex);
 						}
 					}
@@ -1364,12 +1259,10 @@ namespace DX12Native
 			frame->extent = extent;
 			frame->format = format;
 			frame->traversal = traversal;
-			frame->particleLoads = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
-			for (auto guideFormat : { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM }) {
-				D3D12_FEATURE_DATA_FORMAT_SUPPORT guideSupport{ guideFormat };
-				frame->particleLoads &= SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &guideSupport, sizeof(guideSupport))) &&
-					(guideSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
-			}
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT maskSupport{ DXGI_FORMAT_R8_UNORM };
+			frame->effectLoads = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) &&
+				SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &maskSupport, sizeof(maskSupport))) &&
+				(maskSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
 			frame->allocationBytes = colorBytes + visibilityBytes + guideBytes;
 			D3D11_TEXTURE2D_DESC shared{};
 			shared.Width = extent.width;
@@ -1549,9 +1442,11 @@ namespace DX12Native
 						if (SUCCEEDED(backend.commandQueue->Signal(slot->ready.fence12.get(), rescue)))
 							slot->readyValue = rescue;
 					}
-					// The compositor needs only the color image. Release actor/BLAS ownership as soon
-					// as the DXR producer retires, even when DX11 still owns the output slot.
-					if (slot && GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
+					// Release the DX11 layer and scene leases as soon as the producer retires,
+					// even when the compositor still owns the output slot.
+					const bool producerRetired = !slot || GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue);
+					if (slot && producerRetired) {
+						slot->effects.reset();
 						slot->characters.reset();
 						slot->previousCharacters.reset();
 						slot->radiance.reset();
@@ -1594,7 +1489,7 @@ namespace DX12Native
 						++leased;
 						continue;
 					}
-					if (slot && !GpuFenceRetired(slot->ready.fence12.get(), slot->readyValue)) {
+					if (!producerRetired) {
 						++executing;
 						continue;
 					}
@@ -1647,8 +1542,6 @@ namespace DX12Native
 				frame->readyValue = 0; // Slot ownership and prior producer completion were checked above.
 				frame->scene = traversal ? std::move(scene) : nullptr;
 				frame->characters = traversal ? std::move(characters) : nullptr;
-				// Particle snapshots can outlive both geometry inputs. Only the accepted
-				// scene or character publication can supply a texture and history scope.
 				const auto frameScope = frame->scene ? frame->scene->scope : (frame->characters ? frame->characters->scope : 0u);
 				const auto geometry = frame->scene ? frame->scene->renderGeometry : nullptr;
 				// Advance history only on successful submission. Each slot retains
@@ -1670,14 +1563,6 @@ namespace DX12Native
 						"shaders\\snowcover\\default\\main_rmaos.dds" };
 					for (size_t i = 0; i < names.size(); ++i)
 						winterDefaults[i] = dynamicBindings.textures.Add(names[i], i != 0);
-				}
-				std::vector<std::array<uint32_t, 2>> particleTextures;
-				if (traversal && mode == kPrimaryRendered && frame->particleLoads && pipeline->composite.HasParticles() &&
-					lighting.particles && lighting.particles->scope == frameScope) {
-					dynamicBindings.textures.IndexExisting();
-					for (const auto& emitter : lighting.particles->emitters)
-						particleTextures.push_back({ dynamicBindings.textures.Add(emitter.texture, emitter.paletteFlags != 0 || emitter.distortion),
-							dynamicBindings.textures.Add(emitter.palette, false) });
 				}
 				EnvironmentConstants environment;
 				environment.textures.fill(UINT32_MAX);
@@ -2046,68 +1931,8 @@ namespace DX12Native
 					clusterOverflow.store(grid.overflow, std::memory_order_relaxed);
 					overfullCells.store(grid.overfullCells, std::memory_order_relaxed);
 					TracyPlot("NativeRays.ClusterReplacements", int64_t(grid.replacements));
-					bool copyDistortion = false;
-					if (!particleTextures.empty()) {
-						std::vector<uint32_t> effectWords;
-						const bool distortion = !cacheOverlay && std::ranges::any_of(lighting.particles->emitters,
-							[](const auto& emitter) { return emitter.distortion; });
-						if (distortion && !frame->distortionSource) {
-							const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, constants.width, constants.height, 1, 1);
-							const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-							const auto tracked = TrackedBytes();
-							const auto allowance = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
-							D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ format };
-							if (bytes && tracked < allowance && bytes <= allowance - tracked &&
-								SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
-								(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) {
-								try {
-									frame->distortionSource = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc,
-										D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"NativeComposite::DistortionSource");
-									if (frame->distortionSource) frame->allocationBytes += bytes;
-								} catch (const std::exception&) {
-									// Retain the emitter's authored blend when a scene copy cannot fit.
-								}
-							}
-						}
-						if (distortion && frame->distortionSource) {
-							// One descriptor after all material SRVs. It is not a material and
-							// must never be addressed through the diffuse readiness buffer.
-							const size_t index = kImageUavCount + std::max<size_t>(1, constants.geometryBufferCount) +
-								std::max<size_t>(1, constants.diffuseCount);
-							auto handle = frame->descriptors->GetCPUDescriptorHandleForHeapStart();
-							handle.ptr += index * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-							device->CreateShaderResourceView(frame->distortionSource.get(), nullptr, handle);
-						}
-						try {
-							copyDistortion = AppendParticles(effectWords, constants, *lighting.particles, particleTextures, distortion && bool(frame->distortionSource));
-							const auto bytes = effectWords.size() * sizeof(uint32_t);
-							if (bytes && (!frame->effectTiles || frame->effectTiles->GetDesc().Width < bytes)) {
-								const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
-								const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-								const auto tracked = TrackedBytes();
-								const auto limit = VideoMemoryBudget{}.Query(device, tracked).effectiveBytes;
-								if (allocation && tracked < limit && allocation <= limit - tracked) {
-									auto upload = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_UPLOAD,
-										CD3DX12_RESOURCE_DESC::Buffer(allocation), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeComposite::EffectTiles");
-									if (upload) {
-										frame->effectTiles = std::move(upload);
-										frame->allocationBytes = frame->allocationBytes - frame->effectAllocation + allocation;
-										frame->effectAllocation = allocation;
-									}
-								}
-							}
-							if (bytes && frame->effectTiles && frame->effectTiles->GetDesc().Width >= bytes) {
-								Util::WriteNativeUpload(frame->effectTiles.get(), effectWords.data(), bytes);
-								TracyPlot("NativeComposite.EffectUploadBytes", int64_t(bytes));
-							} else {
-								constants.padding[2] = 0;
-							}
-						} catch (const std::exception&) {
-							// Particle memory pressure must not discard this frame's world rendering.
-							constants.padding[2] = 0;
-						}
-						TracyPlot("NativeComposite.EffectUploadDeferred", int64_t(!effectWords.empty() && !constants.padding[2]));
-					}
+					if (mode == kPrimaryRendered && !cacheOverlay && frame->effectLoads && pipeline->composite.HasEffects())
+						BindEffects(device, *frame, camera.identity, lighting.effects);
 					UploadLightGrid(*frame, device, TrackedBytes(), grid, lightGridSerial, lighting.shadowPolicy, lighting.environment, constants.environment);
 					Util::WriteNativeUpload(frame->constants.get(), &constants, sizeof(constants));
 					const auto history = frame->radiance;
@@ -2266,27 +2091,21 @@ namespace DX12Native
 					frame->gpu.Mark(commands, 5);
 					if (constants.guideFlags & kNativeCompositeLighting)
 						pipeline->composite.ComposeLighting(commands, constants.width, constants.height, constants.diffusion.pad == 1u);
-					// Lighting and reconstruction are complete. Reuse the root signature
-					// and replace only the grid SRV for screen-space effects.
-					if (constants.padding[2]) {
-						commands->SetComputeRootShaderResourceView(10, frame->effectTiles->GetGPUVirtualAddress());
-						if (copyDistortion) {
-							// Never read neighboring pixels from the UAV being composited.
-							auto* source = frame->color->resource.get();
-							auto* copy = frame->distortionSource.get();
-							D3D12_RESOURCE_BARRIER transitions[]{
-								CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-								CD3DX12_RESOURCE_BARRIER::Transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
-							};
-							commands->ResourceBarrier(2, transitions);
-							commands->CopyResource(copy, source);
-							for (auto& barrier : transitions) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-							commands->ResourceBarrier(2, transitions);
+					if (!cacheOverlay) {
+						auto* effects = frame->effects ? frame->effects->color->resource.get() : nullptr;
+						if (effects) {
+							const auto begin = CD3DX12_RESOURCE_BARRIER::Transition(effects, D3D12_RESOURCE_STATE_COMMON,
+								D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+							commands->ResourceBarrier(1, &begin);
+						}
+						pipeline->composite.Record(commands, constants.width, constants.height,
+							effects != nullptr, bool(frame->exposure), repeatExposure);
+						if (effects) {
+							const auto end = CD3DX12_RESOURCE_BARRIER::Transition(effects, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+								D3D12_RESOURCE_STATE_COMMON);
+							commands->ResourceBarrier(1, &end);
 						}
 					}
-					if (!(constants.guideFlags & kNativeCacheOverlay))
-						pipeline->composite.Record(commands, constants.width, constants.height,
-							constants.padding[2] != 0, bool(frame->exposure), repeatExposure);
 					frame->gpu.Mark(commands, 6);
 					const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame->visibility.get());
 					commands->ResourceBarrier(1, &barrier);
@@ -2331,6 +2150,17 @@ namespace DX12Native
 						DX::ThrowIfFailed(backend.commandQueue->Wait(dynamic.readyFence.get(), dynamic.readyValue));
 					}
 				}
+				bool effectWait = false;
+				if (frame->effects) {
+					const auto& layer = *frame->effects;
+					const auto completed = layer.ready.fence12->GetCompletedValue();
+					if (completed == UINT64_MAX)
+						throw std::runtime_error("Native DX11 effect fence removed");
+					if (completed < layer.readyValue) {
+						DX::ThrowIfFailed(backend.commandQueue->Wait(layer.ready.fence12.get(), layer.readyValue));
+						effectWait = true;
+					}
+				}
 				ID3D12CommandList* lists[]{ commands };
 				frame->readyValue = UINT64_MAX; // Submission owns the slot even if its following signal fails.
 				backend.commandQueue->ExecuteCommandLists(1, lists);
@@ -2346,7 +2176,7 @@ namespace DX12Native
 					frame->radiance->valid = true;
 					frame->radiance->cacheInitialized = lighting.UsesSpatialCache() && bool(frame->radiance->cache[0]);
 				}
-				const unsigned queuedWaits = unsigned(previousGap != 0) + unsigned(currentGap != 0);
+				const unsigned queuedWaits = unsigned(previousGap != 0) + unsigned(currentGap != 0) + unsigned(effectWait);
 				queueWaitCount.fetch_add(queuedWaits, std::memory_order_relaxed);
 				previousFenceGap = previousGap;
 				currentFenceGap = currentGap;

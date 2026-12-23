@@ -17,6 +17,7 @@
 #include "Features/NativeGeometry/CharacterReconciliation.h"
 #include "Features/NativeGeometry/NativePlacementPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
+#include "Features/NativeComposite/EffectBlend.h"
 #include "Features/NativeComposite/NativeCompositeTypes.h"
 #include "Features/DX12/NativeCameraPolicy.h"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
@@ -101,6 +102,54 @@ TEST_CASE("NativeComposite publication validity is independent of pixel values",
 	CHECK(ClassifyOutput(frame, frame, false, false, 0, 0) == OutputState::Unavailable);
 	CHECK(ClassifyOutput({ 11, 4 }, frame, true, false, 0, 0) == OutputState::Invalidated);
 	CHECK(ClassifyOutput({ 12, 3 }, frame, true, false, 0, 0) == OutputState::Invalidated);
+}
+
+TEST_CASE("Baseline effects preserve authored RGB blending and accumulate background transmittance", "[dx12][composite][effects]")
+{
+	const auto check = [](D3D11_BLEND src, D3D11_BLEND dst, D3D11_BLEND transmittance, D3D11_BLEND_OP op = D3D11_BLEND_OP_ADD) {
+		CAPTURE(src, dst, op);
+		const D3D11_RENDER_TARGET_BLEND_DESC source{ TRUE, src, dst, op,
+			D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_SUBTRACT,
+			D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_BLUE };
+		const auto blend = NativeComposite::EffectBlend(source);
+		CHECK(blend.BlendEnable);
+		CHECK(blend.SrcBlend == src);
+		CHECK(blend.DestBlend == dst);
+		CHECK(blend.BlendOp == op);
+		CHECK(blend.SrcBlendAlpha == D3D11_BLEND_ZERO);
+		CHECK(blend.DestBlendAlpha == transmittance);
+		CHECK(blend.BlendOpAlpha == D3D11_BLEND_OP_ADD);
+		CHECK(blend.RenderTargetWriteMask == (source.RenderTargetWriteMask | D3D11_COLOR_WRITE_ENABLE_ALPHA));
+	};
+	check(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA);
+	check(D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA);
+	check(D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC_ALPHA);
+	check(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_ONE);
+	check(D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT);
+	check(D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ZERO, D3D11_BLEND_ONE);
+	check(D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ONE);
+	check(D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR);
+}
+
+TEST_CASE("Opaque effects replace the background and masked draws leave it alone", "[dx12][composite][effects]")
+{
+	D3D11_RENDER_TARGET_BLEND_DESC source{ FALSE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_SUBTRACT,
+		D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX, D3D11_COLOR_WRITE_ENABLE_ALL };
+	const auto opaque = NativeComposite::EffectBlend(source);
+	CHECK(opaque.BlendEnable);
+	CHECK(opaque.SrcBlend == D3D11_BLEND_ONE);
+	CHECK(opaque.DestBlend == D3D11_BLEND_ZERO);
+	CHECK(opaque.BlendOp == D3D11_BLEND_OP_ADD);
+	CHECK(opaque.SrcBlendAlpha == D3D11_BLEND_ZERO);
+	CHECK(opaque.DestBlendAlpha == D3D11_BLEND_ZERO);
+	CHECK(opaque.BlendOpAlpha == D3D11_BLEND_OP_ADD);
+	CHECK(opaque.RenderTargetWriteMask == D3D11_COLOR_WRITE_ENABLE_ALL);
+
+	source.RenderTargetWriteMask = 0;
+	CHECK(NativeComposite::EffectBlend(source).RenderTargetWriteMask == 0);
+	source.BlendEnable = TRUE;
+	source.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALPHA;
+	CHECK(NativeComposite::EffectBlend(source).RenderTargetWriteMask == 0);
 }
 
 TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default", "[dx12][mode]")

@@ -6,6 +6,7 @@
 #include "../WetnessEffects.h"
 #include "../Skylighting.h"
 #include "../FurShells.h"
+#include "../NativeComposite/NativeComposite.h"
 #include "../NativeGeometry/NativeGeometry.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
 #include "../NativeMaterials/ProjectedMaterial.h"
@@ -38,11 +39,6 @@
 #include "Menu/ThemeManager.h"
 #include "RE/M/MainMenu.h"
 #include "RE/N/NiDirectionalLight.h"
-#include "RE/N/NiParticleSystem.h"
-#include "RE/N/NiPSysData.h"
-#if __has_include("RE/B/BSStripPSysData.h")
-#	include "RE/B/BSStripPSysData.h"
-#endif
 #include "RE/B/BSSkyShaderProperty.h"
 #include "RE/B/BSMultiBoundNode.h"
 #include "RE/I/ImageSpaceManager.h"
@@ -335,7 +331,7 @@ void DX12NativeScene::DrawRaySettings()
 		if (ImGui::SliderInt(SamplingPolicy::labels[i], &count, SamplingPolicy::minimum[i], SamplingPolicy::maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
 			nativeSamples[i].store(count, std::memory_order_relaxed);
 	}
-	ImGui::TextDisabled("Zero transmission disables refraction. Alpha coverage and mesh effects remain active.");
+	ImGui::TextDisabled("Zero transmission disables ray-traced refraction. Alpha coverage and rasterized effects remain active.");
 	DrawTuning(rayControls[0], rayTuning[0], true);
 	for (size_t i = 0; i < 3; ++i)
 		DrawTuning(transportControls[i], transportTuning[i], i == 1);
@@ -389,7 +385,7 @@ void DX12NativeScene::DrawRadianceCacheSettings()
 		if (ImGui::Checkbox("Visualize cache activity", &overlay))
 			cacheOverlay.store(overlay, std::memory_order_relaxed);
 		if (overlay) {
-			ImGui::TextWrapped("Dark gray shows bypassed or unsampled pixels. Particles and eye adaptation are hidden in this view.");
+			ImGui::TextWrapped("Dark gray shows bypassed or unsampled pixels. Eye adaptation is disabled in this view.");
 			if (cache == int(RadianceCacheMode::NativeSpatial))
 				ImGui::TextWrapped("Green shows reuse, blue shows a trace, yellow shows a deferred miss and red shows a slot collision.");
 			else
@@ -1096,6 +1092,11 @@ uint32_t DX12NativeScene::EffectivePrimaryMode() const
 	return DX12Native::kPrimaryRendered;
 }
 
+const GraphicsBackend* DX12NativeScene::EffectBackend() const
+{
+	return backend && EffectivePrimaryMode() == DX12Native::kPrimaryRendered && WantsPrimaryDiagnostic() ? &*backend : nullptr;
+}
+
 bool DX12NativeScene::WantsPrimaryDiagnostic() const
 {
 	return globals::features::dx12Control.GetExecutionPolicy().fullNative && globals::state &&
@@ -1204,8 +1205,6 @@ namespace
 		return { WeatherLinear(color.red), WeatherLinear(color.green), WeatherLinear(color.blue), 1.f };
 	}
 
-	// Prepared references already exclude sky statics. Apply the same rule
-	// to live observations, including effect quads attached to the sky root.
 	bool IsSkySurface(RE::BSGeometry& geometry, RE::TESObjectREFR* owner)
 	{
 		if (owner) {
@@ -1521,11 +1520,8 @@ void DX12NativeScene::OfferPrimaryDiagnostic(const std::shared_ptr<const DX12Nat
 		lighting.radianceCache = NativeRays::RadianceCacheMode::Off;
 	lighting.cacheOverlay = cacheOverlay.load(std::memory_order_relaxed) && lighting.radianceCache != NativeRays::RadianceCacheMode::Off;
 	if (mode == DX12Native::kPrimaryRendered) {
-		{
-			std::scoped_lock lock(particleMutex);
-			if (particleFrame.frame == camera->identity.frame && particleFrame.scope == scope && particleFrame.count)
-				lighting.particles = std::make_shared<const NativeRays::ParticleFrame>(std::exchange(particleFrame, NativeRays::ParticleFrame{}));
-		}
+		if (auto* composite = globals::features::dx12Control.GetComposite(); composite && !lighting.cacheOverlay)
+			lighting.effects = composite->effects.Finish(backend->d3d11Context.get(), camera->identity, camera->renderExtent);
 		lighting.inventory = NativeLLF::Get().GetLatest();
 		if (lighting.inventory && lighting.inventory->scope != scope)
 			lighting.inventory.reset();
@@ -2022,206 +2018,6 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 #endif
 }
 
-namespace
-{
-	bool IsStripSystem(const RE::BSGeometry& geometry)
-	{
-		const auto* type = geometry.GetRTTI();
-		return type && type->GetName() && std::string_view(type->GetName()) == "BSStripParticleSystem";
-	}
-
-	// IndexedTexCoord in Effect.hlsl stores (uOffset,uScale,vOffset,vScale).
-	// A subtexture table alone cannot tell us the current animated frame.
-	template <class Data>
-	std::array<float, 4> ParticleUV(const Data& stream, uint32_t i, const std::array<float, 4>& materialUV)
-	{
-		if (!stream.subtextureOffsets || !stream.subTextureOffsetsCount || stream.subTextureOffsetsCount > 256u)
-			return materialUV;
-		// BSPSysSubTexModifier writes a per-particle selector. A missing
-		// selector uses the first cell, never a guess from age or particle ID.
-		uint32_t frame = 0;
-		if (stream.subTextureOffsetsCount > 1u) {
-			if constexpr (requires { stream.textureIndices[i]; }) {
-				if (stream.textureIndices) frame = uint32_t(stream.textureIndices[i]);
-			} else if constexpr (requires { stream.subTextureIndices[i]; }) {
-				if (stream.subTextureIndices) frame = uint32_t(stream.subTextureIndices[i]);
-			} else if constexpr (requires { stream.subtextureIndices[i]; }) {
-				if (stream.subtextureIndices) frame = uint32_t(stream.subtextureIndices[i]);
-			}
-			if (frame >= stream.subTextureOffsetsCount) frame = 0;
-		}
-		const auto& offset = stream.subtextureOffsets[frame];
-		if (!std::isfinite(offset.red) || !std::isfinite(offset.green) ||
-			!std::isfinite(offset.blue) || !std::isfinite(offset.alpha) ||
-			offset.green <= 0.f || offset.alpha <= 0.f)
-			return materialUV;
-		return { offset.green * materialUV[0], offset.alpha * materialUV[1],
-			offset.red * materialUV[0] + materialUV[2], offset.blue * materialUV[1] + materialUV[3] };
-	}
-}
-
-void DX12NativeScene::CaptureParticles(RE::BSGeometry& geometry, uint32_t frame)
-{
-	const auto scope = nativeSceneScope.load(std::memory_order_acquire);
-	if (!scope || geometry.GetAppCulled() || !NativeMaterials::IsEffectProperty(geometry.GetGeometryRuntimeData().shaderProperty.get()))
-		return;
-	auto& system = static_cast<RE::NiParticleSystem&>(geometry);
-	auto data = system.GetParticlesRuntimeData().particleData;
-	if (!data || !data->maxNumVertices)
-		return;
-	auto& raw = data->GetParticlesRuntimeData();
-	const bool strip = IsStripSystem(geometry);
-	if (!strip && (!raw.radii || !raw.sizes || !raw.positions))
-		return;
-	std::scoped_lock lock(particleMutex);
-	if (particleFrame.frame != frame || particleFrame.scope != scope) {
-		particleFrame = {};
-		particleFrame.frame = frame;
-		particleFrame.scope = scope;
-		capturedEmitters.clear();
-	}
-	const auto identity = reinterpret_cast<uintptr_t>(&geometry);
-	if (particleFrame.count >= NativeRays::ParticleFrame::MaxParticles || capturedEmitters.contains(identity))
-		return;
-	auto count = std::min({ uint32_t(data->GetActiveVertexCount()), uint32_t(data->maxNumVertices),
-		NativeRays::ParticleFrame::MaxParticles - particleFrame.count });
-	if (raw.numVertices)
-		count = std::min(count, uint32_t(raw.numVertices));
-	if (!count)
-		return;
-	const auto& geometryRuntime = geometry.GetGeometryRuntimeData();
-	const auto material = NativeMaterials::CaptureEffectMaterial(geometryRuntime.shaderProperty.get(), &geometry);
-	const bool textureless = material.translucency != 0u && material.pbr.scales[1] > 0.5f;
-	if (material.diffusePath.empty() && !textureless)
-		return;
-	const auto origin = system.GetParticleSystemRuntimeData().isWorldspace ? RE::NiPoint3{} :
-		(geometry.GetModelData().modelBound.radius * geometry.world.scale != geometry.worldBound.radius ?
-			geometry.worldBound.center : geometry.world.translate);
-	NativeRays::ParticleEmitter emitter;
-	if (const auto* alpha = geometryRuntime.alphaProperty.get(); alpha && alpha->GetAlphaTesting())
-		emitter.alphaTest = uint32_t(alpha->alphaThreshold) | (((uint32_t(alpha->alphaFlags) >> 10u) & 7u) << 8u);
-	if (const auto effectMaterial = static_cast<RE::BSEffectShaderProperty*>(geometryRuntime.shaderProperty.get())->GetMaterial();
-		effectMaterial && std::isfinite(effectMaterial->softFalloffDepth) && effectMaterial->softFalloffDepth > 0.f)
-		emitter.softDepth = effectMaterial->softFalloffDepth;
-	if (std::isfinite(raw.aspectRatio) && raw.aspectRatio > 0.f)
-		emitter.aspect = raw.aspectRatio;
-	using ParticleFlag = RE::BSShaderProperty::EShaderPropertyFlag;
-	emitter.distortion = !textureless && geometryRuntime.shaderProperty->flags.any(ParticleFlag::kRefraction, ParticleFlag::kTempRefraction);
-	emitter.textureless = textureless;
-	emitter.clampMode = material.clampMode;
-	emitter.texture = material.diffusePath;
-	emitter.palette = material.featurePath;
-	emitter.paletteFlags = material.features;
-	emitter.uvTransform = material.uvTransform;
-	emitter.blendCode = material.blendCode;
-	// Snapshot live trail points during the world pass, while the particle system
-	// still owns the current frame's modifier state and heap allocations.
-	if (strip) {
-#if __has_include("RE/B/BSStripPSysData.h")
-		const auto* type = data->GetRTTI();
-		if (!type || !type->GetName() || std::string_view(type->GetName()) != "BSStripPSysData")
-			return;
-		// CommonLib declares this single NiPSysData base private. Only use the
-		// typed accessor after checking both the system and payload types.
-		auto& runtimeData = reinterpret_cast<RE::BSStripPSysData*>(data.get())->GetStripPSysRuntimeData();
-		if (!runtimeData.stripData)
-			return;
-		constexpr uint32_t limit = NativeRays::ParticleFrame::MaxParticles;
-		uint32_t remaining = limit - particleFrame.count;
-		for (uint32_t i = 0; i < count && remaining; ++i) {
-			const auto& ring = runtimeData.stripData[i];
-			if (!ring.ptRingBuffer || ring.ptCapacity < 2 || ring.ptCapacity > 65536 ||
-				ring.headIndex < 0 || ring.headIndex >= ring.ptCapacity ||
-				ring.tailIndex < 0 || ring.tailIndex >= ring.ptCapacity ||
-				ring.pointCount < 2 || ring.pointCount > uint32_t(ring.ptCapacity))
-				continue;
-			const uint32_t capacity = uint32_t(ring.ptCapacity);
-			const uint32_t head = uint32_t(ring.headIndex), tail = uint32_t(ring.tailIndex);
-			const uint32_t n = ring.pointCount;
-			// Walk the live arc only. Accept an inclusive last point or the
-			// next insertion slot, including a completely full wrapped ring.
-			const auto fits = [=](uint32_t start, uint32_t end) {
-				return (start + n - 1u) % capacity == end || (start + n) % capacity == end;
-			};
-			const uint32_t start = fits(tail, head) ? tail : head;
-			if (!fits(start, start == tail ? head : tail))
-				continue;
-			const uint32_t used = std::min(n, remaining + 1u);
-			NativeRays::ParticleStrip trail;
-			trail.uvTransform = ParticleUV(raw, i, emitter.uvTransform);
-			trail.points.reserve(used);
-			// Bound traversal by the same budget as billboards, even for
-			// malformed strips. Keep the newest end when capacity is tight.
-			remaining -= used - 1u;
-			for (uint32_t j = n - used; j < n; ++j) {
-				const auto& point = ring.ptRingBuffer[(start + j) % capacity];
-				const auto p = point.ptCenter + origin;
-				const float radius = point.pointSize * point.pointRadius;
-				if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-					!std::isfinite(radius) || radius < 0.f)
-					break;
-				std::array<float, 4> color{ 1.f, 1.f, 1.f, 1.f };
-				if (raw.color)
-					color = { point.pointColor.red, point.pointColor.green, point.pointColor.blue, point.pointColor.alpha };
-				for (size_t channel = 0; channel < 3; ++channel)
-					color[channel] *= material.tint[channel] * material.pbr.scales[0];
-				color[3] *= float(material.translucencyAlpha) / 255.f * material.pbr.scales[3];
-				if (!std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
-					break;
-				auto& knot = trail.points.emplace_back(NativeRays::ParticleStripPoint{
-					{ p.x, p.y, p.z, radius }, color, float(j) / float(n - 1u) });
-				// Engine strips can include adjacent-segment corners. Keep the
-				// best opposing pair actually centered on this live point.
-				float best = std::max(0.001f, radius * 0.02f);
-				for (size_t u = 0; u < std::size(point.verts); ++u) {
-					for (size_t v = u + 1; v < std::size(point.verts); ++v) {
-						const auto a = point.verts[u] - point.ptCenter;
-						const auto b = point.verts[v] - point.ptCenter;
-						const auto edge = (b - a) * 0.5f;
-						const float error = (a + b).Length(), width = edge.Length();
-						if (error < best && width > 0.001f && width <= radius * 4.f) {
-							knot.halfEdge = { edge.x, edge.y, edge.z };
-							best = error;
-						}
-					}
-				}
-			}
-			if (trail.points.size() == used) {
-				particleFrame.count += used - 1u;
-				emitter.strips.push_back(std::move(trail));
-			}
-		}
-		if (!emitter.strips.empty()) {
-			capturedEmitters.insert(identity);
-			particleFrame.emitters.push_back(std::move(emitter));
-		}
-#endif
-		return;
-	}
-	emitter.particles.reserve(count);
-	for (uint32_t i = 0; i < count; ++i) {
-		const auto p = raw.positions[i] + origin;
-		const float r = raw.radii[i] * raw.sizes[i];
-		if (!(r > 0.f) || !std::isfinite(r) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
-			continue;
-		std::array<float, 4> color{ 1, 1, 1, 1 };
-		if (raw.color)
-			color = { raw.color[i].red, raw.color[i].green, raw.color[i].blue, raw.color[i].alpha };
-		for (size_t j = 0; j < 3; ++j)
-			color[j] *= material.tint[j] * material.pbr.scales[0];
-		color[3] *= float(material.translucencyAlpha) / 255.f * material.pbr.scales[3];
-		if (color[3] > 0.f && std::ranges::all_of(color, [](float v) { return std::isfinite(v); }))
-			emitter.particles.push_back({ { p.x, p.y, p.z, r }, color,
-				raw.rotationAngles && std::isfinite(raw.rotationAngles[i]) ? raw.rotationAngles[i] : 0.f,
-				ParticleUV(raw, i, emitter.uvTransform) });
-	}
-	if (!emitter.particles.empty()) {
-		capturedEmitters.insert(identity);
-		particleFrame.count += uint32_t(emitter.particles.size());
-		particleFrame.emitters.push_back(std::move(emitter));
-	}
-}
-
 std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass* pass)
 {
 	if (!globals::features::dx12Control.IsActive() || globals::game::isVR ||
@@ -2234,16 +2030,9 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 	if (!pass->shaderProperty || pass->shaderProperty != pass->geometry->GetGeometryRuntimeData().shaderProperty.get())
 		return nullptr;
 	if (!DX12Native::IsLightingProperty(pass->shaderProperty, true)) {
-		if (!globals::features::dx12Control.GetExecutionPolicy().fullNative || Util::IsShadowMapPass())
-			return nullptr;
-		const bool effect = NativeMaterials::IsEffectProperty(pass->shaderProperty);
-		if (!effect && !NativeMaterials::IsWaterProperty(pass->shaderProperty))
-			return nullptr;
-		if (effect && (pass->geometry->GetRTTI() == globals::rtti::NiParticleSystemRTTI.get() || IsStripSystem(*pass->geometry))) {
-			CaptureParticles(*pass->geometry, globals::game::graphicsState->GetFrameCount());
-			return nullptr;
-		}
-		ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), nullptr);
+		if (globals::features::dx12Control.GetExecutionPolicy().fullNative && !Util::IsShadowMapPass() &&
+			NativeMaterials::IsWaterProperty(pass->shaderProperty))
+			ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), nullptr);
 		return nullptr;
 	}
 	ObserveRigidCasterReady(*pass->geometry, globals::game::graphicsState->GetFrameCount(), pass->shaderProperty);
@@ -2269,26 +2058,11 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	if (fullNative && !verifiedLightingProperty) {
 		const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 		if (scope && !geometry.GetAppCulled()) {
-			if (NativeMaterials::IsEffectProperty(geometryRuntime.shaderProperty.get())) {
-				// An attached weapon effect is captured with its rig. Publishing it
-				// as an unmasked world mover can expose a hidden third-person clone.
-				bool read = false;
-				auto* reference = Util::FindSceneOwner(&geometry, false, &read, NativeGeometry::kSceneOwnerDepth, true);
-				const auto* player = globals::game::player;
-				if (IsSkySurface(geometry, read ? reference : nullptr) ||
-					(read && reference && reference->IsActor() && NativeGeometry::IsUnderRoot(&geometry, reference->Get3D(false))) ||
-					(player && (NativeGeometry::IsUnderRoot(&geometry, player->Get3D(true)) ||
-						NativeGeometry::IsUnderRoot(&geometry, player->Get3D(false))))) {
-					if (characterCasters)
-						characterCasters->ExcludeRigidMover(geometry, frame, scope);
-					return;
-				}
-			}
 			if (!characterCasters)
 				characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(true);
-			const DX12Native::GeometryParticipation translucent{ true, false, DX12Native::GeometryRejection::None };
-			if (!characterCasters->SkipRepeatedMoverObservation(geometry, frame, scope, translucent))
-				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &translucent);
+			const DX12Native::GeometryParticipation water{ true, false, DX12Native::GeometryRejection::None };
+			if (!characterCasters->SkipRepeatedMoverObservation(geometry, frame, scope, water))
+				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &water);
 		}
 		return;
 	}
@@ -2546,11 +2320,6 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::ResetNativeFrameState()
 {
-	{
-		std::scoped_lock lock(particleMutex);
-		particleFrame = {};
-		capturedEmitters.clear();
-	}
 	primaryVisibility.Reset();
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;

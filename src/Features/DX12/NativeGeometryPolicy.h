@@ -89,11 +89,6 @@ namespace DX12Native
 		if (geometry.GetAppCulled())
 			return { false, false, GeometryRejection::Hidden };
 		const auto* property = runtime.shaderProperty.get();
-		// Both skinned and rigid equipment effects need the same camera mask
-		// and projection as their owning actor. Particle systems remain separate.
-		if (nativeTransparency && actor && (runtime.skinInstance || geometry.AsTriShape()) && property &&
-			property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get())
-			return { true, true, GeometryRejection::None };
 		if (!property || (!verifiedLightingProperty && !IsLightingProperty(property)))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;

@@ -196,10 +196,11 @@ namespace NativeTextures
 		void TextureRequest::thunk(const char* path, bool demand, RE::NiPointer<RE::NiTexture>& out, bool isHeightMap)
 		{
 			try {
-				if (path && !protectedLoad && !loadingDummy && globals::features::dx12Control.GetNativeTextures()) {
+				// Effect and particle shaders bind direct requests, including palettes outside the usual effect folders.
+				const auto* material = loadContext.material;
+				if (path && (material || landscapeLoad) && !protectedLoad && !loadingDummy && globals::features::dx12Control.GetNativeTextures()) {
 					const auto normalized = Util::NormalizeTexturePath(path);
 					const auto roles = AuthoredRoles(loadContext.set, normalized);
-					const auto* material = loadContext.material;
 					uint32_t slot = DirectSlot(normalized, isHeightMap);
 					bool authored = roles != 0;
 					const bool boundDiffuse = material && static_cast<const void*>(&out) == static_cast<const void*>(&material->diffuseTexture);
@@ -211,11 +212,7 @@ namespace NativeTextures
 					else if (authored && !(roles & (1u << slot))) {
 						for (slot = 0; slot < kAuthoredSlots && !(roles & (1u << slot)); ++slot) {}
 					}
-					// Height-map requests and specialized material requests are no longer
-					// limited to the two base material fields.
-					const bool menuDirect = State::IsNativePreviewOpen() && !material && !landscapeLoad;
-					if (!menuDirect && (authored || DirectWorldCandidate(normalized, landscapeLoad) ||
-						(isHeightMap && material && WorldDDS(normalized)))) {
+					if (authored || DirectWorldCandidate(normalized, landscapeLoad) || (isHeightMap && material && WorldDDS(normalized))) {
 						if (auto dummy = TrySource(normalized, slot, !authored)) {
 							// A direct height request can differ from TXST; do not lose its original identity.
 							const bool legacyHeight = isHeightMap && material &&
