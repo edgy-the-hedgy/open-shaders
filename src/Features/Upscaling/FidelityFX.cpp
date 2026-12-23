@@ -10,6 +10,7 @@
 #include "../../Utils/FileSystem.h"
 #include "../HDRDisplay.h"
 #include "../Upscaling.h"
+#include "CameraFrameSource.h"
 #include "DX12SwapChain.h"
 
 ffxFunctions ffxModule;
@@ -383,7 +384,8 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 				cameraConfig.cameraPosition[i] = nativeFGTemporal.position[i];
 			}
 		} else {
-			auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
+			const auto camera = UpscalingCamera::GetCameraFrame();
+			const auto& viewMatrix = camera.viewInverse;
 
 			cameraConfig.cameraRight[0] = viewMatrix._11;
 			cameraConfig.cameraRight[1] = viewMatrix._12;
@@ -397,9 +399,9 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR, bool a_deferUI
 			cameraConfig.cameraForward[1] = viewMatrix._32;
 			cameraConfig.cameraForward[2] = viewMatrix._33;
 
-			cameraConfig.cameraPosition[0] = globals::game::frameBufferCached.GetCameraPosAdjust().x;
-			cameraConfig.cameraPosition[1] = globals::game::frameBufferCached.GetCameraPosAdjust().y;
-			cameraConfig.cameraPosition[2] = globals::game::frameBufferCached.GetCameraPosAdjust().z;
+			cameraConfig.cameraPosition[0] = camera.origin.x;
+			cameraConfig.cameraPosition[1] = camera.origin.y;
+			cameraConfig.cameraPosition[2] = camera.origin.z;
 		}
 
 		if (ffx::Dispatch(frameGenContext, dispatchParameters, cameraConfig) != ffx::ReturnCode::Ok) {

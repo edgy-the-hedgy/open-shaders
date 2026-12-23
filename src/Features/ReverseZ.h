@@ -72,10 +72,7 @@ struct ReverseZ : Feature
 	virtual void SetupResources() override;
 	virtual void DataLoaded() override;
 	virtual void PostPostLoad() override;
-	/** @brief Applies the depth convention before the engine publishes a camera. */
-	void BeforeCameraPublication(const RE::NiCamera* camera, bool renderingCubemap);
-	/** @brief Applies the depth convention after the engine publishes a camera. */
-	void AfterCameraPublication(const RE::NiCamera* camera, bool renderingCubemap);
+	static void InstallCameraHooks();
 	/** @brief Drops the VR occluder depth downscale shader so a hot reload recompiles it. */
 	virtual void ClearShaderCache() override;
 

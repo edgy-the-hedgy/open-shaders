@@ -37,7 +37,7 @@ namespace NativeLLF
 		float4 nativeSpot{};
 	};
 
-	// World-space emitter and shared sourcing metadata.
+	/** @brief World-space emitter and the metadata needed to evaluate its shadow. */
 	struct Source
 	{
 		DX12::PreparedLight light;
@@ -47,17 +47,14 @@ namespace NativeLLF
 		bool authoredShadowCaster = false;
 		bool proximityShadowCaster = false;
 		bool activeGridShadowCaster = false;
-		// Observation-local emitter ordinals, not individual particle samples.
 		std::vector<uint32_t> particleSources;
 		uint64_t particleEmitter = 0;
 		uint32_t particleGroup = 0;
 	};
 
-	// Reuse compatible scene membership, prepared emitters first.
+	/** @brief Reusable scene membership with prepared emitters first. */
 	struct ClusterMembership
 	{
-		std::array<std::shared_ptr<const DX12::Tile>, DX12::kGridCapacity> resident{};
-		std::array<std::shared_ptr<const DX12::Tile>, DX12::kPredictiveCapacity> predictive{};
 		std::vector<DX12Native::WorldClusters::Sphere> envelopes;
 		uint32_t preparedCount = 0;
 		uint32_t scope = 0, cell = 0;
@@ -65,9 +62,10 @@ namespace NativeLLF
 		uint64_t contextEpoch = 0;
 	};
 
-	// Gameplay keeps only excluded records and maps the original grouped order to shared visual or excluded slots.
+	/** @brief Excluded-record subset and source mapping used by gameplay queries. */
 	struct GameplayInventory
 	{
+		/** @brief Mapping from one original emitter slot to its final index. */
 		struct Slot
 		{
 			uint32_t index = 0;
@@ -78,7 +76,7 @@ namespace NativeLLF
 		std::unordered_map<uint64_t, uint32_t> sourceIndices;
 	};
 
-	// Immutable world-space publication. Raster records exist only for RT Shadows delivery.
+	/** @brief Immutable light inventory with raster records only for RT Shadows. */
 	struct Frame
 	{
 		uint32_t frame = 0, cell = 0, scope = 0, particleCount = 0, preparedCount = 0;
@@ -89,6 +87,7 @@ namespace NativeLLF
 		DX12Native::NativeLightSettings settings;
 		bool rtShadowsOverdrive = false, rasterDelivery = false;
 		uintptr_t sceneIdentity = 0;
+		uint64_t supplementalLight = 0;
 		uint32_t inputCount = 0, unifiedCount = 0, excludedCount = 0;
 		uint32_t workloadStage = 0, adaptiveEligible = 0, adaptiveExcluded = 0;
 		std::shared_ptr<const GameplayInventory> gameplay;
@@ -96,10 +95,9 @@ namespace NativeLLF
 		uint64_t groupingPublications = 0;
 		uint64_t backgroundGroupingPublications = 0;
 		bool particleDetectionEnabled = false;
-		std::vector<ClusteredLighting::LightData> raster;
+		std::vector<ClusteredLighting::NativeLightData> raster;
 		std::vector<Source> sources;
 		std::shared_ptr<const NativeRays::LightGrid> nativeGrid;
-		// Compact surface indices refer to the full lighting inventory.
 		std::vector<DX12::PreparedLight> shadowLights;
 		std::vector<DX12Native::PackedNativeLight> shadowEmitters;
 		std::array<std::array<uint32_t, 2>, DX12Native::kClusterLightLimit / 32u> shadowSourceWords{};
@@ -108,38 +106,43 @@ namespace NativeLLF
 		uint32_t preparedShadowCount = 0, invalidShadowProjectionCount = 0;
 		std::shared_ptr<const ClusterMembership> clusterMembership;
 		std::unordered_map<const RE::NiNode*, uint8_t> roomIndices;
-		// Original live emitter identities map to the final, paired inventory.
 		std::unordered_map<uint64_t, uint32_t> sourceIndices;
 	};
 
-	// Native light authority. The LLF facade supplies the existing DX11 delivery ABI.
+	/** @brief Native light authority that produces the per-frame light inventory. */
 	class Producer
 	{
 	public:
-		// Select the native particle acquisition pipeline.
+		/** @brief Selects the native particle light acquisition pipeline. */
 		void InstallParticleInput();
-		// Import current particle and placed-emitter controls.
+		/** @brief Imports current particle and placed-emitter controls. */
 		void ConfigureInputs(const ParticleLighting::Settings& particles, const Util::PlacedLightSettings& placed);
-		// Promote the native emitter queue for the next render frame.
+		/** @brief Promotes the native emitter queue for the next render frame. */
 		void AdvanceParticleInput();
+		/** @brief Records newly created placed lights for native publication. */
 		void ObserveLightCreation(RE::NiLight* light, const RE::TESObjectLIGH& authored);
-		ClusteredLighting::LightData BuildLight(RE::BSLight* source, RE::NiLight* light);
-		// Build the native light record for first-person or menu geometry.
-		ClusteredLighting::LightData BuildGeometryLight(RE::BSLight* source, RE::NiLight* light, bool inWorld, bool interior);
-		// Engine-owned observation only. The native pool produces the inventory.
+		/** @brief Builds the native light record for a placed engine light. */
+		ClusteredLighting::NativeLightData BuildLight(RE::BSLight* source, RE::NiLight* light);
+		/** @brief Builds the native light record for first-person or menu geometry. */
+		ClusteredLighting::NativeLightData BuildGeometryLight(RE::BSLight* source, RE::NiLight* light, bool inWorld, bool interior);
+		/** @brief Observes engine lights and schedules native inventory publication. */
 		void ObserveFrame(uint32_t frame);
-		// Immutable selection for all consumers of this render frame.
+		/** @brief Acquires the immutable light inventory for a render frame. */
 		std::shared_ptr<const Frame> AcquireFrame(uint32_t frame, bool pinMissing = true);
+		/** @brief Returns the published light inventory for a frame. */
 		std::shared_ptr<const Frame> Get(uint32_t frame) const;
+		/** @brief Returns the latest completed light inventory. */
 		std::shared_ptr<const Frame> GetLatest() const;
-		// Evaluate a published point or spot emitter for the engine's gameplay light query.
+		/** @brief Evaluates a published emitter for the engine's gameplay light query. */
 		std::optional<float> GetPointLuminance(const RE::NiLight* light, const RE::NiLight* reference, const RE::NiPoint3& target) const;
-		// Add native emitters that have no direct engine luminance callback.
+		/** @brief Adds native emitters that have no engine luminance callback. */
 		void AddSupplementalLuminance(const RE::ShadowSceneNode* node, const RE::NiLight* reference,
 			const RE::NiPoint3& target, int& hits, float& luminance) const;
+		/** @brief Clears published inventories and pending observation state. */
 		void Reset();
 
 	private:
+		std::mutex particleBatchMutex;
 		ParticleLighting::Pipeline particleInput;
 		Util::PlacedLightIntensity placedIntensity;
 		Util::PlacedLightSettings placedSettings;
@@ -152,6 +155,17 @@ namespace NativeLLF
 		static LightEvaluation EvaluateLight(const LightInput& input);
 		std::shared_ptr<Observation> Observe(RE::ShadowSceneNode& node, uint32_t frame, uint32_t cell,
 			uint32_t scope, const std::shared_ptr<const DX12::Grid>& grid);
+		struct LiveCollection;
+		struct PreparedCollection;
+		/** @brief Creates the observation record and prunes retired light metadata. */
+		std::shared_ptr<Observation> BeginObservation(RE::ShadowSceneNode& node, uint32_t frame, uint32_t cell, uint32_t scope,
+			const std::shared_ptr<const DX12::Grid>& grid);
+		/** @brief Refreshes prepared candidate residency and reports whether the resident tile set changed. */
+		bool RefreshPreparedCandidates(const std::shared_ptr<const DX12::Grid>& grid, bool rasterDelivery);
+		/** @brief Collects one engine live light into the observation, reusing admitted owner state. */
+		void CollectLiveLight(const LiveCollection& context, RE::BSLight* source);
+		/** @brief Resolves prepared emitter references and authored data into the observation. */
+		void CollectPreparedLights(const PreparedCollection& context);
 		void InvalidateInventory();
 		std::atomic<std::shared_ptr<AsyncState>> async;
 		// Only the render owner touches this selection; gameplay callbacks use the atomic latest completed publication instead.
@@ -174,8 +188,10 @@ namespace NativeLLF
 		std::unordered_map<const RE::NiLight*, MetadataEntry> metadata;
 		uint32_t metadataFrame = 0;
 	};
-	// Install the native authored-light and gameplay luminance hooks at boot.
+	/** @brief Installs the native authored-light and gameplay luminance hooks at boot. */
 	void InstallEngineLightHooks();
+	/** @brief Returns the singleton native light producer. */
 	Producer& Get();
+	/** @brief Returns diagnostic counts for a published light inventory. */
 	json InventoryStatus(const Frame& inventory);
 }

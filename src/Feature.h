@@ -104,6 +104,10 @@ struct Feature
 
 	/** @brief Gets additional shader define key-value pairs for this feature. */
 	virtual std::vector<std::pair<std::string_view, std::string_view>> GetShaderDefineOptions() { return {}; }
+	/** @brief Declares stable pixel-only define names for the session, independent of load state. */
+	virtual std::vector<std::string_view> GetPixelOnlyShaderDefines() { return {}; }
+	/** @brief Returns the cache suffix for a variant declared by GetPixelOnlyShaderDefines, or empty. */
+	virtual std::string_view GetPixelShaderCacheSuffix(RE::BSShader::Type) { return {}; }
 
 	/**
 	 * @brief Descriptor bit that selects this feature's compiled Lighting variant, or 0 when it has none.
@@ -592,6 +596,8 @@ public:
 	 * @note AE alpha groups require the optional persistent pass list hook.
 	 */
 	virtual bool WantsRenderPassSkipHook() const { return false; }
+	/** @brief Run pass filters before particle observation when geometry may be stale. */
+	virtual bool RequiresEarlyRenderPassValidation() const { return false; }
 
 	/**
 	 * @brief Called before the engine draws each BSRenderPass, for every loaded feature that opted
@@ -636,6 +642,8 @@ public:
 
 	/** @brief Called after all SKSE plugins have finished PostLoad. */
 	virtual void PostPostLoad() {}
+	/** @brief Called when the game window is closing so the feature can stop owned workers. */
+	virtual void OnGameWindowClose() {}
 
 	/** @brief Opts into the shared grass lifecycle and geometry setup hooks. */
 	virtual bool WantsGrassMeshHooks() const { return false; }
@@ -806,6 +814,8 @@ public:
 	virtual void ClearShaderCacheScoped() { ClearShaderCache(); }
 
 	static const std::vector<Feature*>& GetFeatureList();
+	/** @brief Pixel-only feature variants select a matching runtime resource layout. */
+	static bool IsPixelOnlyShaderDefine(std::string_view name);
 
 	/**
 	 * @brief The loaded features that opted into OnRenderPassBegin() via WantsRenderPassHook(),

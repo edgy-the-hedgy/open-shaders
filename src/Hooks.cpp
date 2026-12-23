@@ -456,10 +456,8 @@ namespace SkyExtensions
 		{
 			globals::state->UpdateSkyShaderPermutation(pass);
 			VanillaBinding::BindSkyResources(pass);
-#if defined(ENABLE_EFFECTS11)
 			if (globals::features::effects11.loaded)
 				globals::features::effects11.ModifySky(pass);
-#endif
 			func(shader, pass, renderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -523,6 +521,7 @@ namespace GrassExtensions
 			Feature::ForEachLoadedFeature(Feature::GetGrassMeshHookFeatures(), "OnGrassGeometrySetup", [&](Feature* feature) { feature->OnGrassGeometrySetup(pass ? pass->geometry : nullptr); }, false, false);
 
 			auto state = globals::state;
+
 			const auto* shaderProperty = static_cast<RE::BSShaderProperty*>(pass->geometry->GetGeometryRuntimeData().shaderProperty.get());
 			// TruePBR marks converted grass properties with kMenuScreen.
 			state->SetGrassFlags(shaderProperty && shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kEffectLighting),
@@ -607,10 +606,8 @@ namespace WeatherExtensions
 			func(sky);
 			// Sky::Update runs SetSkyColors before GetFog, so the colour stages ride this hook.
 			Feature::ForEachLoadedFeature("OnBeforeWeatherColorGrading", [sky](Feature* feature) { feature->OnBeforeWeatherColorGrading(sky); });
-#if defined(ENABLE_EFFECTS11)
 			if (globals::features::effects11.loaded)
 				globals::features::effects11.OnSkyUpdateColors(sky);
-#endif
 			globals::features::skySync.OnSkyUpdateColors(sky);
 			globals::features::proceduralAurora.OnSkyUpdate(sky);
 			Feature::ForEachLoadedFeature("OnWeatherColorsUpdated", [sky](Feature* feature) { feature->OnWeatherColorsUpdated(sky); });
@@ -622,7 +619,6 @@ namespace WeatherExtensions
 	{
 		static void thunk(Effects11::DirectionalAmbientColors& DirectionalAmbientColors, RE::NiColor* AmbientSpecularTint, float AmbientSpecularFresnel)
 		{
-#if defined(ENABLE_EFFECTS11)
 			auto& effects11 = globals::features::effects11;
 			if (effects11.loaded) {
 				effects11.CheckCommonData();
@@ -645,7 +641,6 @@ namespace WeatherExtensions
 				}
 				effects11.ambientGradeCacheValid = false;
 			}
-#endif
 			func(DirectionalAmbientColors, AmbientSpecularTint, AmbientSpecularFresnel);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -669,7 +664,6 @@ namespace WeatherExtensions
 					shadow.setRenderTargetMode[0] = RE::BSGraphics::SRTM_NO_CLEAR;
 				}
 			}
-#if defined(ENABLE_EFFECTS11)
 			auto& effects11 = globals::features::effects11;
 			if (effects11.loaded && effects11.enableEffect && effects11.ambientGradeCacheValid) {
 				const bool savedEnableEffect = effects11.enableEffect;
@@ -683,7 +677,6 @@ namespace WeatherExtensions
 				globals::state->UpdateSharedData(false, false);
 				return;
 			}
-#endif
 			func(shaderAccumulator, renderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -1567,15 +1560,54 @@ namespace Hooks
 		return skip;
 	}
 
+	template <unsigned Site, bool ValidateFirst>
+	struct RenderPassImmediately
+	{
+		static void thunk(RE::BSRenderPass* a_pass, uint32_t a_technique, bool a_alphaTest, uint32_t a_renderFlags)
+		{
+			if (LightingOwnership::ShouldSkipRenderPass<ValidateFirst>(
+					[a_pass] { return ShouldSkipRenderPassForParticleLights(a_pass); },
+					[a_pass] { return ShouldSkipRenderPassForFeatures(a_pass); }))
+				return;
+
+			if constexpr (ValidateFirst) {
+				if (nativeWorldDrawHooksInstalled)
+					DX12NativeScene::residentGeometry = nullptr;
+			}
+			std::optional<Feature::RenderScope> renderPassHookScope;
+			const auto& features = Feature::GetRenderPassHookFeatures();
+			if (!features.empty()) {
+				const auto begin = [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); };
+				if constexpr (Site == 4) {
+					renderPassHookScope.emplace(features, "OnRenderPassBegin", begin);
+				} else {
+					TracyZones::Count(TracyZones::Family::RenderPassHook);
+					renderPassHookScope.emplace(features, "OnRenderPassBegin", begin, TracyZones::PerDrawZonesEnabled());
+				}
+			}
+			if constexpr (ValidateFirst) {
+				if (nativeWorldDrawHooksInstalled) {
+					NativeWorldDrawScope nativeDrawScope(a_pass);
+					if (!nativeDrawScope.BypassResident(a_pass, a_alphaTest))
+						func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+					return;
+				}
+			}
+			func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	template <bool ValidateFirst>
 	static std::uintptr_t FindPersistentPassListDrawCall()
 	{
 		constexpr std::size_t kScanBytes = 0x200;
 		constexpr std::size_t kCallSize = 5;
 		const auto function = REL::RelocationID(100840, 107630).address();
 		const auto target = REL::RelocationID(100854, 107644).address();
-		if (target != BSBatchRenderer_RenderPassImmediately1::func.address() ||
-			target != BSBatchRenderer_RenderPassImmediately2::func.address() ||
-			target != BSBatchRenderer_RenderPassImmediately3::func.address())
+		if (target != RenderPassImmediately<1, ValidateFirst>::func.address() ||
+			target != RenderPassImmediately<2, ValidateFirst>::func.address() ||
+			target != RenderPassImmediately<3, ValidateFirst>::func.address())
 			return 0;
 		DWORD64 imageBase = 0;
 		const auto bounds = ::RtlLookupFunctionEntry(function, &imageBase, nullptr);
@@ -1593,111 +1625,27 @@ namespace Hooks
 		return found;
 	}
 
-	// Generic per-render-pass hook: gives every feature that opted in via
-	// Feature::WantsRenderPassHook() a chance to react to a qualifying render pass, without this
-	// file naming any specific feature. See Feature::OnRenderPassBegin().
-	void BSBatchRenderer_RenderPassImmediately1::thunk(
-		RE::BSRenderPass* a_pass,
-		uint32_t a_technique,
-		bool a_alphaTest,
-		uint32_t a_renderFlags)
+	template <bool ValidateFirst>
+	static void InstallRenderPassHooks()
 	{
-		if (ShouldSkipRenderPassForParticleLights(a_pass) ||
-			ShouldSkipRenderPassForFeatures(a_pass))
-			return;
-
-		// No vector/std::function machinery touched at all until a feature opts in.
-		if (nativeWorldDrawHooksInstalled)
-			DX12NativeScene::residentGeometry = nullptr;
-		std::optional<Feature::RenderScope> renderPassHookScope;
-		if (!Feature::GetRenderPassHookFeatures().empty()) {
-			TracyZones::Count(TracyZones::Family::RenderPassHook);
-			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
+		logger::info("Hooking BSBatchRenderer::RenderPassImmediately");
+		stl::write_thunk_call<RenderPassImmediately<1, ValidateFirst>>(
+			REL::RelocationID(100877, 107673).address() + REL::Relocate(0x1E5, 0x1EE));
+		stl::write_thunk_call<RenderPassImmediately<2, ValidateFirst>>(
+			REL::RelocationID(100852, 107642).address() + REL::Relocate(0x29E, 0x28F));
+		stl::write_thunk_call<RenderPassImmediately<3, ValidateFirst>>(
+			REL::RelocationID(100871, 107667).address() + REL::Relocate(0xEE, 0xED));
+		// SE and VR reach the existing third hook; AE inlines the loop.
+		if (REL::Module::IsAE()) {
+			constexpr std::size_t kPersistentPassTrampolineBytes = 14;
+			const auto persistentPassCall = FindPersistentPassListDrawCall<ValidateFirst>();
+			if (persistentPassCall && SKSE::GetTrampoline().free_size() >= kPersistentPassTrampolineBytes) {
+				stl::write_thunk_call<RenderPassImmediately<4, ValidateFirst>>(persistentPassCall);
+				logger::info("Hooked persistent-pass draw call at {:X}", persistentPassCall);
+			} else {
+				logger::warn("Persistent-pass render hook not installed; existing render-pass hooks remain active");
+			}
 		}
-		std::optional<NativeWorldDrawScope> nativeDrawScope;
-		if (nativeWorldDrawHooksInstalled) {
-			nativeDrawScope.emplace(a_pass);
-			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
-				return;
-		}
-		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
-	}
-
-	void BSBatchRenderer_RenderPassImmediately2::thunk(
-		RE::BSRenderPass* a_pass,
-		uint32_t a_technique,
-		bool a_alphaTest,
-		uint32_t a_renderFlags)
-	{
-		if (ShouldSkipRenderPassForParticleLights(a_pass) ||
-			ShouldSkipRenderPassForFeatures(a_pass))
-			return;
-
-		if (nativeWorldDrawHooksInstalled)
-			DX12NativeScene::residentGeometry = nullptr;
-		std::optional<Feature::RenderScope> renderPassHookScope;
-		if (!Feature::GetRenderPassHookFeatures().empty()) {
-			TracyZones::Count(TracyZones::Family::RenderPassHook);
-			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
-		}
-		std::optional<NativeWorldDrawScope> nativeDrawScope;
-		if (nativeWorldDrawHooksInstalled) {
-			nativeDrawScope.emplace(a_pass);
-			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
-				return;
-		}
-		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
-	}
-
-	void BSBatchRenderer_RenderPassImmediately3::thunk(
-		RE::BSRenderPass* a_pass,
-		uint32_t a_technique,
-		bool a_alphaTest,
-		uint32_t a_renderFlags)
-	{
-		if (ShouldSkipRenderPassForParticleLights(a_pass) ||
-			ShouldSkipRenderPassForFeatures(a_pass))
-			return;
-
-		if (nativeWorldDrawHooksInstalled)
-			DX12NativeScene::residentGeometry = nullptr;
-		std::optional<Feature::RenderScope> renderPassHookScope;
-		if (!Feature::GetRenderPassHookFeatures().empty()) {
-			TracyZones::Count(TracyZones::Family::RenderPassHook);
-			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin", [a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); }, TracyZones::PerDrawZonesEnabled());
-		}
-		std::optional<NativeWorldDrawScope> nativeDrawScope;
-		if (nativeWorldDrawHooksInstalled) {
-			nativeDrawScope.emplace(a_pass);
-			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
-				return;
-		}
-		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
-	}
-
-	void BSBatchRenderer_RenderPassImmediately4::thunk(
-		RE::BSRenderPass* a_pass,
-		uint32_t a_technique,
-		bool a_alphaTest,
-		uint32_t a_renderFlags)
-	{
-		if (ShouldSkipRenderPassForParticleLights(a_pass) ||
-			ShouldSkipRenderPassForFeatures(a_pass))
-			return;
-
-		if (nativeWorldDrawHooksInstalled)
-			DX12NativeScene::residentGeometry = nullptr;
-		std::optional<Feature::RenderScope> renderPassHookScope;
-		if (!Feature::GetRenderPassHookFeatures().empty())
-			renderPassHookScope.emplace(Feature::GetRenderPassHookFeatures(), "OnRenderPassBegin",
-				[a_pass](Feature* feature) { return feature->OnRenderPassBegin(a_pass); });
-		std::optional<NativeWorldDrawScope> nativeDrawScope;
-		if (nativeWorldDrawHooksInstalled) {
-			nativeDrawScope.emplace(a_pass);
-			if (nativeDrawScope->BypassResident(a_pass, a_alphaTest))
-				return;
-		}
-		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 	}
 
 	/**
@@ -1834,24 +1782,10 @@ namespace Hooks
 		// 1.7.99 shifted this offset; pre-1.7.99 AE keeps the old one.
 		stl::write_thunk_call<BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights>(REL::RelocationID(100565, 107300).address() + REL::Relocate<std::uintptr_t>(0x523, REL::Module::IsAtLeast(REL::Version(1, 7, 99, 0)) ? 0xB30 : 0xB0E, 0x5FE));
 
-		logger::info("Hooking BSBatchRenderer::RenderPassImmediately");
-		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately1>(
-			REL::RelocationID(100877, 107673).address() + REL::Relocate(0x1E5, 0x1EE));
-		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately2>(
-			REL::RelocationID(100852, 107642).address() + REL::Relocate(0x29E, 0x28F));
-		stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately3>(
-			REL::RelocationID(100871, 107667).address() + REL::Relocate(0xEE, 0xED));
-		// SE and VR reach the existing third hook; AE inlines the loop.
-		if (REL::Module::IsAE()) {
-			constexpr std::size_t kPersistentPassTrampolineBytes = 14;
-			const auto persistentPassCall = FindPersistentPassListDrawCall();
-			if (persistentPassCall && SKSE::GetTrampoline().free_size() >= kPersistentPassTrampolineBytes) {
-				stl::write_thunk_call<BSBatchRenderer_RenderPassImmediately4>(persistentPassCall);
-				logger::info("Hooked persistent-pass draw call at {:X}", persistentPassCall);
-			} else {
-				logger::warn("Persistent-pass render hook not installed; existing render-pass hooks remain active");
-			}
-		}
+		if (Feature::FindLoadedFeature([](Feature* f) { return f->RequiresEarlyRenderPassValidation(); }))
+			InstallRenderPassHooks<true>();
+		else
+			InstallRenderPassHooks<false>();
 	}
 
 	void InstallEarlyHooks()

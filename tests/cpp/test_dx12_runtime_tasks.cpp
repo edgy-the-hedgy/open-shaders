@@ -49,7 +49,6 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
-#include <unordered_set>
 #include <vector>
 
 namespace
@@ -498,95 +497,34 @@ namespace
 	};
 }
 
-namespace NativeLLF::SpatialPolicy
-{
-	// Prepared anchors win; retain excluded ordinals for peak emission and anchor runtime groups spatially.
-	inline void BuildGrouping(Publication& publication)
-	{
-		using namespace DX12Native::FullShadowDetail;
-		const auto& s = publication.signature;
-		auto& result = publication.grouping;
-		result.preparedRuntime.assign(s.prepared.size(), {});
-		result.runtimeGroups.clear();
-		SpatialIndex<Source> preparedIndex(s.settings.exclude);
-		SpatialIndex<Source> runtimeIndex(s.settings.unify);
-		if (s.settings.exclude)
-			for (size_t i = 0; i < s.prepared.size(); ++i)
-				if (!s.prepared[i].spot && FinitePosition(s.prepared[i]))
-					preparedIndex.Add(s.prepared[i], i);
-
-		std::vector<bool> consumed(s.runtime.size(), false);
-		for (size_t i = 0; i < s.runtime.size(); ++i) {
-			const auto& light = s.runtime[i];
-			if (light.spot || !FinitePosition(light))
-				continue;
-			size_t nearest = s.prepared.size();
-			double nearestDistance = double(s.settings.exclude) * s.settings.exclude;
-			if (s.settings.exclude)
-				preparedIndex.Visit(light, [&](size_t j) {
-					if (!Compatible(light, s.prepared[j]))
-						return false;
-					const double distance = DistanceSquared(light.position, s.prepared[j].position);
-					if (distance < nearestDistance || (distance == nearestDistance && j < nearest)) {
-						nearest = j;
-						nearestDistance = distance;
-					}
-					return false;
-				});
-			if (nearest != s.prepared.size()) {
-				result.preparedRuntime[nearest].push_back(i);
-				consumed[i] = true;
-			} else if (s.settings.unify) {
-				runtimeIndex.Add(light, i);
-			}
-		}
-
-		for (size_t i = 0; i < s.runtime.size(); ++i) {
-			if (consumed[i])
-				continue;
-			consumed[i] = true;
-			auto& group = result.runtimeGroups.emplace_back();
-			group.push_back(i);
-			const auto& anchor = s.runtime[i];
-			if (s.settings.unify && !anchor.spot && FinitePosition(anchor))
-				for (size_t member = 0; member < group.size(); ++member) {
-					const auto& neighbor = s.runtime[group[member]];
-					runtimeIndex.Visit(neighbor, [&](size_t j) {
-						if (!consumed[j] && Compatible(neighbor, s.runtime[j]) &&
-							Within(neighbor.position, s.runtime[j].position, s.settings.unify)) {
-							consumed[j] = true;
-							group.push_back(j);
-						}
-						return false;
-					});
-				}
-			std::ranges::sort(group);
-		}
-	}
-}
-
 namespace
 {
 	DX12Native::FullShadowGrouping BuildTestGrouping(uint32_t unify, uint32_t exclude,
 		std::vector<NativeLLF::SpatialPolicy::Source> prepared, std::vector<NativeLLF::SpatialPolicy::Source> runtime)
 	{
-		NativeLLF::SpatialPolicy::Publication publication;
-		publication.signature.settings = { unify, exclude };
-		publication.signature.prepared = std::move(prepared);
-		publication.signature.runtime = std::move(runtime);
-		NativeLLF::SpatialPolicy::BuildGrouping(publication);
+		NativeLLF::SpatialPolicy::Signature signature;
+		signature.settings = { unify, exclude };
+		signature.prepared = std::move(prepared);
+		signature.runtime = std::move(runtime);
+		DX12Native::FullShadowGrouping grouping;
+		bool groupingSet = false;
 		for (const size_t shards : { 1u, 2u, 8u }) {
-			NativeLLF::SpatialPolicy::ParallelGrouping parallel(publication.signature, shards);
+			NativeLLF::SpatialPolicy::ParallelGrouping parallel(signature, shards);
 			parallel.BuildIndex(0);
 			parallel.BuildIndex(1);
-			parallel.FindAnchors(0, publication.signature.runtime.size());
+			parallel.FindAnchors(0, signature.runtime.size());
 			for (size_t shard = 0; shard < shards; ++shard)
 				parallel.Discover(shard);
 			parallel.Finish();
-			CHECK(parallel.publication->grouping.preparedRuntime == publication.grouping.preparedRuntime);
-			CHECK(parallel.publication->grouping.runtimeGroups == publication.grouping.runtimeGroups);
+			if (!groupingSet) {
+				grouping = parallel.publication->grouping;
+				groupingSet = true;
+			} else {
+				CHECK(parallel.publication->grouping.preparedRuntime == grouping.preparedRuntime);
+				CHECK(parallel.publication->grouping.runtimeGroups == grouping.runtimeGroups);
+			}
 		}
-		return publication.grouping;
+		return grouping;
 	}
 }
 
@@ -638,6 +576,51 @@ TEST_CASE("Native grouping keeps a carried light out of every group", "[dx12][sh
 			{ .position = { 310, 0, 0 }, .runtimeIdentity = 3, .carried = true }, { .position = { 320, 0, 0 }, .runtimeIdentity = 4 } });
 	CHECK(grouping.preparedRuntime == Groups{ {} });
 	CHECK(grouping.runtimeGroups == Groups{ { 0 }, { 1, 3 }, { 2 } });
+}
+
+TEST_CASE("Native lights retain their portal membership across consolidation and room attachment", "[dx12][native-llf]")
+{
+	using Groups = std::vector<std::vector<size_t>>;
+	using namespace NativeLLF::SpatialPolicy;
+	Signature ready;
+	ready.runtime = { { .runtimeIdentity = 1, .rooms = { 1 } }, { .runtimeIdentity = 2, .rooms = { 0, 0, 0, 1 } },
+		{ .runtimeIdentity = 3, .rooms = { 1 } }, { .runtimeIdentity = 4 } };
+	const auto grouped = BuildTestGrouping(64, 128, { { .referenceID = 5 } }, ready.runtime);
+	CHECK(grouped.preparedRuntime == Groups{ { 3 } });
+	CHECK(grouped.runtimeGroups == Groups{ { 0, 2 }, { 1 } });
+
+	auto attached = ready;
+	attached.frame = ready.frame + 1;
+	attached.runtime.back().rooms[0] = 1;
+	CHECK_FALSE(CanReuseGrouping(ready, attached, DX12Native::kDefaultLightObservationFrames));
+}
+
+TEST_CASE("Native room admission is retried when the engine attaches a room", "[dx12][native-llf]")
+{
+	using NativeLLF::Policy::AwaitingRoom;
+	CHECK(AwaitingRoom(true, false, true, false, false));
+	CHECK(AwaitingRoom(true, false, false, true, false));
+	CHECK_FALSE(AwaitingRoom(true, false, true, true, true));
+	CHECK_FALSE(AwaitingRoom(true, true, false, true, false));
+	CHECK_FALSE(AwaitingRoom(false, false, false, false, false));
+}
+
+TEST_CASE("The equipped torch selects one valid emitter after a load", "[dx12][native-llf]")
+{
+	using NativeLLF::Policy::EquippedLights;
+	const EquippedLights active{ 1, 2 }, loading{ 1, 2, true }, shared{ 1, 1 };
+	CHECK_FALSE(active.Contains(0));
+	CHECK_FALSE(active.Contains(3));
+	CHECK(active.Contains(1));
+	CHECK(active.Contains(2));
+	CHECK(active.Select(true, true) == 1);
+	CHECK(active.Select(false, true) == 2);
+	CHECK(active.Select(true, false) == 1);
+	CHECK(loading.Select(true, true) == 2);
+	CHECK(loading.Select(true, false) == 1);
+	CHECK(loading.Select(false, false) == 0);
+	CHECK(shared.Select(true, true) == 1);
+	CHECK(EquippedLights{}.Select(false, false) == 0);
 }
 
 TEST_CASE("Parallel grouping preserves transitive membership and prepared anchor boundaries", "[dx12][shadow]")
@@ -1647,7 +1630,7 @@ TEST_CASE("Full Native disables FPS-driven workload reductions", "[dx12][budget]
 		budget.ObserveFrame(frame, int64_t(frame) * 50, 1000);
 	CHECK(budget.Stage() == 0);
 	CHECK(budget.AppliedPressure() == 0.0);
-	CHECK(budget.AdmitEngineWork(DX12::EngineWork::RigidRefresh, 1, 100, 99, 5000.0));
+	CHECK(budget.AdmitEngineWork(DX12::EngineWork::RigidRefresh, 1, 100, 99, 5000.0, false, false));
 }
 
 TEST_CASE("Native light publication does not inherit the DX11 capacity", "[dx12][lights]")
@@ -1757,11 +1740,13 @@ TEST_CASE("Native rendering surface and visibility layouts preserve disjoint dom
 	CHECK(sizeof(PrimaryVisibilityRecord) == 16);
 	CHECK(sizeof(NativeGeometry::VertexAttributes) == 16);
 	CHECK(sizeof(NativeGeometry::SurfaceRecord) == 472);
-	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 504);
+	CHECK(sizeof(NativeGeometry::DynamicPartRecord) == 508);
+	CHECK(offsetof(NativeGeometry::DynamicPartRecord, bindBuffer) == 504);
 	CHECK((NativeGeometry::kGeometryPosedAttributes & (NativeGeometry::kGeometryHasNormal | NativeGeometry::kGeometryHasTangent)) == 0u);
 	const NativeGeometry::DynamicPartRecord opaquePart;
 	CHECK(opaquePart.alphaTest == 0);
 	CHECK(opaquePart.materialAlpha == 1.0f);
+	CHECK(opaquePart.bindBuffer == UINT32_MAX);
 	CHECK((kPrimaryMaxInstanceIndex & kPrimaryDynamicSurfaceBit) == 0);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryMissSurface);
 	CHECK((kPrimaryMaxInstanceIndex | kPrimaryDynamicSurfaceBit) != kPrimaryUnavailableSurface);
@@ -2239,6 +2224,7 @@ TEST_CASE("Native terrain retains independent RMAOS and height bindings per laye
 	layers->properties[0] = "textures\\dirt_rmaos.dds";
 	layers->height[0] = "textures\\dirt_p.dds";
 	layers->pbr[0].scales = { 0.5f, 0.03f, 2.0f, 0.04f };
+	layers->pbr[0].glint = { 3.0f, 40.0f, 0.3f, 5.0f };
 	material.landscape = layers;
 	NativeMaterials::TextureBindings table;
 	NativeGeometry::SurfaceRecord record;
@@ -2246,7 +2232,10 @@ TEST_CASE("Native terrain retains independent RMAOS and height bindings per laye
 	CHECK(record.landProperties[0] != UINT32_MAX);
 	CHECK(record.landHeight[0] != UINT32_MAX);
 	CHECK(record.landProperties[1] == UINT32_MAX);
-	CHECK(record.landPbrScales[0] == layers->pbr[0].scales);
+	constexpr float maxPackedGlint = float(0xFFFFFFu);
+	const std::array<float, 4> expected{ 0.5f, 0.03f, 2.0f, maxPackedGlint };
+	CHECK(record.landPbrScales[0] == expected);
+	CHECK(record.landPbrScales[1][3] == 0.0f);
 	CHECK(table.linear[record.landProperties[0]] == 1);
 	CHECK(table.linear[record.landHeight[0]] == 1);
 }

@@ -28,7 +28,6 @@
 #include <format>
 #include <ranges>
 #include <set>
-#include <shellapi.h>
 #include <span>
 #include <unordered_map>
 
@@ -330,17 +329,15 @@ namespace GoToIndex
 				[] { Util::RequestClearShaderCacheConfirmation(Util::ResolveShaderCacheClearScope()); });
 			if (EditorWindow::CanBeOpen())
 				addCommand("cs_editor", T("menu.palette.cmd_cs_editor", "Open OS Editor"), {}, hint(Ids::kOpenEditor), Ids::kOpenEditor);
-#ifdef ENABLE_EFFECTS11
 			if (globals::features::effects11.loaded)
 				addCommand("effects11_editor", T("menu.palette.cmd_effects11_editor", "Open Effects 11 editor"), [] { Effects11Editor::GetSingleton().Open(true); }, hotkey(menuSettings.Effects11EditorKey));
-#endif
 			addCommand("overlay", T("menu.palette.cmd_overlay", "Toggle performance overlay"), [] { auto& overlay = globals::features::performanceOverlay; if (overlay.loaded) overlay.SetShowInOverlay(!overlay.IsOverlayVisible()); }, hotkey(menuSettings.OverlayToggleKey));
 			if (globals::features::screenshotFeature.loaded)
 				addCommand("screenshot", T("menu.palette.cmd_screenshot", "Take screenshot"), [] { globals::features::screenshotFeature.captureRequested = true; }, hotkey(menuSettings.ScreenshotKey));
 			addCommand("logs", T("menu.palette.cmd_logs", "Open logs folder"), [] {
 				const auto logFolder = Util::PathHelpers::GetLogPath().parent_path();
 				if (!logFolder.empty())
-					ShellExecuteA(nullptr, "open", logFolder.string().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+					Util::FileHelpers::OpenWithShell(logFolder);
 			});
 			addCommand("help", T("menu.palette.cmd_help", "Keyboard shortcuts and help"), {}, hint(Ids::kHelp), Ids::kHelp);
 		}

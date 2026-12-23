@@ -5,6 +5,26 @@
 
 namespace LightingOwnership
 {
+	/** @brief Keep particle observation first unless stale geometry needs validation before any reads. */
+	template <bool ValidateFirst, class Observe, class Filter>
+	bool ShouldSkipRenderPass(Observe&& observeParticles, Filter&& filterFeatures)
+	{
+		if constexpr (ValidateFirst)
+			return filterFeatures() || observeParticles();
+		else
+			return observeParticles() || filterFeatures();
+	}
+
+	/// Ordinary owners expose a live load flag. Session-based owners supply a predicate.
+	struct GeometryActivation
+	{
+		const bool* loaded = nullptr;
+		bool (*sessionActive)() = nullptr;
+
+		/** @brief Checks whether the registered renderer currently owns geometry lighting. */
+		bool IsEnabled() const { return loaded ? *loaded : sessionActive && sessionActive(); }
+	};
+
 	template <class Pointer>
 	void CapturePayload(Pointer& captured, const Pointer& live)
 	{

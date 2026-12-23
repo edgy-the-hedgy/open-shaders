@@ -35,7 +35,7 @@ namespace DX12Native
 			return;
 		const uint64_t completed = completion->GetCompletedValue();
 		if (completed == UINT64_MAX)
-			return;  // Device removed; submitted GPU work cannot continue.
+			return;
 
 		std::array<Build, 2> retiring{};
 		uint64_t lastSignalled = 0;
@@ -46,7 +46,7 @@ namespace DX12Native
 			if (!fenceValue || (fenceValue != UINT64_MAX && fenceValue <= completed))
 				continue;
 			if (fenceValue == UINT64_MAX)
-				needsDrain = true;  // ExecuteCommandLists succeeded, Signal failed.
+				needsDrain = true;
 			else
 				lastSignalled = std::max(lastSignalled, fenceValue);
 			retiring[i] = std::move(builds[i]);
@@ -55,7 +55,7 @@ namespace DX12Native
 		if (!inFlight)
 			return;
 
-		// A tail marker tracks any ExecuteCommandLists whose original Signal failed. If even the rescue marker fails, retain until device removal.
+		// A tail marker tracks ExecuteCommandLists whose Signal failed; if even the rescue marker fails, retain until device removal.
 		std::vector<FenceDependency> dependencies;
 		if (lastSignalled)
 			dependencies.push_back(FencePoint(completion.get(), lastSignalled));
@@ -124,7 +124,9 @@ namespace DX12Native
 			DX::ThrowIfFailed(a_build.commands->Reset(a_build.allocator.get(), nullptr));
 		} else {
 			DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a_build.allocator.put())));
+			a_build.allocator->SetName(L"DX12NativeScene::AccelerationAllocator");
 			DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a_build.allocator.get(), nullptr, IID_PPV_ARGS(a_build.commands.put())));
+			a_build.commands->SetName(L"DX12NativeScene::AccelerationCommands");
 		}
 		if (renderingGeometry) {
 			// Reuse the query resources of this retired slot. Each in-flight
@@ -147,7 +149,7 @@ namespace DX12Native
 		const uint64_t signalValue = nextFence + 1;
 		const HRESULT signalResult = backend.commandQueue->Signal(completion.get(), signalValue);
 		if (FAILED(signalResult)) {
-			// A queued submission has no valid completion marker. Retain Build and drain the direct queue during owned asynchronous retirement.
+			// A queued submission with a failed Signal has no valid completion marker, so retain Build and drain the direct queue during owned asynchronous retirement.
 			a_build.fence = UINT64_MAX;
 			DX::ThrowIfFailed(signalResult);
 		}
@@ -428,7 +430,6 @@ namespace DX12Native
 			}
 			if (counted.insert(found->second.get()).second)
 				top->bottoms.push_back(found->second);
-			// A batch's result buffer stays resident while any of its meshes is used, so it is counted whole.
 			if (resident.insert(found->second->acceleration.get()).second)
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
@@ -494,7 +495,6 @@ namespace DX12Native
 						Stats::discarded.fetch_add(rebuilt, std::memory_order_relaxed);
 				}
 			}
-			// A copy stays valid across revisions while its source is still the mesh's bottom level.
 			if (!build.compacted.empty())
 				ApplyCompaction(build);
 			else if (build.generation == generation) {
@@ -601,7 +601,6 @@ namespace DX12Native
 			std::erase_if(bottoms, [&](const auto& pair) {
 				return !wantedMeshes.contains(pair.first);
 			});
-			// A dead entry holds its batch's buffer until the scene is current, which a refused allocation can prevent.
 			std::erase_if(compactions, [&](const Compaction& pending) {
 				return std::ranges::none_of(pending.sources, [&](const auto& source) { return IsLive(source); });
 			});
@@ -683,10 +682,9 @@ namespace DX12Native
 						if (BuildCompaction(*available, compaction))
 							return;
 					} catch (const AllocationDeferred&) {
-						*available = {};  // A batch the budget refuses stays uncompacted.
+						*available = {};
 					}
 				}
-				// One rebuild picks up every compacted batch.
 				if (!topStale || std::ranges::any_of(builds, [](const auto& build) { return !build.compacted.empty(); }))
 					return;
 			}
@@ -699,7 +697,6 @@ namespace DX12Native
 					*available = {};
 			}
 		} catch (const AllocationDeferred&) {
-			// A refused rebuild of a published TLAS leaves the revision served.
 			budgetDeferred = !current;
 			if (!available->fence)
 				*available = {};

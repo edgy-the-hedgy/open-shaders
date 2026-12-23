@@ -4,9 +4,7 @@
 #include "PCH.h"
 
 #include "Buffer.h"
-#if defined(ENABLE_EFFECTS11)
-#	include "Effects11.h"
-#endif
+#include "Effects11.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
@@ -592,11 +590,7 @@ void HDRDisplay::DrawSettings()
 			ImGui::TextUnformatted(T(TKEY("paper_white_tooltip_1"), "203 nits is the ITU BT.2408 reference. Increase for a brighter image."));
 		}
 
-#if defined(ENABLE_EFFECTS11)
 		const bool autoHDRActive = globals::features::effects11.ReplacedTonemapperThisFrame();
-#else
-		const bool autoHDRActive = false;
-#endif
 		const uint peakSliderMax = autoHDRActive ? kAutoHDRMaxNits : kHdrPeakNitsMax;
 		int displayedPeakNits = static_cast<int>(std::min(currentPeakNits, peakSliderMax));
 		{
@@ -642,7 +636,7 @@ void HDRDisplay::DrawSettings()
 
 			{
 				const SettingsControl::ProxyScope proxy(&settings.hdrUIBrightness, 1.0f);
-				ImGui::SliderFloat(T(TKEY("ui_brightness_multiplier"), "UI Brightness Multiplier"), &currentUIBrightness, 0.5f, 5.0f, "%.2fx");
+				ImGui::SliderFloat(T(TKEY("ui_brightness_multiplier"), "UI Brightness Multiplier"), &currentUIBrightness, kHdrUIBrightnessMin, kHdrUIBrightnessMax, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
 			}
 			if (oldUIBrightness != currentUIBrightness) {
 				settings.hdrUIBrightness = currentUIBrightness;
@@ -676,8 +670,7 @@ void HDRDisplay::LoadSettings(json& o_json)
 	settings = o_json;
 	settings.hdrPeakNits = std::clamp(settings.hdrPeakNits, kHdrPaperWhiteMin + 1, kHdrPeakNitsMax);
 	settings.hdrPaperWhite = std::clamp(settings.hdrPaperWhite, kHdrPaperWhiteMin, settings.hdrPeakNits - 1);
-	if (!std::isfinite(settings.hdrUIBrightness))
-		settings.hdrUIBrightness = 1.0f;
+	settings.hdrUIBrightness = Util::ClampFinite(settings.hdrUIBrightness, kHdrUIBrightnessMin, kHdrUIBrightnessMax, 1.0f);
 	hdrHeldOffBySwapChain = false;
 	HoldHDROffWithoutHDRSwapChain();
 
@@ -1843,11 +1836,7 @@ HDRDisplay::HDRDataCB HDRDisplay::BuildHDRData() const
 	// Without it, ISHDR gamma-encodes its output even in HDR mode.
 	bool isSceneLinear = globals::features::linearLighting.IsLinearLightingActive();
 
-#if defined(ENABLE_EFFECTS11)
 	const bool applyAutoHDR = globals::features::effects11.ReplacedTonemapperThisFrame() || globals::features::postProcessing.WantsAutoHDR();
-#else
-	const bool applyAutoHDR = globals::features::postProcessing.WantsAutoHDR();
-#endif
 	float effectivePeakNits = static_cast<float>(applyAutoHDR ? std::min(settings.hdrPeakNits, kAutoHDRMaxNits) : settings.hdrPeakNits);
 
 	HDRDataCB data{};

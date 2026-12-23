@@ -79,14 +79,20 @@ public:
 	/**
 	 * @brief Applies the enabled Baseline files to a feature's settings JSON
 	 * @param featureName The short name of the feature
-	 * @param featureJson The feature settings to update and validate against, including declared settings maps.
+	 * @param featureJson The feature's JSON settings to modify; when non-empty it is taken as the
+	 *        canonical shape, and keys of files absent from it are dropped and reported
+	 * @param packIds Applies only these packs' files, in this order; empty applies every pack's in layering order
 	 * @return Number of files applied
 	 */
-	size_t ApplyBaselines(const std::string& featureName, json& featureJson);
+	size_t ApplyBaselines(const std::string& featureName, json& featureJson, std::span<const std::string> packIds = {});
 	/** @brief Builds the validated partial contribution, optionally restricted to one enabled pack. */
 	json BuildFeatureBaseline(const std::string& featureName, const json& known, std::string_view packId = {});
-	/** @brief Records installed Base Settings suppliers independently of their enabled state. */
-	json BuildCustomizationSources();
+	/**
+	 * @brief Records installed Base Settings suppliers independently of their enabled state
+	 * @param previous The saved customization state; a supplier that cannot be read keeps the values recorded there
+	 * @param active The settings enabled suppliers own; receives those of an enabled supplier that cannot be read
+	 */
+	json BuildCustomizationSources(const json& previous, json* active = nullptr);
 
 	/**
 	 * @brief Gets list of all discovered Baseline files

@@ -1,6 +1,7 @@
 #include "DX12Control.h"
 #include "../../../package/Shaders/Common/NativePrimaryVisibilityABI.hlsli"
 #include "../NativeComposite/NativeComposite.h"
+#include "../LightLimitFix/ShadowCasterManager.h"
 #include "../NativeLLF/NativeLLF.h"
 #include "../NativeTextures/NativeTextures.h"
 #include "../Skin.h"
@@ -17,9 +18,10 @@
 #include "Globals.h"
 #include "GraphicsBackend.h"
 #include "State.h"
+#include "Utils/ActiveClusteredLighting.h"
 #include "Utils/DevBenchUx.h"
-#include "Utils/Game.h"
 #include "Utils/FileSystem.h"
+#include "Utils/Game.h"
 #include "Utils/UI.h"
 
 #include <array>
@@ -30,7 +32,6 @@
 
 namespace
 {
-	// Skyrim makes its device on the DXGI factory's adapter 0 (index cleared at start, no INI override), so the probe uses the same.
 	LUID ProbeEngineAdapter()
 	{
 		winrt::com_ptr<IDXGIFactory1> factory;
@@ -183,7 +184,7 @@ void DX12Control::DrawSimpleSettings()
 		ImGui::SeparatorText(T("menu.dx12.budget.heading", "Dynamic workload budgeting"));
 		bool changed = ImGui::Checkbox(T("menu.dx12.budget.enabled", "Enable dynamic budgeting"), &settings.Budget.enabled);
 		ImGui::BeginDisabled(!settings.Budget.enabled);
-		changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, 30, 165);
+		changed |= ImGui::SliderInt(T("menu.dx12.budget.target_fps", "Target pre-FG FPS"), &settings.Budget.targetFps, DX12::kMinTargetFps, DX12::kMaxTargetFps);
 		ImGui::EndDisabled();
 		if (changed)
 			DX12::WorkloadBudget().Configure(settings.Budget);
@@ -244,7 +245,7 @@ void DX12Control::DrawSettings()
 			ImGui::Text(T("menu.dx12.budget.engine_work_stats", "%s: %llu admitted / %llu skipped"),
 				DX12::kEngineWorkNames[i], static_cast<unsigned long long>(work.admitted), static_cast<unsigned long long>(work.skipped));
 		}
-		if (budget.settings.enabled && budget.stage == DX12::kMaximumWorkloadStage && budget.fps < budget.settings.targetFps * 0.95)
+		if (budget.settings.enabled && budget.stage == DX12::kMaximumWorkloadStage && budget.fps < budget.settings.targetFps * DX12::kOverloadFpsFraction)
 			ImGui::TextDisabled("%s", T("menu.dx12.budget.minimum_fps", "Maximum workload reduction; target not reached."));
 		ImGui::SeparatorText(T("menu.dx12.tab.resources", "Resources"));
 		Resources().DrawSettings();
@@ -273,11 +274,23 @@ std::vector<std::pair<std::string_view, std::string_view>> DX12Control::GetShade
 	return { { "NATIVE_LLF", "1" } };
 }
 
+std::vector<std::string_view> DX12Control::GetPixelOnlyShaderDefines()
+{
+	return { "NATIVE_LLF" };
+}
+
+std::string_view DX12Control::GetPixelShaderCacheSuffix(RE::BSShader::Type a_type)
+{
+	if (!loaded || !HasShaderDefine(a_type))
+		return {};
+	return a_type == RE::BSShader::Type::Lighting ? "-NativeLLF-Od" : "-NativeLLF";
+}
+
 void DX12Control::LoadSettings(json& input)
 {
 	const Settings defaults{};
 	settings.Budget.enabled = input.value("DynamicBudget", defaults.Budget.enabled);
-	settings.Budget.targetFps = std::clamp(input.value("TargetPreFGFPS", defaults.Budget.targetFps), 30, 165);
+	settings.Budget.targetFps = std::clamp(input.value("TargetPreFGFPS", defaults.Budget.targetFps), DX12::kMinTargetFps, DX12::kMaxTargetFps);
 	if (globals::game::isVR) {
 		loaded = false;
 		return;
@@ -302,6 +315,8 @@ void DX12Control::LoadSettings(json& input)
 			candidate->textures = std::make_unique<NativeTextures::Catalog>();
 		}
 		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetPreferredMode() == DX12Native::RendererMode::FullNative));
+		if (DX12Native::RendererPolicy(GetPreferredMode()).rasterLightDelivery)
+			ClusteredLighting::SelectNativeRenderer();
 		services = std::move(candidate);
 		modeBootSnapshot.LatchIfNeeded(modeSettings);
 		session.store(SessionState::Active, std::memory_order_release);
@@ -344,6 +359,12 @@ void DX12Control::OnRuntimeDisabled()
 	NativeLLF::Get().Reset();
 	Scene().OnRuntimeDisabled();
 	Resources().OnRuntimeDisabled();
+	DX12::ShutdownTaskScheduler();
+}
+
+void DX12Control::OnGameWindowClose()
+{
+	ShutdownComposite();
 	DX12::ShutdownTaskScheduler();
 }
 
@@ -415,6 +436,7 @@ void DX12Control::PostPostLoad()
 {
 	if (!IsActive())
 		return;
+	ShadowCasterManager::InstallEngineShadowGuards();
 	Lighting().PostPostLoad();
 	Scene().PostPostLoad();
 	if (GetComposite())
@@ -657,31 +679,13 @@ void DX12Control::PreShadowMaps()
 	}
 }
 
-namespace
-{
-	bool PassStateFreed(const RE::BSRenderPass* pass) noexcept
-	{
-		__try {
-			const auto inImage = [](const void* object) { return Util::InGameImage(*static_cast<const std::uintptr_t*>(object)); };
-			return !pass->geometry || !pass->shaderProperty || !inImage(pass->geometry) || !inImage(pass->shaderProperty) ||
-			       pass->geometry->GetGeometryRuntimeData().shaderProperty.get() != pass->shaderProperty;
-		} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-			return true;
-		}
-	}
-}
-
 bool DX12Control::ShouldSkipRenderPass(const RE::BSRenderPass* pass)
 {
-	// Native lighting replaces the Light Limit Fix guards that unlink such passes, so the draw dereferences dead memory.
-	using enum RE::BSShaderAccumulator::RENDER_MODE;
-	const auto* accumulator = *globals::game::currentAccumulator.get();
-	if (!pass || !accumulator)
+	if (!pass || !Util::IsShadowMapPass())
 		return false;
-	const auto mode = accumulator->GetRuntimeData().renderMode;
-	if (mode != kShadowMapPlain && mode != kShadowMapClamped && mode != kShadowMapPb && mode != kShadowMapCube)
-		return false;
-	const bool freed = PassStateFreed(pass);
+	if (ShadowCasterManager::EngineShadowResetPending())
+		return true;
+	const bool freed = Util::IsRenderPassFreed(pass, Util::PassCheck::AttachedGeometry);
 	if (freed) {
 		static std::atomic<uint32_t> skipped{ 0 };
 		if (const auto count = skipped.fetch_add(1, std::memory_order_relaxed) + 1; count <= 3 || count % 1000 == 0)
@@ -723,6 +727,8 @@ void DX12Control::OnSceneTransitionReset(bool opening)
 {
 	if (!UsesNativeLLF())
 		return;
+	if (opening)
+		ShadowCasterManager::InvalidateEngineShadowBatches();
 	Lighting().OnSceneTransitionReset(opening);
 	if (IsActive()) {
 		Resources().OnSceneTransitionReset(opening);

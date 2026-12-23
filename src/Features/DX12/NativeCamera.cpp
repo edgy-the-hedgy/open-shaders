@@ -58,47 +58,6 @@ namespace DX12Native
 			       std::memcmp(&a.viewData.previousViewProjMatrixUnjittered, &b.viewData.previousViewProjMatrixUnjittered, sizeof(a.viewData.previousViewProjMatrixUnjittered)) == 0 &&
 			       SamePosition(a.posAdjust, b.posAdjust) && SamePosition(a.previousPosAdjust, b.previousPosAdjust);
 		}
-
-		struct BSGraphics_State_BuildCameraStateData
-		{
-			static void thunk(RE::BSGraphics::State* a_state, void* a_entry, RE::NiCamera* a_camera, char a_jitter)
-			{
-				func(a_state, a_entry, a_camera, a_jitter);
-				if (globals::features::reverseZ.IsActive())
-					globals::features::reverseZ.ApplyReverseProjection(a_entry, a_camera);
-				if (a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera() && a_entry)
-					Feature::ApplyWorldCameraBuiltHooks(*static_cast<RE::BSGraphics::CameraStateData*>(a_entry), a_jitter != 0);
-			}
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct BSGraphics_State_SetCameraData
-		{
-			static void thunk(RE::BSGraphics::State* a_state, const RE::NiCamera* a_camera, std::uint32_t a_flags)
-			{
-				const bool renderingCubemap = globals::state && (globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
-				auto& reverseZ = globals::features::reverseZ;
-				const bool reverse = reverseZ.IsActive();
-				if (reverse)
-					reverseZ.BeforeCameraPublication(a_camera, renderingCubemap);
-				func(a_state, a_camera, a_flags);
-				if (reverse)
-					reverseZ.AfterCameraPublication(a_camera, renderingCubemap);
-				if (!renderingCubemap && a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera())
-					Feature::ApplyWorldCameraPublishedHooks();
-			}
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-	}
-
-	void InstallWorldCameraHooks()
-	{
-		static std::once_flag installed;
-		std::call_once(installed, [] {
-			stl::detour_thunk<BSGraphics_State_BuildCameraStateData>(REL::RelocationID(75711, 77520));
-			stl::detour_thunk<BSGraphics_State_SetCameraData>(REL::RelocationID(75694, 77503));
-			logger::info("Installed shared world camera build and publication hooks");
-		});
 	}
 
 	void NativeCamera::ObserveBuilt(const CameraStateEntry& entry, uint64_t generation)

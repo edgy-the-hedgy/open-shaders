@@ -13,10 +13,7 @@
 #include "Features/DetailMaps.h"
 #include "Features/DeveloperTools.h"
 #include "Features/DynamicCubemaps.h"
-#include "Features/ProceduralSun.h"
-#if defined(ENABLE_EFFECTS11)
-#	include "Features/Effects11.h"
-#endif
+#include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
 #include "Features/ExtendedHorizon.h"
 #include "Features/ExtendedMaterials.h"
@@ -38,6 +35,7 @@
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
+#include "Features/ProceduralSun.h"
 #include "Features/RainRefraction.h"
 #include "Features/ReverseZ.h"
 #include "Features/SceneManager.h"
@@ -325,9 +323,7 @@ namespace
 			&globals::features::sceneManager,
 			&globals::features::screenshotFeature,
 			&globals::features::linearLighting,
-#if defined(ENABLE_EFFECTS11)
 			&globals::features::effects11,
-#endif
 			&globals::features::rainRefraction,
 			&globals::features::unifiedWater,
 			&globals::features::extendedHorizon,
@@ -509,6 +505,13 @@ const std::vector<Feature*>& Feature::GetGrassMeshHookFeatures()
 	return hookFeatures;
 }
 
+bool Feature::IsPixelOnlyShaderDefine(std::string_view name)
+{
+	return std::ranges::any_of(GetAllFeatures(), [name](Feature* feature) {
+		return std::ranges::contains(feature->GetPixelOnlyShaderDefines(), name);
+	});
+}
+
 Feature* Feature::FindRegisteredFeatureByShortName(const std::string& shortName)
 {
 	for (auto* feature : GetAllFeatures()) {
@@ -595,7 +598,8 @@ bool Feature::ReplacesFeature(std::string_view featureShortName, ReplacementStat
 
 bool Feature::IsFeatureReplaced(std::string_view featureShortName, ReplacementState state)
 {
-	for (auto* provider : GetFeatureList())
+	static const auto providers = FilterFeatureList([](Feature* feature) { return !feature->GetFeatureReplacements().empty(); });
+	for (auto* provider : providers)
 		if (provider->ReplacesFeature(featureShortName, state))
 			return true;
 	return false;
@@ -699,6 +703,8 @@ std::string Feature::GetDisplayCategory() const
 		return T("feature.category.characters", "Characters");
 	if (category == FeatureCategories::kDisplay)
 		return T("feature.category.display", "Display");
+	if (category == FeatureCategories::kDX12)
+		return T("feature.category.dx12", "DX12");
 	if (category == FeatureCategories::kFoliage)
 		return T("feature.category.grass", "Foliage");
 	if (category == FeatureCategories::kLandscapeAndTextures)

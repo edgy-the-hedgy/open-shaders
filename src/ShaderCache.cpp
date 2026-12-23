@@ -25,17 +25,20 @@
 #include "Deferred.h"
 #include "Feature.h"
 #include "HiZPyramid.h"
+#include "I18n/I18n.h"
 #include "State.h"
 #include "Utils/CacheInvalidation.h"
 #include "Utils/CompileDedupe.h"
 #include "Utils/ContentHash.h"
 #include "Utils/D3D.h"
+#include "Utils/FeatureFlipImpact.h"
 #include "Utils/GenerationClaim.h"
 #include "Utils/Logging.h"
 #include "Utils/ShaderCacheManifest.h"
 #include "Utils/ShaderCompileFlags.h"
 #include "Utils/ShaderContentStore.h"
 #include "Utils/ShaderCostEstimate.h"
+#include "Utils/ShaderLookupCache.h"
 #include "Utils/ShaderSourceDependencies.h"
 #include "Utils/StandaloneShaderCacheKey.h"
 #include "Utils/StringUtils.h"
@@ -2033,22 +2036,42 @@ namespace SIE
 			return SUCCEEDED(D3DGetBlobPart(a_blob->GetBufferPointer(), a_blob->GetBufferSize(), D3D_BLOB_PDB, 0, pdb.put()));
 		}
 
-		static bool HasNativeLLFDefine(std::span<const D3D_SHADER_MACRO> defines)
+		struct PixelVariant
 		{
-			return std::ranges::any_of(defines, [](const D3D_SHADER_MACRO& macro) {
-				return macro.Name && std::string_view(macro.Name) == "NATIVE_LLF";
-			});
+			Feature* feature;
+			std::vector<std::string_view> defines;
+		};
+
+		static const auto& PixelVariants()
+		{
+			static const auto variants = [] {
+				std::vector<PixelVariant> result;
+				for (auto* feature : Feature::GetFeatureList()) {
+					if (!feature->loaded)
+						continue;
+					auto names = feature->GetPixelOnlyShaderDefines();
+					if (!names.empty())
+						result.push_back({ feature, std::move(names) });
+				}
+				return result;
+			}();
+			return variants;
 		}
 
-		// NativeLLF has only pixel-shader consumers; vertex bytecode retains baseline identity.
-		static void RestrictNativeLLFDefine(ShaderClass shaderClass, std::span<D3D_SHADER_MACRO> defines)
+		static void RestrictShaderDefines(ShaderClass shaderClass, std::span<D3D_SHADER_MACRO> defines)
 		{
 			if (shaderClass == ShaderClass::Pixel)
 				return;
-			const auto end = std::remove_if(defines.begin(), defines.end(), [](const auto& macro) {
-				return macro.Name && std::string_view(macro.Name) == "NATIVE_LLF";
-			});
-			std::fill(end, defines.end(), D3D_SHADER_MACRO{});
+			for (const auto& variant : PixelVariants()) {
+				if (!variant.feature->loaded)
+					continue;
+				for (const auto name : variant.defines) {
+					const auto end = std::remove_if(defines.begin(), defines.end(), [name](const auto& macro) {
+						return macro.Name && std::string_view(macro.Name) == name;
+					});
+					std::fill(end, defines.end(), D3D_SHADER_MACRO{});
+				}
+			}
 		}
 
 		std::wstring GetDiskPath(const RE::BSShader& shader, uint32_t descriptor, ShaderClass shaderClass)
@@ -2062,15 +2085,13 @@ namespace SIE
 
 			const auto suffixNarrow = Util::GetShaderDefinesSuffix(globals::state->GetDefinesString());
 			std::wstring suffix(suffixNarrow.begin(), suffixNarrow.end());
-			// Native pixel permutations keep their own entries beside the baseline ones; only Lighting builds at /Od.
 			if (shaderClass == ShaderClass::Pixel) {
-				std::array<D3D_SHADER_MACRO, kMaxShaderDefines> defines{};
-				GetShaderDefines(shader, descriptor, std::span{ defines });
-				const auto stateDefines = globals::state->GetDefines();
-				if (HasNativeLLFDefine(defines) || std::ranges::any_of(*stateDefines, [](const auto& define) {
-						return define.first == "NATIVE_LLF";
-					})) {
-					suffix += shader.shaderType.get() == RE::BSShader::Type::Lighting ? L"-NativeLLF-Od" : L"-NativeLLF";
+				for (const auto& variant : PixelVariants()) {
+					if (!variant.feature->loaded)
+						continue;
+					const auto featureSuffix = variant.feature->GetPixelShaderCacheSuffix(shader.shaderType.get());
+					if (!featureSuffix.empty())
+						suffix += std::wstring(featureSuffix.begin(), featureSuffix.end());
 				}
 			}
 
@@ -2093,7 +2114,7 @@ namespace SIE
 			auto sourceShaderFile = shader.fxpFilename;
 			std::array<D3D_SHADER_MACRO, kMaxShaderDefines> defines{};
 			SIE::SShaderCache::GetShaderDefines(shader, descriptor, std::span{ defines });
-			RestrictNativeLLFDefine(shaderClass, defines);
+			RestrictShaderDefines(shaderClass, defines);
 			if (exclude) {
 				for (auto& define : defines)
 					if (define.Name && exclude->contains(define.Name))
@@ -2274,9 +2295,8 @@ namespace SIE
 				// existed) would otherwise pay that cost every boot, forever.
 				if (const auto recorded = GetShaderCacheManifest().Get(GetManifestKey(diskPath))) {
 					if (std::filesystem::exists(path)) {
-						decidedByDigest = true;
-						diskCacheOutdated = true;
 						if (computeSourceDigest()) {
+							decidedByDigest = true;
 							const auto combined = Util::ContentHash::CombineHashes(*sourceDigest, GetPerShaderDefinesDigest(key));
 							diskCacheOutdated = *recorded != combined.ToHex();
 							if (diskCacheOutdated) {
@@ -2290,6 +2310,9 @@ namespace SIE
 							} else {
 								cache.IncDigestHitTasks();
 							}
+						} else if (!PixelVariants().empty()) {
+							decidedByDigest = true;
+							diskCacheOutdated = true;
 						}
 					}
 				}
@@ -2376,7 +2399,7 @@ namespace SIE
 			} else if (shaderClass == ShaderClass::Pixel) {
 				defines[lastIndex++] = { "PSHADER", nullptr };
 			} else if (shaderClass == ShaderClass::Compute) {
-				defines[lastIndex++] = { "CSHADER", nullptr };
+				defines[lastIndex++] = { "COMPUTESHADER", nullptr };
 			}
 			if (debugCompile) {
 				defines[lastIndex++] = { "D3DCOMPILE_SKIP_OPTIMIZATION", nullptr };
@@ -2396,7 +2419,7 @@ namespace SIE
 			}
 			defines[lastIndex] = { nullptr, nullptr };  // do final entry
 			GetShaderDefines(shader, descriptor, std::span{ defines }.subspan(lastIndex));
-			RestrictNativeLLFDefine(shaderClass, std::span{ defines }.subspan(lastIndex));
+			RestrictShaderDefines(shaderClass, std::span{ defines }.subspan(lastIndex));
 
 			auto pathString = Util::WStringToString(path);
 			if (!std::filesystem::exists(path)) {
@@ -2462,12 +2485,17 @@ namespace SIE
 				cache.MarkCompilationPhaseStarted();
 				logger::debug("Compiling {} {}:{}:{:X} to {}", pathString, magic_enum::enum_name(type), magic_enum::enum_name(shaderClass), descriptor, MergeDefinesString(defines));
 			}
+			const auto compileStart = !dedupeHit && !shared.compileFailed && a_taskGeneration ? Util::GetQpcTicks() : 0;
 			const HRESULT compileResult = shared.compileFailed ? E_FAIL :
 			                              dedupeHit            ? S_OK :
 			                              fromSnapshot         ? D3DCompile(shared.source.data(), shared.source.size(), pathString.c_str(), nullptr, nullptr, "main",
 																	 GetShaderProfile(shaderClass), flags, 0, shaderBlob.put(), errorBlob.put()) :
 			                                                     D3DCompileFromFile(path.c_str(), defines.data(), &includeHandler, "main",
 																	 GetShaderProfile(shaderClass), flags, 0, shaderBlob.put(), errorBlob.put());
+			if (compileStart && SUCCEEDED(compileResult)) {
+				const double ms = Util::QpcElapsedUs(compileStart, Util::GetQpcTicks(), Util::GetQpcFrequency()) / 1000.0;
+				cache.RecordCompileTime(ShaderCompilationTask::MakeId(shaderClass, type, descriptor), type, *a_taskGeneration, ms);
+			}
 			const auto& capturedIncludes = fromSnapshot ? preprocessHandler.includes : includeHandler.includes;
 			// If the include handler captured any includes, register them so the watcher
 			// can invalidate dependents even if this compilation fails. Do NOT clear
@@ -3007,12 +3035,19 @@ namespace SIE
 			}
 		}
 
+		const auto shaderType = static_cast<uint32_t>(shader.shaderType.underlying());
+		thread_local Util::ShaderLookupCache<RE::BSGraphics::VertexShader> lookupCache;
+		if (auto* cached = lookupCache.Find(shaderType, descriptor, shaderMapEpoch.load(std::memory_order_acquire)))
+			return cached;
+
 		{
 			std::lock_guard lockGuard(vertexShadersMutex);
-			auto& typeCache = vertexShaders[static_cast<size_t>(shader.shaderType.underlying())];
+			auto& typeCache = vertexShaders[shaderType];
 			auto it = typeCache.find(descriptor);
 			if (it != typeCache.end()) {
-				return it->second.get();
+				auto* found = it->second.get();
+				lookupCache.Store(shaderType, descriptor, shaderMapEpoch.load(std::memory_order_relaxed), found);
+				return found;
 			}
 		}
 
@@ -3058,12 +3093,19 @@ namespace SIE
 			}
 		}
 
+		const auto shaderType = static_cast<uint32_t>(shader.shaderType.underlying());
+		thread_local Util::ShaderLookupCache<RE::BSGraphics::PixelShader> lookupCache;
+		if (auto* cached = lookupCache.Find(shaderType, descriptor, shaderMapEpoch.load(std::memory_order_acquire)))
+			return cached;
+
 		{
 			std::lock_guard lockGuard(pixelShadersMutex);
-			auto& typeCache = pixelShaders[static_cast<size_t>(shader.shaderType.underlying())];
+			auto& typeCache = pixelShaders[shaderType];
 			auto it = typeCache.find(descriptor);
 			if (it != typeCache.end()) {
-				return it->second.get();
+				auto* found = it->second.get();
+				lookupCache.Store(shaderType, descriptor, shaderMapEpoch.load(std::memory_order_relaxed), found);
+				return found;
 			}
 		}
 
@@ -3173,6 +3215,7 @@ namespace SIE
 		state->customPixelShader = nullptr;
 		{
 			std::lock_guard lockGuardV(vertexShadersMutex);
+			shaderMapEpoch.fetch_add(1, std::memory_order_release);
 			for (auto& shaders : vertexShaders) {
 				for (auto& [id, shader] : shaders) {
 					shader->shader->Release();
@@ -3182,6 +3225,7 @@ namespace SIE
 		}
 		{
 			std::lock_guard lockGuardP(pixelShadersMutex);
+			shaderMapEpoch.fetch_add(1, std::memory_order_release);
 			for (auto& shaders : pixelShaders) {
 				for (auto& [id, shader] : shaders) {
 					shader->shader->Release();
@@ -3303,6 +3347,7 @@ namespace SIE
 		logger::debug("Clearing cache for {}", magic_enum::enum_name(a_type));
 		ResetActiveShaderTracking();
 		std::lock_guard lockGuardV(vertexShadersMutex);
+		shaderMapEpoch.fetch_add(1, std::memory_order_release);
 		{
 			for (auto& [id, shader] : vertexShaders[static_cast<size_t>(a_type)]) {
 				shader->shader->Release();
@@ -3310,6 +3355,7 @@ namespace SIE
 			vertexShaders[static_cast<size_t>(a_type)].clear();
 		}
 		std::lock_guard lockGuardP(pixelShadersMutex);
+		shaderMapEpoch.fetch_add(1, std::memory_order_release);
 		{
 			for (auto& [id, shader] : pixelShaders[static_cast<size_t>(a_type)]) {
 				shader->shader->Release();
@@ -3519,9 +3565,15 @@ namespace SIE
 		return !shaderMap.contains(a_key);
 	}
 
-	std::string ShaderCache::GetShaderStatsString(bool a_timeOnly, bool a_elapsedOnly)
+	std::string ShaderCache::GetShaderStatsString(bool a_timeOnly)
 	{
-		return compilationSet.GetStatsString(a_timeOnly, a_elapsedOnly);
+		const auto limit = backgroundCompilation ? backgroundCompilationThreadCount : compilationThreadCount;
+		return compilationSet.GetStatsString(a_timeOnly, std::min<size_t>(std::max(1, limit), compilationPool.get_thread_count()));
+	}
+
+	static std::optional<double> GetCompileMs(std::string_view a_key)
+	{
+		return Util::FeatureFlipImpact::CompileMs(Util::FeatureFlipImpact::ReleaseTable(), globals::game::isVR ? "VR" : "SE", a_key);
 	}
 
 	inline bool ShaderCache::IsShaderSourceAvailable(const RE::BSShader& shader)
@@ -4050,16 +4102,17 @@ namespace SIE
 		}
 		LARGE_INTEGER enqueueTime{};
 		QueryPerformanceCounter(&enqueueTime);
+		const auto ciMs = GetCompileMs(manifestKey);
 		{
 			std::scoped_lock lock(compilationSet.compilationMutex);
-			compilationSet.totalPriorityWeight.fetch_add(1, std::memory_order_relaxed);
-			compilationSet.standalonePendingWeight += 1;
+			if (taskGeneration == compilationSet.standaloneGeneration.load(std::memory_order_acquire))
+				compilationSet.estimate.standalone.emplace(request, Util::ShaderCompileEstimate::Job{ ciMs });
 			compilationSet.standalonePendingCount.fetch_add(1, std::memory_order_release);
 		}
 		winrt::com_ptr<ID3D11Device> device;
 		device.copy_from(globals::d3d::device);
 		// Ranked ahead of every compile: the first pass only loads a cached blob or estimates the cost.
-		compilationSet.EnqueueAux(INT_MAX, [this, srcPath, srcPathStr, entryPoint = std::move(entryPoint), ownedDefines = std::move(ownedDefines), shaderClass, profile, flags, useDiskCache, taskGeneration, diskGeneration, request, compileDigest, diskPath, manifestKey, enqueueTime, device = std::move(device), onReady = std::move(onReady), ranked = false, taskPriority = 0, wasDiskHit = false]() mutable -> std::optional<int> {
+		compilationSet.EnqueueAux(INT_MAX, [this, srcPath, srcPathStr, entryPoint = std::move(entryPoint), ownedDefines = std::move(ownedDefines), shaderClass, profile, flags, useDiskCache, taskGeneration, diskGeneration, request, compileDigest, diskPath, manifestKey, enqueueTime, device = std::move(device), onReady = std::move(onReady), ranked = false, taskPriority = 0]() mutable -> std::optional<int> {
 			if (taskGeneration != compilationSet.standaloneGeneration.load(std::memory_order_acquire))
 				return std::nullopt;
 			winrt::com_ptr<ID3D11DeviceChild> shader;
@@ -4095,27 +4148,20 @@ namespace SIE
 						if (digest) {
 							if (const auto cached = ReadCachedStandaloneBlob(diskPath, manifestKey, *digest, *this)) {
 								createShader(cached.get());
-								if (shader) {
+								if (shader)
 									++compilationSet.diskHitTasks;
-									wasDiskHit = true;
-								}
 							}
 						}
 						if (!shader) {
 							ranked = true;
 							taskPriority = Util::ShaderCostEstimate::Priority(PreprocessStandalone(srcPath, ToMacros(ownedDefines).data()), entryPoint);
-							{
-								std::scoped_lock lock(compilationSet.compilationMutex);
-								if (taskGeneration != compilationSet.standaloneGeneration.load(std::memory_order_acquire))
-									return std::nullopt;
-								compilationSet.totalPriorityWeight.fetch_add(static_cast<uint64_t>(taskPriority), std::memory_order_relaxed);
-								compilationSet.standalonePendingWeight += static_cast<uint64_t>(taskPriority);
-							}
+							if (taskGeneration != compilationSet.standaloneGeneration.load(std::memory_order_acquire))
+								return std::nullopt;
 							return taskPriority;
 						}
 					}
 					if (!shader) {
-						compilationSet.MarkPhaseStarted();
+						compilationSet.MarkPhaseStarted(request, taskGeneration);
 						LARGE_INTEGER start{};
 						QueryPerformanceCounter(&start);
 						const double queueWaitMs = static_cast<double>(start.QuadPart - enqueueTime.QuadPart) * 1000.0 / compilationSet.frequency.QuadPart;
@@ -4177,7 +4223,7 @@ namespace SIE
 					it->second.status = succeeded ? ShaderCompilationTask::Status::Completed : ShaderCompilationTask::Status::Failed;
 				batchComplete = standaloneCompletedTasks + standaloneFailedTasks == standaloneTotalTasks;
 			}
-			compilationSet.FinishStandaloneTask(taskGeneration, static_cast<uint64_t>(taskPriority) + 1, wasDiskHit);
+			compilationSet.FinishStandaloneTask(taskGeneration, request);
 			if (batchComplete && useDiskCache && IsDiskCacheActive()) {
 				std::scoped_lock lock(compilationSet.compilationMutex);
 				if (!IsGenerationStale(diskGeneration))
@@ -4320,7 +4366,7 @@ namespace SIE
 						continue;
 					}
 					--compilationSet.totalTasks;
-					compilationSet.totalPriorityWeight -= static_cast<uint64_t>(it->GetPriority()) + 1;
+					compilationSet.estimate.matrix.erase(it->GetId());
 					it = compilationSet.availableTasks.erase(it);
 				}
 				if (compilationSet.totalTasks != 0 &&
@@ -5150,6 +5196,7 @@ namespace SIE
 					newShader->shader->Release();
 					return nullptr;
 				}
+				shaderMapEpoch.fetch_add(1, std::memory_order_release);
 				auto& entry = vertexShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
 				if (entry && entry->shader)
 					entry->shader->Release();
@@ -5196,6 +5243,7 @@ namespace SIE
 					newShader->shader->Release();
 					return nullptr;
 				}
+				shaderMapEpoch.fetch_add(1, std::memory_order_release);
 				auto& entry = pixelShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
 				if (entry && entry->shader)
 					entry->shader->Release();
@@ -5386,6 +5434,12 @@ namespace SIE
 	{
 		compilationSet.MarkPhaseStarted();
 	}
+	void ShaderCache::RecordCompileTime(size_t a_id, RE::BSShader::Type a_type, uint64_t a_generation, double a_ms)
+	{
+		std::scoped_lock lock(compilationSet.compilationMutex);
+		if (a_generation == compilationSet.LiveGeneration(a_type))
+			compilationSet.estimate.Compiled(a_id, a_ms);
+	}
 	void ShaderCache::RecordDigestComputeTime(int64_t a_elapsedUs)
 	{
 		compilationSet.digestComputeCount++;
@@ -5573,17 +5627,14 @@ namespace SIE
 #endif
 	}
 
-	void CompilationSet::FinishStandaloneTask(uint64_t a_standaloneGeneration, uint64_t a_weight, bool a_wasDiskHit)
+	void CompilationSet::FinishStandaloneTask(uint64_t a_standaloneGeneration, uint64_t a_request)
 	{
 		CompletionSummary summary;
 		{
 			std::scoped_lock lock(compilationMutex);
 			if (a_standaloneGeneration != standaloneGeneration.load(std::memory_order_acquire))
 				return;
-			completedPriorityWeight += a_weight;
-			if (a_wasDiskHit)
-				diskHitPriorityWeight += a_weight;
-			standalonePendingWeight = standalonePendingWeight > a_weight ? standalonePendingWeight - a_weight : 0;
+			estimate.standalone.erase(a_request);
 			const uint64_t previous = standalonePendingCount.fetch_sub(1, std::memory_order_acq_rel);
 			const uint64_t remaining = previous > 0 ? previous - 1 : 0;
 			const bool matrixDone = totalTasks == 0 || completedTasks + failedTasks >= totalTasks;
@@ -6140,6 +6191,11 @@ namespace SIE
 		return MakeId(shaderClass, shader.shaderType.get(), descriptor);
 	}
 
+	std::string ShaderCompilationTask::GetTimingKey() const
+	{
+		return fmt::format("{}:{}:{:X}", magic_enum::enum_name(GetType()), magic_enum::enum_name(shaderClass), descriptor);
+	}
+
 	size_t ShaderCompilationTask::MakeId(ShaderClass shaderClass, RE::BSShader::Type shaderType, uint32_t descriptor)
 	{
 		return descriptor + (static_cast<size_t>(shaderType) << 32) +
@@ -6260,6 +6316,8 @@ namespace SIE
 			}
 
 			tasksInProgress.insert(task);
+			if (auto it = estimate.matrix.find(task.GetId()); it != estimate.matrix.end())
+				it->second.startQpc = Util::GetQpcTicks();
 			dispatchedTasksInFlight.fetch_add(1, std::memory_order_relaxed);
 			return std::variant<ShaderCompilationTask, AuxWork>(std::in_place_index<0>, task);
 		}
@@ -6340,7 +6398,7 @@ namespace SIE
 				}
 
 				totalTasks++;
-				totalPriorityWeight += static_cast<uint64_t>(task.GetPriority()) + 1;
+				estimate.matrix.emplace(task.GetId(), Util::ShaderCompileEstimate::Job{ GetCompileMs(task.GetTimingKey()), 0, queuedTask.GetEnqueuedQpc() });
 			}
 			lock.unlock();
 			if (wasAdded) {
@@ -6397,13 +6455,8 @@ namespace SIE
 				logger::debug("Compiling Task failed: {}", key);
 				failedTasks++;
 			}
-			completedPriorityWeight += static_cast<uint64_t>(task.GetPriority()) + 1;
-
-			// Track disk-cache hits separately so ETA can use compilation-only timing.
-			if (wasDiskHit) {
+			if (wasDiskHit)
 				diskHitTasks++;
-				diskHitPriorityWeight += static_cast<uint64_t>(task.GetPriority()) + 1;
-			}
 
 			// Track heavy task completion for P-core concurrency limiting
 			if (task.GetPriority() >= kHeavyPriorityThreshold) {
@@ -6431,6 +6484,7 @@ namespace SIE
 
 			// Update task tracking
 			processedTasks.insert(task);
+			estimate.Complete(task.GetId(), task.GetEnqueuedQpc(), shaderBlob != nullptr);
 			tasksInProgress.erase(task);
 		}
 
@@ -6452,7 +6506,7 @@ namespace SIE
 		conditionVariable.notify_one();
 	}
 
-	void CompilationSet::MarkPhaseStarted()
+	void CompilationSet::MarkPhaseStarted(std::optional<uint64_t> a_request, uint64_t a_generation)
 	{
 		bool shouldLog = false;
 		uint64_t queuedAtPhaseStart = 0;
@@ -6468,14 +6522,17 @@ namespace SIE
 				lastCalculation = lastReset;
 				completionTime.store(0, std::memory_order_relaxed);
 				compilationPhaseStarted.store(false, std::memory_order_relaxed);
+				estimate.ResetCalibration();
 			}
 
 			if (!compilationPhaseStarted.load(std::memory_order_relaxed)) {
-				// Write the start time before the release-store so readers see it.
-				QueryPerformanceCounter(&compilationPhaseStart);
 				compilationPhaseStarted.store(true, std::memory_order_release);
 				shouldLog = true;
 				queuedAtPhaseStart = totalTasks.load(std::memory_order_relaxed);
+			}
+			if (a_request && a_generation == standaloneGeneration.load(std::memory_order_acquire)) {
+				if (auto it = estimate.standalone.find(*a_request); it != estimate.standalone.end())
+					it->second.startQpc = Util::GetQpcTicks();
 			}
 		}
 
@@ -6489,10 +6546,12 @@ namespace SIE
 		std::scoped_lock lock(compilationMutex);
 		availableTasks.clear();
 		demandedTasks.clear();
+		estimate.matrix.clear();
+		estimate.ResetCalibration();
 		if (a_includeStandalone) {
+			estimate.standalone.clear();
 			standaloneGeneration.fetch_add(1, std::memory_order_release);
 			standalonePendingCount.store(0, std::memory_order_release);
-			standalonePendingWeight = 0;
 			pendingAuxTasks.clear();
 		}
 		tasksInProgress.clear();
@@ -6502,7 +6561,6 @@ namespace SIE
 		failedTasks = 0;
 		cacheHitTasks = 0;
 		diskHitTasks = 0;
-		diskHitPriorityWeight = 0;
 		digestComputeCount = 0;
 		digestComputeTimeUs = 0;
 		digestHitTasks = 0;
@@ -6514,10 +6572,7 @@ namespace SIE
 		previousReuseTasks = 0;
 		GetCompileDedupe().Clear();
 		compilationPhaseStarted = false;
-		compilationPhaseStart = {};
 		generation.fetch_add(1, std::memory_order_relaxed);
-		totalPriorityWeight = standalonePendingWeight;
-		completedPriorityWeight = 0;
 		heavyTasksInFlight = 0;
 		QueryPerformanceCounter(&lastReset);
 		lastResetQpc.store(lastReset.QuadPart, std::memory_order_relaxed);
@@ -6548,7 +6603,7 @@ namespace SIE
 				}
 				// Never completes now; left in the totals, IsCompiling() would stay true.
 				totalTasks--;
-				totalPriorityWeight -= static_cast<uint64_t>(it->GetPriority()) + 1;
+				estimate.matrix.erase(it->GetId());
 				if (tasks == &tasksInProgress && it->GetPriority() >= kHeavyPriorityThreshold) {
 					auto current = heavyTasksInFlight.load(std::memory_order_relaxed);
 					while (current > 0 && !heavyTasksInFlight.compare_exchange_weak(current, current - 1, std::memory_order_relaxed)) {
@@ -6564,53 +6619,7 @@ namespace SIE
 		return Util::FormatDuration(a_totalMs);
 	}
 
-	double CompilationSet::GetEta()
-	{
-		LARGE_INTEGER now;
-		QueryPerformanceCounter(&now);
-		const int64_t endQpc = (completionTime.load(std::memory_order_relaxed) != 0) ? completionTime.load(std::memory_order_relaxed) : now.QuadPart;
-
-		// Helper: given elapsed time and done/total priority weights, return remaining ms (or 0).
-		auto weightedEta = [](double elapsedMs, double doneW, double totalW) -> double {
-			if (elapsedMs <= 0.0 || doneW <= 0.0 || totalW <= 0.0)
-				return 0.0;
-			double fraction = doneW / totalW;
-			return std::max(elapsedMs / fraction - elapsedMs, 0.0);
-		};
-
-		const uint64_t diskWeight = diskHitPriorityWeight.load(std::memory_order_relaxed);
-		const uint64_t totalWeight = totalPriorityWeight.load(std::memory_order_relaxed);
-		const uint64_t doneWeight = completedPriorityWeight.load(std::memory_order_relaxed);
-
-		if (diskWeight > 0) {
-			// There are disk-cache hits in this session.
-			if (!compilationPhaseStarted.load(std::memory_order_acquire)) {
-				// Compilations haven't started yet (still loading from disk cache).
-				// We have no compilation rate to extrapolate from, so return 0 to
-				// avoid a wildly wrong ETA based purely on the fast disk-hit rate.
-				return 0.0;
-			}
-
-			// At least one actual compilation has completed.  Use compilation-phase
-			// timing so that fast disk loads at the start of the session don't inflate
-			// the apparent progress rate and produce an underestimated ETA.
-			const int64_t phaseStart = compilationPhaseStart.QuadPart;  // visible due to acquire above
-			double compilationElapsedMs = static_cast<double>(endQpc - phaseStart) * 1000.0 / frequency.QuadPart;
-
-			// Exclude disk-hit weight from both numerator and denominator so the
-			// rate reflects only the actual compilation speed.
-			double compiledDone = static_cast<double>(doneWeight > diskWeight ? doneWeight - diskWeight : 0);
-			double compiledTotal = static_cast<double>(totalWeight > diskWeight ? totalWeight - diskWeight : 0);
-			return weightedEta(compilationElapsedMs, compiledDone, compiledTotal);
-		}
-
-		// No disk hits: fall back to the original whole-session ETA.
-		// Priority-weighted so heavy tasks completing early don't inflate the estimate.
-		double elapsedMs = static_cast<double>(endQpc - lastReset.QuadPart) * 1000.0 / frequency.QuadPart;
-		return weightedEta(elapsedMs, static_cast<double>(doneWeight), static_cast<double>(totalWeight));
-	}
-
-	std::string CompilationSet::GetStatsString(bool a_timeOnly, bool a_elapsedOnly)
+	std::string CompilationSet::GetStatsString(bool a_timeOnly, size_t a_workers)
 	{
 		std::scoped_lock lock(compilationMutex);
 		// Calculate elapsed time since compilation started
@@ -6621,19 +6630,17 @@ namespace SIE
 		int64_t endTime = (completionTime.load(std::memory_order_relaxed) != 0) ? completionTime.load(std::memory_order_relaxed) : currentTime.QuadPart;
 		double totalMs = static_cast<double>(endTime - lastReset.QuadPart) * 1000.0 / frequency.QuadPart;
 
-		if (a_timeOnly) {
-			if (a_elapsedOnly) {
-				// Only elapsed
-				return GetHumanTime(totalMs);
-			} else {
-				// Elapsed + estimated
-				return fmt::format("{}/{}",
-					GetHumanTime(totalMs),
-					GetHumanTime(GetEta() + totalMs));
-			}
+		auto timing = GetHumanTime(totalMs);
+		if (!completionTime.load(std::memory_order_relaxed) && compilationPhaseStarted.load(std::memory_order_relaxed)) {
+			const double remainingMs = estimate.RemainingMs(currentTime.QuadPart, frequency.QuadPart, a_workers);
+			if (remainingMs >= 1000.0)
+				timing = I18n::GetSingleton()->Format("overlay.compile_remaining",
+					{ { "elapsed", timing }, { "remaining", GetHumanTime(remainingMs) } }, "{elapsed} (about {remaining} left)");
 		}
+		if (a_timeOnly)
+			return timing;
 
-		return fmt::format("{}/{} (successful/total)\tfailed: {}\tdeduplicated: {}\tdisk cache: {}\tdigest hits: {}\tdigest misses: {}\tdigest time: {:.1f}ms ({} calls)\nElapsed/Estimated Time: {}/{}",
+		return fmt::format("{}/{} (successful/total)\tfailed: {}\tdeduplicated: {}\tdisk cache: {}\tdigest hits: {}\tdigest misses: {}\tdigest time: {:.1f}ms ({} calls)\n{}: {}",
 			(std::uint64_t)completedTasks,
 			(std::uint64_t)totalTasks,
 			(std::uint64_t)failedTasks,
@@ -6643,8 +6650,8 @@ namespace SIE
 			(std::uint64_t)digestMissTasks,
 			(double)digestComputeTimeUs / 1000.0,
 			(std::uint64_t)digestComputeCount,
-			GetHumanTime(totalMs),
-			GetHumanTime(GetEta() + totalMs));
+			T("menu.advanced.column_elapsed", "Elapsed"),
+			timing);
 	}
 
 	UpdateListener::UpdateListener(ShaderFileDependencyTracker* deps_) :

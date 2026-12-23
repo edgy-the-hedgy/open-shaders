@@ -7,6 +7,7 @@
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiNode.h"
 #include "RE/N/NiRTTI.h"
+#include "Utils/Game.h"
 
 #include <array>
 #include <cstdint>
@@ -14,6 +15,10 @@
 
 namespace DX12Native
 {
+	/** @brief Entries in the per-thread lighting-material participation cache. */
+	inline constexpr size_t kMaterialCacheSize = 2048;
+
+	/** @brief Reason a geometry is rejected from native scene participation. */
 	enum class GeometryRejection : uint8_t
 	{
 		None,
@@ -26,14 +31,16 @@ namespace DX12Native
 		NonSolid,
 		Count
 	};
+	/** @brief Records whether a geometry participates as a receiver or caster. */
 	struct GeometryParticipation
 	{
 		bool receiver = false, caster = false;
 		GeometryRejection rejection = GeometryRejection::None;
+		/** @brief Reports whether the geometry participates in any role. */
 		explicit operator bool() const { return receiver || caster; }
 	};
 
-	// Mesh names are never admission criteria; camera-facing node types and authored material flags are.
+	/** @brief Reports whether a billboard node is among the ancestors of a node. */
 	inline bool HasBillboardAncestor(const RE::NiAVObject* parent, uint32_t frame)
 	{
 		struct Entry
@@ -61,6 +68,21 @@ namespace DX12Native
 		return result;
 	}
 
+	/** @brief Accepts lighting subclasses on live geometry, never calling through a queued shadow property. */
+	inline bool IsLightingProperty(const RE::BSShaderProperty* property, bool renderPass = false)
+	{
+		if (!property)
+			return false;
+		static const auto lightingVtable = RE::VTABLE_BSLightingShaderProperty[0].address();
+		if (*reinterpret_cast<const std::uintptr_t*>(property) == lightingVtable)
+			return true;
+		if (renderPass && Util::IsShadowMapPass())
+			return false;
+		const auto* rtti = property->GetRTTI();
+		return rtti && rtti->IsKindOf(globals::rtti::BSLightingShaderPropertyRTTI.get());
+	}
+
+	/** @brief Classifies geometry participation from runtime shader and alpha state. */
 	inline GeometryParticipation ClassifyGeometryWithRuntime(RE::BSGeometry& geometry, const auto& runtime,
 		bool allowAlphaBake, bool actor, uint32_t frame, bool verifiedLightingProperty = false, bool nativeTransparency = false)
 	{
@@ -72,7 +94,7 @@ namespace DX12Native
 		if (nativeTransparency && actor && (runtime.skinInstance || geometry.AsTriShape()) && property &&
 			property->GetRTTI() == globals::rtti::BSEffectShaderPropertyRTTI.get())
 			return { true, true, GeometryRejection::None };
-		if (!property || (!verifiedLightingProperty && property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()))
+		if (!property || (!verifiedLightingProperty && !IsLightingProperty(property)))
 			return { false, false, GeometryRejection::NonLighting };
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		if (nativeTransparency && !actor && NativeMaterials::IsTerrain(property))
@@ -90,7 +112,6 @@ namespace DX12Native
 		// in the opaque classification cache or cast a rectangular shadow.
 		if (nativeTransparency && property->flags.any(Flag::kDecal, Flag::kDynamicDecal, Flag::kSoftEffect))
 			return { true, actor, GeometryRejection::None };
-		// Opaque verified material classification persists; visibility and ancestor validity remain live.
 		if constexpr (requires { static_cast<uint64_t>(property->flags.underlying()); }) {
 			if (verifiedLightingProperty && frame != UINT32_MAX && !allowAlphaBake && !actor && !runtime.alphaProperty) {
 				struct Entry
@@ -99,7 +120,7 @@ namespace DX12Native
 					uint64_t flags = 0;
 					GeometryParticipation participation;
 				};
-				static thread_local std::array<Entry, 2048> materials{};
+				static thread_local std::array<Entry, kMaterialCacheSize> materials{};
 				const auto identity = reinterpret_cast<uintptr_t>(property);
 				const auto flags = static_cast<uint64_t>(property->flags.underlying());
 				auto& cached = materials[(identity >> 4) % materials.size()];
@@ -146,6 +167,7 @@ namespace DX12Native
 		return { depthWriting, caster, GeometryRejection::None };
 	}
 
+	/** @brief Classifies geometry participation from the geometry's own runtime data. */
 	inline GeometryParticipation ClassifyGeometry(RE::BSGeometry& geometry, bool allowAlphaBake, bool actor = false, uint32_t frame = UINT32_MAX, bool nativeTransparency = false)
 	{
 		return ClassifyGeometryWithRuntime(geometry, geometry.GetGeometryRuntimeData(), allowAlphaBake, actor, frame, false, nativeTransparency);

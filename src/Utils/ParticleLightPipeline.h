@@ -5,7 +5,6 @@
 #include "RE/N/NiPSysData.h"
 
 #include <atomic>
-#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <vector>
@@ -66,8 +65,6 @@ namespace ParticleLighting
 		bool CheckPass(RE::BSRenderPass* pass);
 		/** @brief Expand captured emitters relative to the frame's eye positions. */
 		void Collect(eastl::vector<LightData>& lights, const RE::NiPoint3* eyePositions, int eyeCount);
-		// Native observation captures only values while the engine owns its scene.
-		// Expansion, grouping and LOD are pure CPU work on the native executor.
 		struct NativeSample
 		{
 			float3 position{}, emission{};
@@ -98,12 +95,13 @@ namespace ParticleLighting
 		};
 		struct NativeSnapshot
 		{
-			std::shared_ptr<const Settings> controls;
+			Settings controls;
 			RE::NiPoint3 eye{};
 			float fadeStart = 0.0f, fadeEnd = 0.0f;
 			std::vector<NativeEmitter> emitters;
 			bool nativeOnly = false;
 		};
+		/** @brief Snapshot the current batch while the native owner prevents promotion or reset. */
 		NativeSnapshot CaptureNative(const RE::NiPoint3& eye, bool nativeOnly = false);
 		static std::vector<NativeParticleLight> ExpandNative(const NativeSnapshot& input,
 			std::vector<std::vector<uint32_t>>* provenance = nullptr);
@@ -154,17 +152,19 @@ namespace ParticleLighting
 
 		eastl::hash_map<RE::BSGeometry*, ParticleLightReference> particleLightsReferences;
 		eastl::vector<ParticleLightInfo> queuedParticleLights;
-		// Baseline batches are promoted and consumed on the render thread; native capture synchronizes access.
+		// Producers touch only the queued batch. The consumer owns the current batch.
 		eastl::vector<ParticleLightInfo> currentParticleLights;
 		std::mutex particleLightsQueueMutex;
 
 		std::shared_mutex cachedParticleLightsMutex;
 		eastl::vector<CachedParticleLight> cachedParticleLights;
 
+		// Render-pass checks use one scalar load; full settings are copied only during collection.
 		static constexpr uint32_t kEnabled = 1u, kCull = 2u, kDetect = 4u;
-		std::atomic<uint32_t> passFlags{ 0 };
+		std::atomic<uint32_t> passFlags{ kEnabled | kCull | kDetect };
 		std::mutex settingsMutex;
-		std::atomic<std::shared_ptr<const Settings>> settings;
+		Settings settings{};
+		Settings SnapshotSettings();
 		std::atomic<uint32_t> emitterCount{ 0 };
 		[[msvc::noinline]] bool CheckParticleLightPass(RE::BSRenderPass* pass, bool cull);
 		ParticleLightReference GetParticleLightConfigs(RE::BSRenderPass* pass);

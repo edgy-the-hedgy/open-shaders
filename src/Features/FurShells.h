@@ -129,7 +129,7 @@ private:
 		float RootTest;
 		float Density;
 		float TipWeight;
-		float Pad0 = 0.0f;
+		float MaskInRed = 0.0f;
 		float Pad1 = 0.0f;
 		float4 Wind;
 		float WetStrength;
@@ -156,6 +156,7 @@ private:
 	struct ShellData
 	{
 		ShellOverride values;
+		std::optional<bool> maskInRed;
 		bool overridden = false;
 		bool skin = false;
 	};

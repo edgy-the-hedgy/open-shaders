@@ -23,6 +23,7 @@
 #include "Utils/Format.h"
 #include "Utils/UI.h"
 
+#include <DirectXTex.h>
 #include <algorithm>
 #include <array>
 #include <format>
@@ -50,9 +51,9 @@ namespace
 
 	using Util::ToLower;
 
-	constexpr const char* kPipelineKey = "pipeline";
 	constexpr const char* kPipelineRevisionKey = "pipelineRevision";
 	using PresetActivation::IsDefaultPackId;
+	using PresetActivation::kPipelineKey;
 
 	/** @brief The Effects 11 preset id a pack switches to, read off the form of its id. */
 
@@ -140,20 +141,21 @@ namespace
 		return false;
 	}
 
-	/** @brief Feature short names set by a pack's Baseline folder, sorted and de-duplicated. */
-	std::vector<std::string> ListBaselineFeatures(const std::string& packId)
+	/** @brief Feature short names set by a pack's Baseline folder, sorted and de-duplicated; flags a folder that cannot be listed. */
+	std::vector<std::string> ListBaselineFeatures(const std::string& packId, bool& unreadable)
 	{
 		std::vector<std::string> features;
 		for (const auto& packPath : Util::PathHelpers::GetUnifiedPackPaths(packId)) {
 			std::error_code ec;
-			for (const auto& entry : std::filesystem::directory_iterator(packPath / UnifiedPresetCatalog::kBaselineSubdir, ec)) {
+			for (std::filesystem::directory_iterator it(packPath / UnifiedPresetCatalog::kBaselineSubdir, ec), end; !ec && it != end; it.increment(ec)) {
 				std::error_code typeEc;
-				if (!entry.is_regular_file(typeEc))
+				if (!it->is_regular_file(typeEc))
 					continue;
-				auto name = BaselineManager::ParseBaselineFeatureName(entry.path());
+				auto name = BaselineManager::ParseBaselineFeatureName(it->path());
 				if (!name.empty())
 					features.push_back(std::move(name));
 			}
+			unreadable |= ec && ec != std::errc::no_such_file_or_directory;
 		}
 		std::ranges::sort(features);
 		features.erase(std::unique(features.begin(), features.end()), features.end());
@@ -195,7 +197,11 @@ namespace
 			}
 			if (!result.empty()) {
 				if (result.size() > kMaxDescriptionLength) {
-					result.resize(kMaxDescriptionLength - kTruncationSuffix.size());
+					size_t length = kMaxDescriptionLength - kTruncationSuffix.size();
+					// A cut inside a UTF-8 sequence would leave an unreadable last character
+					while (length > 0 && (static_cast<unsigned char>(result[length]) & 0xC0) == 0x80)
+						--length;
+					result.resize(length);
 					result += kTruncationSuffix;
 				}
 				return result;
@@ -462,18 +468,11 @@ void UnifiedPresetCatalog::LoadActiveState(const json& settings)
 		if (!activePackId.empty())
 			PresetState::SetDisabled(preservedState, "disabledScenePackIds", activePackId, false);
 	}
-	if (const auto previous = preservedState.find("lastSharedBaselinePackIds"); previous != preservedState.end() && previous->is_array())
-		for (const auto& id : *previous)
-			if (id.is_string() && std::ranges::find(preservedState.at(kBaselinePackIdsKey), id) == preservedState.at(kBaselinePackIdsKey).end())
-				PresetState::SetDisabled(preservedState, "disabledBaselinePackIds", id.get<std::string>(), true);
-	if (const auto previous = preservedState.find("lastSharedBaselinePackIds"); previous != preservedState.end() && previous->is_array())
-		for (const auto& id : preservedState.at(kBaselinePackIdsKey))
-			if (std::ranges::find(*previous, id) == previous->end())
-				PresetState::SetDisabled(preservedState, "disabledBaselinePackIds", id.get<std::string>(), false);
 	const auto previousOrder = PresetState::ReadIds(preservedState, "lastSharedBaselinePackIds");
 	auto sortedPrevious = previousOrder;
 	auto sortedCurrent = PresetState::ReadIds(preservedState, kBaselinePackIdsKey);
 	const auto currentOrder = sortedCurrent;
+	PresetState::ReconcileSharedBaselines(preservedState, previousOrder, currentOrder);
 	std::ranges::sort(sortedPrevious);
 	std::ranges::sort(sortedCurrent);
 	if (previousOrder != currentOrder && sortedPrevious == sortedCurrent)
@@ -625,8 +624,9 @@ void UnifiedPresetCatalog::DiscoverUnifiedPacks()
 		}
 		pack.hasCSPresets = std::ranges::any_of(roots, SceneSettingsManager::HasScenePayload);
 		pack.hasFormEdits = std::ranges::any_of(roots, FormEditSources::HasPackFormFiles);
-		pack.baselineFeatures = ListBaselineFeatures(packId);
-		pack.hasBaseline = !pack.baselineFeatures.empty() || !pack.disableAtBoot.empty() ||
+		bool baselineUnreadable = false;
+		pack.baselineFeatures = ListBaselineFeatures(packId, baselineUnreadable);
+		pack.hasBaseline = baselineUnreadable || !pack.baselineFeatures.empty() || !pack.disableAtBoot.empty() ||
 		                   (pack.type && *pack.type == PresetType::Baseline);
 
 		if (pack.description.empty())
@@ -740,9 +740,9 @@ void UnifiedPresetCatalog::DiscoverSceneActivation(bool automatic, std::span<con
 				});
 			continue;
 		}
-		PresetActivation::Footprint footprint;
+		const auto files = PresetContent::List(pack.id);
 		bool readable = true;
-		for (const auto& file : PresetContent::List(pack.id)) {
+		for (const auto& file : files) {
 			if (!file.document) {
 				readable = false;
 				break;
@@ -753,9 +753,8 @@ void UnifiedPresetCatalog::DiscoverSceneActivation(bool automatic, std::span<con
 				else
 					pack.hasScenePipelineSettings = true;
 			}
-			for (const auto& [key, value] : PresetContent::Describe(file.relative, *file.document, PresetContent::CanonicalFormKey))
-				footprint.try_emplace(key, value);
 		}
+		auto footprint = PresetContent::DescribePack(files, PresetContent::CanonicalFormKey);
 		if (pack.hasEffects11)
 			footprint["exclusive/payload"] = pack.id;
 		PresetActivation::MarkPipeline(footprint, pack.hasEffects11 && pack.IsE11(), pack.hasScenePipelineSettings || pack.hasBaselinePipelineSettings);
@@ -778,7 +777,7 @@ void UnifiedPresetCatalog::DiscoverSceneActivation(bool automatic, std::span<con
 		candidates.push_back({ pack.id, std::move(footprint) });
 	}
 	const auto disabled = PresetState::ReadIds(preservedState, "disabledScenePackIds");
-	const auto preferred = PresetActivation::UpdateScenePackOrder(preservedState, sceneFootprints, enabledScenePackIds);
+	const auto preferred = PresetActivation::UpdateScenePackOrder(preservedState, sceneFootprints, enabledScenePackIds, automatic);
 	const auto selection = PresetActivation::Select(std::move(candidates), enabledScenePackIds, disabled, automatic, preferred, returning);
 	for (const auto& id : enabledScenePackIds)
 		if (std::ranges::find(selection.enabled, id) == selection.enabled.end())
@@ -836,7 +835,7 @@ void UnifiedPresetCatalog::ScanInstalledPacks(bool automatic, bool startup)
 
 	// Before the scan, so the packs it creates are listed by it.
 	for (auto* provider : GetProviders())
-		provider->PrepareDiscovery();
+		provider->PrepareDiscovery(preservedState);
 	DiscoverUnifiedPacks();
 	DiscoverLegacyBaselines();
 	DiscoverLegacyScenes();
@@ -888,10 +887,17 @@ void UnifiedPresetCatalog::ScanInstalledPacks(bool automatic, bool startup)
 	for (const auto& id : discoveredBaselines)
 		if (const auto* pack = FindPack(id); pack && pack->valid && (IsBaselineEnabled(id) || (!IsDefaultPackId(id) && pack->IsBaseline() && !pack->IsCS() && !pack->IsE11())))
 			automaticBaselines.push_back(id);
-	baselinePackOrder = PresetState::RetainBaselineOrder(baselinePackOrder, baselinePackIds, discoveredBaselines);
+	const auto previousOrder = std::move(baselinePackOrder);
+	baselinePackOrder = PresetState::RetainBaselineOrder(previousOrder, baselinePackIds, discoveredBaselines);
 	const auto automaticState = PresetState::DiscoverBaselines(SerializeActiveState(), automaticBaselines, automatic);
 	baselinePackIds = PresetState::ReadIds(automaticState, kBaselinePackIdsKey);
 	DiscoverSceneActivation(automatic, returning);
+	PresetActivation::PrioritizePipelineBaselines(preservedState, baselinePackOrder, previousOrder, baselinePackIds, automatic, [&](const auto& id) {
+		if (const auto scene = sceneFootprints.find(id); scene != sceneFootprints.end())
+			return scene->second.contains(kPipelineKey);
+		const auto* pack = FindPack(id);
+		return pack && pack->valid && pack->hasBaselinePipelineSettings;
+	});
 	if (unavailable.contains("activePackId"))
 		unavailable["fallbackActivePackId"] = activePackId;
 	else
@@ -984,11 +990,16 @@ bool UnifiedPresetCatalog::LoadTextureSRV(const std::filesystem::path& path, win
 	}
 
 	ID3D11ShaderResourceView* srv = nullptr;
-	ImVec2 size{};
 	const auto ext = ToLower(Util::PathHelpers::ToUtf8(path.extension()));
 	bool ok = false;
 	if (ext == ".dds") {
-		ok = Util::LoadDDSTextureFromFile(globals::d3d::device, Util::PathHelpers::ToUtf8(path).c_str(), &srv, size);
+		DirectX::ScratchImage image;
+		const HRESULT hr = DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), DirectX::DDS_FLAGS_NONE, nullptr, image);
+		if (FAILED(hr)) {
+			logger::warn("[Presets] Could not read DDS artwork '{}' ({:x})", Util::PathHelpers::ToUtf8(path), static_cast<unsigned>(hr));
+			return false;
+		}
+		ok = Util::CreateDDSTextureView(globals::d3d::device, image, Util::PathHelpers::ToUtf8(path), "UnifiedPresetCatalog::Artwork", &srv);
 	} else {
 		int width = 0, height = 0;
 		unsigned char* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, nullptr, kRgbaChannels);
@@ -1030,7 +1041,6 @@ bool UnifiedPresetCatalog::LoadTextureSRV(const std::filesystem::path& path, win
 			return false;
 		}
 		Util::SetResourceName(srv, "UnifiedPresetCatalog::Artwork SRV");
-		size = ImVec2(static_cast<float>(width), static_cast<float>(height));
 		ok = true;
 	}
 	if (!ok || !srv)
@@ -1274,7 +1284,7 @@ try {
 	};
 	std::map<std::filesystem::path, Document> documents;
 	std::map<std::string, std::vector<PresetContent::File>> packFiles;
-	std::map<std::pair<std::string, std::filesystem::path>, const Document*> changedSceneFiles;
+	std::set<std::string> changedPacks;
 	for (const auto& edit : edits) {
 		const auto* pack = FindPack(edit.packId);
 		if (!pack)
@@ -1305,24 +1315,34 @@ try {
 			root /= feature->GetName();
 			actualPath = root.to_string() + edit.path;
 		}
-		const auto prototype = PresetContent::EditableValue(*file, edit.path);
-		const auto result = PresetContent::ReplaceSetting(document->second.replacement, actualPath, edit.expected, edit.value,
-			&prototype, PresetContent::IsSceneFile(edit.relative));
+		auto& replacement = document->second.replacement;
+		Result result;
+		if (edit.remove)
+			result = PresetContent::RemoveSceneTarget(replacement, edit);
+		else if (!edit.targetKey.empty())
+			result = PresetContent::ReplaceSceneTarget(replacement, edit);
+		else {
+			const auto prototype = PresetContent::EditableValue(*file, edit.path);
+			result = PresetContent::ReplaceSetting(replacement, actualPath, edit.expected, edit.value,
+				&prototype, PresetContent::IsSceneFile(edit.relative));
+		}
 		if (result != Result::Changed && result != Result::Unchanged)
 			return result;
-		if (IsScenePackEnabled(edit.packId))
-			changedSceneFiles.try_emplace({ edit.packId, edit.relative }, &document->second);
+		if (result == Result::Changed && IsScenePackEnabled(edit.packId) && !PresetContent::IsBaselineFile(edit.relative)) {
+			file->document = document->second.replacement;
+			changedPacks.insert(edit.packId);
+		}
 	}
 	std::vector<std::string> conflicts;
 	std::set<std::string> editedWinners;
-	for (const auto& [source, document] : changedSceneFiles) {
-		if (document->original == document->replacement)
-			continue;
-		const auto& [id, relative] = source;
-		const auto footprint = PresetContent::Describe(relative, document->replacement, PresetContent::CanonicalFormKey);
+	std::map<std::string, PresetActivation::Footprint> pending;
+	for (const auto& id : changedPacks)
+		pending.emplace(id, PresetContent::DescribePack(packFiles.at(id), PresetContent::CanonicalFormKey));
+	for (const auto& [id, footprint] : pending) {
 		for (const auto& other : enabledScenePackIds) {
-			const auto found = sceneFootprints.find(other);
-			if (other == id || found == sceneFootprints.end() || !PresetActivation::Conflicts(footprint, found->second))
+			const auto& candidates = pending.contains(other) ? pending : sceneFootprints;
+			const auto found = candidates.find(other);
+			if (other == id || found == candidates.end() || !PresetActivation::Conflicts(footprint, found->second))
 				continue;
 			if (packFiles.contains(other))
 				return Result::Conflict;

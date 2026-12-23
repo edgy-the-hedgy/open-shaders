@@ -50,9 +50,6 @@ namespace DX12Native
 		NativeComposite::TemporalParameters temporal;
 	};
 
-	/** @brief Installs the shared world camera interception for native rendering and ReverseZ. */
-	void InstallWorldCameraHooks();
-
 	class NativeCamera
 	{
 	public:

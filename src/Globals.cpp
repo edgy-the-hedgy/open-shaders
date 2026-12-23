@@ -9,7 +9,6 @@
 #include "Features/CloudRelight.h"
 #include "Features/CloudShadows.h"
 #include "Features/DX12/DX12Control.h"
-#include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DetailMaps.h"
 #include "Features/DeveloperTools.h"
 #include "Features/DynamicCubemaps.h"
@@ -138,9 +137,7 @@ namespace globals
 		ExtendedTranslucency extendedTranslucency{};
 		Upscaling upscaling{};
 		HDRDisplay hdrDisplay{};
-#if defined(ENABLE_EFFECTS11)
 		Effects11 effects11{};
-#endif
 		DeveloperTools developerTools{};
 		RenderDoc renderDoc{};
 		RemoteControl remoteControl{};
@@ -333,10 +330,7 @@ namespace globals
 		game::quitGame = true;
 		if (shaderCache)
 			shaderCache->StopCompilation();
-		features::dx12Control.ShutdownComposite();
-		// Native CPU work has its own lifecycle, independent of shader shutdown.
-		if (features::dx12Control.UsesNativeLLF())
-			DX12::ShutdownTaskScheduler();
+		Feature::ForEachLoadedFeature("OnGameWindowClose", [](Feature* feature) { feature->OnGameWindowClose(); });
 	}
 
 	namespace

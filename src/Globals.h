@@ -58,9 +58,7 @@ class Profiler;
 struct CSEditor;
 struct CSUtility;
 struct Wind;
-#if defined(ENABLE_EFFECTS11)
 struct Effects11;
-#endif
 struct ExponentialHeightFog;
 struct HDRDisplay;
 struct PostProcessing;
@@ -72,8 +70,6 @@ struct SceneManager;
 struct ReverseZ;
 struct ProceduralAurora;
 struct DX12Control;
-struct DX12Resources;
-struct DX12NativeScene;
 
 class State;
 class Deferred;
@@ -176,9 +172,7 @@ namespace globals
 		extern ExtendedTranslucency extendedTranslucency;
 		extern Upscaling upscaling;
 		extern HDRDisplay hdrDisplay;
-#if defined(ENABLE_EFFECTS11)
 		extern Effects11 effects11;
-#endif
 		extern DeveloperTools developerTools;
 		// Developer Tools components, not features: driven by developerTools.
 		extern RenderDoc renderDoc;
@@ -197,8 +191,6 @@ namespace globals
 		extern SceneManager sceneManager;
 		extern ProceduralAurora proceduralAurora;
 		extern DX12Control dx12Control;
-		DX12Resources& dx12Resources();
-		DX12NativeScene& dx12NativeScene();
 
 		namespace llf
 		{

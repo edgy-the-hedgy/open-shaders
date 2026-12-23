@@ -2,6 +2,7 @@
 
 #include "Features/DX12/DX12Control.h"
 #include "Features/DX12/DX12NativeScene.h"
+#include "Features/DX12/NativeGeometryPolicy.h"
 #include "Globals.h"
 #include "GpuPass.h"
 #include "NativeLLF.h"
@@ -35,7 +36,7 @@ namespace NativeLLF
 
 	void LightingRenderer::InstallHooks()
 	{
-		ClusteredLighting::InstallGeometryHooks({ [] { return globals::features::dx12Control.UsesNativeLLF(); },
+		ClusteredLighting::InstallGeometryHooks({ { .sessionActive = [] { return globals::features::dx12Control.UsesNativeLLF(); } },
 			[](RE::BSRenderPass* pass) { GetRenderer().BeginGeometry(pass); },
 			[](RE::BSRenderPass* pass) { GetRenderer().PopulateGeometry(pass); },
 			[](RE::BSRenderPass* pass) { GetRenderer().EndGeometry(pass); } });
@@ -44,9 +45,9 @@ namespace NativeLLF
 	void LightingRenderer::SetupResources()
 	{
 		const auto desc = D3D11_BUFFER_DESC{
-			sizeof(ClusteredLighting::LightData) * ClusteredLighting::kMaxLights, D3D11_USAGE_DEFAULT,
+			sizeof(ClusteredLighting::NativeLightData) * ClusteredLighting::kMaxLights, D3D11_USAGE_DEFAULT,
 			D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
-			sizeof(ClusteredLighting::LightData)
+			sizeof(ClusteredLighting::NativeLightData)
 		};
 		lightBuffer = std::make_unique<Buffer>(desc, nullptr, "NativeLLF::LightRecords");
 		D3D11_SHADER_RESOURCE_VIEW_DESC view{};
@@ -63,7 +64,7 @@ namespace NativeLLF
 		uploadedRasterRevision = publishedInventoryRevision = 0;
 		publishedFrame = UINT32_MAX;
 		geometryBuffer = std::make_unique<ConstantBuffer>(
-			ConstantBufferDesc<ClusteredLighting::StrictLightDataCB>(), "NativeLLF::GeometryLights");
+			ConstantBufferDesc<ClusteredLighting::NativeStrictLightDataCB>(), "NativeLLF::GeometryLights");
 		uploadedGeometry.Reset();
 		geometryFrame = {};
 	}
@@ -84,7 +85,6 @@ namespace NativeLLF
 		if (!graphics || !cell || globals::features::dx12Resources().IsLoading() ||
 			!globals::features::dx12Control.UsesNativeLLF() || !globals::state || globals::state->isMapMenuOpen)
 			return;
-		// The producer hook already submitted observations. Acquisition only pins a complete immutable publication for this render frame.
 		const auto frame = graphics->GetFrameCount();
 		clusters.Request(Get().AcquireFrame(frame, false));
 	}
@@ -98,7 +98,6 @@ namespace NativeLLF
 		if (!count)
 			return false;
 
-		// DX11 acquires completed clusters from the producer; unculled cold-start delivery is valid.
 		if (clusters.Acquire(frame, *inventory, common.ClusterSize)) {
 			const auto metadata = clusters.GetConsumerMetadata(frame);
 			if (metadata != uploadedClusterMetadata) {
@@ -107,7 +106,6 @@ namespace NativeLLF
 			}
 		}
 
-		// Incremental uploads require the exact predecessor revision; otherwise replace the live range.
 		if (uploadedRasterRevision != inventory->rasterRevision) {
 			const auto upload = DeliveryPolicy::UploadRange(uploadedRasterRevision, inventory->previousRasterRevision, count,
 				{ inventory->dirtyBegin, inventory->dirtyEnd, false });
@@ -115,7 +113,7 @@ namespace NativeLLF
 			if (uploadEnd > count || first > uploadEnd)
 				return false;
 			if (first < uploadEnd) {
-				constexpr UINT stride = sizeof(ClusteredLighting::LightData);
+				constexpr UINT stride = sizeof(ClusteredLighting::NativeLightData);
 				const D3D11_BOX range{ first * stride, 0, 0, uploadEnd * stride, 1, 1 };
 				globals::d3d::context->UpdateSubresource(lightBuffer->resource.get(), 0, &range,
 					inventory->raster.data() + first, 0, 0);
@@ -144,7 +142,6 @@ namespace NativeLLF
 	void LightingRenderer::Prepass()
 	{
 		CS_GPU_PASS("NativeLLF::Prepass");
-		// The first-person pass moves the camera adjustment near the origin, so keep the world one.
 		for (uint32_t eyeIndex = 0; eyeIndex < Util::EyeCount(); ++eyeIndex) {
 			const auto eye = globals::game::frameBufferCached.GetCameraPosAdjust(eyeIndex);
 			worldEye[eyeIndex] = { eye.x, eye.y, eye.z };
@@ -165,7 +162,6 @@ namespace NativeLLF
 		if (previous.ShadowMapSlots != common.ShadowMapSlots || previous.ClusteredLightCount != common.ClusteredLightCount || previous.ClusterSize[0] != common.ClusterSize[0] ||
 			previous.ClusterSize[1] != common.ClusterSize[1] || previous.ClusterSize[2] != common.ClusterSize[2])
 			globals::state->UpdateFeatureData(globals::state->inWorld);
-		// The geometry hook queues the visibility dependency immediately before the first eligible world lighting draw, after independent prepasses.
 		auto views = GetClusterViews();
 		globals::d3d::context->PSSetShaderResources(35, uint32_t(views.size()), views.data());
 	}
@@ -193,7 +189,7 @@ namespace NativeLLF
 														  static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections));
 			if (!reflection) {
 				const auto* property = pass->geometry->GetGeometryRuntimeData().shaderProperty.get();
-				if (property && property->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
+				if (DX12Native::IsLightingProperty(property, true)) {
 					visibilityAttemptFrame = frame;
 					globals::features::dx12NativeScene().BindNativeVisibility(frame, true);
 				}
@@ -238,7 +234,6 @@ namespace NativeLLF
 							continue;
 						collected[collectedCount++] = index;
 						auto value = geometryInventory->raster[index];
-						// Strict geometry records keep the baseline camera-relative ABI.
 						for (uint32_t eyeIndex = 0; eyeIndex < Util::EyeCount(); ++eyeIndex) {
 							const auto eye = eyeFor(eyeIndex);
 							value.positionWS[eyeIndex].data -= float3{ eye.x, eye.y, eye.z };
@@ -271,8 +266,8 @@ namespace NativeLLF
 		if (!globals::shaderCache->IsEnabled() || !geometryBuffer)
 			return;
 		const bool newFrame = geometryFrame.IsNewFrame();
-		const auto activeBytes = offsetof(ClusteredLighting::StrictLightDataCB, StrictLights) +
-		                         size_t(geometry.NumStrictLights) * sizeof(ClusteredLighting::LightData);
+		const auto activeBytes = sizeof(geometry) - sizeof(geometry.StrictLights) +
+		                         size_t(geometry.NumStrictLights) * sizeof(ClusteredLighting::NativeLightData);
 		if (newFrame || uploadedGeometry.DiffersPrefix(geometry, activeBytes)) {
 			geometryBuffer->Update(geometry);
 			uploadedGeometry.Record(geometry);

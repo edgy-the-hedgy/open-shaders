@@ -121,10 +121,13 @@ std::vector<WaterCache::Instruction>* WaterCache::RuntimeCache::GetInstructions(
 	GetLODCoords(lodLevel, x, y, lodCellX, lodCellY);
 	GetLODCoords(lodLevel, bounds.minX, bounds.minY, lodMinX, lodMinY);
 	GetLODCoords(lodLevel, bounds.maxX, bounds.maxY, lodMaxX, lodMaxY);
-	const int32_t lodWidth = lodMaxX - lodMinX + 1;
+	// A column past the edge would otherwise index a chunk of the next row
+	if (lodCellX < lodMinX || lodCellX > lodMaxX || lodCellY < lodMinY || lodCellY > lodMaxY)
+		return nullptr;
 
+	const int32_t lodWidth = lodMaxX - lodMinX + 1;
 	const auto lodCellIndex = (lodCellY - lodMinY) * lodWidth + lodCellX - lodMinX;
-	if (lodCellIndex < 0 || lodCellIndex >= static_cast<decltype(lodCellIndex)>(lodInstructions.size()))
+	if (lodCellIndex >= static_cast<decltype(lodCellIndex)>(lodInstructions.size()))
 		return nullptr;
 
 	return &lodInstructions[lodCellIndex];
@@ -169,6 +172,9 @@ bool WaterCache::LoadOrGenerateCaches()
 
 bool WaterCache::RegenerateCaches()
 {
+	if (IsBuildRunning())
+		return false;
+
 	LoadWatchdog::SetStep("clearing old worldspace caches", "file access to the water cache folder is blocked (mod manager virtual file system or antivirus)");
 
 	namespace fs = std::filesystem;
@@ -343,7 +349,7 @@ bool WaterCache::GenerateCaches()
 		buildProgress.Stop();
 
 		logger::info("[Unified Water] [Cache] Disk caches generated in {} ms  ({} / {} complete - {} failed)", buildProgress.ElapsedMs(), buildProgress.completed.load(), buildProgress.total.load(), buildProgress.failed.load());
-		if (!LoadCaches())
+		if (!HasBuildFailed() && !LoadCaches())
 			async.failed.store(true);
 		async.running.store(false);
 	});

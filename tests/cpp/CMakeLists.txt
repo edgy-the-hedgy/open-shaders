@@ -65,6 +65,7 @@ add_executable(
     test_bootsnapshot.cpp
     test_dynamicnearclip.cpp
     test_camera_reprojection.cpp
+    test_projection_math.cpp
     test_dlssg_dynamic.cpp
     test_dlssg_preset.cpp
     test_runtimeupscalerpolicy.cpp
@@ -80,6 +81,7 @@ add_executable(
     test_stringutils.cpp
     test_isl_radiusmath.cpp
     test_lightingownership.cpp
+    test_lightplacer_text.cpp
     test_shadowcaster_math.cpp
     test_lodshadow_update_budget.cpp
     test_atmospherelutcache.cpp
@@ -87,6 +89,8 @@ add_executable(
     test_cloud_capture_window.cpp
     test_gpupassnames.cpp
     test_atlas_allocator.cpp
+    test_skin_legacy_textures.cpp
+    test_skin_material.cpp
     test_mathutils.cpp
     test_capsule_fit.cpp
     test_preset_helpers.cpp
@@ -146,9 +150,11 @@ add_executable(
     test_sspp_weapon_trail_curve.cpp
     test_sspp_wind_readback.cpp
     test_windstorm.cpp
+    test_tree_geometry_names.cpp
     test_swingsuppression.cpp
     test_water_flowmap_layout.cpp
     test_sehguard.cpp
+    test_shader_lookup_cache.cpp
     test_nr_decisions.cpp
     test_nr_cadence.cpp
     test_nr_combat_pause.cpp
@@ -167,6 +173,7 @@ add_executable(
     test_furshellassetscan.cpp
     test_furshelllimits.cpp
     test_detailmaps_rulecache.cpp
+    test_pbr_material_extensions.cpp
     test_furinertiaspring.cpp
     test_region.cpp
     test_bound_points.cpp
@@ -179,6 +186,7 @@ add_executable(
     test_vr_helper_combo.cpp
     test_profiler.cpp
     test_ui_blend_coverage.cpp
+    test_isolatedcontextstate.cpp
     test_stagingreadbackring.cpp
     # Stub I18n::Get so units-under-test that call T() (Subrect's DrawEditor)
     # link without pulling the translation loader into the test binary.
@@ -186,6 +194,7 @@ add_executable(
     # Compile the unit-under-test directly into the test binary so we don't
     # depend on the plugin DLL build (which pulls in FFX/Streamline/etc.).
     "${CMAKE_SOURCE_DIR}/src/Profiler.cpp"
+    "${CMAKE_SOURCE_DIR}/src/Features/Skin/Material/Material.cpp"
     "${CMAKE_SOURCE_DIR}/src/Utils/ActionRegistry.cpp"
     "${CMAKE_SOURCE_DIR}/src/Utils/Subrect.cpp"
     "${CMAKE_SOURCE_DIR}/src/Utils/RegionOverlay.cpp"
@@ -206,6 +215,12 @@ add_executable(
     "${CMAKE_SOURCE_DIR}/src/Features/Wind/TransientWindImpulse.cpp"
     "${CMAKE_SOURCE_DIR}/src/Features/ScreenSpacePhysicalParticles/Actors/CoatingUnwrap.cpp"
     "${CMAKE_SOURCE_DIR}/src/Features/ScreenSpacePhysicalParticles/Fields/WindFieldReadback.cpp"
+)
+
+set_source_files_properties(
+    "${CMAKE_SOURCE_DIR}/src/Features/Skin/Material/Material.cpp"
+    PROPERTIES
+        COMPILE_OPTIONS "/FI${CMAKE_CURRENT_SOURCE_DIR}/skin_material_prelude.h"
 )
 
 # CoatingUnwrap links xatlas, a test-only dependency kept off screenshot_tests_devbench.

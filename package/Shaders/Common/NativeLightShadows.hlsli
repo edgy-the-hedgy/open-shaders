@@ -1,8 +1,8 @@
 #ifndef NATIVE_LIGHT_SHADOWS_HLSLI
 #define NATIVE_LIGHT_SHADOWS_HLSLI
-#include "Common/NativeLightShadowSlot.hlsli"
 
 #ifdef NATIVE_LLF
+#	include "Common/NativeLightShadowSlot.hlsli"
 #	include "Common/NativeShadowRT.hlsli"
 #	define NATIVE_LIGHT_REGISTER_IMPL(slot) t##slot
 #	define NATIVE_LIGHT_REGISTER(slot) NATIVE_LIGHT_REGISTER_IMPL(slot)
@@ -10,9 +10,8 @@ Texture2DArray<uint> NativeLightShadowWords : register(NATIVE_LIGHT_REGISTER(NAT
 #	undef NATIVE_LIGHT_REGISTER
 #	undef NATIVE_LIGHT_REGISTER_IMPL
 
-// Overdrive's current-frame DXR mask is the sole local shadow authority.
-// Raster depth, displaced material surfaces and receiver normals must not
-// reject its visibility. The CPU binds only the matching world-view frame.
+// Overdrive's current-frame DXR mask is the sole local shadow authority, so raster depth, displaced material
+// surfaces and receiver normals must not reject its visibility.
 struct NativeVisibilityContext
 {
 	uint2 pixel;
@@ -34,8 +33,8 @@ NativeVisibilityContext PrepareNativeLightVisibility(uint2 pixel, bool enabled)
 	return context;
 }
 
-// A missing or ineligible slot contributes no shadow. Never substitute
-// a screen-space ray, raster shadow map or another light's visibility.
+// Never substitute a screen-space ray, raster shadow map or another light's visibility
+// for a missing or ineligible slot.
 bool NativeLightVisibility(uint index, NativeVisibilityContext context, out float value)
 {
 	const bool valid = context.valid && index != kNoLightShadow && index < kMaxLightVisibilitySlots && (index / kSurfaceLightsPerWord) < context.wordCount;
@@ -49,25 +48,10 @@ bool NativeLightVisibility(uint index, NativeVisibilityContext context, out floa
 	return valid;
 }
 
-// The per-light mask stores quantized occlusion; preserve the existing radius fade.
 float NativeSurfaceShadowStrength(float distance, float radius)
 {
 	const float reach = radius * kNativeSurfaceShadowReach;
 	return saturate((reach - distance) / max(reach * kRayTracedFade, 1e-4f));
-}
-#else
-struct NativeVisibilityContext
-{
-	uint unused;
-};
-NativeVisibilityContext PrepareNativeLightVisibility(uint2 pixel, bool enabled)
-{
-	return (NativeVisibilityContext)0;
-}
-bool NativeLightVisibility(uint index, NativeVisibilityContext context, out float value)
-{
-	value = 1.0f;
-	return false;
 }
 #endif
 #endif

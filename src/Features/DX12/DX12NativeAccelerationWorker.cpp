@@ -155,7 +155,6 @@ namespace DX12Native
 		if (a_state->closing || a_state->scheduled || !a_state->failure.empty() || !a_state->scheduler)
 			return;
 
-		// A fence callback marks readiness and queues a continuation. A frame remains the recovery path if OS fence registration itself fails.
 		const bool changed = a_state->epoch != a_state->processedEpoch;
 		const bool ready = a_state->needsAdvance &&
 		                   (!a_state->waitFence || a_state->waitReady ||
@@ -235,9 +234,6 @@ namespace DX12Native
 					deferredRevision = a_state->inputs->geometryRevision;
 				completed = acceleration.GetScene();
 				failure = acceleration.Failure();
-				// BuildTop cannot produce a TLAS for a lights-only revision. Keep
-				// retiring submitted work, then sleep until RequestImpl sees a
-				// different geometry revision (including completed alpha bakes).
 				const bool hasGeometry = a_state->inputs && !a_state->inputs->geometry.empty();
 				needsAdvance = acceleration.HasPendingBuilds() || (hasGeometry && (!completed ||
 					completed->geometryRevision != a_state->inputs->geometryRevision ||
@@ -280,6 +276,8 @@ namespace DX12Native
 				a_state->failure = std::move(failure);
 				a_state->published.store(nullptr, std::memory_order_release);
 				logger::error("DX12 acceleration task failed: {}", a_state->failure);
+			} else if (a_state->inputs && a_state->inputs->geometry.empty()) {
+				a_state->published.store(nullptr, std::memory_order_release);
 			} else if (completed && completed != a_state->published.load(std::memory_order_acquire)) {
 				a_state->published.store(std::move(completed), std::memory_order_release);
 				a_state->scheduler->RecordPublication(DX12::TaskLane::Acceleration);
@@ -310,12 +308,10 @@ namespace DX12Native
 						}
 					});
 				} catch (...) {
-					// A failed registration is retried by the active frame path.
 					a_state->waitRegistered = false;
 				}
 			}
 		}
-		// Continue on a new revision or ready fence without waiting for a render hook or polling budget failure.
 		const bool reschedule = !a_state->closing && a_state->failure.empty() &&
 		                        (a_state->epoch != a_state->processedEpoch || (a_state->needsAdvance && a_state->waitReady));
 		lock.unlock();

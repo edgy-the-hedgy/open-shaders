@@ -11,6 +11,7 @@
 #include "DX12GpuRetirement.h"
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
+#include "GpuPass.h"
 #include "GraphicsBackend.h"
 #include "NativePipelineStartup.h"
 #include "NativePipelineCache.h"
@@ -157,6 +158,8 @@ namespace DX12Native
 		uint32_t vertexCount = 0;
 		winrt::com_ptr<ID3D12Resource> bindVertices;
 	};
+
+	/** @brief Frame-local world-space caster scene with optional Full Native rendering data. */
 	struct CharacterCasterFrame
 	{
 		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
@@ -187,6 +190,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
 		Stats::GpuTimeline<> gpu;
 
+		/** @brief Reports whether this frame was submitted for the given frame and scope. */
 		bool Submitted(uint32_t expectedFrame, uint32_t expectedScope) const
 		{
 			return CharacterPoseWithinAge(expectedFrame, frame, allowedAge) && scope == expectedScope && acceleration && readyFence &&
@@ -197,18 +201,19 @@ namespace DX12Native
 		}
 	};
 
+	/** @brief Captures rigid movers and skinned actors as native character casters. */
 	class NativeCharacterCasters
 	{
 		static winrt::com_ptr<ID3D12Resource> Buffer(ID3D12Device* device, uint64_t bytes,
-			D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags)
+			D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags, const wchar_t* name)
 		{
-			return Util::CreateNativeResource(device, heap, CD3DX12_RESOURCE_DESC::Buffer(bytes, flags), state);
+			return Util::CreateNativeResource(device, heap, CD3DX12_RESOURCE_DESC::Buffer(bytes, flags), state, name);
 		}
 		template <class T>
-		static winrt::com_ptr<ID3D12Resource> Table(ID3D12Device* device, const std::vector<T>& values)
+		static winrt::com_ptr<ID3D12Resource> Table(ID3D12Device* device, const std::vector<T>& values, const wchar_t* name)
 		{
 			auto result = Buffer(device, values.size() * sizeof(T), D3D12_HEAP_TYPE_UPLOAD,
-				D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+				D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, name);
 			UpdateTable(result.get(), values);
 			return result;
 		}
@@ -745,12 +750,10 @@ namespace DX12Native
 				!skinData->GetBoneDataAddress(0) || !partitions->numPartitions ||
 				partitions->numPartitions > kMaxPartitions || partitions->partitions.size() < partitions->numPartitions)
 				return false;
-			// Use the authored bone table for packed byte indices; numMatrices is runtime allocation, not an admission limit.
 			const uint32_t boneCount = std::min<uint32_t>(uint32_t(authoredBoneCount), 256u);
 			if (out.bones.size() + boneCount > kMaxBones)
 				return false;
 
-			// Partition indices address the shared full vertex stream; partition counts are not buffer lengths.
 			const size_t count = partitions->vertexCount;
 			if (!count || count > 65535 || out.vertices.size() + count > kMaxVertices)
 				return false;
@@ -830,16 +833,18 @@ namespace DX12Native
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
 			if (!deferDecode) {
-				if (!dynamicPositions.empty())
-					captured.positions = std::move(dynamicPositions);
-				else {
+				const bool interleaved = dynamicPositions.empty();
+				if (interleaved)
 					captured.positions.resize(count);
-					for (size_t i = 0; i < count; ++i)
-						std::memcpy(captured.positions[i].data(), raw + i * stride, sizeof(captured.positions[i]));
-				}
+				else
+					captured.positions = std::move(dynamicPositions);
 				captured.influences.resize(count);
-				for (size_t i = 0; i < count; ++i)
-					std::memcpy(captured.influences[i].data(), raw + i * stride + offset, captured.influences[i].size());
+				for (size_t i = 0; i < count; ++i) {
+					const auto* vertex = raw + i * stride;
+					if (interleaved)
+						std::memcpy(captured.positions[i].data(), vertex, sizeof(captured.positions[i]));
+					std::memcpy(captured.influences[i].data(), vertex + offset, captured.influences[i].size());
+				}
 			}
 			size_t capturedIndices = 0;
 			captured.partitions.resize(partitions->numPartitions);
@@ -889,7 +894,6 @@ namespace DX12Native
 						return false;
 				return true;
 			};
-			// Exact captured topology and offsets permit pose-only assembly without trusting borrowed engine buffers.
 			if (cached && !cached->decodedIndices.empty() && cached->decodedVertexBase == vertexBase &&
 				cached->decodedBoneBase == boneBase && cached->decodedIndexBase == indexBase &&
 				cached->decodedPositions == input.positions && cached->decodedInfluences == input.influences && samePartitions()) {
@@ -1183,6 +1187,12 @@ namespace DX12Native
 				++actors;
 				const ActorCloneOwnership ownership(*actor, root.get(), rendering, input.viewModel);
 				Util::ForEachGeometryWhile(root.get(), [&](RE::BSGeometry* geometry) {
+					if (!rendering) {
+						for (auto* node = geometry->parent; node; node = node->parent) {
+							if (node->GetAppCulled())
+								return true;
+						}
+					}
 					if (!rendering && input.pendingParts.size() >= kMaxParts) {
 						DecodeActorParts(input, cache);
 						stagedBytes = 0;
@@ -1277,6 +1287,7 @@ namespace DX12Native
 			SkinningPipeline result;
 			DX::ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()));
 			DX::ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(result.root.put())));
+			result.root->SetName(L"NativeLLF::CharacterRoot");
 			if (native) {
 				result.state = LoadNativeCompute(device, result.root.get(), PipelineFingerprint(blob->GetBufferPointer(), blob->GetBufferSize()),
 					"CharacterSkinningNative.dxil", 16 * VideoMemoryBudget::kMiB);
@@ -1288,6 +1299,7 @@ namespace DX12Native
 				pso.CS = { shader.data(), shader.size() };
 				DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(result.state.put())));
 			}
+			result.state->SetName(L"NativeLLF::CharacterPipeline");
 			return result;
 		}
 
@@ -1314,7 +1326,9 @@ namespace DX12Native
 			}
 			winrt::com_ptr<ID3D12Fence> newFence, newMoverFence;
 			DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(newFence.put())));
+			newFence->SetName(L"NativeLLF::CharacterFence");
 			DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(newMoverFence.put())));
+			newMoverFence->SetName(L"NativeLLF::RigidMoverFence");
 			owner = backend;
 			root = std::move(program.root);
 			pipeline = std::move(program.state);
@@ -1326,6 +1340,7 @@ namespace DX12Native
 	public:
 		explicit NativeCharacterCasters(bool rendering = false) : renderingMetadata(rendering) {}
 
+		/** @brief Cancels pending actor work and retires GPU resources. */
 		~NativeCharacterCasters()
 		{
 			if (pendingMovers)
@@ -1347,7 +1362,7 @@ namespace DX12Native
 					}
 		}
 
-		// Capture immutable local-space meshes before submission; update mover transforms per frame.
+		/** @brief Captures or updates one observed rigid mover for the current frame. */
 		void ObserveRigidMover(RE::BSGeometry& geometry, uint32_t frame, uint32_t scope, bool observed = true,
 			const GeometryParticipation* observedParticipation = nullptr, bool knownLiveOwner = false)
 		{
@@ -1444,7 +1459,6 @@ namespace DX12Native
 			const auto& position = geometry.world.translate;
 			const float dx = position.x - moverPlayerPosition[0], dy = position.y - moverPlayerPosition[1], dz = position.z - moverPlayerPosition[2];
 			const auto interval = moverPlayerValid ? DX12::MoverUpdateInterval(DX12::WorkloadBudget().Stage(), dx * dx + dy * dy + dz * dz) : 1u;
-			// A changed mask, substantial translation or rotation, or new mesh bypasses adaptive pose reuse.
 			bool significant = !mesh.hasTransform || mesh.lastMask != mask;
 			float displacement = 0.0f;
 			for (size_t i = 0; i < transform.size(); ++i) {
@@ -1481,7 +1495,7 @@ namespace DX12Native
 			++moverRevision;
 		}
 
-		// Only suppress repeated native observations of a mover already validated by an actual draw this frame.
+		/** @brief Reports whether a mover already validated this frame can skip observation. */
 		bool SkipRepeatedMoverObservation(RE::BSGeometry& geometry, uint32_t frame, uint32_t scope,
 			const GeometryParticipation& participation)
 		{
@@ -1536,8 +1550,11 @@ namespace DX12Native
 				++moverRevision;
 		}
 
+		/** @brief Returns the revision counter for rigid mover changes. */
 		uint64_t MoverRevision() const { return moverRevision; }
+		/** @brief Returns the revision counter for actor frame changes. */
 		uint64_t ActorRevision() const { return actorRevision; }
+		/** @brief Reports whether completed actor work awaits harvesting for a scope. */
 		bool HasCompletedActorWork(uint32_t scope) const
 		{
 			if (pendingMovers && pendingMovers->scope == scope && pendingMovers->done.load(std::memory_order_acquire))
@@ -1546,6 +1563,7 @@ namespace DX12Native
 			       (pendingActors->readyGroups.load(std::memory_order_acquire) & ~pendingActors->harvestedGroups) != 0;
 		}
 
+		/** @brief Resets mover and actor observations. */
 		void Reset()
 		{
 			if (pendingMovers)
@@ -1566,6 +1584,7 @@ namespace DX12Native
 			for (auto& cache : actorInfluences)
 				cache.Trim(0);
 		}
+		/** @brief Returns the published character caster frame for a frame and scope. */
 		std::shared_ptr<const CharacterCasterFrame> Get(uint32_t frame, uint32_t scope) const
 		{
 			const bool playerAvailable = renderingMetadata && actorFrames[1] && actorFrames[1]->Submitted(frame, scope);
@@ -1620,10 +1639,12 @@ namespace DX12Native
 			const auto& actor = actorFrames[group];
 			return actor && actor->Submitted(frame, scope) ? int64_t(frame - actor->frame) : -1;
 		}
+		/** @brief Returns the last character preparation failure. */
 		const std::string& Failure() const { return failure; }
+		/** @brief Returns the count of rejected character parts. */
 		uint32_t RejectedParts() const { return rejectedParts; }
 
-		// Actor poses can submit at the early producer hook, independently of render-pass observation of rigid movers later in the same frame.
+		/** @brief Submits actor preparation work for the current frame. */
 		void PrepareActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
 		{
 			if (!scope || (attemptedActorFrame == frame && attemptedActorScope == scope))
@@ -1683,11 +1704,11 @@ namespace DX12Native
 						return;
 				}
 			} catch (...) {}
-			// Queue pressure never moves character preparation onto the render owner.
 			pendingActors.reset();
 			TracyPlot("DX12.Characters.DeferredSubmission", int64_t(1));
 		}
 
+		/** @brief Captures rigid movers and prepares actor casters for a frame. */
 		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
 		{
 			if (!scope)
@@ -1701,6 +1722,7 @@ namespace DX12Native
 				PublishMovers(backend, frame, scope);
 		}
 
+		/** @brief Publishes rigid mover casters for the current frame. */
 		void Publish(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
 		{
 			if (!scope)
@@ -1832,7 +1854,6 @@ namespace DX12Native
 				mesh->lastOwnerValidation = frame;
 				mesh->ownerEpoch = DX12::WorkloadBudget().ObservationEpoch();
 				mesh->parentIdentity = reinterpret_cast<uintptr_t>(geometry.parent);
-				// Use the previous observation only for identity; read the live transform now.
 				ObserveRigidMover(geometry, frame, scope, false);
 			}
 			TracyPlot("DX12.Characters.MoverOwnerChecks", int64_t(ownerRoots.size()));
@@ -2013,7 +2034,6 @@ namespace DX12Native
 		{
 			if (work->started.exchange(true, std::memory_order_acq_rel))
 				return;
-			// Publish the player before the larger NPC batch.
 			for (uint32_t group : { 1u, 0u, kWorldBodyGroup }) {
 				auto& input = work->inputs[group];
 				if (input.admitted) {
@@ -2076,7 +2096,6 @@ namespace DX12Native
 			work->done.notify_all();
 		}
 
-		// Each completed group transfers independently; the worker never touches a published input again.
 		void HarvestActorWork(uint32_t scope)
 		{
 			const bool activeViewModel = renderingMetadata && InViewModelCamera();
@@ -2145,6 +2164,308 @@ namespace DX12Native
 			}
 		}
 
+		struct ActorAccelerationInputs
+		{
+			D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottomInput{}, topInput{};
+			uint32_t vertexCount = 0, indexCount = 0, boneCount = 0;
+			uint64_t positionBytes = 0, attributeBytes = 0;
+			bool nonOpaque = false;
+		};
+
+		void BuildActorAccelerationInputs(const Snapshot& snapshot, ActorAccelerationInputs& inputs) const
+		{
+			auto& geometry = inputs.geometry;
+			geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+			inputs.nonOpaque = renderingMetadata && std::ranges::any_of(snapshot.partRecords,
+				[](const CharacterPart& part) { return part.shellIndex != 0u || part.alphaTest || part.material.translucency != 0u; });
+			geometry.Flags = inputs.nonOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+			geometry.Triangles.VertexCount = UINT(snapshot.vertices.size());
+			geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+			geometry.Triangles.VertexBuffer.StrideInBytes = 12;
+			geometry.Triangles.IndexCount = UINT(snapshot.indices.size());
+			geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+
+			auto& bottomInput = inputs.bottomInput;
+			bottomInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+			bottomInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+			bottomInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+			                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+			bottomInput.NumDescs = 1;
+			bottomInput.pGeometryDescs = &geometry;
+			auto& topInput = inputs.topInput;
+			topInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+			topInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+			topInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+			                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+			topInput.NumDescs = 1;
+			inputs.vertexCount = uint32_t(snapshot.vertices.size());
+			inputs.indexCount = uint32_t(snapshot.indices.size());
+			inputs.boneCount = uint32_t(snapshot.bones.size());
+			inputs.positionBytes = snapshot.vertices.size() * 12ull;
+			inputs.attributeBytes = renderingMetadata ? snapshot.vertices.size() * sizeof(NativeGeometry::VertexAttributes) : 0;
+		}
+
+		static void PrepareActorBuildSizing(ID3D12Device5* device, ActorBuildSizing& sizing, const Snapshot& snapshot,
+			const ActorAccelerationInputs& inputs)
+		{
+			constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			if (sizing.vertices != inputs.vertexCount || sizing.indices != inputs.indexCount || sizing.bones != inputs.boneCount || sizing.nonOpaque != inputs.nonOpaque) {
+				ActorBuildSizing nextSizing{};
+				device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs.bottomInput, &nextSizing.bottom);
+				device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs.topInput, &nextSizing.top);
+				if (!nextSizing.bottom.ResultDataMaxSizeInBytes || !nextSizing.top.ResultDataMaxSizeInBytes ||
+					!nextSizing.bottom.ScratchDataSizeInBytes || !nextSizing.top.ScratchDataSizeInBytes)
+					throw std::runtime_error("Character caster AS unsupported");
+				nextSizing.scratchBytes = std::max({ nextSizing.bottom.ScratchDataSizeInBytes, nextSizing.top.ScratchDataSizeInBytes,
+					nextSizing.bottom.UpdateScratchDataSizeInBytes, nextSizing.top.UpdateScratchDataSizeInBytes });
+				const auto add = [&](uint64_t bytes, D3D12_RESOURCE_FLAGS flags) {
+					const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
+					const auto size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					if (!size || size == UINT64_MAX || size > UINT64_MAX - nextSizing.allocationBytes)
+						throw std::runtime_error("Character caster allocation unsupported");
+					nextSizing.allocationBytes += size;
+				};
+				add(nextSizing.bottom.ResultDataMaxSizeInBytes, uav);
+				add(nextSizing.top.ResultDataMaxSizeInBytes, uav);
+				add(nextSizing.scratchBytes, uav);
+				add(inputs.positionBytes, uav);
+				if (inputs.attributeBytes) {
+					add(inputs.attributeBytes, D3D12_RESOURCE_FLAG_NONE);
+					add(inputs.attributeBytes, uav);
+				}
+				add(snapshot.vertices.size() * sizeof(Vertex), D3D12_RESOURCE_FLAG_NONE);
+				add(snapshot.bones.size() * sizeof(Bone), D3D12_RESOURCE_FLAG_NONE);
+				add(snapshot.indices.size() * sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE);
+				add(sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_RESOURCE_FLAG_NONE);
+				nextSizing.vertices = inputs.vertexCount;
+				nextSizing.indices = inputs.indexCount;
+				nextSizing.bones = inputs.boneCount;
+				nextSizing.nonOpaque = inputs.nonOpaque;
+				sizing = nextSizing;
+			}
+		}
+
+		bool PrepareActorFrameResources(ID3D12Device5* device, uint32_t frame, uint32_t scope, uint32_t group, ActorInput& input,
+			const ActorAccelerationInputs& inputs, const ActorBuildSizing& sizing,
+			std::shared_ptr<CharacterCasterFrame>* selected, std::shared_ptr<CharacterCasterFrame>& next,
+			bool& reuse, bool& refit, bool& sameTopology, bool& reusedUnsubmitted)
+		{
+			auto& snapshot = input.snapshot;
+			constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			const auto& bottomInfo = sizing.bottom;
+			const auto& topInfo = sizing.top;
+			const auto scratchBytes = sizing.scratchBytes;
+			const auto required = sizing.allocationBytes;
+			const auto fits = [](const auto& resource, uint64_t bytes) {
+				return resource && resource->GetDesc().Width >= bytes;
+			};
+			reuse = *selected && (*selected)->allocator && (*selected)->commands &&
+			        fits((*selected)->bottom, bottomInfo.ResultDataMaxSizeInBytes) && fits((*selected)->acceleration, topInfo.ResultDataMaxSizeInBytes) &&
+			        fits((*selected)->scratch, scratchBytes) && fits((*selected)->positions, inputs.positionBytes) &&
+			        fits((*selected)->bind, snapshot.vertices.size() * sizeof(Vertex)) && fits((*selected)->palette, snapshot.bones.size() * sizeof(Bone)) &&
+			        fits((*selected)->indices, snapshot.indices.size() * sizeof(uint32_t)) && fits((*selected)->instance, sizeof(D3D12_RAYTRACING_INSTANCE_DESC)) &&
+			        (!renderingMetadata || (fits((*selected)->bindAttributes, inputs.attributeBytes) && fits((*selected)->posedAttributes, inputs.attributeBytes)));
+			if (!reuse) {
+				uint64_t tracked = 0;
+				for (const auto& pool : actorSlots)
+					for (const auto& slot : pool)
+						if (slot)
+							tracked += slot->allocationBytes;
+				const auto allowance = budget.Query(device, tracked);
+				if (!allowance.localBudget || required > allowance.effectiveBytes ||
+					tracked > allowance.effectiveBytes - required) {
+					return false;
+				}
+			}
+
+			constexpr uint32_t kMaxActorRefits = 16;
+			sameTopology = reuse && (*selected)->topologyIndices == snapshot.indices;
+			refit = sameTopology && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
+			        (*selected)->vertices == snapshot.vertices.size() && (*selected)->nonOpaqueActor == inputs.nonOpaque &&
+			        (*selected)->actorRefits < kMaxActorRefits;
+			reusedUnsubmitted = reuse;
+			next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
+			next->frame = frame;
+			next->scope = scope;
+			next->allowedAge = renderingMetadata ? kFullNativeCharacterPoseAge : DX12::kMaximumCharacterPoseAge;
+			next->validateSourceAge = false;
+			next->nonOpaqueActor = inputs.nonOpaque;
+			next->viewModel = input.viewModel;
+			next->worldBody = group == kWorldBodyGroup;
+			next->parts = snapshot.parts;
+			next->vertices = uint32_t(snapshot.vertices.size());
+			next->triangles = uint32_t(snapshot.indices.size() / 3);
+			if (renderingMetadata) {
+				next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup :
+					(group == kWorldBodyGroup ? CharacterSurface::Kind::WorldBody :
+						(input.viewModel ? CharacterSurface::Kind::ViewModel : CharacterSurface::Kind::PlayerGroup)),
+					next->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } } };
+				next->surfaces.front().partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
+			}
+			next->bounds = snapshot.Bounds();
+			TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
+			if (!reuse)
+				next->allocationBytes = required;
+			next->root = root;
+			next->pipeline = pipeline;
+			next->readyFence = completion;
+			if (!reuse) {
+				next->bind = Table(device, snapshot.vertices, L"NativeLLF::CharacterSkinBind");
+				next->palette = Table(device, snapshot.bones, L"NativeLLF::CharacterSkinPalette");
+				next->indices = Table(device, snapshot.indices, L"NativeLLF::CharacterSkinIndices");
+				const auto buffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, const wchar_t* name) {
+					return Buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, state, uav, name);
+				};
+				next->positions = buffer(inputs.positionBytes, D3D12_RESOURCE_STATE_COMMON, L"NativeLLF::CharacterSkinPositions");
+				if (renderingMetadata) {
+					next->bindAttributes = Buffer(device, inputs.attributeBytes, D3D12_HEAP_TYPE_UPLOAD,
+						D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, L"NativeLLF::CharacterBindAttributes");
+					next->posedAttributes = buffer(inputs.attributeBytes, D3D12_RESOURCE_STATE_COMMON, L"NativeLLF::CharacterPosedAttributes");
+				}
+				next->scratch = buffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON, L"NativeLLF::CharacterSkinBLASScratch");
+				next->bottom = buffer(bottomInfo.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"NativeLLF::CharacterSkinBLAS");
+				next->acceleration = buffer(topInfo.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"NativeLLF::CharacterSkinTLAS");
+			} else {
+				UpdateTable(next->bind.get(), snapshot.vertices);
+				UpdateTable(next->palette.get(), snapshot.bones);
+				if (!sameTopology)
+					UpdateTable(next->indices.get(), snapshot.indices);
+			}
+			if (renderingMetadata) {
+				auto& surface = next->surfaces.front();
+				surface.renderPositions = next->positions;
+				surface.bindVertices = next->bind;
+				surface.renderIndices = next->indices;
+				surface.vertexCount = next->vertices;
+				// Match the exact global BLAS vertex order, including holes for parts with no attributes.
+				std::vector<NativeGeometry::VertexAttributes> attributes(next->vertices);
+				auto publication = std::make_shared<CharacterAttributes>();
+				publication->buffer = next->posedAttributes;
+				publication->posed = true;
+				publication->offsets.resize(surface.partRecords->size(), UINT32_MAX);
+				for (size_t i = 0; i < surface.partRecords->size(); ++i) {
+					const auto& part = (*surface.partRecords)[i];
+					if (!part.attributes || part.attributes->vertices.size() != part.vertexCount ||
+						!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, next->vertices))
+						continue;
+					std::copy(part.attributes->vertices.begin(), part.attributes->vertices.end(), attributes.begin() + part.firstVertex);
+					if (part.material.kind == NativeMaterials::Kind::Eye && (part.attributes->flags & NativeGeometry::kGeometryHasEye)) {
+						// Transform position minus the selected center by the vertex's
+						// actual skin matrix. Translation cancels in this difference.
+						const auto& left = part.material.pbr.subsurface;
+						const auto& right = part.material.pbr.coat;
+						for (uint32_t j = part.firstVertex; j < part.firstVertex + part.vertexCount; ++j) {
+							auto& packed = attributes[j].normal;
+							const float selector = float(packed >> 24u) / 255.f;
+							std::array<float, 3> delta;
+							for (uint32_t axis = 0; axis < 3; ++axis)
+								delta[axis] = snapshot.vertices[j].position[axis] - std::lerp(left[axis], right[axis], selector);
+							const float len = std::sqrt(delta[0]*delta[0] + delta[1]*delta[1] + delta[2]*delta[2]);
+							if (!std::isfinite(len) || len <= 1e-8f) {
+								packed = 0;
+								continue;
+							}
+							packed = 0;
+							for (uint32_t axis = 0; axis < 3; ++axis)
+								packed |= uint32_t(std::clamp(delta[axis] / len * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) << (axis * 8u);
+						}
+					} else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
+						part.material.kind != NativeMaterials::Kind::Effect) {
+						for (uint32_t j = 0; j < part.vertexCount; ++j)
+							attributes[part.firstVertex + j].tangent = 127u << 24u;
+					}
+					publication->offsets[i] = uint32_t(uint64_t(part.firstVertex) * sizeof(NativeGeometry::VertexAttributes));
+				}
+				UpdateTable(next->bindAttributes.get(), attributes);
+				surface.renderAttributes = std::move(publication);
+			}
+			D3D12_RAYTRACING_INSTANCE_DESC instance{};
+			instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
+			instance.InstanceMask = next->VisibilityMask();
+			instance.AccelerationStructure = next->bottom->GetGPUVirtualAddress();
+			if (reuse) {
+				UpdateTable(next->instance.get(), std::vector{ instance });
+				DX::ThrowIfFailed(next->allocator->Reset());
+				DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), pipeline.get()));
+			} else {
+				next->instance = Table(device, std::vector{ instance }, L"NativeLLF::CharacterSkinInstance");
+				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
+				next->allocator->SetName(L"NativeLLF::CharacterAllocator");
+				DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), pipeline.get(), IID_PPV_ARGS(next->commands.put())));
+				next->commands->SetName(L"NativeLLF::CharacterCommands");
+			}
+			return true;
+		}
+
+		void RecordActorCommands(ID3D12Device5* device, const NativeActorBackend& backend,
+			const std::shared_ptr<CharacterCasterFrame>& next, ActorAccelerationInputs& inputs,
+			bool reuse, bool refit)
+		{
+			auto* cmd = next->commands.get();
+			if (renderingMetadata) {
+				if (reuse && next->readyValue)
+					next->gpu.ReportBatch(Stats::actorBuildMs, "DX12.GPU.SkinAndActorASBatchMs");
+				next->gpu.Initialize(device, backend.commandQueue.get());
+				next->gpu.Mark(cmd);
+			}
+			if (reuse) {
+				const auto writable = CD3DX12_RESOURCE_BARRIER::Transition(next->positions.get(),
+					D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				cmd->ResourceBarrier(1, &writable);
+				if (renderingMetadata) {
+					const auto attributesWritable = CD3DX12_RESOURCE_BARRIER::Transition(next->posedAttributes.get(),
+						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+					cmd->ResourceBarrier(1, &attributesWritable);
+				}
+			}
+			cmd->SetComputeRootSignature(root.get());
+			cmd->SetComputeRootShaderResourceView(0, next->bind->GetGPUVirtualAddress());
+			cmd->SetComputeRootShaderResourceView(1, next->palette->GetGPUVirtualAddress());
+			cmd->SetComputeRootUnorderedAccessView(2, next->positions->GetGPUVirtualAddress());
+			cmd->SetComputeRoot32BitConstant(3, next->vertices, 0);
+			if (renderingMetadata) {
+				cmd->SetComputeRootShaderResourceView(4, next->bindAttributes->GetGPUVirtualAddress());
+				cmd->SetComputeRootUnorderedAccessView(5, next->posedAttributes->GetGPUVirtualAddress());
+			}
+			cmd->Dispatch((next->vertices + 63) / 64, 1, 1);
+			auto positionsReady = CD3DX12_RESOURCE_BARRIER::Transition(next->positions.get(),
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			cmd->ResourceBarrier(1, &positionsReady);
+			if (renderingMetadata) {
+				const auto attributesReady = CD3DX12_RESOURCE_BARRIER::Transition(next->posedAttributes.get(),
+					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				cmd->ResourceBarrier(1, &attributesReady);
+			}
+			inputs.geometry.Triangles.VertexBuffer.StartAddress = next->positions->GetGPUVirtualAddress();
+			inputs.geometry.Triangles.IndexBuffer = next->indices->GetGPUVirtualAddress();
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+			build.Inputs = inputs.bottomInput;
+			build.DestAccelerationStructureData = next->bottom->GetGPUVirtualAddress();
+			if (refit) {
+				build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+				build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+			}
+			build.ScratchAccelerationStructureData = next->scratch->GetGPUVirtualAddress();
+			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+			const std::array barriers{ CD3DX12_RESOURCE_BARRIER::UAV(next->bottom.get()), CD3DX12_RESOURCE_BARRIER::UAV(next->scratch.get()) };
+			cmd->ResourceBarrier(UINT(barriers.size()), barriers.data());
+			build.Inputs = inputs.topInput;
+			build.Inputs.InstanceDescs = next->instance->GetGPUVirtualAddress();
+			build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
+			build.SourceAccelerationStructureData = 0;
+			if (refit) {
+				build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+				build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+			}
+			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+			const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
+			cmd->ResourceBarrier(1, &ready);
+			if (renderingMetadata)
+				next->gpu.Finish(cmd);
+			DX::ThrowIfFailed(cmd->Close());
+		}
+
 		void RecordActor(const NativeActorBackend& backend, uint32_t frame, uint32_t scope, uint32_t group, ActorInput& input)
 		{
 			ZoneScopedN("DX12::Characters::NativePrepare");
@@ -2155,289 +2476,29 @@ namespace DX12Native
 				auto device = backend.d3d12Device.try_as<ID3D12Device5>();
 				if (!device)
 					throw std::runtime_error("DXR device unavailable");
-				D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
-				geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-				const bool nonOpaque = renderingMetadata && std::ranges::any_of(snapshot.partRecords,
-					[](const CharacterPart& part) { return part.shellIndex != 0u || part.alphaTest || part.material.translucency != 0u; });
-				geometry.Flags = nonOpaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
-				geometry.Triangles.VertexCount = UINT(snapshot.vertices.size());
-				geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-				geometry.Triangles.VertexBuffer.StrideInBytes = 12;
-				geometry.Triangles.IndexCount = UINT(snapshot.indices.size());
-				geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
-
-				D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottomInput{};
-				bottomInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-				bottomInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-				bottomInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
-				                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-				bottomInput.NumDescs = 1;
-				bottomInput.pGeometryDescs = &geometry;
-				D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS topInput{};
-				topInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-				topInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-				topInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
-				                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-				topInput.NumDescs = 1;
-				const auto vertexCount = uint32_t(snapshot.vertices.size());
-				const auto indexCount = uint32_t(snapshot.indices.size());
-				const auto boneCount = uint32_t(snapshot.bones.size());
-				const uint64_t positionBytes = snapshot.vertices.size() * 12ull;
-				const uint64_t attributeBytes = snapshot.vertices.size() * sizeof(NativeGeometry::VertexAttributes);
-				constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+				ActorAccelerationInputs inputs{};
+				BuildActorAccelerationInputs(snapshot, inputs);
 				auto& sizing = actorSizing[group];
-				if (sizing.vertices != vertexCount || sizing.indices != indexCount || sizing.bones != boneCount || sizing.nonOpaque != nonOpaque) {
-					ActorBuildSizing nextSizing{};
-					device->GetRaytracingAccelerationStructurePrebuildInfo(&bottomInput, &nextSizing.bottom);
-					device->GetRaytracingAccelerationStructurePrebuildInfo(&topInput, &nextSizing.top);
-					if (!nextSizing.bottom.ResultDataMaxSizeInBytes || !nextSizing.top.ResultDataMaxSizeInBytes ||
-						!nextSizing.bottom.ScratchDataSizeInBytes || !nextSizing.top.ScratchDataSizeInBytes)
-						throw std::runtime_error("Character caster AS unsupported");
-					nextSizing.scratchBytes = std::max({ nextSizing.bottom.ScratchDataSizeInBytes, nextSizing.top.ScratchDataSizeInBytes,
-						nextSizing.bottom.UpdateScratchDataSizeInBytes, nextSizing.top.UpdateScratchDataSizeInBytes });
-					const auto add = [&](uint64_t bytes, D3D12_RESOURCE_FLAGS flags) {
-						const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
-						const auto size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-						if (!size || size == UINT64_MAX || size > UINT64_MAX - nextSizing.allocationBytes)
-							throw std::runtime_error("Character caster allocation unsupported");
-						nextSizing.allocationBytes += size;
-					};
-					add(nextSizing.bottom.ResultDataMaxSizeInBytes, uav);
-					add(nextSizing.top.ResultDataMaxSizeInBytes, uav);
-					add(nextSizing.scratchBytes, uav);
-					add(positionBytes, uav);
-					if (renderingMetadata) {
-						add(attributeBytes, D3D12_RESOURCE_FLAG_NONE);
-						add(attributeBytes, uav);
-					}
-					add(snapshot.vertices.size() * sizeof(Vertex), D3D12_RESOURCE_FLAG_NONE);
-					add(snapshot.bones.size() * sizeof(Bone), D3D12_RESOURCE_FLAG_NONE);
-					add(snapshot.indices.size() * sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE);
-					add(sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_RESOURCE_FLAG_NONE);
-					nextSizing.vertices = vertexCount;
-					nextSizing.indices = indexCount;
-					nextSizing.bones = boneCount;
-					nextSizing.nonOpaque = nonOpaque;
-					sizing = nextSizing;
-				}
-				const auto& bottomInfo = sizing.bottom;
-				const auto& topInfo = sizing.top;
-				const auto scratchBytes = sizing.scratchBytes;
-				const auto required = sizing.allocationBytes;
-				const auto fits = [](const auto& resource, uint64_t bytes) {
-					return resource && resource->GetDesc().Width >= bytes;
-				};
-				const bool reuse = *selected && (*selected)->allocator && (*selected)->commands &&
-				                   fits((*selected)->bottom, bottomInfo.ResultDataMaxSizeInBytes) && fits((*selected)->acceleration, topInfo.ResultDataMaxSizeInBytes) &&
-				                   fits((*selected)->scratch, scratchBytes) && fits((*selected)->positions, positionBytes) &&
-				                   fits((*selected)->bind, snapshot.vertices.size() * sizeof(Vertex)) && fits((*selected)->palette, snapshot.bones.size() * sizeof(Bone)) &&
-				                   fits((*selected)->indices, snapshot.indices.size() * sizeof(uint32_t)) && fits((*selected)->instance, sizeof(D3D12_RAYTRACING_INSTANCE_DESC)) &&
-				                   (!renderingMetadata || (fits((*selected)->bindAttributes, attributeBytes) && fits((*selected)->posedAttributes, attributeBytes)));
-				if (!reuse) {
-					uint64_t tracked = 0;
-					for (const auto& pool : actorSlots)
-						for (const auto& slot : pool)
-							if (slot)
-								tracked += slot->allocationBytes;
-					const auto allowance = budget.Query(device.get(), tracked);
-					if (!allowance.localBudget || required > allowance.effectiveBytes ||
-						tracked > allowance.effectiveBytes - required) {
-						if (snapshot.furMargin > 0.0) {
-							// The root actor always takes priority over optional silhouette geometry.
-							snapshot.DropShells();
-							RecordActor(backend, frame, scope, group, input);
-							return;
-						}
+				PrepareActorBuildSizing(device.get(), sizing, snapshot, inputs);
+				std::shared_ptr<CharacterCasterFrame> next;
+				bool reuse = false, refit = false, sameTopology = false;
+				if (!PrepareActorFrameResources(device.get(), frame, scope, group, input, inputs, sizing, selected, next, reuse, refit, sameTopology, reusedUnsubmitted)) {
+					if (snapshot.furMargin > 0.0) {
+						snapshot.DropShells();
+						RecordActor(backend, frame, scope, group, input);
+					} else {
 						input.failure = "Character caster DXGI budget deferred";
-						return;
 					}
+					return;
 				}
-
-				// Refits preserve identical triangle connectivity. Periodic full builds bound BVH quality loss from accumulated animated deformation.
-				constexpr uint32_t kMaxActorRefits = 16;
-				const bool sameTopology = reuse && (*selected)->topologyIndices == snapshot.indices;
-				const bool refit = sameTopology && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
-				                   (*selected)->vertices == snapshot.vertices.size() &&
-				                   (*selected)->nonOpaqueActor == nonOpaque && (*selected)->actorRefits < kMaxActorRefits;
-				reusedUnsubmitted = reuse;
-				auto next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
-				next->frame = frame;
-				next->scope = scope;
-				// Full Native is responsible for image continuity, not only shadow freshness.
-				next->allowedAge = renderingMetadata ? kFullNativeCharacterPoseAge : DX12::kMaximumCharacterPoseAge;
-				next->validateSourceAge = false;
-				next->nonOpaqueActor = nonOpaque;
-				next->viewModel = input.viewModel;
-				next->worldBody = group == kWorldBodyGroup;
-				next->parts = snapshot.parts;
-				next->vertices = uint32_t(snapshot.vertices.size());
-				next->triangles = uint32_t(snapshot.indices.size() / 3);
-				if (renderingMetadata) {
-					next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup :
-						(group == kWorldBodyGroup ? CharacterSurface::Kind::WorldBody :
-							(input.viewModel ? CharacterSurface::Kind::ViewModel : CharacterSurface::Kind::PlayerGroup)),
-						next->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } } };
-					next->surfaces.front().partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
-				}
-				next->bounds = snapshot.Bounds();
-				TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
-				if (!reuse)
-					next->allocationBytes = required;
-				next->root = root;
-				next->pipeline = pipeline;
-				next->readyFence = completion;
-				if (!reuse) {
-					next->bind = Table(device.get(), snapshot.vertices);
-					next->palette = Table(device.get(), snapshot.bones);
-					next->indices = Table(device.get(), snapshot.indices);
-					const auto buffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state) {
-						return Buffer(device.get(), bytes, D3D12_HEAP_TYPE_DEFAULT, state, uav);
-					};
-					next->positions = buffer(positionBytes, D3D12_RESOURCE_STATE_COMMON);
-					if (renderingMetadata) {
-						next->bindAttributes = Buffer(device.get(), attributeBytes, D3D12_HEAP_TYPE_UPLOAD,
-							D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
-						next->posedAttributes = buffer(attributeBytes, D3D12_RESOURCE_STATE_COMMON);
-					}
-					next->scratch = buffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON);
-					next->bottom = buffer(bottomInfo.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-					next->acceleration = buffer(topInfo.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-				} else {
-					UpdateTable(next->bind.get(), snapshot.vertices);
-					UpdateTable(next->palette.get(), snapshot.bones);
-					if (!sameTopology)
-						UpdateTable(next->indices.get(), snapshot.indices);
-				}
-				if (renderingMetadata) {
-					auto& surface = next->surfaces.front();
-					surface.renderPositions = next->positions;
-					surface.bindVertices = next->bind;
-					surface.renderIndices = next->indices;
-					surface.vertexCount = next->vertices;
-					// Match the exact global BLAS vertex order, including holes for parts with no attributes.
-					std::vector<NativeGeometry::VertexAttributes> attributes(next->vertices);
-					auto publication = std::make_shared<CharacterAttributes>();
-					publication->buffer = next->posedAttributes;
-					publication->posed = true;
-					publication->offsets.resize(surface.partRecords->size(), UINT32_MAX);
-					for (size_t i = 0; i < surface.partRecords->size(); ++i) {
-						const auto& part = (*surface.partRecords)[i];
-						if (!part.attributes || part.attributes->vertices.size() != part.vertexCount ||
-							!NativeGeometry::ValidDynamicRange(part.firstVertex, part.vertexCount, next->vertices))
-							continue;
-						std::copy(part.attributes->vertices.begin(), part.attributes->vertices.end(), attributes.begin() + part.firstVertex);
-						if (part.material.kind == NativeMaterials::Kind::Eye && (part.attributes->flags & NativeGeometry::kGeometryHasEye)) {
-							// Transform position minus the selected center by the vertex's
-							// actual skin matrix. Translation cancels in this difference.
-							const auto& left = part.material.pbr.subsurface;
-							const auto& right = part.material.pbr.coat;
-							for (uint32_t j = part.firstVertex; j < part.firstVertex + part.vertexCount; ++j) {
-								auto& packed = attributes[j].normal;
-								const float selector = float(packed >> 24u) / 255.f;
-								std::array<float, 3> delta;
-								for (uint32_t axis = 0; axis < 3; ++axis)
-									delta[axis] = snapshot.vertices[j].position[axis] - std::lerp(left[axis], right[axis], selector);
-								const float len = std::sqrt(delta[0]*delta[0] + delta[1]*delta[1] + delta[2]*delta[2]);
-								if (!std::isfinite(len) || len <= 1e-8f) {
-									packed = 0;
-									continue;
-								}
-								packed = 0;
-								for (uint32_t axis = 0; axis < 3; ++axis)
-									packed |= uint32_t(std::clamp(delta[axis] / len * 0.5f + 0.5f, 0.f, 1.f) * 255.f + 0.5f) << (axis * 8u);
-							}
-						} else if (part.bindPose && (part.material.features & NativeMaterials::kModelSpaceNormal) &&
-							part.material.kind != NativeMaterials::Kind::Effect) {
-							for (uint32_t j = 0; j < part.vertexCount; ++j)
-								attributes[part.firstVertex + j].tangent = 127u << 24u;
-						}
-						publication->offsets[i] = uint32_t(uint64_t(part.firstVertex) * sizeof(NativeGeometry::VertexAttributes));
-					}
-					UpdateTable(next->bindAttributes.get(), attributes);
-					surface.renderAttributes = std::move(publication);
-				}
-				D3D12_RAYTRACING_INSTANCE_DESC instance{};
-				instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-				instance.InstanceMask = next->VisibilityMask();
-				instance.AccelerationStructure = next->bottom->GetGPUVirtualAddress();
-				if (reuse) {
-					UpdateTable(next->instance.get(), std::vector{ instance });
-					DX::ThrowIfFailed(next->allocator->Reset());
-					DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), pipeline.get()));
-				} else {
-					next->instance = Table(device.get(), std::vector{ instance });
-					DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
-					DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), pipeline.get(), IID_PPV_ARGS(next->commands.put())));
-				}
-				auto* cmd = next->commands.get();
-				if (renderingMetadata) {
-					if (reuse && next->readyValue)
-						next->gpu.ReportBatch(Stats::actorBuildMs, "DX12.GPU.SkinAndActorASBatchMs");
-					next->gpu.Initialize(device.get(), backend.commandQueue.get());
-					next->gpu.Mark(cmd);
-				}
-				if (reuse) {
-					const auto writable = CD3DX12_RESOURCE_BARRIER::Transition(next->positions.get(),
-						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-					cmd->ResourceBarrier(1, &writable);
-					if (renderingMetadata) {
-						const auto attributesWritable = CD3DX12_RESOURCE_BARRIER::Transition(next->posedAttributes.get(),
-							D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-						cmd->ResourceBarrier(1, &attributesWritable);
-					}
-				}
-				cmd->SetComputeRootSignature(root.get());
-				cmd->SetComputeRootShaderResourceView(0, next->bind->GetGPUVirtualAddress());
-				cmd->SetComputeRootShaderResourceView(1, next->palette->GetGPUVirtualAddress());
-				cmd->SetComputeRootUnorderedAccessView(2, next->positions->GetGPUVirtualAddress());
-				cmd->SetComputeRoot32BitConstant(3, next->vertices, 0);
-				if (renderingMetadata) {
-					cmd->SetComputeRootShaderResourceView(4, next->bindAttributes->GetGPUVirtualAddress());
-					cmd->SetComputeRootUnorderedAccessView(5, next->posedAttributes->GetGPUVirtualAddress());
-				}
-				cmd->Dispatch((next->vertices + 63) / 64, 1, 1);
-				auto positionsReady = CD3DX12_RESOURCE_BARRIER::Transition(next->positions.get(),
-					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-				cmd->ResourceBarrier(1, &positionsReady);
-				if (renderingMetadata) {
-					const auto attributesReady = CD3DX12_RESOURCE_BARRIER::Transition(next->posedAttributes.get(),
-						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-					cmd->ResourceBarrier(1, &attributesReady);
-				}
-				geometry.Triangles.VertexBuffer.StartAddress = next->positions->GetGPUVirtualAddress();
-				geometry.Triangles.IndexBuffer = next->indices->GetGPUVirtualAddress();
-				D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-				build.Inputs = bottomInput;
-				build.DestAccelerationStructureData = next->bottom->GetGPUVirtualAddress();
-				if (refit) {
-					build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-					build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
-				}
-				build.ScratchAccelerationStructureData = next->scratch->GetGPUVirtualAddress();
-				cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-				const std::array barriers{ CD3DX12_RESOURCE_BARRIER::UAV(next->bottom.get()), CD3DX12_RESOURCE_BARRIER::UAV(next->scratch.get()) };
-				cmd->ResourceBarrier(UINT(barriers.size()), barriers.data());
-				build.Inputs = topInput;
-				build.Inputs.InstanceDescs = next->instance->GetGPUVirtualAddress();
-				build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
-				build.SourceAccelerationStructureData = 0;
-				if (refit) {
-					build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-					build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
-				}
-				cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-				const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
-				cmd->ResourceBarrier(1, &ready);
-				if (renderingMetadata)
-					next->gpu.Finish(cmd);
-				DX::ThrowIfFailed(cmd->Close());
+				RecordActorCommands(device.get(), backend, next, inputs, reuse, refit);
 				next->readyValue = UINT64_MAX;
 				*selected = next;
 				if (!sameTopology)
 					next->topologyIndices = std::move(snapshot.indices);
 				next->actorRefits = refit ? next->actorRefits + 1u : 0u;
 				reusedUnsubmitted = false;
-				ID3D12CommandList* lists[]{ cmd };
+				ID3D12CommandList* lists[]{ next->commands.get() };
 				backend.commandQueue->ExecuteCommandLists(1, lists);
 				const auto value = ++nextFence;
 				DX::ThrowIfFailed(backend.commandQueue->Signal(completion.get(), value));
@@ -2447,7 +2508,6 @@ namespace DX12Native
 				input.result = std::move(next);
 				input.failure.clear();
 			} catch (const std::exception& e) {
-				// A failed recording may leave the reused command list open. The old GPU work has retired; discard that slot rather than reset it again.
 				if (reusedUnsubmitted && selected)
 					selected->reset();
 				input.failure = e.what();
@@ -2589,17 +2649,19 @@ namespace DX12Native
 			next->rigidIdentities.clear();
 			next->bounds = {};
 			constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-			const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
+			const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, const wchar_t* name, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
 				const auto flags = heap == D3D12_HEAP_TYPE_DEFAULT ? uav : D3D12_RESOURCE_FLAG_NONE;
 				const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
 				const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
 				if (!allocation || allocation == UINT64_MAX || allocation > work.budget.Query(device.get(), 0).effectiveBytes)
 					throw std::runtime_error("Rigid caster allocation exceeds DXGI allowance");
-				return Buffer(device.get(), bytes, heap, state, flags);
+				return Buffer(device.get(), bytes, heap, state, flags, name);
 			};
 			if (!next->allocator) {
 				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(next->allocator.put())));
+				next->allocator->SetName(L"NativeLLF::RigidMoverAllocator");
 				DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, next->allocator.get(), nullptr, IID_PPV_ARGS(next->commands.put())));
+				next->commands->SetName(L"NativeLLF::RigidMoverCommands");
 			} else {
 				DX::ThrowIfFailed(next->allocator->Reset());
 				DX::ThrowIfFailed(next->commands->Reset(next->allocator.get(), nullptr));
@@ -2654,8 +2716,8 @@ namespace DX12Native
 					else {
 						if (built.size() >= work.buildLimit || mesh.positions.empty() || mesh.indices.empty())
 							continue;
-						auto positions = Table(device.get(), mesh.positions);
-						auto indices = Table(device.get(), mesh.indices);
+						auto positions = Table(device.get(), mesh.positions, L"NativeLLF::RigidMoverPositions");
+						auto indices = Table(device.get(), mesh.indices, L"NativeLLF::RigidMoverIndices");
 						if (work.native) {
 							mesh.renderPositions = positions;
 							mesh.renderIndices = indices;
@@ -2682,8 +2744,8 @@ namespace DX12Native
 						device->GetRaytracingAccelerationStructurePrebuildInfo(&input, &info);
 						if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
 							continue;
-						blas = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-						auto scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON);
+						blas = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"NativeLLF::RigidMoverBLAS");
+						auto scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON, L"NativeLLF::RigidMoverBLASScratch");
 						D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
 						build.Inputs = input;
 						build.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
@@ -2753,12 +2815,12 @@ namespace DX12Native
 				device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
 				if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
 					throw std::runtime_error("Rigid TLAS unsupported");
-				next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+				next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"NativeLLF::RigidMoverTLAS");
 				next->allowMoverRefit = work.native && info.UpdateScratchDataSizeInBytes != 0;
 				const auto scratchBytes = next->allowMoverRefit ?
 					std::max(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes) : info.ScratchDataSizeInBytes;
-				next->scratch = makeBuffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON);
-				next->instance = makeBuffer(uint64_t(work.capacity + kActorGroupCount) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+				next->scratch = makeBuffer(scratchBytes, D3D12_RESOURCE_STATE_COMMON, L"NativeLLF::RigidMoverTLASScratch");
+				next->instance = makeBuffer(uint64_t(work.capacity + kActorGroupCount) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, L"NativeLLF::RigidMoverInstance", D3D12_HEAP_TYPE_UPLOAD);
 			}
 			bool refit = false;
 			if (retiredLayout && next->moverInstances.size() == instances.size()) {
@@ -2868,6 +2930,7 @@ namespace DX12Native
 			if (renderingMetadata && !hasMovers && combined && !combined->rigidInstances &&
 				combined->actorSource == npc && combined->playerSource == player && combined->worldBodySource == worldBody && combined->Submitted(frame, scope))
 				return;
+			CS_GPU_PASS("DX12::Characters::PublishMovers");
 			try {
 				if (!Initialize(backend))
 					return;

@@ -1,5 +1,6 @@
 #include "DX12NativeRuntimeCapture.h"
 #include "../NativeGeometry/NativeGeometryCapture.h"
+#include "DX12Control.h"
 #include "DX12ShapeEquivalence.h"
 #include "DX12TaskScheduler.h"
 #include "SystemMemoryBudget.h"
@@ -33,17 +34,8 @@ namespace DX12Native
 			return hash;
 		}
 
-		uint64_t StableObjectKey(const RuntimeGeometryCandidate& source)
+		uint64_t Identity(const RuntimeGeometryCandidate& source, uint64_t hash)
 		{
-			if (!source.objectIdentity)
-				return 0;
-			const auto hash = ObjectHash(source);
-			return hash ? hash : 1;
-		}
-
-		uint64_t Identity(const RuntimeGeometryCandidate& source)
-		{
-			uint64_t hash = ObjectHash(source);
 			if (source.coalesceFrameObservations && source.heldKey) {
 				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->owner);
 				Util::AppendFnv1a64LittleEndian(hash, source.heldKey->material);
@@ -88,7 +80,7 @@ namespace DX12Native
 		FrameObservation& ObservationSlot(const HeldGeometryKey& key)
 		{
 			static thread_local std::array<FrameObservation, 1024> entries{};
-			return entries[HeldGeometryKeyHash{}(key) % entries.size()];
+			return entries[HeldGeometryCache::SetOf(key) % entries.size()];
 		}
 
 	}
@@ -154,6 +146,23 @@ namespace DX12Native
 		RejectLocked(object);
 	}
 
+	void RuntimeGeometryCapture::RejectPlacements(std::span<const DX12::ReferencePlacement> stale)
+	{
+		std::scoped_lock lock(mutex);
+		const auto removed = std::erase_if(trackedObjects, [&](const auto& entry) {
+			const auto& tracked = entry.second;
+			if (!tracked.source.formID || !std::ranges::contains(stale, tracked.source))
+				return false;
+			if (pending.contains(tracked.key))
+				canceled.insert(tracked.key);
+			captured.erase(tracked.key);
+			stableObservations.erase(tracked.key);
+			return true;
+		});
+		if (removed)
+			Invalidate();
+	}
+
 	bool RuntimeGeometryCapture::RejectLocked(uintptr_t object) noexcept
 	{
 		const auto it = trackedObjects.find(object);
@@ -170,7 +179,6 @@ namespace DX12Native
 			Invalidate();
 			return true;
 		} catch (...) {
-			// Preserve the tracked record so the next observation can retry eviction.
 			return false;
 		}
 	}
@@ -206,8 +214,9 @@ namespace DX12Native
 		if (!bytes || indexCount > UINT32_MAX)
 			return;
 		const auto center = grid->requested.front();
-		const uint64_t id = Identity(candidate);
-		const uint64_t stableKey = StableObjectKey(candidate);
+		const uint64_t seed = ObjectHash(candidate);
+		const uint64_t id = Identity(candidate, seed);
+		const uint64_t stableKey = candidate.objectIdentity ? (seed ? seed : 1) : 0;
 		const uint64_t objectKey = stableKey ? stableKey : id;
 		uint64_t admittedGeneration = 0;
 		std::weak_ptr<const DX12::Shape> covering;
@@ -225,7 +234,7 @@ namespace DX12Native
 						continue;
 					const auto& shape = *item.shape;
 					const auto object = shape.casterSource.geometry;
-					trackedObjects[object] = { shape.runtimeObjectKey, uint8_t(uint8_t(shape.primaryReceiver) | (uint8_t(shape.shadowCaster) << 1)) };
+					trackedObjects[object] = { shape.runtimeObjectKey, uint8_t(uint8_t(shape.primaryReceiver) | (uint8_t(shape.shadowCaster) << 1)), shape.source };
 					MarkTracked(object);
 				}
 			}
@@ -286,7 +295,7 @@ namespace DX12Native
 			try {
 				if (const auto& record = captured.try_emplace(objectKey).first->second; record.identity == id && record.preparedRevision)
 					covering = record.covering;
-				trackedObjects[uintptr_t(candidate.objectIdentity)] = { objectKey, participation };
+				trackedObjects[uintptr_t(candidate.objectIdentity)] = { objectKey, participation, candidate.source };
 				MarkTracked(uintptr_t(candidate.objectIdentity));
 				pending.insert(objectKey);
 			} catch (...) {
@@ -338,7 +347,6 @@ namespace DX12Native
 				std::scoped_lock lock(mutex);
 				if (closing || generation != admittedGeneration || activeCenter != center || activeSize != grid->size)
 					return;
-				// Borrowed engine arrays have already been copied; only immutable packets enter the batch.
 				staged.push_back(std::move(packet));
 				transferred = true;
 				if (candidate.coalesceFrameObservations && candidate.heldKey && !candidate.material.diffusePath.empty())
@@ -349,7 +357,6 @@ namespace DX12Native
 			if (flush)
 				Flush();
 		} catch (...) {
-			// The reservation guard releases failed/canceled observations.
 		}
 	}
 
@@ -408,7 +415,7 @@ namespace DX12Native
 				} else if (!it->second.identity) {
 					captured.erase(it);
 				} else {
-					it->second.covering.reset();  // The next observation copies the shape.
+					it->second.covering.reset();
 				}
 			}
 		}
@@ -446,20 +453,20 @@ namespace DX12Native
 		if (!DX12::IsInvertibleTransform3x4(shape->transform))
 			return {};
 		shape->positions.reserve(packet.vertexCount);
-		bool usable = true;
+		DX12::PreparationBounds bounds;
+		const auto& t = shape->transform;
 		for (uint32_t i = 0; i < packet.vertexCount; ++i) {
 			float xyz[3];
 			std::memcpy(xyz, packet.vertices.data() + size_t(i) * packet.stride, sizeof(xyz));
-			if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) {
-				usable = false;
-				break;
-			}
+			const double x = double(t[0]) * xyz[0] + double(t[1]) * xyz[1] + double(t[2]) * xyz[2] + t[3];
+			const double y = double(t[4]) * xyz[0] + double(t[5]) * xyz[1] + double(t[6]) * xyz[2] + t[7];
+			if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]) || !std::isfinite(x) || !std::isfinite(y))
+				return {};
+			bounds.Include(x, y);
 			shape->positions.push_back({ xyz[0], xyz[1], xyz[2] });
 		}
-		if (!usable || !std::ranges::all_of(packet.indices,
-						   [&](uint16_t index) { return index < packet.vertexCount; })) {
+		if (!std::ranges::all_of(packet.indices, [&](uint16_t index) { return index < packet.vertexCount; }))
 			return {};
-		}
 		shape->indices.assign(packet.indices.begin(), packet.indices.end());
 		shape->attributes = NativeGeometry::DecodeAttributes(packet.vertices.data(), packet.vertexCount, packet.stride, packet.attributes);
 		shape->material = packet.material;
@@ -481,7 +488,6 @@ namespace DX12Native
 		}
 		std::weak_ptr<const DX12::Shape> covering;
 		const bool prepared = grid->preparedGeometryRevision && DX12::ContainsPreparedGeometry(*grid, *shape, &covering);
-		// Serialize the final revision check with reset. The resource grid owns the immutable residency/geometry revision and its own publication lock.
 		std::scoped_lock lock(mutex);
 		if (closing || packet.generation != generation || canceled.contains(packet.objectKey))
 			return {};
@@ -489,13 +495,12 @@ namespace DX12Native
 							packet.sourceCenter.scope, grid->preparedGeometryRevision))
 			return { true, grid->preparedGeometryRevision, std::move(covering) };
 		const auto publication = globals::features::dx12Resources().PublishRuntimeShape(
-			std::move(shape), packet.sourceCenter.scope);
+			std::move(shape), bounds, packet.sourceCenter.scope);
 		const bool published = publication == DX12::RuntimeShapePublication::Published;
 		if (published) {
 			if (const auto scheduler = DX12::PeekTaskScheduler())
 				scheduler->RecordPublication(DX12::TaskLane::RuntimeGeometry);
 		}
-		// A shape under no requested tile is kept too, so it is not copied again before the tiles change; the one seen under a tile before goes.
 		if (publication == DX12::RuntimeShapePublication::OutsideTiles)
 			return { globals::features::dx12Resources().RemoveRuntimeShape(packet.casterSource.geometry, packet.sourceCenter.scope), 0 };
 		return { published, 0 };

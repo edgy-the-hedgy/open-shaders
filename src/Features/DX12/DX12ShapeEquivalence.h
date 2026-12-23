@@ -7,6 +7,7 @@
 
 namespace DX12
 {
+	/** @brief Reports whether two prepared shapes match by topology, transform and positions. */
 	[[nodiscard]] inline bool EquivalentGeometry(const Shape& a, const Shape& b)
 	{
 		if (a.primaryReceiver != b.primaryReceiver || a.shadowCaster != b.shadowCaster ||
@@ -27,20 +28,26 @@ namespace DX12
 		return true;
 	}
 
+	/** @brief Hashes a shape's index topology for prepared geometry lookup. */
 	struct ShapeTopologyKey
 	{
+		/** @brief Hash function used for topology keys. */
 		using Hash = MeshKeyHash;
+		/** @brief Hashes a shape's index buffer. */
 		Util::ContentHash::Hash128 operator()(const Shape& shape) const
 		{
 			return Util::ContentHash::HashBytes(shape.indices.data(), shape.indices.size() * sizeof(uint32_t));
 		}
 	};
 
+	/** @brief Compares two prepared shapes for equivalence. */
 	struct EquivalentShapes
 	{
+		/** @brief Reports whether two shapes are equivalent. */
 		bool operator()(const Shape& a, const Shape& b) const { return EquivalentGeometry(a, b); }
 	};
 
+	/** @brief Indexes prepared shapes by topology for fast equivalence lookups. */
 	class PreparedGeometryIndex : public PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>
 	{
 		using Base = PreparedShapeIndex<decltype(Grid::resident), ShapeTopologyKey, EquivalentShapes>;
@@ -49,6 +56,7 @@ namespace DX12
 		mutable std::unordered_multimap<uintptr_t, const DX12::Shape*> sources;
 
 	public:
+		/** @brief Indexes prepared shapes and retains the source tiles for live pose checks. */
 		explicit PreparedGeometryIndex(const decltype(Grid::resident)& resident) : Base(resident), sourceTiles(resident) {}
 
 		/** A captured rigid source at the same live pose already belongs to preparation. */
@@ -79,7 +87,7 @@ namespace DX12
 		}
 	};
 
-	// covering, when asked for, receives the prepared shape found by the index.
+	/** @brief Reports whether the grid holds a prepared shape equivalent to the given shape. */
 	[[nodiscard]] inline bool ContainsPreparedGeometry(const Grid& grid, const Shape& shape, std::weak_ptr<const Shape>* covering = nullptr)
 	{
 		if (grid.preparedGeometry) {

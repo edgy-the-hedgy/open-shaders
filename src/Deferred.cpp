@@ -528,7 +528,7 @@ void Deferred::DeferredPasses()
 		CS_GPU_PASS("Deferred::DeferredComposite");
 
 		const bool skylightingReady = skylighting.loaded && skylighting.texProbeArray;
-		ID3D11ShaderResourceView* skylightingProbes = skylightingReady ? skylighting.texProbeArray->srv.get() : nullptr;
+		ID3D11ShaderResourceView* skylightingProbes = skylighting.GetProbeArraySRV();
 		ID3D11ShaderResourceView* srvs[]{
 			Util::AsReal(specular.SRV),                                                                      // t0  SpecularTexture
 			Util::AsReal(albedo.SRV),                                                                        // t1  AlbedoTexture
@@ -611,10 +611,8 @@ void Deferred::DeferredPasses()
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
 
-#if defined(ENABLE_EFFECTS11)
 	if (globals::features::effects11.loaded)
 		globals::features::effects11.DrawVolumetricRays();
-#endif
 
 	Feature::ForEachLoadedFeature("PostComposite", [](Feature* feature) { feature->PostComposite(); }, true);
 }
@@ -1014,14 +1012,24 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 	return mainCompositeInteriorCS.Get(L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0");
 }
 
-void Deferred::Hooks::Main_RenderShadowMaps::thunk()
+void Deferred::Hooks::InstallShadowMapsHook(std::uintptr_t address)
+{
+	if (Feature::FindLoadedFeature([](Feature* f) { return f->WantsPreShadowMapsCompleteHook(); }))
+		stl::write_thunk_call<Main_RenderShadowMaps<true>>(address);
+	else
+		stl::write_thunk_call<Main_RenderShadowMaps<false>>(address);
+}
+
+template <bool Notify>
+void Deferred::Hooks::Main_RenderShadowMaps<Notify>::thunk()
 {
 	globals::state->DispatchSceneTransitions();
 	// Pair setup and cleanup even if the toggle changes during rendering.
 	const bool enabled = globals::shaderCache->IsEnabled();
 	if (enabled) {
 		Feature::ApplyPreShadowMapsHooks();
-		Feature::ApplyPreShadowMapsCompleteHooks();
+		if constexpr (Notify)
+			Feature::ApplyPreShadowMapsCompleteHooks();
 	}
 	{
 		// Keep engine shadow scheduling and native producer hooks intact. Only

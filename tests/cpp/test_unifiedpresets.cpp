@@ -14,6 +14,7 @@
 #include "CSEditor/SceneManager/SceneEntryDraft.h"
 #include "CSEditor/SceneManager/SceneEntryPrecedence.h"
 #include "CSEditor/SceneManager/ScenePresetPauses.h"
+#include "Presets/BaseSettingsCustomization.h"
 #include "Presets/BaselineCompatibility.h"
 #include "Presets/LegacyPreset.h"
 #include "Presets/PresetActivation.h"
@@ -21,6 +22,309 @@
 #include "Presets/PresetState.h"
 #include "Utils/RenderTaskQueue.h"
 #include "Utils/SettingsPatch.h"
+
+TEST_CASE("Lighting preset aliases fill only missing utility sliders within a pack", "[presets][baseline-compatibility]")
+{
+	using File = BaselineManager::BaselineFile;
+	const File lighting{
+		.packId = "Mixed",
+		.featureName = "LinearLighting",
+		.filePath = "Mixed_LinearLighting.json",
+		.values = {
+			{ "directionalLightMult", 1.5 },
+			{ "pointLightMult", 0.5 },
+			{ "emitColorMult", 0.8 },
+			{ "glowmapMult", 8 },
+			{ "effectLightingMult", 0.75 },
+			{ "ambientMult", 0.25 },
+			{ "fireEffectMult", 2.7 },
+		},
+	};
+	const File utility{
+		.packId = "Mixed",
+		.featureName = "CSUtility",
+		.values = { { "linearPointLightMult", 0.0 }, { "emitColorMult", 1.0 }, { "sceneBrightness", 1.25 } },
+	};
+	for (const bool utilityFirst : { true, false }) {
+		std::vector<File> files{ { .packId = "Earlier", .featureName = "CSUtility", .values = { { "pointLightMult", 2.0 } } },
+			utilityFirst ? utility : lighting, utilityFirst ? lighting : utility };
+		BaselineCompatibility::ResolvePack(files, 1);
+		REQUIRE(files.size() == 4);
+		CHECK(files[utilityFirst ? 1 : 2].values == utility.values);
+		CHECK(files[utilityFirst ? 2 : 1].values == nlohmann::json{ { "ambientMult", 0.25 }, { "fireEffectMult", 2.7 },
+														{ "emitColorMult", 0.8 }, { "glowmapMult", 8 }, { "effectLightingMult", 0.75 } });
+		CHECK(files.back().packId == lighting.packId);
+		CHECK(files.back().filePath == lighting.filePath);
+		CHECK(files.back().featureName == "CSUtility");
+		CHECK(files.back().values == nlohmann::json{ { "directionalLightMult", 1.5 }, { "pointLightMult", 0.5 } });
+	}
+}
+
+TEST_CASE("Explicit utility lighting wins for aliases and leaves both ambient sliders independent", "[presets][baseline-compatibility]")
+{
+	using File = BaselineManager::BaselineFile;
+	const json utilities{ { "ambientLightMult", 0 }, { "directionalLightMult", 2.0 }, { "pointLightMult", 3 }, { "linearPointLightMult", 4.0 } };
+	std::vector<File> files{
+		{ .featureName = "LinearLighting", .values = { { "ambientMult", 0.3 }, { "pointLightMult", 1 }, { "directionalLightMult", 10 }, { "enableACEScg", 1 } } },
+		{ .featureName = "CSUtility", .values = utilities },
+	};
+	BaselineCompatibility::ResolvePack(files);
+	REQUIRE(files.size() == 2);
+	CHECK(files.front().values == json{ { "ambientMult", 0.3 }, { "enableACEScg", 1 } });
+	CHECK(files.back().values == utilities);
+}
+
+TEST_CASE("Saved scene assignments translate independently for each period", "[presets]")
+{
+	const json original{
+		{ "feature", "LinearLighting" },
+		{ "setting", "pointLightMult" },
+		{ "path", json::array() },
+		{ "period", "Night" },
+		{ "value", 0.67 },
+		{ "originalValue", 1 },
+		{ "paused", true },
+		{ "transitionSeconds", 3 },
+		{ "extra", "retained" },
+	};
+	const json explicitEntry{ { "feature", "CSUtility" }, { "setting", "pointLightMult" }, { "value", 0 }, { "period", "Night" } };
+	auto day = original;
+	day["period"] = "Day";
+	day["status"] = "deleted";
+	for (const bool utilityFirst : { false, true }) {
+		const auto entries = json::array({ utilityFirst ? explicitEntry : original, utilityFirst ? original : explicitEntry, day });
+		auto preserved = json::array();
+		const auto assignments = PresetContent::ResolveSceneEntries(entries, false, [](const json&) { return true; }, [&](const json& row) { preserved.push_back(row); });
+		auto shadowed = original;
+		shadowed["targetSetting"] = "pointLightMult";
+		CHECK(preserved == json::array({ shadowed }));
+		auto resolved = json::array();
+		auto saved = json::array();
+		for (const auto& [item, source] : assignments) {
+			resolved.push_back(item);
+			if (item.at("setting") != "linearPointLightMult" || item.at("period") != "Night")
+				PresetContent::AppendSceneEntry(saved, item, source);
+		}
+		REQUIRE(resolved.size() == 4);
+		CHECK(resolved[utilityFirst ? 0 : 1] == explicitEntry);
+		auto expected = original;
+		expected["feature"] = "CSUtility";
+		expected["setting"] = "linearPointLightMult";
+		CHECK(resolved[utilityFirst ? 1 : 0] == expected);
+		CHECK(resolved[2].at("setting") == "pointLightMult");
+		CHECK(resolved[3].at("setting") == "linearPointLightMult");
+		CHECK(resolved[3].at("status") == "deleted");
+		CHECK(saved == json::array({ explicitEntry, day }));
+		saved.push_back(shadowed);
+		const auto reloaded = PresetContent::ResolveSceneEntries(saved, false, [](const json&) { return true; }, [&](const json& row) { CHECK(row == shadowed); });
+		REQUIRE(reloaded.size() == 3);
+		CHECK(reloaded.front().item == explicitEntry);
+		CHECK(reloaded.back().item.at("period") == "Day");
+		CHECK(entries[2] == day);
+	}
+}
+
+TEST_CASE("Saved flat scene assignments preserve Linear Lighting ambient and unrelated settings", "[presets]")
+{
+	const json ambient{ { "feature", "LinearLighting" }, { "setting", "ambientMult" }, { "value", 0.4 }, { "originalValue", 0.25 } };
+	const json sun{ { "feature", "LinearLighting" }, { "setting", "directionalLightMult" }, { "value", 10 } };
+	auto nested = sun;
+	nested["path"] = { "group" };
+	auto invalid = sun;
+	invalid["value"] = "invalid";
+	const auto resolve = [](const json& rows) {
+		auto resolved = json::array();
+		for (const auto& entry : PresetContent::ResolveSceneEntries(rows, true, [](const json&) { return true; }, [](const json&) { FAIL("Unexpected shadow"); }))
+			resolved.push_back(entry.item);
+		return resolved;
+	};
+	auto entries = resolve(json::array({ ambient, sun, nested, invalid }));
+	REQUIRE(entries.size() == 4);
+	CHECK(entries[0] == ambient);
+	CHECK(entries[1] == json{ { "feature", "CSUtility" }, { "setting", "directionalLightMult" }, { "value", 10 } });
+	CHECK(entries[2] == nested);
+	CHECK(entries[3] == invalid);
+	CHECK(resolve(entries) == entries);
+	entries.erase(entries.begin());
+	CHECK(resolve(entries) == json::array({ entries[0], nested, invalid }));
+}
+
+TEST_CASE("Preset aliases keep scene transitions and yield to explicit utility settings", "[presets]")
+{
+	PresetContent::SceneFallbacks fallbacks;
+	auto entries = PresetContent::Describe("Locations/Example/A_LinearLighting.json",
+		{ { "pointLightMult", 0.67 }, { "_metadata", { { "entryTransitions", { { "pointLightMult", 3 } } } } },
+			{ "nested", { { "pointLightMult", 1.0 } } } },
+		nullptr, &fallbacks);
+	entries.merge(PresetContent::Describe("Locations/Example/B.json", { { "_feature", "CSUtility" }, { "pointLightMult", 0.0 } }));
+	entries.merge(fallbacks.values);
+	REQUIRE(entries.size() == 3);
+	CHECK(entries.at("scene/locations/example/CSUtility/pointLightMult").at("value") == 0.0);
+	CHECK(entries.at("scene/locations/example/CSUtility/linearPointLightMult").at("value") == 0.67);
+	CHECK(entries.at("scene/locations/example/CSUtility/linearPointLightMult").at("transition") == 3);
+	CHECK(entries.contains("scene/locations/example/LinearLighting/nested/pointLightMult"));
+}
+
+TEST_CASE("Editing two destinations of an integer light source is independent", "[presets]")
+{
+	using namespace PresetContent;
+	json document{ { "_feature", "LinearLighting" }, { "pointLightMult", 2 } };
+	const std::string path = "/pointLightMult";
+	const SettingEdit linear{ "A", "InteriorOnly/A.json", path, 2, 3.25, "linearPointLightMult" };
+	const SettingEdit ordinary{ "A", "InteriorOnly/A.json", path, 2, 0.75, "pointLightMult" };
+	for (const bool linearFirst : { false, true }) {
+		auto edited = document;
+		const auto& first = linearFirst ? linear : ordinary;
+		const auto& second = linearFirst ? ordinary : linear;
+		REQUIRE(ReplaceSceneTarget(edited, first) == SettingEditResult::Changed);
+		CHECK(SceneValue(edited, path, second.targetKey, edited.at("pointLightMult")) == 2);
+		REQUIRE(ReplaceSceneTarget(edited, second) == SettingEditResult::Changed);
+		CHECK(ReplaceSceneTarget(edited, first) == SettingEditResult::Stale);
+		CHECK(edited.at("pointLightMult") == 2);
+		const auto entries = Describe(first.relative, edited);
+		CHECK(entries.at("scene/interioronly/CSUtility/pointLightMult").at("value") == 0.75);
+		CHECK(entries.at("scene/interioronly/CSUtility/linearPointLightMult").at("value") == 3.25);
+		auto partial = edited;
+		auto remove = first;
+		CHECK(RemoveSceneTarget(partial, remove) == SettingEditResult::Stale);
+		remove.expected = first.value;
+		REQUIRE(RemoveSceneTarget(partial, remove) == SettingEditResult::Changed);
+		const auto remaining = Describe(first.relative, partial);
+		REQUIRE(remaining.size() == 1);
+		CHECK(remaining.at("scene/interioronly/CSUtility/" + second.targetKey).at("value") == second.value);
+		remove = second;
+		remove.expected = second.value;
+		REQUIRE(RemoveSceneTarget(partial, remove) == SettingEditResult::Changed);
+		CHECK_FALSE(partial.contains("pointLightMult"));
+		CHECK_FALSE(partial.at("_metadata").contains(kSceneOverridesKey));
+		CHECK(RemoveSettings(edited, std::span(&path, 1)));
+		CHECK_FALSE(edited.at("_metadata").contains(kSceneOverridesKey));
+	}
+}
+
+TEST_CASE("Only validated explicit assignments shadow saved scene sources", "[presets]")
+{
+	const json source{ { "feature", "LinearLighting" }, { "setting", "directionalLightMult" }, { "value", 1.25 }, { "future", true } };
+	const json target{ { "feature", "CSUtility" }, { "setting", "directionalLightMult" }, { "value", 0.0 } };
+	for (const bool accepted : { false, true }) {
+		auto retained = json::array();
+		const auto rows = PresetContent::ResolveSceneEntries(json::array({ source, target }), true, [&](const json& item) { return item != target || accepted; }, [&](const json& item) { retained.push_back(item); });
+		if (accepted) {
+			REQUIRE(rows.size() == 1);
+			CHECK(rows.front().item == target);
+			CHECK(retained == json::array({ source }));
+		} else {
+			REQUIRE(rows.size() == 2);
+			CHECK(rows[0].item.at("value") == 1.25);
+			CHECK(rows[1].item == target);
+			auto saved = json::array();
+			PresetContent::AppendSceneEntry(saved, rows[0].item, rows[0].source);
+			CHECK(saved == json::array({ source }));
+			CHECK(retained.empty());
+		}
+	}
+}
+
+TEST_CASE("Lighting pause migration preserves independent resume and unrelated paths", "[presets]")
+{
+	using namespace ScenePresetPauses;
+	const Key nested{ "A", "LinearLighting", { "nested" }, "ambientMult", "Day" };
+	const Key ambient{ "A", "LinearLighting", {}, "ambientMult", "Day" };
+	const Key point{ "A", "CSUtility", {}, "pointLightMult", "Night" };
+	const Key linear{ "A", "CSUtility", {}, "linearPointLightMult", "Night" };
+	const State previous{ { "A", "LinearLighting", {}, "ambientMult", "Day" },
+		{ "A", "LinearLighting", {}, "pointLightMult", "Night" }, nested };
+	auto migrated = PresetContent::ResolvePauses(previous);
+	REQUIRE(migrated == State{ nested, ambient, point, linear });
+	json document;
+	Write(document, PresetContent::SerializedPauses(migrated, previous));
+	CHECK(Read(document).contains({ "A", "LinearLighting", {}, "ambientMult", "Day" }));
+	CHECK(PresetContent::ResolvePauses(Read(document)) == migrated);
+	Set(migrated, point, false);
+	Set(migrated, ambient, false);
+	Write(document, PresetContent::SerializedPauses(migrated, Read(document)));
+	CHECK(Read(document) == State{ nested, linear });
+	CHECK(PresetContent::ResolvePauses(Read(document)) == State{ nested, linear });
+}
+
+TEST_CASE("Personal split assignments survive independent edits and removal", "[presets]")
+{
+	using namespace PresetContent;
+	const json source{ { "feature", "LinearLighting" }, { "setting", "pointLightMult" }, { "value", 0.5 }, { "extra", true } };
+	const auto resolve = [](const json& entries) {
+		return ResolveSceneEntries(entries, true, [](const json&) { return true; }, [](const json&) { FAIL("Unexpected shadow"); });
+	};
+	auto entries = resolve(json::array({ source }));
+	REQUIRE(entries.size() == 2);
+	entries.back().item["paused"] = true;
+	auto saved = json::array();
+	for (const auto& [item, original] : entries)
+		AppendSceneEntry(saved, item, original);
+	const auto both = resolve(saved);
+	REQUIRE(both.size() == 2);
+	CHECK(both.front().item == entries.front().item);
+	CHECK(both.back().item == entries.back().item);
+	for (const auto& [item, original] : both) {
+		auto single = json::array();
+		AppendSceneEntry(single, item, original);
+		const auto survivor = resolve(single);
+		REQUIRE(survivor.size() == 1);
+		CHECK(survivor.front().item == item);
+	}
+}
+
+TEST_CASE("Pack conflicts track both ambient values and their transitions independently", "[presets]")
+{
+	using namespace PresetContent;
+	const json source{ { "pointLightMult", 0.5 }, { "ambientMult", 0.4 },
+		{ "_metadata", { { "entryTransitions", { { "ambientMult", 1 } } } } } };
+	const json native{ { "pointLightMult", "bad" }, { "ambientLightMult", 0.8 },
+		{ "_metadata", { { "entryTransitions", { { "ambientLightMult", 3 } } } } } };
+	std::vector<File> files{ { "Locations/Example/A_LinearLighting.json", {}, std::optional<json>{ source } },
+		{ "Locations/Example/B_CSUtility.json", {}, std::optional<json>{ native } } };
+	auto effective = DescribePack(files);
+	CHECK(effective.at("scene/locations/example/CSUtility/pointLightMult").at("value") == 0.5);
+	const auto factor = "scene/locations/example/LinearLighting/ambientMult";
+	CHECK(effective.at(factor) == json{ { "value", 0.4 }, { "transition", 1 }, { "deleted", false } });
+	std::ranges::reverse(files);
+	auto& legacy = *files.back().document;
+	auto& utility = *files.front().document;
+	legacy["_metadata"]["entryTransitions"]["ambientMult"] = 2;
+	legacy["_metadata"]["entryDeletions"]["ambientMult"] = true;
+	effective.at(factor) = json{ { "value", 0.4 }, { "transition", 2 }, { "deleted", true } };
+	utility["pointLightMult"] = 0.5;
+	CHECK(DescribePack(files) == effective);
+	utility["pointLightMult"] = 4;
+	utility["_metadata"]["entryDeletions"]["pointLightMult"] = "bad";
+	CHECK(DescribePack(files) == effective);
+	legacy["_metadata"]["entryDeletions"] = false;
+	CHECK(Describe(files.back().relative, legacy).empty());
+	CHECK_FALSE(DescribePack(files).contains("scene/locations/example/CSUtility/linearPointLightMult"));
+	CHECK_FALSE(DescribePack(files).contains(factor));
+}
+
+TEST_CASE("Pack conflicts use valid effective assignments across edited siblings", "[presets]")
+{
+	using namespace PresetContent;
+	const json controls{ { "_feature", "CSUtility" }, { "pointLightMult", 1.0 }, { "linearPointLightMult", 1.0 } };
+	const File explicitFile{ "InteriorOnly/Z.json", {}, std::optional<json>{ controls } };
+	const auto other = Describe(explicitFile.relative, controls);
+	for (const bool first : { true, false }) {
+		std::vector<File> files{ { "InteriorOnly/A_LinearLighting.json", {}, std::optional<json>{ json{ { "pointLightMult", 0.5 } } } }, explicitFile };
+		if (first)
+			std::ranges::reverse(files);
+		auto& source = *files[first ? 1 : 0].document;
+		auto& native = *files[first ? 0 : 1].document;
+		CHECK_FALSE(PresetActivation::Conflicts(DescribePack(files), other));
+		source["pointLightMult"] = 0.6;
+		CHECK_FALSE(PresetActivation::Conflicts(DescribePack(files), other));
+		native.erase("linearPointLightMult");
+		CHECK(PresetActivation::Conflicts(DescribePack(files), other));
+		source["pointLightMult"] = "bad";
+		CHECK_FALSE(PresetActivation::Conflicts(DescribePack(files), other));
+		CHECK_FALSE(DescribePack(files).contains("scene/interioronly/CSUtility/linearPointLightMult"));
+	}
+}
 
 TEST_CASE("Light Limit Fix baselines ignore upstream local shadow settings", "[presets][baseline-compatibility]")
 {
@@ -78,6 +382,32 @@ TEST_CASE("Exponential Height Fog baselines ignore retired volumetric settings",
 	CHECK(unknown == std::vector<std::string>{ "volumetricGridSize" });
 	values.erase("volumetricGridSize");
 	CHECK(values == supported);
+}
+
+TEST_CASE("Post Processing baselines ignore the retired LUT only without a path", "[presets][baseline-compatibility]")
+{
+	const json lut{ { "states", json::array() } };
+	const json grading{ { "displayTransformLut", lut }, { "finishingLut", lut } };
+	const json supported{ { "Color Grading and Tone Mapping", { { "settings", grading } } } };
+	const auto check = [&](const json& legacy, const std::vector<std::string>& expected) {
+		auto values = supported;
+		values["LUT"] = legacy;
+		values["LutPath"] = "unknown.dds";
+		BaselineCompatibility::EraseIgnoredSettings("AnotherFeature", values);
+		REQUIRE(values.at("LUT") == legacy);
+		BaselineCompatibility::EraseIgnoredSettings("PostProcessing", values);
+		std::vector<std::string> unknown;
+		Util::Settings::PruneUnknownSettingKeys(values, supported, "", unknown);
+		CHECK(unknown == expected);
+		CHECK(values == supported);
+	};
+
+	check({ { "enabled", false } }, { "LutPath" });
+	check({ { "settings", { { "InputMin", { 0, 0, 0 } } } } }, { "LutPath" });
+	check({ { "enabled", false }, { "settings", { { "LutPath", "" } } } }, { "LutPath" });
+	for (const bool enabled : { false, true })
+		check({ { "enabled", enabled }, { "settings", { { "LutPath", "RD_128.png" } } } }, { "LUT", "LutPath" });
+	check({ { "settings", { { "LutPath", 42 } } } }, { "LUT", "LutPath" });
 }
 
 TEST_CASE("Baseline compatibility selects keys by feature name", "[presets][baseline-compatibility]")
@@ -272,17 +602,53 @@ TEST_CASE("Base Settings default to all enabled and retain explicit disabled cho
 	REQUIRE(PresetState::DiscoverBaselines(nlohmann::json::object(), order, false).at("baselinePackIds").empty());
 }
 
+TEST_CASE("First preset discovery preserves shared Post Processing settings beneath the active pack", "[presets][base-customization]")
+{
+	const json::json_pointer bloom("/Post Processing/COD Bloom");
+	const auto threshold = bloom / "settings" / "Threshold";
+	json original;
+	original[bloom / "enabled"] = false;
+	original[threshold] = 0.25;
+	original["Post Processing"]["LUT"]["enabled"] = true;
+	json active;
+	active[bloom / "enabled"] = true;
+	active[threshold] = 0.75;
+	json sources = json::object();
+	BaseSettingsCustomization::AddSource(sources, "DONG CS 26.02.18", active);
+	const auto disabled = BaseSettingsCustomization::Reconcile(json::object(), sources, json::object(), true);
+	CHECK(BaseSettingsCustomization::UserLayer(original, disabled.state) == original);
+	const auto first = BaseSettingsCustomization::Reconcile(json::object(), sources, active, true);
+	auto shared = original;
+	Util::Settings::RestoreSettings(shared, json::object(), first.removed);
+	CHECK(shared == original);
+
+	const auto restarted = BaseSettingsCustomization::Reconcile(json::parse(first.state.dump()), sources, active);
+	CHECK(restarted.removed.empty());
+	const auto personal = BaseSettingsCustomization::UserLayer(shared, restarted.state);
+	CHECK_FALSE(personal.contains(bloom));
+	auto effective = shared;
+	Util::Settings::MergeSettings(effective, active);
+	CHECK(effective.at(bloom) == active.at(bloom));
+	const auto applied = effective;
+	effective[threshold] = 0.5;
+	const auto edited = BaseSettingsCustomization::SaveEdits(restarted.state, effective, applied, active);
+	CHECK(BaseSettingsCustomization::UserLayer(shared, edited).at(threshold) == 0.5);
+}
+
 TEST_CASE("Upstream preset-state saves do not discard OS preferences", "[presets]")
 {
 	const nlohmann::json privateState{ { "disabledBaselinePackIds", { "Off" } }, { "baseSettingsCustomizations", { "Feature" } },
+		{ "importedLegacyPresetIds", { "DONG CS 26.02.18" } },
 		{ "removedLegacyPackIds", { "Legacy - Old" } }, { "automaticPresets", false } };
-	const auto restored = PresetState::RestorePrivateState({ { "activePackId", "CS Selection" } }, privateState);
+	auto restored = PresetState::RestorePrivateState({ { "activePackId", "CS Selection" } }, privateState);
 	REQUIRE(restored.at("activePackId") == "CS Selection");
 	REQUIRE(restored.at("disabledBaselinePackIds") == nlohmann::json({ "Off" }));
 	REQUIRE(restored.at("baseSettingsCustomizations") == nlohmann::json({ "Feature" }));
 	REQUIRE(restored.at("removedLegacyPackIds") == nlohmann::json({ "Legacy - Old" }));
 	REQUIRE(restored.at("automaticPresets") == false);
 	REQUIRE(PresetState::RestorePrivateState({ { "automaticPresets", true } }, privateState).at("automaticPresets") == true);
+	PresetActivation::RetainInstalledChoices(restored, [](const auto&) { return true; });
+	REQUIRE(PresetState::ReadIds(restored, PresetState::kImportedLegacyPresetIds) == std::vector<std::string>{ "DONG CS 26.02.18" });
 }
 
 TEST_CASE("Legacy settings saves retain the last shared Base Settings selection", "[presets]")
@@ -294,6 +660,48 @@ TEST_CASE("Legacy settings saves retain the last shared Base Settings selection"
 	REQUIRE(restored.at("disabledBaselinePackIds") == preferences.at("disabledBaselinePackIds"));
 	const nlohmann::json cleared{ { "baselinePackIds", nlohmann::json::array() } };
 	REQUIRE(PresetState::RestorePrivateState(cleared, preferences).at("baselinePackIds").empty());
+}
+
+TEST_CASE("Community Shaders saves distinguish hidden presets from removed Base Settings", "[presets]")
+{
+	const std::vector<std::string> previous{ "Windows", "Lighting" };
+	const std::vector<std::string> current{ "Lighting" };
+	const nlohmann::json preferences{ { "lastSharedBaselinePackIds", previous }, { "disabledBaselinePackIds", { "Off" } } };
+	nlohmann::json shared{ { "baselinePackIds", current }, { "enabledScenePackIds", current }, { "defaultPacksSeen", { "Lighting" } } };
+
+	SECTION("A missing pack can rejoin its scene in the saved priority slot")
+	{
+		auto state = PresetState::RestorePrivateState(shared, preferences);
+		PresetState::ReconcileSharedBaselines(state, previous, current);
+		const auto disabled = PresetState::ReadIds(state, "disabledBaselinePackIds");
+		CHECK(disabled == std::vector<std::string>{ "Off" });
+		auto bases = current;
+		PresetActivation::EnableSceneBaselines(bases, previous, disabled, [](const auto&) { return true; });
+		CHECK(PresetState::OrderEnabledBaselines(previous, bases) == previous);
+		CHECK(PresetState::DiscoverBaselines(state, previous, false).at("baselinePackIds") == current);
+	}
+
+	SECTION("Remove Baseline keeps the scene but disables its Base Settings even on older CS saves")
+	{
+		shared["enabledScenePackIds"] = previous;
+		auto state = PresetState::RestorePrivateState(shared, preferences);
+		PresetState::ReconcileSharedBaselines(state, previous, current);
+		auto bases = current;
+		const auto disabled = PresetState::ReadIds(state, "disabledBaselinePackIds");
+		PresetActivation::EnableSceneBaselines(bases, previous, disabled, [](const auto&) { return true; });
+		CHECK(bases == current);
+	}
+
+	SECTION("A recorded removal survives even without the scene and a later apply clears it")
+	{
+		shared["defaultPacksSeen"].push_back("Windows");
+		auto state = PresetState::RestorePrivateState(shared, preferences);
+		PresetState::ReconcileSharedBaselines(state, previous, current);
+		CHECK(PresetState::ReadIds(state, "disabledBaselinePackIds") == std::vector<std::string>{ "Off", "Windows" });
+		state["lastSharedBaselinePackIds"] = current;
+		PresetState::ReconcileSharedBaselines(state, current, previous);
+		CHECK(PresetState::ReadIds(state, "disabledBaselinePackIds") == std::vector<std::string>{ "Off" });
+	}
 }
 
 TEST_CASE("Disabled Base Settings retain priority across startup and reactivation", "[presets]")
@@ -349,6 +757,81 @@ TEST_CASE("A new Base Settings preset wins on upgrade with independent CS defaul
 	}
 }
 
+TEST_CASE("Auto Apply prioritizes pipeline Base Settings only within a new group", "[presets]")
+{
+	const std::vector<std::string> installed{ "Z Preset", "A Lighting" };
+	const auto discover = [&](const std::vector<std::string>& previous, bool automatic) {
+		nlohmann::json state{ { "baselinePackOrder", previous }, { PresetState::kBaselineOrderVersionKey, PresetState::kBaselineOrderVersion } };
+		auto order = PresetState::RetainBaselineOrder(previous, previous, installed);
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, installed, automatic, [](const auto& id) { return id == "Z Preset"; });
+		return PresetState::OrderEnabledBaselines(order, installed);
+	};
+	const std::vector<std::string> together{ "A Lighting", "Z Preset" };
+	CHECK(discover({}, true) == together);
+	CHECK(discover({}, false) == installed);
+	CHECK(discover({ "Z Preset" }, true) == installed);
+	CHECK(discover({ "A Lighting" }, true) == together);
+	CHECK(discover(installed, true) == installed);
+	CHECK(discover(together, true) == together);
+}
+
+TEST_CASE("Upgrading repairs a saved automatic Base Settings order once", "[presets]")
+{
+	const std::vector<std::string> previous{ "Z Preset", "Disabled", "Default Post Processing", "A Lighting" };
+	const std::vector<std::string> enabled{ "Z Preset", "A Lighting" };
+	const auto hasPipeline = [](const auto& id) { return id == "Z Preset" || id == "Y E11"; };
+	nlohmann::json state{ { "baselinePackOrder", previous }, { "disabledBaselinePackIds", { "Disabled" } } };
+	auto order = PresetState::RetainBaselineOrder(previous, enabled, previous);
+
+	SECTION("The upgrade keeps disabled slots and a later single install still wins after a shared settings save")
+	{
+		order.push_back("Later");
+		auto active = enabled;
+		active.push_back("Later");
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, active, true, hasPipeline);
+		CHECK(order == std::vector<std::string>{ "A Lighting", "Disabled", "Default Post Processing", "Z Preset", "Later" });
+		const auto applied = PresetState::OrderEnabledBaselines(order, active);
+		CHECK(applied == std::vector<std::string>{ "A Lighting", "Z Preset", "Later" });
+		state["baselinePackOrder"] = order;
+		auto restored = PresetState::RestorePrivateState({ { "baselinePackIds", applied } }, state);
+		auto next = PresetState::ReadIds(restored, "baselinePackOrder");
+		PresetActivation::PrioritizePipelineBaselines(restored, next, order, applied, true, hasPipeline);
+		CHECK(next == order);
+	}
+
+	SECTION("A manual order survives while new installs are prioritized together")
+	{
+		state["baseSettingsOrderCustomized"] = true;
+		order.insert(order.end(), { "Y E11", "B Lighting" });
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, enabled, true, hasPipeline);
+		CHECK(order == std::vector<std::string>{ "Z Preset", "Disabled", "Default Post Processing", "A Lighting", "B Lighting", "Y E11" });
+	}
+
+	SECTION("An enabled Effects 11 preset also wins an old automatic order")
+	{
+		const std::vector<std::string> effects{ "Y E11", "A Lighting" };
+		state["baselinePackOrder"] = effects;
+		order = effects;
+		PresetActivation::PrioritizePipelineBaselines(state, order, effects, effects, true, hasPipeline);
+		CHECK(order == std::vector<std::string>{ "A Lighting", "Y E11" });
+	}
+
+	SECTION("Turning Auto Apply back on does not reorder choices made while it was off")
+	{
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, enabled, false, hasPipeline);
+		CHECK(order == previous);
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, enabled, true, hasPipeline);
+		CHECK(order == previous);
+	}
+
+	SECTION("A shared selection without an OS priority list keeps its order")
+	{
+		state.erase("baselinePackOrder");
+		PresetActivation::PrioritizePipelineBaselines(state, order, previous, enabled, true, hasPipeline);
+		CHECK(order == previous);
+	}
+}
+
 TEST_CASE("Automatic scene presets resolve current conflicts in stable order", "[presets]")
 {
 	using namespace PresetActivation;
@@ -370,6 +853,36 @@ TEST_CASE("Automatic scene presets resolve current conflicts in stable order", "
 	REQUIRE(Conflicts({ { "exclusive/e11", true } }, { { "exclusive/e11", true } }));
 }
 
+TEST_CASE("Auto Apply prioritizes Post Processing and E11 only among new scenes", "[presets]")
+{
+	using namespace PresetActivation;
+	const Candidate lighting{ "A Lighting", { { "scene/value", 1 } } };
+	for (const bool effects11 : { false, true }) {
+		CAPTURE(effects11);
+		Candidate pipeline{ "Z Preset", { { "scene/value", 2 } } };
+		MarkPipeline(pipeline.settings, effects11, !effects11);
+		const std::map<std::string, Footprint> installed{ { lighting.id, lighting.settings }, { pipeline.id, pipeline.settings } };
+		auto state = nlohmann::json::object();
+		const auto order = UpdateScenePackOrder(state, installed, {}, true);
+		CHECK(order == std::vector{ pipeline.id, lighting.id });
+		CHECK(Select({ lighting, pipeline }, {}, {}, true, order).enabled == std::vector{ pipeline.id });
+		CHECK(Select({ lighting, pipeline }, {}, std::array{ pipeline.id }, true, order).enabled == std::vector{ lighting.id });
+
+		const std::vector manual{ lighting.id, pipeline.id };
+		RecordConflictChoice(state, lighting.id);
+		CHECK(UpdateScenePackOrder(state, installed, std::array{ lighting.id }, true) == manual);
+		state = { { PresetState::kPreferredScenePacksKey, { lighting.id } } };
+		CHECK(UpdateScenePackOrder(state, installed, std::array{ lighting.id }, true) == manual);
+		state = { { PresetState::kScenePackOrderKey, { pipeline.id } } };
+		CHECK(UpdateScenePackOrder(state, installed, std::array{ pipeline.id }, true) == manual);
+		state = { { PresetState::kScenePackOrderKey, { lighting.id } } };
+		CHECK(UpdateScenePackOrder(state, installed, std::array{ lighting.id }, true) == order);
+		state = nlohmann::json::object();
+		CHECK(UpdateScenePackOrder(state, installed, {}, false) == manual);
+		CHECK(UpdateScenePackOrder(state, installed, manual, true) == manual);
+	}
+}
+
 TEST_CASE("Scene priority survives competing installs, manual choices and one absent startup", "[presets]")
 {
 	using namespace PresetActivation;
@@ -385,7 +898,7 @@ TEST_CASE("Scene priority survives competing installs, manual choices and one ab
 		for (const auto& candidate : candidates)
 			installed.emplace(candidate.id, candidate.settings);
 		RetainInstalledChoices(state, [&](const auto& id) { return !installed.contains(id); });
-		const auto order = UpdateScenePackOrder(state, installed, enabled);
+		const auto order = UpdateScenePackOrder(state, installed, enabled, automatic);
 		enabled = Select(std::move(candidates), enabled, PresetState::ReadIds(state, "disabledScenePackIds"), automatic, order).enabled;
 		return enabled;
 	};
@@ -611,6 +1124,9 @@ TEST_CASE("Scene packs without post processing can stay enabled alongside Effect
 	const std::vector<std::string> enabled{ scene.id, effects.id };
 	REQUIRE(Select({ scene, effects }, enabled, {}, false).enabled == enabled);
 	REQUIRE(Select({ scene, effects }, {}, {}, true, enabled).enabled == enabled);
+	auto state = nlohmann::json::object();
+	const auto order = UpdateScenePackOrder(state, { { scene.id, scene.settings }, { effects.id, effects.settings } }, {}, true);
+	REQUIRE(Select({ scene, effects }, {}, {}, true, order).enabled == std::vector{ effects.id, scene.id });
 
 	MarkPipeline(scene.settings, false, true);
 	REQUIRE(Conflicts(scene.settings, effects.settings));

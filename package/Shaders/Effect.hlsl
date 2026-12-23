@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
 
+#define EFFECT
+
 #include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/GBuffer.hlsli"
@@ -14,8 +16,6 @@
 #include "Common/SharedData.hlsli"
 #include "Common/Skinned.hlsli"
 #include "Common/VR.hlsli"
-
-#define EFFECT
 
 #if defined(SOFT) && defined(NORMALS) && defined(TEXTURE) && defined(FALLOFF) && defined(VC) && \
 	!defined(LIGHTING) && !defined(PARTICLES) && !defined(STRIP_PARTICLES) &&                   \
@@ -929,7 +929,7 @@ float3 GetLightingShadow(float3 color, float3 materialColor, float3 worldPositio
 		// Authored colours keep their hue: a per-channel ratio would tint them opposite a coloured light
 		if (isSkyObject) {
 			shadowScale = Color::RGBToLuminance(sceneReference * shadowScale) / max(Color::RGBToLuminance(sceneReference), EPSILON_DIVISION);
-			if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld)
+			if (!SharedData::InInterior && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
 				shadowScale *= GetAuthoredColorScale(sceneReference);
 #		if defined(EFFECTS11)
 			if (SharedData::enbSettings.Enable)
@@ -1175,9 +1175,15 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 		// Clustered lights are already inWorld-gated below; strict needs
 		// the same treatment for symmetry.
 		numStrictLights = LightLimitFix::NumStrictLights;
-		[branch] if (LightLimitFix::GetClusterIndex(screenUV, viewPosition.z, clusterIndex))
+#			if defined(NATIVE_LLF)
+		[branch] if (LightLimitFix::GetClusterIndex(screenUV, viewPosition.z, input.WorldPosition.xyz, eyeIndex, clusterIndex))
 		{
 			LightLimitFix::LightGrid clusterGrid = LightLimitFix::GetLightGrid(clusterIndex);
+#			else
+		[branch] if (LightLimitFix::GetClusterIndex(screenUV, viewPosition.z, clusterIndex))
+		{
+			LightLimitFix::LightGrid clusterGrid = LightLimitFix::lightGrid[clusterIndex];
+#			endif
 			numClusteredLights = clusterGrid.lightCount;
 			lightOffset = clusterGrid.offset;
 		}
@@ -1196,8 +1202,13 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 		if (i < numStrictLights) {
 			light = LightLimitFix::StrictLights[i];
 		} else {
+#			if defined(NATIVE_LLF)
 			uint clusteredLightIndex = LightLimitFix::GetLightIndex(lightOffset + (i - numStrictLights));
 			light = LightLimitFix::LoadClusterLight(clusteredLightIndex, eyeIndex);
+#			else
+			uint clusteredLightIndex = LightLimitFix::lightList[lightOffset + (i - numStrictLights)];
+			light = LightLimitFix::lights[clusteredLightIndex];
+#			endif
 			if (LightLimitFix::IsLightIgnored(light))
 				continue;
 		}
@@ -1205,9 +1216,13 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 		float3 lightDirection = light.positionWS[eyeIndex].xyz - input.WorldPosition.xyz;
 		float lightDist = length(lightDirection);
 
+#			if defined(NATIVE_LLF)
 		float intensityMultiplier = LightLimitFix::GetAttenuation(lightDist, light, lightDirection);
+#			else
+		float intensityMultiplier = LightLimitFix::GetAttenuation(lightDist, light);
 		[branch] if ((light.lightFlags & LightLimitFix::LightFlags::Shadow) && light.shadowMapIndex < SharedData::lightLimitFixSettings.ShadowMapSlots)
 			intensityMultiplier *= LightLimitFix::GetShadowLightFootprint(light.shadowMapIndex, input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
+#			endif
 		if (intensityMultiplier < 1e-5)
 			continue;
 
@@ -1365,7 +1380,7 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 #			elif defined(MULTBLEND) || defined(MULTBLEND_DECAL)
 			lightColor = lerp(lightColor, 1.0.xxx, saturate(1.5 * Color::FogAlpha(input.FogParam.w)));
 #			else
-			lightColor = Color::EffectLightToGamma(ViewMedium::BlendVanillaFog(Color::EffectLight(lightColor), input.FogParam, input.WorldPosition.xyz, false));
+		lightColor = Color::EffectLightToGamma(ViewMedium::BlendVanillaFog(Color::EffectLight(lightColor), input.FogParam, input.WorldPosition.xyz, false));
 #			endif
 		}
 #		endif
@@ -1384,7 +1399,10 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 	} else
 #	endif
 	{
-#	if !defined(MOTIONVECTORS_NORMALS)
+#	if defined(DEFERRED) && defined(MEMBRANE) && !defined(ADDBLEND)
+		// Fogging each overlapping membrane compounds the fog applied by the scene composite.
+		fogMul.xyz = 1.0;
+#	elif !defined(MOTIONVECTORS_NORMALS)
 		float fogFactor = Color::FogAlpha(input.FogParam.w);
 		float3 fogColor = Color::Fog(input.FogParam.xyz);
 #		if defined(IBL)
@@ -1530,7 +1548,13 @@ PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 	psout.Albedo = float4(auxiliaryColor, finalColor.w);
 	psout.Reflectance = float4(auxiliaryColor, finalColor.w);
 	psout.Masks = float4(Color::RGBToLuminance(auxiliaryColor).xxx, finalColor.w);
-	psout.Masks2 = float4(0, NeuralRenderingCategory::Encode(NeuralRenderingCategory::None), 0, finalColor.w);
+	// Masks2.x (1 - AO) and .y (neural category) take the multiplicative blend too: write what leaves each unchanged (1 under
+	// src * dst, alpha under the decal's src * dst + dst * (1 - alpha)); a zero in y would clear the category.
+#			if defined(MULTBLEND_DECAL)
+	psout.Masks2 = float4(finalColor.w, finalColor.w, 0, finalColor.w);
+#			else
+	psout.Masks2 = float4(1, 1, 0, finalColor.w);
+#			endif
 #		else
 	psout.Albedo = float4(auxiliaryColor * !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject), finalColor.w);
 	psout.Specular = float4(0, 0, 0, finalColor.w);

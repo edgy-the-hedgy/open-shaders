@@ -28,37 +28,38 @@
 
 namespace DX12
 {
-	// Shared upper bound for preparation light records and the native shadow consumer.
+	/** @brief Shared upper bound for prepared light records and the native shadow consumer. */
 	inline constexpr uint32_t kMaxPreparedLights = 2048;
 
 	class ScenePrepWorker;
+	class TaskScheduler;
 	class AlphaBakeCache;
 	struct AlphaBakeJob;
 	struct InteriorPreparationBatch;
 	struct SceneCaptureProgress;
 	struct SceneCaptureMeshCache;
 	class PreparedGeometryIndex;
-	// Immutable light record discovered alongside preparation geometry.
+	/** @brief Immutable light record discovered alongside preparation geometry. */
 	struct PreparedLight
 	{
 		uint32_t referenceID = 0, flags = 0;
 		float3 position{}, color{};
 		float radius = 0.0f, fade = 1.0f, emitterRadius = 0.0f, falloffExponent = 1.0f;
-		uint64_t runtimeIdentity = 0;  // Supplemental Full RT emitter identity.
+		uint64_t runtimeIdentity = 0;
 		uint32_t unifiedCount = 1;
 		bool nativeShadowEligible = true;
 		float4 nativeSpot{};
 	};
 
-	// Intersection geometry and optional Full Native shading inputs.
+	/** @brief Prepared geometry with optional Full Native shading inputs. */
 	struct Shape
 	{
 		uint64_t identity = 0;
-		uint64_t runtimeObjectKey = 0;  // Stable across transform changes; zero for preparation shapes.
+		uint64_t runtimeObjectKey = 0;
 		CasterSource casterSource;
 		std::vector<float3> positions;
 		std::vector<uint32_t> indices;
-		Util::ContentHash::Hash128 mesh;  // MeshKey of positions and indices.
+		Util::ContentHash::Hash128 mesh;
 		std::array<float, 12> transform{}, previousTransform{};
 		bool previousTransformValid = false;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
@@ -71,16 +72,18 @@ namespace DX12
 		ReferencePlacement source;
 	};
 
+	/** @brief Preparation state and contents of one runtime subcell. */
 	struct Tile
 	{
+		/** @brief Lifecycle state of a tile. */
 		enum class State : uint8_t
 		{
 			Requested,
 			Preparing,
-			Ready,         // Geometry prepared and authoritative coverage verified.
-			ReadyPartial,  // Valid geometry/lights, but shadow-offload coverage not certified.
+			Ready,
+			ReadyPartial,
 			Empty,
-			EmptyPartial,  // Enumeration finished, but some caster bounds or geometry are unresolved.
+			EmptyPartial,
 			RetryWaiting,
 			Incomplete,
 			Deferred
@@ -97,8 +100,8 @@ namespace DX12
 		uint32_t eligibleShapes = 0, failedShapes = 0, rejectedLights = 0;
 		uint32_t unlocalizedRejections = 0;
 		bool hasUnattachedCells = false;
-		std::string failureReason;                                       // Last bounded preparation failure, retained for Dev and tile hover.
-		std::vector<std::pair<std::string, uint32_t>> rejectionReasons;  // Bounded structured preparation rejection diagnoses.
+		std::string failureReason;
+		std::vector<std::pair<std::string, uint32_t>> rejectionReasons;
 		uint32_t nifSources = 0, missingShapes = 0;
 		bool memoryDeferred = false;
 		std::shared_ptr<const std::vector<AlphaBakeInput>> alphaInputs;
@@ -106,18 +109,18 @@ namespace DX12
 		AlphaBakeStats alphaStats;
 	};
 
-	// Preparation output with explicit enumeration coverage.
+	/** @brief Preparation output with explicit enumeration coverage. */
 	struct TilePublication
 	{
 		SubcellKey key;
-		std::vector<std::shared_ptr<const Shape>> shapes;  // Fully validated and frozen on the preparation worker.
+		std::vector<std::shared_ptr<const Shape>> shapes;
 		std::vector<PreparedLight> lights;
 		uint64_t geometryBytes = 0;
 		bool validated = false;
 		uint32_t eligibleShapes = 0;
 		uint32_t failedShapes = 0;
 		uint32_t unlocalizedRejections = 0;
-		uint32_t rejectedLights = 0;  // Invalid light records are skipped without losing valid geometry.
+		uint32_t rejectedLights = 0;
 		bool enumerationComplete = false;
 		bool wholeCell = false;
 		bool spatialBoundsComplete = false;
@@ -129,7 +132,7 @@ namespace DX12
 		std::shared_ptr<const std::vector<AlphaBakeInput>> alphaInputs;
 	};
 
-	// Renderer-observed static geometry, never proof of full shadow coverage.
+	/** @brief Renderer-observed static geometry that does not prove full shadow coverage. */
 	struct RuntimeShape
 	{
 		SubcellKey tile;
@@ -138,73 +141,88 @@ namespace DX12
 		PreparationBounds bounds;
 	};
 
-	// Immutable view of the nine resident runtime cells.
+	/** @brief Immutable view of the active and predictive runtime cells. */
 	struct Grid
 	{
 		uint64_t geometryRevision = 0, preparedGeometryRevision = 0;
 		uint32_t size = kSubcellSizes.front();
 		bool wholeCell = false;
-		std::array<SubcellKey, kGridCapacity> requested{};  // Active 3x3, available to future native consumers.
+		std::array<SubcellKey, kGridCapacity> requested{};
 		std::array<std::shared_ptr<const Tile>, kGridCapacity> resident{};
-		std::array<SubcellKey, kPredictiveCapacity> predictive{};  // Preparation-only outer 5x5 ring.
+		std::array<SubcellKey, kPredictiveCapacity> predictive{};
 		std::array<std::shared_ptr<const Tile>, kPredictiveCapacity> predictiveResident{};
-		// Bounded, transient observations from existing engine render passes. No persistent cache, materials, or raster-shadow coverage authority.
 		std::vector<RuntimeShape> runtimeShapes;
 		uint64_t runtimeBytes = 0;
 		std::shared_ptr<const PreparedGeometryIndex> preparedGeometry;
+
+		/** @brief A consolidated cell may only be replaced by another complete capture. */
+		[[nodiscard]] bool NeedsWholeCellRefresh() const noexcept
+		{
+			return wholeCell && resident.front() && resident.front()->state == Tile::State::Requested;
+		}
 	};
 
-	// False only when a drawn shape's world bound proves that no requested tile can take it.
+	/** @brief Reports whether a drawn shape's world bound can fall in any requested tile. */
 	[[nodiscard]] bool MayTakeRuntimeShape(const Grid& grid, const RE::NiBound& worldBound);
 
+	/** @brief Outcome of publishing an observed runtime shape. */
 	enum class RuntimeShapePublication : uint8_t
 	{
 		Refused,
-		OutsideTiles,  // Valid, but under no requested tile: the same answer until the tiles change.
+		OutsideTiles,
 		Published
 	};
 
+	/** @brief Timing counters for one preparation category. */
 	struct PreparationTiming
 	{
-		uint64_t completed = 0;  // Accepted, completed preparation publications.
+		uint64_t completed = 0;
 		double lastMs = 0.0, totalMs = 0.0, worstMs = 0.0;
+		/** @brief Returns the mean preparation time in milliseconds. */
 		double AverageMs() const { return completed ? totalMs / double(completed) : 0.0; }
 	};
 
+	/** @brief Generation timings for active, predictive and other preparation categories. */
 	struct PreparationStats
 	{
 		PreparationTiming active, predictive, corners, capture, publication;
 		uint64_t reusedInterior = 0;
 	};
 
+	/** @brief Owns resident and predictive tiles and publishes immutable grid snapshots. */
 	class ResourceGrid
 	{
 	public:
-		// Recenters the live grid and retires unneeded tiles without saving geometry.
+		/** @brief Recenters the live grid and retires unneeded tiles without saving geometry. */
 		void Advance(uint32_t scope, uint32_t size, double x, double y);
-		// Admit one unprepared tile while other independent tiles are in flight.
+		/** @brief Admits one unprepared tile while other independent tiles are in flight. */
 		std::optional<SubcellKey> NextRequest(bool wholeInterior = false, bool allowPredictive = true);
-		// Publishes one fully enumerated preparation subcell, otherwise marks it incomplete.
+		/** @brief Publishes one fully enumerated preparation subcell or marks it incomplete. */
 		bool Publish(TilePublication publication);
+		/** @brief Publishes the shapes produced by one alpha-bake job. */
 		bool PublishAlphaBake(const AlphaBakeJob& job);
+		/** @brief Refreshes tiles that contain unattached model placements. */
 		void RefreshUnattachedTiles();
-		// Merges only compatible immutable prepared tiles, never runtime observations.
+		/** @brief Merges only compatible immutable prepared tiles, never runtime observations. */
 		void MergePrepared(const Grid& source);
-		// Accept an observed static shape within the active 3x3 without caching it on disk.
-		RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const Shape> shape, uint32_t expectedScope = 0);
-		// Releases every in-memory tile at scene transition.
+		/** @brief Accepts an observed static shape within the active grid without caching it on disk. */
+		RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const Shape> shape, const PreparationBounds& bounds, uint32_t expectedScope);
+		/** @brief Releases every in-memory tile at scene transition. */
 		void Clear();
-		void FlushRetiredCache();  // DRAM only; caller decides transition policy.
+		/** @brief Retires cached tiles from DRAM according to the caller's transition policy. */
+		void FlushRetiredCache();
+		/** @brief Releases speculative geometry retained outside the active grid. */
 		void ReleaseSpeculativeGeometry();
-		// Cancel a superseded predictive request and allow active work to preempt it.
+		/** @brief Cancels a superseded predictive request and lets active work preempt it. */
 		void CancelPending(std::optional<SubcellKey> key = std::nullopt);
-		// Retires runtime observations at loading boundaries while retaining prepared geometry.
+		/** @brief Retires runtime observations at loading boundaries while retaining prepared geometry. */
 		void DiscardRuntimeShapes();
 		bool RemoveRuntimeShape(uintptr_t object, uint32_t scope, uint64_t expectedPreparedRevision = 0);
-		// Drops prepared shapes captured from these placements; draw-time observation recaptures any still visible.
-		void EvictPrepared(std::span<const ReferencePlacement> stale);
+		/** @brief Drops prepared shapes and untracked runtime copies captured from these placements. */
+		void EvictPlacements(std::span<const ReferencePlacement> stale);
+		/** @brief Defers removal of an invalid prepared shape until the next placement sweep. */
 		void RejectPrepared(const std::shared_ptr<const Shape>& shape);
-		// Retains an immutable render-consumer snapshot.
+		/** @brief Retains an immutable render-consumer snapshot. */
 		std::shared_ptr<const Grid> Snapshot() const { return snapshot.load(std::memory_order_acquire); }
 
 	private:
@@ -219,55 +237,69 @@ namespace DX12
 	};
 }
 
-// Memory-resident geometry and lights prepared in-process.
+/** @brief Prepares and holds memory-resident scene geometry and lights. */
 struct DX12Resources final : private RE::BSTEventSink<RE::PositionPlayerEvent>, private RE::BSTEventSink<RE::TESObjectLoadedEvent>, private RE::BSTEventSink<RE::TESFormDeleteEvent>
 {
-	// Keep construction and destruction out of this header: the unique_ptr pointee is forward-declared until ScenePrepWorker.h is included in the TU.
+	/** @brief Creates the resources feature state. */
 	DX12Resources();
+	/** @brief Destroys the resources feature state. */
 	~DX12Resources();
+	/** @brief User settings for scene preparation. */
 	struct Settings
 	{
 		uint32_t SubcellSize = DX12::kSubcellSizes.front();
 		bool ConsolidateInterior = true;
 	};
 
+	/** @brief Draws the feature settings. */
 	void DrawSettings();
-	// Read-only preparation publication and residency display.
+	/** @brief Draws read-only preparation publication and residency status. */
 	void DrawResourceStatus();
-	// Developer-only preparation and acceleration structure diagnostics.
+	/** @brief Draws developer-only preparation and acceleration diagnostics. */
 	void DrawDevResourceStatus();
+	/** @brief Loads resources settings. */
 	void LoadSettings(json& input);
+	/** @brief Saves resources settings. */
 	static void SaveSettings(json& output, const DX12Resources* instance);
+	/** @brief Pumps scene preparation before shadow maps. */
 	void PreShadowMaps();
+	/** @brief Resets scene preparation state. */
 	void Reset();
+	/** @brief Initializes data after the game loads. */
 	void DataLoaded();
+	/** @brief Tracks loading menu transitions. */
 	void OnLoadingMenuEvent(bool opening);
+	/** @brief Resets preparation state at a scene transition. */
 	void OnSceneTransitionReset(bool opening);
+	/** @brief Releases preparation state when native DX12 stops. */
 	void OnRuntimeDisabled();
-	// Returns current geometry residency without traversing engine objects.
+	/** @brief Returns current geometry residency without traversing engine objects. */
 	std::shared_ptr<const DX12::Grid> GetGrid() const { return grid ? grid->Snapshot() : nullptr; }
+	/** @brief Invalidates the exact prepared shape observed by a draw. */
 	void RejectPrepared(const std::shared_ptr<const DX12::Shape>& shape)
 	{
 		if (grid)
 			grid->RejectPrepared(shape);
 	}
-	// Accepts a bounded, static renderer observation for native geometry (never for raster suppression).
-	DX12::RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const DX12::Shape> shape, uint32_t expectedScope = 0)
+	/** @brief Accepts a bounded renderer observation for native geometry. */
+	DX12::RuntimeShapePublication PublishRuntimeShape(std::shared_ptr<const DX12::Shape> shape, const DX12::PreparationBounds& bounds, uint32_t expectedScope)
 	{
 		return runtimePublicationEnabled.load(std::memory_order_acquire) && grid ?
-		           grid->PublishRuntimeShape(std::move(shape), expectedScope) :
+		           grid->PublishRuntimeShape(std::move(shape), bounds, expectedScope) :
 		           DX12::RuntimeShapePublication::Refused;
 	}
+	/** @brief Removes an observed runtime shape from the active grid. */
 	bool RemoveRuntimeShape(uintptr_t object, uint32_t scope, uint64_t expectedPreparedRevision = 0)
 	{
 		return grid && grid->RemoveRuntimeShape(object, scope, expectedPreparedRevision);
 	}
+	/** @brief Reports whether scene preparation is active. */
 	bool IsActive() const;
-	// True while the main-thread loading menu notification is active.
+	/** @brief Reports whether the main-thread loading menu notification is active. */
 	bool IsLoading() const { return loadingActive.load(std::memory_order_acquire); }
-	// Collect an immutable grid's ordered light selection without engine access.
+	/** @brief Collects an immutable grid's ordered light selection without engine access. */
 	static std::vector<DX12::PreparedLight> CollectPreparedLights(const DX12::Grid& grid, bool rasterDelivery = true);
-	// In-memory generation timings for active 3x3, predictive sides and corners.
+	/** @brief Returns generation timings for active, predictive and corner preparation. */
 	std::shared_ptr<const DX12::PreparationStats> GetPreparationStats() const
 	{
 		return generationStats.load(std::memory_order_acquire);
@@ -336,6 +368,30 @@ private:
 		bool cpuBlocked = false, gpuBlocked = false;
 	};
 	ConsolidationRetry liveConsolidationRetry, loadingConsolidationRetry;
+	/** @brief Publishes a consolidation status message when not loading. */
+	void ReportConsolidation(bool loading, std::string status);
+	/** @brief Records a deferred consolidation retry with current memory headroom. */
+	void DeferConsolidation(ConsolidationRetry& retry, bool loading, bool cpuBlocked, bool gpuBlocked, std::string reason);
+	/** @brief Publishes completed preparation results for the current pump. */
+	void PumpCompletedPreparations(DX12::ResourceGrid& target, const std::shared_ptr<DX12::TaskScheduler>& scheduler,
+		uint32_t scope, bool loading, ConsolidationRetry& retry);
+	struct CaptureSelection
+	{
+		std::optional<DX12::SubcellKey> key;
+		std::shared_ptr<const DX12::Grid> requested;
+		bool predictive = false;
+		bool corner = false;
+		bool consolidate = false;
+		bool stop = true;
+	};
+	/** @brief Selects the next capture request for one scene capture iteration. */
+	CaptureSelection SelectCaptureRequest(DX12::ResourceGrid& target, const RE::TESObjectCELL* cell,
+		const RE::TESWorldSpace* world, uint32_t scope, uint32_t& attemptScope, bool loading, bool needActive,
+		ConsolidationRetry& retry);
+	/** @brief Runs bounded scene capture and enqueues preparation work for the current pump. */
+	void PumpSceneCaptures(DX12::ResourceGrid& target,
+		const RE::TESObjectCELL* cell, const RE::TESWorldSpace* world, uint32_t scope, uint32_t& attemptScope,
+		bool loading, bool needActive, ConsolidationRetry& retry, const std::shared_ptr<DX12::TaskScheduler>& scheduler);
 	uint64_t deferredWholeRevision = UINT64_MAX;
 	int64_t deferredWholeDeadline = 0;
 	std::atomic<std::shared_ptr<const std::string>> consolidationStatus;
@@ -347,7 +403,7 @@ private:
 	int64_t alphaRetryAfter = 0;
 	void SuspendPreparation();
 	void EvictStalePlacements();
-	size_t placementCursor = 0;
+	DX12::PlacementCursor placementCursor;
 	uint32_t lastPreparationFrame = UINT32_MAX, lastPreparationCell = 0;
 	bool preparationSuspended = false;
 	bool preparationActive = false;

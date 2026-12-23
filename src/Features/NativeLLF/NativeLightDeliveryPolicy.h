@@ -7,19 +7,20 @@
 
 namespace NativeLLF::DeliveryPolicy
 {
-	// The raster ABI limits only its own delivery, never the native inventory.
+	/** @brief Applies the light buffer capacity only to raster delivery. */
 	constexpr bool AdmitRecord(bool rasterDelivery, size_t count, size_t rasterCapacity)
 	{
 		return !rasterDelivery || count < rasterCapacity;
 	}
 
+	/** @brief Dirty upload interval between two record arrays. */
 	struct DirtyRange
 	{
 		uint32_t first = 0, last = 0;
 		bool identical = false;
 	};
 
-	// Compute one element-aligned contiguous dirty interval, including newly appended records. A shrinking inventory needs no write to its dead tail.
+	/** @brief Computes the contiguous dirty range between previous and next records. */
 	template <class Record, class Equal>
 	DirtyRange Compare(std::span<const Record> previous, std::span<const Record> next, Equal equal)
 	{
@@ -34,11 +35,13 @@ namespace NativeLLF::DeliveryPolicy
 		return { uint32_t(first), uint32_t(rangeEnd), previous.size() == next.size() && first == next.size() };
 	}
 
+	/** @brief Returns the dirty range when the resident buffer matches, otherwise the full range. */
 	constexpr DirtyRange UploadRange(uint64_t resident, uint64_t previous, uint32_t count, DirtyRange dirty)
 	{
 		return resident && resident == previous ? dirty : DirtyRange{ 0, count, false };
 	}
 
+	/** @brief Reports whether an observation matches the current epoch and settings. */
 	constexpr bool Compatible(uint64_t observationEpoch, uint64_t currentEpoch,
 		uint64_t observationSettings, uint64_t currentSettings)
 	{

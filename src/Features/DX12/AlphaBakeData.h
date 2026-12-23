@@ -10,6 +10,7 @@
 
 namespace DX12
 {
+	/** @brief Copies one mesh's vertex and index buffers for alpha baking. */
 	struct CapturedMeshSlice
 	{
 		std::vector<uint8_t> vertices;
@@ -18,6 +19,7 @@ namespace DX12
 		NativeGeometry::AttributeLayout attributes;
 	};
 
+	/** @brief Holds the sampled alpha texture and comparison state of a baking material. */
 	struct AlphaBakeMaterial
 	{
 		std::string path;
@@ -29,6 +31,7 @@ namespace DX12
 		bool operator==(const AlphaBakeMaterial&) const = default;
 	};
 
+	/** @brief Describes one geometry request submitted to alpha baking. */
 	struct AlphaBakeInput
 	{
 		uint64_t identity = 0;
@@ -41,6 +44,7 @@ namespace DX12
 		CasterSource casterSource{};
 	};
 
+	/** @brief Reports alpha-bake work and memory counters. */
 	struct AlphaBakeStats
 	{
 		uint64_t discovered = 0, completed = 0, reused = 0, transparent = 0, failed = 0;
