@@ -3,13 +3,7 @@
 
 static const uint MaterialAuthoredSnow = 512u;
 #include "NativeSnowMaterial.hlsli"
-
-float NativeMaterialNoise(float3 p)
-{
-    // Continuous world-space detail; no screen-space derivatives or texture atlas.
-    return 0.5f + 0.5f * sin(dot(p, float3(1.37f, 2.11f, 0.83f)) +
-        sin(dot(p, float3(-0.74f, 1.21f, 1.63f))));
-}
+#include "Common/NativeWaterWaves.hlsli"
 
 float3 NativeProceduralNormal(float3 normal, float3 gradient)
 {
@@ -245,11 +239,6 @@ void ApplyNativeWinter(inout MaterialSample m, NativeGeometrySurface s, PrimaryP
     }
 }
 
-float2 NativeWaveSlope(float2 p, float2 direction, float frequency, float amplitude, float phase)
-{
-    return direction * (amplitude * frequency * cos(dot(p, direction) * frequency + phase));
-}
-
 // A cell contains 64x64 flow vectors. Decode each vector before filtering
 // so opposing currents cannot cancel or make the UV footprint collapse.
 // World Y grows north while DDS rows grow south.
@@ -325,11 +314,7 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     const float t = FlowGrid.w;
     const bool objectUV = (s.materialFeatures & 8u) != 0u && (s.materialFeatures & 2u) == 0u &&
         dot(tangent, tangent) > 0.5f && all(isfinite(meshUV));
-    const float fade = 1.0f - smoothstep(1000.0f, 9000.0f, distance);
-    float2 slope = NativeWaveSlope(p.xy, float2(0.8944f, 0.4472f), 0.018f, 1.35f, t) +
-        NativeWaveSlope(p.xy, float2(-0.3162f, 0.9487f), 0.043f, 0.65f, -2.0f * t);
-    slope += fade * (NativeWaveSlope(p.xy, float2(0.6f, -0.8f), 0.16f, 0.14f, 3.0f * t) +
-        NativeWaveSlope(p.xy, float2(-0.8f, -0.6f), 0.31f, 0.045f, -4.0f * t));
+    NATIVE_WATER_SLOPES(p.xy, distance, t, fade, slope);
     // Sample authored normals in world space so the animation stays continuous
     // across cell boundaries and meshes without UV streams.
     const uint3 maps = uint3(s.normalIndex, s.propertiesIndex, s.featureIndex);

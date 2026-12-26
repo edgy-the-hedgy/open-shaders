@@ -44,13 +44,13 @@ namespace DX12Native
 			float reach, nearExclusionRadius;
 			uint32_t characterCasters, useWorldClusters;
 			float4 dynamicBoundsMin, dynamicBoundsMax;
-			uint32_t staticValidationPhase, reservedShadowPolicy;
+			uint32_t staticValidationPhase, shareReceiver;
 			uint32_t diagnosticStride, diagnosticLight, staticGeometryMask, guideEnabled;
 			float softness;
 		};
 		static_assert(sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 		static_assert(offsetof(Constants, dynamicBoundsMin) == 176 && offsetof(Constants, staticValidationPhase) == 208 &&
-					  offsetof(Constants, reservedShadowPolicy) == 212 && offsetof(Constants, diagnosticStride) == 216 &&
+					  offsetof(Constants, shareReceiver) == 212 && offsetof(Constants, diagnosticStride) == 216 &&
 					  offsetof(Constants, staticGeometryMask) == 224 && offsetof(Constants, softness) == 232);
 		winrt::com_ptr<ID3D12Resource> UploadBuffer(ID3D12Device* device, UINT64 bytes, const wchar_t* name = nullptr)
 		{
@@ -655,7 +655,7 @@ namespace DX12Native
 	};
 
 	void ShadowMaskTrace::Prepare(const GraphicsBackend& requested, uint32_t width, uint32_t height,
-		std::shared_ptr<const NativeLLF::Frame> inventory, uint32_t)
+		std::shared_ptr<const NativeLLF::Frame> inventory, bool shareReceiver)
 	{
 		try {
 			const auto scheduler = DX12::GetTaskScheduler();
@@ -683,7 +683,7 @@ namespace DX12Native
 			const auto finished = completion->GetCompletedValue();
 			if (finished == UINT64_MAX)
 				return;
-			const auto capacity = ShadowVisibilityCapacity(InputPreparation::Count(*inventory));
+			const auto capacity = ShadowVisibilityLayers(InputPreparation::Count(*inventory), shareReceiver);
 			const auto idle = [finished](const auto& slot) { return !slot || (slot.use_count() == 1 && slot->readyValue <= finished); };
 			if (std::ranges::any_of(slots, [&](const auto& slot) {
 					return slot && idle(slot) && slot->width == width && slot->height == height && slot->lightVisibilityCapacity == capacity;
@@ -943,7 +943,8 @@ namespace DX12Native
 					}
 				}
 			}
-			slot->characters.reset();
+			if (slot->frame != frame || slot->lightVisibilityCapacity == ShadowVisibilityCapacity(slot->visibilityLightCount))
+				slot->characters.reset();
 			slot->clusterOwner.reset();
 			slot->inputOwner.reset();
 			slot->guideOwner.reset();
@@ -1051,7 +1052,7 @@ namespace DX12Native
 			params.controls.reach, params.controls.nearExclusionRadius, slot->characters ? 1u : 0u, useClusters ? 1u : 0u,
 			{ bounds.lower[0], bounds.lower[1], bounds.lower[2], bounds.lower[3] },
 			{ bounds.upper[0], bounds.upper[1], bounds.upper[2], bounds.upper[3] },
-			params.frame & 15u, 1u,
+			params.frame & 15u, params.controls.shareReceiver ? 1u : 0u,
 			slot->diagnosticStride, slot->diagnosticLight, slot->diagnosticGeometryMask, useGuides ? 1u : 0u, params.controls.softness
 		};
 		Util::WriteNativeUpload(slot->cameraUpload.get(), &camera, sizeof(camera));
@@ -1257,7 +1258,7 @@ namespace DX12Native
 			if (!width || !height)
 				return ReportSkipped(Outcome::ViewportMismatch);
 			const uint32_t lightCount = InputPreparation::Count(inventory);
-			const uint32_t lightCapacity = ShadowVisibilityCapacity(lightCount);
+			const uint32_t lightCapacity = ShadowVisibilityLayers(lightCount, controls.shareReceiver);
 			auto inputs = SelectInputs(requested, inventoryOwner);
 			std::shared_ptr<StaticGuideCache::Selection> guides;
 			try {

@@ -17,6 +17,7 @@
 #include "DX12TaskScheduler.h"
 #include "Globals.h"
 #include "GraphicsBackend.h"
+#include "IlluminationMaterials.h"
 #include "State.h"
 #include "Utils/ActiveClusteredLighting.h"
 #include "Utils/DevBenchUx.h"
@@ -32,7 +33,7 @@
 
 namespace
 {
-	LUID ProbeEngineAdapter()
+	LUID ProbeEngineAdapter(const DX12Native::RendererExecutionPolicy& policy)
 	{
 		winrt::com_ptr<IDXGIFactory1> factory;
 		DX::ThrowIfFailed(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())));
@@ -46,10 +47,16 @@ namespace
 		DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options)));
 		if (options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1)
 			throw std::runtime_error("the game's adapter has no DXR tier 1.1");
-		for (const auto* name : { "BuildLightClusters.dxil", "BuildStaticLightGuide.dxil", "CharacterSkinning.dxil", "ShadowRTRawSlices.dxil", "ShadowRTSoftSlices.dxil" }) {
+		const auto requireShader = [](const char* name) {
 			std::error_code ec;
 			if (!std::filesystem::is_regular_file(Util::PathHelpers::GetShadersPath() / "DX12NativeScene" / name, ec))
 				throw std::runtime_error(std::format("missing native shader {}", name));
+		};
+		for (const auto* name : { "BuildLightClusters.dxil", "BuildStaticLightGuide.dxil", "CharacterSkinning.dxil", "ShadowRTRawSlices.dxil", "ShadowRTSoftSlices.dxil" })
+			requireShader(name);
+		if (policy.raytracedIllumination) {
+			requireShader("RaytracedIllumination.dxil");
+			requireShader("PrepareIllumination.hlsl");
 		}
 		GraphicsBackend::AdoptSharedDevice(std::move(device));
 		return desc.AdapterLuid;
@@ -117,8 +124,11 @@ bool DX12Control::SuppressesFeature(std::string_view feature) const
 
 const char* DX12Control::GetSettingsLockReason(std::string_view feature) const
 {
-	if (DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature))
+	if (DX12Native::SuppressesBaselineFeature(GetActiveMode(), feature)) {
+		if (GetExecutionPolicy().raytracedIllumination)
+			return T("menu.dx12.master.illumination_replaced", "Raytraced Illumination replaces this feature for the current session.");
 		return T("menu.dx12.master.baseline_suppressed", "Full Native disables this baseline feature for the current session.");
+	}
 	return Feature::GetSettingsLockReason(feature);
 }
 
@@ -159,22 +169,28 @@ void DX12Control::DrawModeSelector()
 	const char* modes[] = {
 		T("menu.dx12.master.mode_off", "Off"),
 		T("menu.dx12.master.mode_rt_shadows", "RT Shadows"),
+		T("menu.dx12.master.mode_raytraced_illumination", "Raytraced Illumination"),
 		T("menu.dx12.master.mode_full_native", "Full Native")
 	};
 	int selected = static_cast<int>(GetSelectedMode());
 	if (ImGui::Combo(T("menu.dx12.master.mode", "DX12 Mode"), &selected, modes, IM_ARRAYSIZE(modes))) {
 		const auto requested = static_cast<RendererMode>(selected);
-		const auto preferred = requested == RendererMode::Off ? GetPreferredMode() : requested;
+		const auto previous = GetPreferredMode();
+		const auto preferred = requested == RendererMode::Off ? previous : requested;
 		const json preferences{ { "General", { { "DX12 Mode", std::string(DX12Native::RendererModeName(preferred)) } } } };
+		// SetFeatureBootEnabled records the next shader cache's expected feature replacements.
+		SetPreferredMode(preferred);
 		if (globals::state->SetFeatureBootEnabled(GetShortName(), requested != RendererMode::Off, preferences)) {
-			SetPreferredMode(preferred);
 			globals::state->CheckSettingsChanged({ { "General", { { "DX12 Mode", true } } }, { "Disable at Boot", { { GetShortName(), true } } } });
-		}
+		} else
+			SetPreferredMode(previous);
 	}
 	ImGui::TextDisabled(T("menu.dx12.master.active_mode", "Current session: %s"), modes[static_cast<int>(GetActiveMode())]);
 	if (HasAnyPendingRestart())
 		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; the current renderer remains active until then."));
-	if (GetSelectedMode() == RendererMode::FullNative)
+	if (GetSelectedMode() == RendererMode::RaytracedIllumination)
+		ImGui::TextWrapped("%s", T("menu.dx12.master.illumination_summary", "Keeps DX11 rendering and PBR materials. Adds ray-traced shadows and indirect lighting, plus procedural water, ice and snow. Replaces Screen Space GI and Dynamic Cubemaps."));
+	else if (GetSelectedMode() == RendererMode::FullNative)
 		ImGui::TextWrapped("%s", T("menu.dx12.master.full_native_foundation", "Full Native keeps DX12, upscaling and optional HDR Display available. Other baseline features are disabled at startup."));
 }
 
@@ -269,20 +285,25 @@ void DX12Control::DrawSettings()
 
 std::vector<std::pair<std::string_view, std::string_view>> DX12Control::GetShaderDefineOptions()
 {
-	if (!GetExecutionPolicy().rasterLightDelivery)
+	const auto policy = GetExecutionPolicy();
+	if (!policy.rasterLightDelivery)
 		return {};
+	if (policy.raytracedIllumination)
+		return { { "NATIVE_LLF", "1" }, { DX12Native::kIlluminationDefine, "1" } };
 	return { { "NATIVE_LLF", "1" } };
 }
 
 std::vector<std::string_view> DX12Control::GetPixelOnlyShaderDefines()
 {
-	return { "NATIVE_LLF" };
+	return { "NATIVE_LLF", DX12Native::kIlluminationDefine };
 }
 
 std::string_view DX12Control::GetPixelShaderCacheSuffix(RE::BSShader::Type a_type)
 {
 	if (!loaded || !HasShaderDefine(a_type))
 		return {};
+	if (GetExecutionPolicy().raytracedIllumination)
+		return a_type == RE::BSShader::Type::Lighting ? "-NativeLLF-RTGI-Od" : "-NativeLLF-RTGI";
 	return a_type == RE::BSShader::Type::Lighting ? "-NativeLLF-Od" : "-NativeLLF";
 }
 
@@ -304,18 +325,19 @@ void DX12Control::LoadSettings(json& input)
 	if (current == SessionState::Stopped)
 		return;
 	if (current == SessionState::Inactive) {
-		probedAdapter = ProbeEngineAdapter();
+		const auto policy = DX12Native::RendererPolicy(GetPreferredMode());
+		probedAdapter = ProbeEngineAdapter(policy);
 		auto candidate = std::make_unique<Services>();
 		candidate->resources.LoadSettings(resources);
-		candidate->scene.LoadSettings(scene, GetPreferredMode() == DX12Native::RendererMode::RTShadows);
+		candidate->scene.LoadSettings(scene, policy.legacyShadows);
 		candidate->lighting.LoadSettings(native);
-		if (GetPreferredMode() == DX12Native::RendererMode::FullNative) {
+		if (policy.fullNative) {
 			candidate->composite = std::make_unique<NativeComposite::Composite>();
 			candidate->camera = std::make_unique<DX12Native::NativeCamera>();
 			candidate->textures = std::make_unique<NativeTextures::Catalog>();
 		}
-		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, GetPreferredMode() == DX12Native::RendererMode::FullNative));
-		if (DX12Native::RendererPolicy(GetPreferredMode()).rasterLightDelivery)
+		DX12::WorkloadBudget().Configure(DX12::BudgetForRenderer(settings.Budget, policy.fullNative));
+		if (policy.rasterLightDelivery)
 			ClusteredLighting::SelectNativeRenderer();
 		services = std::move(candidate);
 		modeBootSnapshot.LatchIfNeeded(modeSettings);
@@ -696,7 +718,11 @@ bool DX12Control::ShouldSkipRenderPass(const RE::BSRenderPass* pass)
 
 std::function<void()> DX12Control::OnRenderPassBegin(const RE::BSRenderPass* pass)
 {
-	return IsActive() ? Scene().OnRenderPassBegin(pass) : nullptr;
+	if (!IsActive())
+		return nullptr;
+	if (GetExecutionPolicy().raytracedIllumination)
+		DX12::UpdateIlluminationMaterial(pass);
+	return Scene().OnRenderPassBegin(pass);
 }
 
 void DX12Control::OnOpaqueRasterReady()

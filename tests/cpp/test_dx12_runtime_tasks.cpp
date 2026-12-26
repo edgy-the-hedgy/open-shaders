@@ -158,10 +158,16 @@ TEST_CASE("Renderer mode preserves the master gate and legacy RT Shadows default
 	CHECK(PreferredRendererMode("") == RendererMode::RTShadows);
 	CHECK(PreferredRendererMode("invalid") == RendererMode::RTShadows);
 	CHECK(PreferredRendererMode("off") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("rt_shadows") == RendererMode::RTShadows);
+	CHECK(PreferredRendererMode("full_native") == RendererMode::FullNative);
+	CHECK(PreferredRendererMode("raytraced_illumination") == RendererMode::RaytracedIllumination);
 	CHECK(PreferredRendererMode(RendererModeName(RendererMode::FullNative)) == RendererMode::FullNative);
+	CHECK(PreferredRendererMode(RendererModeName(RendererMode::RaytracedIllumination)) == RendererMode::RaytracedIllumination);
 	CHECK(ResolveRendererMode(false, RendererMode::RTShadows) == RendererMode::Off);
+	CHECK(ResolveRendererMode(false, RendererMode::RaytracedIllumination) == RendererMode::Off);
 	CHECK(ResolveRendererMode(false, RendererMode::FullNative) == RendererMode::Off);
 	CHECK(ResolveRendererMode(true, RendererMode::RTShadows) == RendererMode::RTShadows);
+	CHECK(ResolveRendererMode(true, RendererMode::RaytracedIllumination) == RendererMode::RaytracedIllumination);
 	CHECK(ResolveRendererMode(true, RendererMode::FullNative) == RendererMode::FullNative);
 }
 
@@ -183,34 +189,48 @@ TEST_CASE("Renderer execution policy isolates legacy shadow work", "[dx12][mode]
 	using namespace DX12Native;
 	const auto off = RendererPolicy(RendererMode::Off);
 	const auto shadows = RendererPolicy(RendererMode::RTShadows);
+	const auto illumination = RendererPolicy(RendererMode::RaytracedIllumination);
 	const auto full = RendererPolicy(RendererMode::FullNative);
 	CHECK_FALSE(off.nativeInfrastructure);
 	CHECK_FALSE(off.legacyShadows);
+	CHECK_FALSE(off.raytracedIllumination);
 	CHECK_FALSE(off.fullNative);
 	CHECK(shadows.nativeCamera);
 	CHECK(shadows.nativeGeometry);
 	CHECK(shadows.nativeLightSourcing);
 	CHECK(shadows.rasterLightDelivery);
 	CHECK(shadows.legacyShadows);
+	CHECK_FALSE(shadows.raytracedIllumination);
 	CHECK_FALSE(shadows.fullNative);
+	CHECK(illumination.nativeInfrastructure);
+	CHECK(illumination.nativeCamera);
+	CHECK(illumination.nativeGeometry);
+	CHECK(illumination.nativeLightSourcing);
+	CHECK(illumination.rasterLightDelivery);
+	CHECK(illumination.legacyShadows);
+	CHECK(illumination.raytracedIllumination);
+	CHECK_FALSE(illumination.fullNative);
 	CHECK(full.nativeCamera);
 	CHECK(full.nativeGeometry);
 	CHECK(full.nativeLightSourcing);
 	CHECK_FALSE(full.rasterLightDelivery);
 	CHECK_FALSE(full.legacyShadows);
+	CHECK_FALSE(full.raytracedIllumination);
 	CHECK(full.fullNative);
 }
 
-TEST_CASE("Full Native excludes baseline features without affecting other renderer modes", "[dx12][mode]")
+TEST_CASE("Only Raytraced Illumination and Full Native replace the baseline GI and cubemap passes", "[dx12][mode]")
 {
 	using namespace DX12Native;
-	for (const auto name : { "DX12", "Upscaling", "HDRDisplay", "TruePBR", "ReverseZ", "LightLimitFix", "DynamicCubemaps", "PostProcessing", "NewFeature" }) {
+	for (const std::string_view name : { "DX12", "Upscaling", "HDRDisplay", "TruePBR", "ReverseZ", "LightLimitFix", "ScreenSpaceGI", "DynamicCubemaps", "WaterEffects", "PostProcessing", "NewFeature" }) {
 		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::Off, name));
 		CHECK_FALSE(SuppressesBaselineFeature(RendererMode::RTShadows, name));
-		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (std::string_view(name) != "DX12" && std::string_view(name) != "Upscaling" && std::string_view(name) != "HDRDisplay"));
-		CHECK(RequiresUpscaling(RendererMode::FullNative, name) == (std::string_view(name) == "Upscaling"));
+		CHECK(SuppressesBaselineFeature(RendererMode::RaytracedIllumination, name) == (name == "ScreenSpaceGI" || name == "DynamicCubemaps"));
+		CHECK(SuppressesBaselineFeature(RendererMode::FullNative, name) == (name != "DX12" && name != "Upscaling" && name != "HDRDisplay"));
+		CHECK(RequiresUpscaling(RendererMode::FullNative, name) == (name == "Upscaling"));
 		CHECK_FALSE(RequiresUpscaling(RendererMode::Off, name));
 		CHECK_FALSE(RequiresUpscaling(RendererMode::RTShadows, name));
+		CHECK_FALSE(RequiresUpscaling(RendererMode::RaytracedIllumination, name));
 	}
 }
 
@@ -220,6 +240,10 @@ TEST_CASE("Renderer mode remains boot-latched when the next-boot choice changes"
 	RendererModeSettings settings;
 	Util::Settings::BootSnapshot<RendererModeSettings> boot{ kRendererRestartFields };
 	boot.LatchIfNeeded(settings);
+	settings.mode = RendererMode::RaytracedIllumination;
+	boot.LatchIfNeeded(settings);
+	CHECK_FALSE(RendererPolicy(boot.Boot(&RendererModeSettings::mode)).raytracedIllumination);
+	CHECK(boot.HasPendingChange(settings, &RendererModeSettings::mode));
 	settings.mode = RendererMode::FullNative;
 	boot.LatchIfNeeded(settings);
 	CHECK(boot.Boot(&RendererModeSettings::mode) == RendererMode::RTShadows);
@@ -519,15 +543,29 @@ TEST_CASE("Packed native visibility bounds array capacity", "[dx12][shadow]")
 	CHECK(ShadowVisibilityCount(4096u) == kMaxLightVisibilitySlots);
 	CHECK(kRayTracedFade == 0.5f);
 	CHECK(kNativeNearExclusionRadius == 16.0f);
-	CHECK(ShadowVisibilityCapacity(0u) == 0u);
-	CHECK(ShadowVisibilityCapacity(1u) == 2u);
 	CHECK(kSurfaceVisibilityBits == 2u);
 	CHECK(kSurfaceLightsPerWord == 16u);
-	CHECK(ShadowVisibilityCapacity(16u) == 2u);
-	CHECK(ShadowVisibilityCapacity(17u) == 2u);
-	CHECK(ShadowVisibilityCapacity(32u) == 2u);
-	CHECK(ShadowVisibilityCapacity(33u) == 3u);
-	CHECK(ShadowVisibilityCapacity(kMaxLightVisibilitySlots) == kMaxLightVisibilitySlots / kSurfaceLightsPerWord);
+	constexpr auto maxWords = kMaxLightVisibilitySlots / kSurfaceLightsPerWord;
+	constexpr struct
+	{
+		uint32_t lights;
+		uint32_t visibility;
+		uint32_t withReceiver;
+	} cases[]{
+		{ 0u, 0u, 0u },
+		{ 1u, 2u, 3u },
+		{ 16u, 2u, 3u },
+		{ 17u, 2u, 3u },
+		{ 32u, 2u, 3u },
+		{ 33u, 3u, 4u },
+		{ kMaxLightVisibilitySlots, maxWords, maxWords + 1u }
+	};
+	for (const auto& test : cases) {
+		CAPTURE(test.lights);
+		CHECK(ShadowVisibilityCapacity(test.lights) == test.visibility);
+		CHECK(ShadowVisibilityLayers(test.lights, false) == test.visibility);
+		CHECK(ShadowVisibilityLayers(test.lights, true) == test.withReceiver);
+	}
 }
 
 namespace

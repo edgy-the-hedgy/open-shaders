@@ -24,6 +24,11 @@ namespace DX12Native
 		const uint words = (count + kSurfaceLightsPerWord - 1u) / kSurfaceLightsPerWord;
 		return words == 1u ? 2u : words;
 	}
+
+	NATIVE_POLICY_FUNC uint ShadowVisibilityLayers(uint count, bool shareReceiver)
+	{
+		return ShadowVisibilityCapacity(count) + (shareReceiver && count ? 1u : 0u);
+	}
 #ifdef __cplusplus
 }
 #endif

@@ -812,6 +812,32 @@ FlowmapData GetFlowmapDataWorldSpace(FlowmapData textureSpaceData)
 
 #			if defined(DYNAMIC_CUBEMAPS)
 #				include "DynamicCubemaps/DynamicCubemaps.hlsli"
+#			elif defined(RAYTRACED_ILLUMINATION)
+#				include "Common/NativeWaterWaves.hlsli"
+#				include "Common/RaytracedIllumination.hlsli"
+Texture2D<float4> WaterReflectionRadiance : register(t30);
+
+float4 ResolveWaterRadiance(uint2 pixel, float waterHeight)
+{
+	const float halfRelativePrecision = 1.0f / 1024.0f;
+	const float minimumPlaneTolerance = 1.0f;
+	const float tolerance = max(minimumPlaneTolerance, abs(waterHeight) * halfRelativePrecision);
+	const float2 origin = float2(pixel) / kIlluminationScale;
+	const uint2 center = pixel / kIlluminationScale;
+	const float2 blend = frac(origin);
+	float4 radiance = 0.0f;
+	[unroll] for (uint y = 0; y < 2; ++y) {
+		[unroll] for (uint x = 0; x < 2; ++x) {
+			const uint2 offset = uint2(x, y);
+			const float4 reflected = WaterReflectionRadiance.Load(int3(center + offset, 0));
+			if (reflected.w != 0.0f && all(isfinite(reflected)) && abs(waterHeight - reflected.w) <= tolerance) {
+				const float2 weight = lerp(1.0f - blend, blend, float2(offset));
+				radiance += float4(reflected.rgb, 1.0f) * weight.x * weight.y;
+			}
+		}
+	}
+	return radiance;
+}
 #			endif
 
 #			if defined(WETNESS_EFFECTS)
@@ -930,6 +956,12 @@ WaterNormalData GetWaterNormal(PS_INPUT input, float distanceFactor, float norma
 		normalize(float3(0, 0, 1) + normalsAmplitude.xxx * normals1);
 #			endif
 
+#			if defined(RAYTRACED_ILLUMINATION) && !defined(DYNAMIC_CUBEMAPS)
+	const float2 worldXY = input.WPosition.xy + FrameBuffer::CameraPosAdjust[eyeIndex].xy;
+	const float3 waveNormal = NativeWaterNormal(worldXY, length(input.WPosition.xyz), SharedData::Timer);
+	finalNormal = normalize(ReorientNormal(waveNormal, finalNormal));
+#			endif
+
 #			if defined(WADING_RT) || defined(WADING)
 #				if defined(WADING_RT)
 	const bool isWading = Permutation::PixelShaderDescriptor & Permutation::WaterFlags::Wading;
@@ -1001,6 +1033,14 @@ WaterNormalData GetWaterNormal(PS_INPUT input, float distanceFactor, float norma
 
 float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection, float distanceFactor, float skylightingSpecular)
 {
+#			if defined(RAYTRACED_ILLUMINATION) && !defined(DYNAMIC_CUBEMAPS) && !defined(UNDERWATER)
+	const uint worldMask = Permutation::ExtraFlags::InWorld | Permutation::ExtraFlags::InReflection;
+	if ((Permutation::ExtraShaderDescriptor & worldMask) == Permutation::ExtraFlags::InWorld) {
+		const float4 reflected = ResolveWaterRadiance(uint2(input.HPosition.xy), input.WPosition.z);
+		if (reflected.w > 0.0f)
+			return Color::IrradianceToGamma(max(0.0f, reflected.rgb / reflected.w)) * SharedData::csUtilitySettings.waterReflectionAmount;
+	}
+#			endif
 #			if !defined(DYNAMIC_CUBEMAPS)
 	if (!(Permutation::PixelShaderDescriptor & Permutation::WaterFlags::Reflections))
 		return ReflectionColor.xyz * VarAmounts.y * SharedData::csUtilitySettings.waterReflectionAmount;

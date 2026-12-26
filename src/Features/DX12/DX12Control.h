@@ -73,6 +73,8 @@ struct DX12Control final : OverlayFeature
 	DX12Native::RendererMode GetActiveMode() const;
 	DX12Native::RendererExecutionPolicy GetExecutionPolicy() const { return DX12Native::RendererPolicy(GetActiveMode()); }
 	bool ExecutesLegacyShadows() const { return IsActive() && GetExecutionPolicy().legacyShadows; }
+	/** @brief Reports whether the DX11 renderer can submit DXR illumination work. */
+	bool ExecutesRaytracedIllumination() const { return IsActive() && GetExecutionPolicy().raytracedIllumination; }
 	/** @brief Baseline features excluded from this session before their initialization. */
 	bool SuppressesFeature(std::string_view feature) const;
 	/** @brief Returns the features this controller replaces while active. */

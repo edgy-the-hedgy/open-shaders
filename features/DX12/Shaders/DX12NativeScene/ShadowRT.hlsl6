@@ -26,7 +26,7 @@ cbuffer ShadowInputs : register(b0)
 	float4 DynamicBoundsMin;
 	float4 DynamicBoundsMax;
 	uint StaticValidationPhase;
-	uint ReservedShadowPolicy;
+	uint ShareReceiver;
 	uint DiagnosticStride;
 	uint DiagnosticLight;
 	uint StaticGeometryMask;
@@ -439,7 +439,12 @@ uint SoftOcclusion(bool occluded, uint lane, uint lightIndex, uint2 surface, boo
 		BuildTileLightMask(lane, valid, world);
 	if (any(packed >= Size))
 		return;
-	const uint outputWords = max(2u, (LightCount + kSurfaceLightsPerWord - 1u) / kSurfaceLightsPerWord);
+	const uint outputWords = ShadowVisibilityCapacity(LightCount);
+	if (ShareReceiver != 0u) {
+		const float3 eye = mul(InverseView, float4(0, 0, 0, 1)).xyz;
+		const float radialDepth = valid ? length(world - PositionAdjust.xyz - eye) : 0.0f;
+		LightMask[uint3(packed, outputWords)] = asuint(dynamicReceiver ? -radialDepth : radialDepth);
+	}
 	if (!valid) {
 		[loop] for (uint word = 0u; word < outputWords; ++word)
 			LightMask[uint3(packed, word)] = 0u;

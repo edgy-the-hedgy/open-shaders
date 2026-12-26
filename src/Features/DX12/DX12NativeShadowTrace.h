@@ -31,6 +31,7 @@ namespace DX12Native
 	{
 		uint32_t viewportWidth = 0, viewportHeight = 0;
 		bool captureDebugLights = false;
+		bool shareReceiver = false;
 		uint32_t debugPreparedCount = 0;
 		float reach = 0.0f;
 		float nearExclusionRadius = kNativeNearExclusionRadius;
@@ -131,7 +132,7 @@ namespace DX12Native
 		void BeginFrame(uint32_t frame);
 		/** @brief Prepares immutable pipeline state on the native CPU executor. */
 		void Prepare(const GraphicsBackend& requested, uint32_t width = 0, uint32_t height = 0,
-			std::shared_ptr<const NativeLLF::Frame> inventory = {}, uint32_t frame = 0);
+			std::shared_ptr<const NativeLLF::Frame> inventory = {}, bool shareReceiver = false);
 		/** @brief Prepares static visibility guides for the current scene and inventory. */
 		void PrewarmStaticGuides(const GraphicsBackend&, std::shared_ptr<const TopLevel>, std::shared_ptr<const NativeLLF::Frame>, uint32_t frame, const ShadowTraceControls&);
 		/** @brief Reports whether a visibility offer exists for a frame. */

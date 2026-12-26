@@ -3,6 +3,7 @@
 #include "../../../package/Shaders/Common/NativeShadowRT.hlsli"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string_view>
 
@@ -14,14 +15,20 @@ namespace DX12Native
 	{
 		Off,
 		RTShadows,
+		RaytracedIllumination,
 		FullNative
 	};
+
+	inline constexpr char kIlluminationDefine[] = "RAYTRACED_ILLUMINATION";
+	inline constexpr std::array<std::string_view, 2> kIlluminationReplacements{ "ScreenSpaceGI", "DynamicCubemaps" };
 
 	constexpr std::string_view RendererModeName(RendererMode mode)
 	{
 		switch (mode) {
 		case RendererMode::Off:
 			return "off";
+		case RendererMode::RaytracedIllumination:
+			return "raytraced_illumination";
 		case RendererMode::FullNative:
 			return "full_native";
 		default:
@@ -31,7 +38,10 @@ namespace DX12Native
 
 	constexpr RendererMode PreferredRendererMode(std::string_view name)
 	{
-		return name == RendererModeName(RendererMode::FullNative) ? RendererMode::FullNative : RendererMode::RTShadows;
+		for (auto mode : { RendererMode::RaytracedIllumination, RendererMode::FullNative })
+			if (name == RendererModeName(mode))
+				return mode;
+		return RendererMode::RTShadows;
 	}
 
 	constexpr RendererMode ResolveRendererMode(bool enabled, RendererMode preference)
@@ -41,6 +51,8 @@ namespace DX12Native
 
 	constexpr bool SuppressesBaselineFeature(RendererMode mode, std::string_view feature)
 	{
+		if (mode == RendererMode::RaytracedIllumination)
+			return std::ranges::contains(kIlluminationReplacements, feature);
 		// HDR Display owns monitor settings and the engine's floating-point menu
 		// input. It stays optional. The native presentation queue encodes HDR10.
 		return mode == RendererMode::FullNative && feature != "DX12" && feature != "Upscaling" && feature != "HDRDisplay";
@@ -59,14 +71,16 @@ namespace DX12Native
 		bool nativeLightSourcing;
 		bool rasterLightDelivery;
 		bool legacyShadows;
+		bool raytracedIllumination;
 		bool fullNative;
 	};
 
 	constexpr RendererExecutionPolicy RendererPolicy(RendererMode mode)
 	{
 		const bool native = mode != RendererMode::Off;
-		const bool raster = mode == RendererMode::RTShadows;
-		return { native, native, native, native, raster, raster, mode == RendererMode::FullNative };
+		const bool illumination = mode == RendererMode::RaytracedIllumination;
+		const bool raster = mode == RendererMode::RTShadows || illumination;
+		return { native, native, native, native, raster, raster, illumination, mode == RendererMode::FullNative };
 	}
 
 	struct RendererModeSettings

@@ -41,6 +41,14 @@ if(NATIVE_SHADOW_DXC)
                 ${_shadow_contracts}
                 "${_native_source_dir}/ShadowRT.hlsl6"
             )
+        elseif(_name STREQUAL "RaytracedIllumination")
+            set(_contracts
+                "${_native_common_dir}/RaytracedIllumination.hlsli"
+                "${_native_common_dir}/NativeRayVisibility.hlsli"
+                "${_native_common_dir}/NativeGeometryMasks.hlsli"
+                "${_native_common_dir}/Random.hlsli"
+                "${_native_common_dir}/Math.hlsli"
+            )
         elseif(_name STREQUAL "CharacterSkinningNative")
             set(_source_name "CharacterSkinning")
             set(_defines -D NATIVE_POSED_ATTRIBUTES=1)
@@ -82,6 +90,7 @@ if(NATIVE_SHADOW_DXC)
                 "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders/WetnessEffects/optimized-ggx.hlsli"
                 "${_native_common_dir}/Game.hlsli"
                 "${_native_source_dir}/NativeSnowMaterial.hlsli"
+                "${_native_common_dir}/NativeWaterWaves.hlsli"
                 "${_native_source_dir}/NativeSkin.hlsli"
                 "${_native_common_dir}/SkinWetness.hlsli"
                 "${_native_common_dir}/Random.hlsli"

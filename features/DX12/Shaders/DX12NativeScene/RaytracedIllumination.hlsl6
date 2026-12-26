@@ -1,0 +1,135 @@
+#include "Common/Math.hlsli"
+#include "Common/NativeRayVisibility.hlsli"
+#include "Common/RaytracedIllumination.hlsli"
+
+RaytracingAccelerationStructure Scene : register(t0);
+RaytracingAccelerationStructure MovingScene : register(t1);
+Texture2DArray<float4> Receivers : register(t2);
+Texture2DArray<uint> RadianceCache : register(t3);
+RWTexture2D<float4> Diffuse : register(u0);
+RWTexture2D<float4> Specular : register(u1);
+RWTexture2D<float4> Water : register(u2);
+
+cbuffer IlluminationInputs : register(b0)
+{
+	row_major float4x4 ViewProjection;
+	row_major float4x4 InverseViewProjection;
+	float4 CameraAdjust;
+	float4 Eye;
+	float4 MovingMin;
+	float4 MovingMax;
+	uint2 Size;
+	uint Stamp;
+	uint HasMoving;
+};
+
+static const float kBounceReach = 8192.0f;
+static const float kOcclusionReach = 160.0f;
+static const uint kCacheLifetime = 12u;
+static const float kDepthTolerance = 0.006f;
+static const float kDepthFloor = 2.0f;
+
+float Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask)
+{
+	RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+	query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+	while (query.Proceed()) {}
+	return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax;
+}
+
+float4 HitRadiance(float3 world, bool moving)
+{
+	const float3 position = world - CameraAdjust.xyz;
+	const float4 clip = mul(ViewProjection, float4(position, 1));
+	if (clip.w > EPSILON_PROJECTION_DIVISION) {
+		const float2 uv = clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
+		if (all(uv >= 0) && all(uv < 1)) {
+			const uint2 pixel = uint2(uv * Size) / kIlluminationScale;
+			const float4 sampleValue = Receivers[uint3(pixel, RaytracedIllumination::kRadiance)];
+			const float distanceToEye = length(position - Eye.xyz);
+			if (sampleValue.a > 0 && abs(sampleValue.a - distanceToEye) < max(kDepthFloor, distanceToEye * kDepthTolerance))
+				return float4(sampleValue.rgb, 1);
+		}
+	}
+	if (!moving) {
+		const uint key = RaytracedIllumination::CacheKey(world);
+		const uint2 pixel = RaytracedIllumination::CachePixel(key);
+		const uint last = RadianceCache[uint3(pixel, 0)];
+		if (last && Stamp - last <= kCacheLifetime && RadianceCache[uint3(pixel, 1)] == key) {
+			const uint rg = RadianceCache[uint3(pixel, 2)];
+			const uint b = RadianceCache[uint3(pixel, 3)];
+			return float4(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b), 1);
+		}
+	}
+	return 0;
+}
+
+float4 TraceBounce(float3 position, float3 normal, float3 direction, out float distanceToHit)
+{
+	RayDesc ray;
+	ray.Origin = CameraAdjust.xyz + position + normal * kNativeRayMinDistance;
+	ray.Direction = direction;
+	ray.TMin = kNativeRayMinDistance;
+	ray.TMax = kBounceReach;
+	ray.TMax = Closest(Scene, ray, kStaticReceivers | kStaticCasters);
+	const float rigid = ray.TMax;
+	if (HasMoving && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
+		ray.TMax = Closest(MovingScene, ray, kDynamicReceiver | kDynamicCaster);
+	distanceToHit = ray.TMax;
+	if (distanceToHit >= kBounceReach)
+		return 0;
+	return HitRadiance(ray.Origin + direction * distanceToHit, distanceToHit < rigid);
+}
+
+float3 DiffuseDirection(float3 normal, uint2 pixel)
+{
+	const float2 samplePoint = float2(Random::InterleavedGradientNoise(pixel), Random::InterleavedGradientNoise(pixel.yx + 1u));
+	const float z = 2.0f * samplePoint.x - 1.0f;
+	const float phi = Math::TAU * samplePoint.y;
+	const float3 sphere = float3(float2(cos(phi), sin(phi)) * sqrt(saturate(1.0f - z * z)), z);
+	const float3 direction = normal + sphere;
+	return dot(direction, direction) > EPSILON_LENGTH_SQ_DEGENERATE ? normalize(direction) : normal;
+}
+
+[numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	const uint2 pixel = id.xy * kIlluminationScale;
+	if (any(pixel >= Size))
+		return;
+
+	float4 diffuse = 0, specular = 0, water = 0;
+	const float4 plane = Receivers[uint3(id.xy, RaytracedIllumination::kWater)];
+	const float distanceToEye = Receivers[uint3(id.xy, RaytracedIllumination::kRadiance)].a + plane.z;
+	const float2 clip = (float2(pixel) + 0.5f) / Size * float2(2, -2) + float2(-1, 1);
+	const float4 mid = mul(InverseViewProjection, float4(clip, 0.5f, 1));
+	if (distanceToEye > 0 && abs(mid.w) > EPSILON_DIVISION_FINE) {
+		const float3 incident = normalize(mid.xyz / mid.w - Eye.xyz);
+		const float3 position = Eye.xyz + incident * distanceToEye;
+		const float4 surface = Receivers[uint3(id.xy, RaytracedIllumination::kSurface)];
+		const float3 normal = normalize(surface.xyz);
+		const float3 bounce = DiffuseDirection(normal, id.xy);
+		float hit;
+		diffuse.rgb = TraceBounce(position, normal, bounce, hit).rgb;
+		diffuse.a = saturate(1.0f - hit / kOcclusionReach);
+		if (surface.a >= 0) {
+			const float roughness = 1.0f - surface.a;
+			const float3 reflection = reflect(incident, normal);
+			const float3 ray = lerp(reflection, bounce, roughness * roughness);
+			if (dot(normal, ray) > EPSILON_DOT_CLAMP)
+				specular = TraceBounce(position, normal, normalize(ray), hit);
+		}
+		if (plane.w != 0 && incident.z < -EPSILON_DIVISION) {
+			const float3 waterPosition = Eye.xyz + incident * ((plane.w - Eye.z) / incident.z);
+			const float3 n = float3(plane.xy, sqrt(saturate(1.0f - dot(plane.xy, plane.xy))));
+			const float3 direction = reflect(incident, n);
+			if (direction.z > 0) {
+				water = TraceBounce(waterPosition, n, direction, hit);
+				water.a *= plane.w;
+			}
+		}
+	}
+	Diffuse[id.xy] = diffuse;
+	Specular[id.xy] = specular;
+	Water[id.xy] = water;
+}

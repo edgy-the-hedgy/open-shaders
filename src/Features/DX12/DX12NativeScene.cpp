@@ -1784,6 +1784,8 @@ void DX12NativeScene::PreShadowMaps()
 {
 	if (!runtime)
 		return;
+	if (globals::features::dx12Control.ExecutesRaytracedIllumination())
+		DX12Native::IlluminationOutputs{}.BindWater();
 	ZoneScopedN("NativeLLF::PreShadowMapsBoundary");
 	if (!globals::game::isVR && globals::features::dx12Control.UsesNativeLLF())
 		renderOwnerThread.store(GetCurrentThreadId(), std::memory_order_release);
@@ -1807,7 +1809,7 @@ void DX12NativeScene::PrewarmShadowResources(uint32_t frame, uint32_t scope)
 	const auto inventory = NativeLLF::Get().GetLatest();
 	runtime->shadows->Prepare(*shadowBackend, std::isfinite(viewport.x) && viewport.x > 0.0f ? uint32_t(viewport.x) : 0u,
 		std::isfinite(viewport.y) && viewport.y > 0.0f ? uint32_t(viewport.y) : 0u,
-		inventory && inventory->scope == scope ? inventory : nullptr, frame);
+		inventory && inventory->scope == scope ? inventory : nullptr, globals::features::dx12Control.ExecutesRaytracedIllumination());
 	if (inventory && inventory->scope == scope) {
 		const auto controls = ShadowControls(inventory->rtShadowsOverdrive);
 		runtime->shadows->PrewarmStaticGuides(*shadowBackend, runtime->acceleration.GetScene(), inventory, frame, controls);
@@ -1928,6 +1930,32 @@ void DX12NativeScene::OnOpaqueRasterReady()
 	}
 }
 
+DX12Native::IlluminationPass* DX12NativeScene::SubmitIllumination(DX12Native::IlluminationInputs inputs)
+{
+	if (!IsNativeFrameReady() || !IsWorldCameraContext() || !shadowBackend || !backend)
+		return nullptr;
+	const auto frame = globals::game::graphicsState->GetFrameCount();
+	const auto scope = nativeSceneScope.load(std::memory_order_acquire);
+	const auto viewport = Util::ConvertToDynamic(globals::state->screenSize);
+	const bool reuse = boundCurrent && boundCurrent->frame == frame && boundCurrent->scene &&
+	                   boundCurrent->lightVisibilityCapacity == DX12Native::ShadowVisibilityLayers(boundCurrent->visibilityLightCount, true) &&
+	                   boundCurrent->scene->scope == scope && float(boundCurrent->width) == std::floor(viewport.x) &&
+	                   float(boundCurrent->height) == std::floor(viewport.y);
+	auto scene = reuse ? boundCurrent->scene : GetPublishedScene();
+	if (!scene || !scene->acceleration || !scope || scene->scope != scope)
+		return nullptr;
+	std::shared_ptr<const DX12Native::CharacterCasterFrame> moving;
+	if (reuse) {
+		inputs.shadowVisibility = boundCurrent->lightVisibility->srv;
+		moving = boundCurrent->characters;
+	} else if (characterCasters) {
+		characterCasters->Publish(*backend, frame, scope, DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
+		moving = characterCasters->Get(frame, scope);
+	}
+	TracyPlot("DX12.Illumination.SharedReceiver", int64_t(reuse));
+	return illumination.Submit(*shadowBackend, inputs, std::move(scene), std::move(moving)) ? &illumination : nullptr;
+}
+
 void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 {
 	if (!runtime || globals::game::isVR || !globals::features::dx12Control.ExecutesLegacyShadows())
@@ -1992,6 +2020,7 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	controls.viewportWidth = viewportWidth;
 	controls.viewportHeight = viewportHeight;
 	controls.captureDebugLights = WantsLightPreview();
+	controls.shareReceiver = globals::features::dx12Control.ExecutesRaytracedIllumination();
 	controls.debugPreparedCount = nativeFrame->preparedShadowCount;
 	controls.diagnosticLight = shadowDiagnosticLight.load(std::memory_order_relaxed);
 	controls.diagnosticGeometryMask = (filter == 0 ? 0xffu : filter) | (developer && shadowDiagnosticReceiverOnly.load(std::memory_order_relaxed) ? 0x100u : 0u);
@@ -2321,6 +2350,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 void DX12NativeScene::ResetNativeFrameState()
 {
 	primaryVisibility.Reset();
+	illumination.Reset();
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;
 	nativeWinterScope = 0;
@@ -2442,6 +2472,7 @@ json DX12NativeScene::GetStatus() const
 	json status = { { "active", globals::features::dx12Control.IsActive() },
 		{ "clusters", runtime->shadows ? NativeLLF::GetRenderer().GetClusterStatus() : json::object() },
 		{ "legacyShadowRuntime", runtime->shadows.has_value() },
+		{ "raytracedIllumination", globals::features::dx12Control.ExecutesRaytracedIllumination() },
 		{ "nativeFrameReady", IsNativeFrameReady() },
 		{ "perLightVisibility", globals::features::dx12Control.ExecutesLegacyShadows() } };
 	if (globals::features::dx12Control.GetExecutionPolicy().fullNative) {

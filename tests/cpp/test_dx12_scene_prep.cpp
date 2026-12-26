@@ -1,4 +1,5 @@
 #include "Features/DX12/DX12MeshKey.h"
+#include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/ReferencePlacement.h"
 #include "Features/DX12/ScenePrepMath.h"
@@ -19,6 +20,20 @@
 #include <vector>
 
 using Catch::Approx;
+
+TEST_CASE("Illumination distinguishes winter textures from unrelated item names", "[dx12][scene-prep]")
+{
+	using DX12::IlluminationSurface;
+	CHECK(IlluminationSurface(R"(Textures\Landscape\Glaciers\Wall01.dds)") == DX12::kIlluminationIce);
+	CHECK(IlluminationSurface("textures/landscape/ICE01.dds") == DX12::kIlluminationIce);
+	CHECK(IlluminationSurface("textures/Dungeons/IceCaves/Wall.dds") == DX12::kIlluminationIce);
+	CHECK(IlluminationSurface("landscape/Snow01.dds") == DX12::kIlluminationSnow);
+	CHECK(IlluminationSurface("snow/banks.dds") == DX12::kIlluminationSnow);
+	CHECK(IlluminationSurface("textures/armor/iceplate.dds") == 0);
+	CHECK(IlluminationSurface("textures/plants/snowberries.dds") == 0);
+	CHECK(IlluminationSurface("textures/landscape/rock.dds") == 0);
+	CHECK(IlluminationSurface("") == 0);
+}
 
 TEST_CASE("Preparation bounds retain unknown coverage and honor tile edges", "[dx12][scene-prep]")
 {

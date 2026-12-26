@@ -8,6 +8,7 @@
 #include "NativeLightPublication.h"
 #include "NativeCamera.h"
 #include "NativePrimaryVisibility.h"
+#include "RaytracedIllumination.h"
 #include "../NativeRays/SamplingPolicy.h"
 #include "../NativeRays/RadianceCachePolicy.h"
 
@@ -88,6 +89,10 @@ struct DX12NativeScene final
 	static void SaveSettings(json& output, const DX12NativeScene* instance);
 	/** @brief Dispatches visibility after opaque rendering. */
 	void OnOpaqueRasterReady();
+	/** @brief Start illumination from the current opaque buffers and the shadow pass's receiver. */
+	DX12Native::IlluminationPass* SubmitIllumination(DX12Native::IlluminationInputs inputs);
+	/** @brief Drop cached raster and ray programs on a shader reload. */
+	void ResetIllumination() { illumination.Reset(); }
 	/** @brief Installs post-load camera hooks. */
 	void PostPostLoad();
 	/** @brief Prewarms native resources when frame jitter is ready. */
@@ -126,6 +131,7 @@ private:
 	void ResetNativeFrameState();
 	std::optional<GraphicsBackend> backend, shadowBackend;
 	DX12Native::PrimaryVisibility primaryVisibility;
+	DX12Native::IlluminationPass illumination;
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
 	NativeRays::SkyDomeCache skyDomeCache;

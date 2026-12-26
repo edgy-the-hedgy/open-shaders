@@ -1,10 +1,13 @@
 #ifndef NATIVE_SNOW_MATERIAL_HLSLI
 #define NATIVE_SNOW_MATERIAL_HLSLI
 
-// Pure DX12/HLSL6 material evaluation. Coverage is supplied by the caller,
-// never derived from noise, a material permutation, or the surface slope.
-// Coordinates and footprint must be in the same stable material space.
-// No resource declarations, texture samples, frame seeds or ray queries.
+// Both raster and ray hits supply coverage, position and a footprint in the same stable world space.
+
+float NativeMaterialNoise(float3 p)
+{
+    return 0.5f + 0.5f * sin(dot(p, float3(1.37f, 2.11f, 0.83f)) +
+        sin(dot(p, float3(-0.74f, 1.21f, 1.63f))));
+}
 
 static const float NativeSnowIOR = 1.31;
 static const float NativeSnowF0 = ((NativeSnowIOR-1.0)/(NativeSnowIOR+1.0)) *
