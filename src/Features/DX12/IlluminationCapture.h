@@ -1,0 +1,119 @@
+#pragma once
+
+#include "Utils/ContentHash.h"
+#include <DirectXPackedVector.h>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace DX12
+{
+	/** @brief Packs UVs in the format consumed by both posed and rigid hit records. */
+	[[nodiscard]] inline uint32_t PackHitUV(float2 uv)
+	{
+		using DirectX::PackedVector::XMConvertFloatToHalf;
+		if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
+			return 0;
+		constexpr float kMaxHalf = 65504.0f;
+		return XMConvertFloatToHalf(std::clamp(uv.x, -kMaxHalf, kMaxHalf)) |
+		       (uint32_t(XMConvertFloatToHalf(std::clamp(uv.y, -kMaxHalf, kMaxHalf))) << 16);
+	}
+
+	/** @brief One diffuse material range in the exact primitive order of a shadow BLAS. */
+	struct IlluminationPart
+	{
+		uint32_t firstTriangle = 0;
+		std::string path;
+		float3 tint{ 1, 1, 1 }, emission{};
+		uint32_t flags = 0;
+		bool hasUV = false;
+	};
+
+	/** @brief Secondary-hit data kept independently of the Full Native attribute stream. */
+	struct IlluminationCapture
+	{
+		std::vector<uint32_t> packedUVs;
+		std::vector<IlluminationPart> parts;
+		uint64_t uvKey = 0;
+
+		/** @brief Distinguishes UV variants sharing identical positions and indices. */
+		[[nodiscard]] static uint64_t UVKey(std::span<const uint32_t> values)
+		{
+			return values.empty() ? 0 : std::max<uint64_t>(1, Util::ContentHash::HashBytes(values.data(), values.size_bytes()).low);
+		}
+
+		/** @brief Returns the size of the retained CPU snapshot. */
+		[[nodiscard]] uint64_t Bytes() const
+		{
+			uint64_t bytes = sizeof(*this) + packedUVs.size() * sizeof(uint32_t) + parts.size() * sizeof(IlluminationPart);
+			for (const auto& part : parts)
+				bytes += part.path.size();
+			return bytes;
+		}
+
+		/** @brief Appends a validated actor part after skinning has rejected invalid triangles. */
+		void Append(IlluminationCapture&& source, uint32_t firstTriangle, uint32_t firstVertex, uint32_t vertexCount)
+		{
+			const bool mapped = source.packedUVs.size() == vertexCount;
+			packedUVs.resize(size_t(firstVertex) + vertexCount);
+			if (mapped)
+				std::ranges::copy(source.packedUVs, packedUVs.begin() + firstVertex);
+			for (auto& part : source.parts) {
+				part.firstTriangle += firstTriangle;
+				part.hasUV &= mapped;
+				parts.push_back(std::move(part));
+			}
+		}
+	};
+
+	/** @brief Immutable material and vertex layout captured while the engine owns the source. */
+	struct IlluminationSource
+	{
+		IlluminationPart material;
+		uint32_t uvOffset = UINT32_MAX;
+		float2 scale{ 1, 1 }, offset{};
+
+		/** @brief Decodes just the diffuse coordinates from a bounded interleaved stream. */
+		[[nodiscard]] std::shared_ptr<IlluminationCapture> Decode(std::span<const uint8_t> vertices, uint32_t stride, bool moving = false) const
+		{
+			auto capture = std::make_shared<IlluminationCapture>();
+			auto& part = capture->parts.emplace_back(material);
+			using PackedUV = std::array<uint16_t, 2>;
+			if (stride < sizeof(PackedUV) || uvOffset > stride - sizeof(PackedUV) || vertices.empty() || vertices.size() % stride)
+				return capture;
+			const bool authored = scale.x == 1 && scale.y == 1 && offset.x == 0 && offset.y == 0;
+			capture->packedUVs.reserve(vertices.size() / stride);
+			for (size_t i = uvOffset; i < vertices.size(); i += stride) {
+				PackedUV uv;
+				std::memcpy(uv.data(), vertices.data() + i, sizeof(uv));
+				constexpr uint16_t kHalfExponent = 0x7c00;
+				if ((uv[0] & kHalfExponent) == kHalfExponent || (uv[1] & kHalfExponent) == kHalfExponent) {
+					capture->packedUVs.clear();
+					return capture;
+				}
+				if (authored) {
+					capture->packedUVs.push_back(std::bit_cast<uint32_t>(uv));
+					continue;
+				}
+				const auto u = DirectX::PackedVector::XMConvertHalfToFloat(uv[0]) * scale.x + offset.x;
+				const auto v = DirectX::PackedVector::XMConvertHalfToFloat(uv[1]) * scale.y + offset.y;
+				if (!std::isfinite(u) || !std::isfinite(v)) {
+					capture->packedUVs.clear();
+					return capture;
+				}
+				capture->packedUVs.push_back(PackHitUV({ u, v }));
+			}
+			part.hasUV = true;
+			if (!moving)
+				capture->uvKey = IlluminationCapture::UVKey(capture->packedUVs);
+			return capture;
+		}
+	};
+}

@@ -1,5 +1,6 @@
 #include "NativeTextureUpload.h"
 
+#include "DiffuseFormat.h"
 #include "TextureSourcePolicy.h"
 #include "Features/DX12/VideoMemoryBudget.h"
 #include "Features/DX12/DX12GpuRetirement.h"
@@ -58,22 +59,6 @@ namespace NativeTextures
 	bool NormalSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)
 	{
 		return NormalFormatEligible(metadata.format) && SourceLayoutEligible(metadata, sourceBytes);
-	}
-
-	static bool DiffuseFormatEligible(DXGI_FORMAT format)
-	{
-		switch (DirectX::MakeLinear(format)) {
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_R8G8B8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8X8_UNORM:
-			return true;
-		default:
-			return false;
-		}
 	}
 
 	bool DiffuseSourceEligible(const DirectX::TexMetadata& metadata, uint64_t sourceBytes)

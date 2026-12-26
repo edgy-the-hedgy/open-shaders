@@ -4,6 +4,7 @@
 #include "AccelerationBatchPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "GraphicsInterop.h"
+#include "IlluminationGeometry.h"
 #include "NativeResourceUpload.h"
 #include "SurfaceVisibilityDeadline.h"
 #include "Utils/TracyZones.h"
@@ -405,6 +406,7 @@ namespace DX12Native
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
+		bool hasHitMaterials = false;
 		for (const auto& input : target->geometry) {
 			const auto found = bottoms.find(input->mesh);
 			if (found == bottoms.end())
@@ -419,6 +421,7 @@ namespace DX12Native
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
+			hasHitMaterials |= bool(input->illumination);
 			if (geometryBuilder)
 				geometryBuilder->Append(*input, *found->second);
 			if (input->alphaBaked) {
@@ -462,6 +465,18 @@ namespace DX12Native
 			top->renderGeometry = geometryBuilder->Finish(device.get());
 		a_build.top = std::move(top);
 		Begin(a_build);
+		if (hasHitMaterials) {
+			const auto* previous = published && published->scope == targetScope ? published.get() : nullptr;
+			try {
+				if (previous && previous->inputs == target && previous->illumination)
+					a_build.top->illumination = previous->illumination;
+				else
+					a_build.top->illumination = IlluminationGeometry::Build(device.get(), a_build.commands.get(), *target,
+						hitGeometry.get(), a_build.hitUploads);
+			} catch (const std::exception& error) {
+				logger::warn("[Raytraced Illumination] Static hit data unavailable: {}", error.what());
+			}
+		}
 		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
 		build.Inputs = inputs;
 		build.DestAccelerationStructureData = a_build.top->acceleration->GetGPUVirtualAddress();
@@ -471,6 +486,8 @@ namespace DX12Native
 		a_build.commands->ResourceBarrier(1, &barrier);
 		Submit(a_build);
 		a_build.top->producerValue = a_build.fence;
+		// Shadow publication is cleared on placement changes. Keep immutable pages on the same producer queue.
+		hitGeometry = a_build.top->illumination;
 		return true;
 	}
 
@@ -549,6 +566,7 @@ namespace DX12Native
 		compactions.clear();
 		topStale = false;
 		published.reset();
+		hitGeometry.reset();
 		targetRevision = 0;
 		targetScope = 0;
 	}

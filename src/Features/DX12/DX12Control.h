@@ -3,6 +3,7 @@
 #include "DX12ControlMode.h"
 #include "../OverlayFeature.h"
 #include "AdaptiveWorkloadBudget.h"
+#include "IlluminationSettings.h"
 
 #include <atomic>
 #include <memory>
@@ -75,6 +76,8 @@ struct DX12Control final : OverlayFeature
 	bool ExecutesLegacyShadows() const { return IsActive() && GetExecutionPolicy().legacyShadows; }
 	/** @brief Reports whether the DX11 renderer can submit DXR illumination work. */
 	bool ExecutesRaytracedIllumination() const { return IsActive() && GetExecutionPolicy().raytracedIllumination; }
+	/** @brief Returns a coherent snapshot for one illumination dispatch. */
+	DX12::IlluminationSettings GetIlluminationSettings() const { return illumination.load(std::memory_order_relaxed); }
 	/** @brief Baseline features excluded from this session before their initialization. */
 	bool SuppressesFeature(std::string_view feature) const;
 	/** @brief Returns the features this controller replaces while active. */
@@ -199,6 +202,8 @@ private:
 	NativeLLF::LightingFeature& Lighting();
 	void DrawModeSelector();
 	void DrawSimpleSettings();
+	void DrawIlluminationSettings();
+	std::atomic<DX12::IlluminationSettings> illumination{ DX12::IlluminationSettings{} };
 	DX12Native::RendererModeSettings modeSettings;
 	Util::Settings::BootSnapshot<DX12Native::RendererModeSettings> modeBootSnapshot{ DX12Native::kRendererRestartFields };
 	Settings settings;

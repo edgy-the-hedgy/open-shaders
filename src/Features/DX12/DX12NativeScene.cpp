@@ -1897,7 +1897,7 @@ void DX12NativeScene::PrepareNativeFrame()
 		if (legacy)
 			PrewarmShadowResources(frame, scope);
 		if (!characterCasters)
-			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(!legacy);
+			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(!legacy, globals::features::dx12Control.ExecutesRaytracedIllumination());
 		characterCasters->Prepare(*backend, frame, scope,
 			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	}
@@ -2010,7 +2010,7 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 		return;
 
 	if (!characterCasters)
-		characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
+		characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(false, globals::features::dx12Control.ExecutesRaytracedIllumination());
 	characterCasters->Publish(*backend, frame, built->scope,
 		DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval);
 	auto characters = characterCasters->Get(frame, built->scope);
@@ -2259,7 +2259,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 			const uint32_t scope = nativeSceneScope.load(std::memory_order_acquire);
 			if (scope) {
 				if (!characterCasters)
-					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(globals::features::dx12Control.GetExecutionPolicy().fullNative);
+					characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(fullNative, globals::features::dx12Control.ExecutesRaytracedIllumination());
 				characterCasters->ObserveRigidMover(geometry, frame, scope, true, &participation, reference && placement == NativeGeometry::Placement::Live);
 			}
 		}
@@ -2312,6 +2312,8 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 				NativeMaterials::BindProjection(candidate.material, NativeMaterials::CaptureProjection(reference->GetBaseObject()));
 			catalog->Observe(*property->material, nativeSceneScope.load(std::memory_order_acquire));
 		}
+	} else if (globals::features::dx12Control.ExecutesRaytracedIllumination()) {
+		candidate.illuminationGeometry = &geometry;
 	}
 	runtime->geometryCapture.Observe(candidate, frame, grid);
 }

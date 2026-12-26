@@ -1,5 +1,6 @@
 #pragma once
 #include "ReferencePlacement.h"
+#include "IlluminationCapture.h"
 #include "NativeCasterSource.h"
 #include "../NativeGeometry/NativeGeometryData.h"
 #include <array>
@@ -42,6 +43,7 @@ namespace DX12
 		NativeGeometry::MaterialSource renderingMaterial;
 		ReferencePlacement source;
 		CasterSource casterSource{};
+		std::shared_ptr<const IlluminationSource> illumination;
 	};
 
 	/** @brief Reports alpha-bake work and memory counters. */

@@ -4,6 +4,7 @@
 #include "../NativeGeometry/NativeGeometryData.h"
 #include "DX12MeshKey.h"
 #include "Feature.h"
+#include "IlluminationCapture.h"
 #include "NativeCasterSource.h"
 #include "RE/B/BSTEvent.h"
 #include "RE/P/PositionPlayerEvent.h"
@@ -64,9 +65,10 @@ namespace DX12
 		bool previousTransformValid = false;
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		std::shared_ptr<const NativeGeometry::AlphaProvenance> alphaProvenance;
+		std::shared_ptr<const IlluminationCapture> illumination;
 		NativeGeometry::MaterialSource material;
 		std::shared_ptr<const AlphaBakeMaterial> bakedCoverage;
-		uint64_t ShadingBytes() const { return (bakedCoverage ? sizeof(AlphaBakeMaterial) + bakedCoverage->path.size() : 0u) + (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + material.Bytes(); }
+		uint64_t ShadingBytes() const { return (bakedCoverage ? sizeof(AlphaBakeMaterial) + bakedCoverage->path.size() : 0u) + (attributes ? attributes->Bytes() : 0) + (alphaProvenance ? alphaProvenance->Bytes() : 0) + (illumination ? illumination->Bytes() : 0) + material.Bytes(); }
 		bool alphaBaked = false;
 		bool primaryReceiver = true, shadowCaster = true;
 		ReferencePlacement source;

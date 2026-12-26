@@ -216,6 +216,8 @@ namespace DX12
 		Util::ContentHash::Hash128 key{};
 		std::shared_ptr<const NativeGeometry::AttributeMesh> attributes;
 		std::shared_ptr<const NativeGeometry::AlphaProvenance> provenance;
+		std::vector<uint32_t> packedUVs;
+		uint64_t uvKey = 0;
 	};
 
 	/** @brief Approximates alpha-tested triangles at a bounded resolution. */
@@ -225,6 +227,7 @@ namespace DX12
 		const AlphaBakeMaterial& material;
 		const size_t maxTriangles;
 		const unsigned maxDepth;
+		const bool captureUV;
 		AlphaBakeMesh mesh;
 		std::shared_ptr<NativeGeometry::AlphaProvenance> provenance;
 		std::array<uint16_t, 3> sourceIndices{};
@@ -247,12 +250,14 @@ namespace DX12
 				return;
 			if (mesh.positions.capacity() - mesh.positions.size() < 3u || mesh.indices.capacity() - mesh.indices.size() < 3u) {
 				const size_t capacity = std::min(maxTriangles * 3u, std::max<size_t>(mesh.positions.size() + 3u, std::max<size_t>(192u, mesh.positions.capacity() * 2u)));
-				PreparationMemoryReservation memory(uint64_t(capacity) * (sizeof(float3) + sizeof(uint32_t)) +
+				PreparationMemoryReservation memory(uint64_t(capacity) * (sizeof(float3) + sizeof(uint32_t) + (captureUV ? sizeof(uint32_t) : 0)) +
 					(provenance ? uint64_t(capacity / 3u) * sizeof(NativeGeometry::AlphaTriangleProvenance) : 0u));
 				if (!memory)
 					throw PreparationMemoryDeferred{};
 				mesh.positions.reserve(capacity);
 				mesh.indices.reserve(capacity);
+				if (captureUV)
+					mesh.packedUVs.reserve(capacity);
 				if (provenance)
 					provenance->triangles.reserve(capacity / 3u);
 			}
@@ -260,6 +265,11 @@ namespace DX12
 			mesh.positions.push_back(a.p);
 			mesh.positions.push_back(b.p);
 			mesh.positions.push_back(c.p);
+			if (captureUV) {
+				mesh.packedUVs.push_back(PackHitUV({ a.u, a.v }));
+				mesh.packedUVs.push_back(PackHitUV({ b.u, b.v }));
+				mesh.packedUVs.push_back(PackHitUV({ c.u, c.v }));
+			}
 			mesh.indices.push_back(first);
 			mesh.indices.push_back(first + 1);
 			mesh.indices.push_back(first + 2);
@@ -331,17 +341,21 @@ namespace DX12
 
 		struct VertexKeyHash
 		{
-			size_t operator()(const std::array<uint32_t, 3>& k) const noexcept
+			template <size_t N>
+			size_t operator()(const std::array<uint32_t, N>& k) const noexcept
 			{
-				return size_t(k[0]) * 0x9e3779b1u ^ size_t(k[1]) * 0x85ebca77u ^ size_t(k[2]) * 0xc2b2ae3du;
+				auto key = size_t(k[0]) * 0x9e3779b1u ^ size_t(k[1]) * 0x85ebca77u ^ size_t(k[2]) * 0xc2b2ae3du;
+				if constexpr (N > 3)
+					Util::CombineHash(key, k[3]);
+				return key;
 			}
 		};
 
 	public:
 		/** @brief Creates a tessellator for one image, material and triangle budget. */
 		AlphaTessellator(const AlphaBakeImage& i, const AlphaBakeMaterial& m, size_t limit, unsigned depth,
-			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes) :
-			image(i), material(m), maxTriangles(limit), maxDepth(depth)
+			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes, bool illumination) :
+			image(i), material(m), maxTriangles(limit), maxDepth(depth), captureUV(illumination)
 		{
 			mesh.attributes = std::move(attributes);
 			if (mesh.attributes)
@@ -359,25 +373,45 @@ namespace DX12
 			}
 			if (overflow)
 				return {};
-			PreparationMemoryReservation memory(uint64_t(mesh.positions.size()) * (sizeof(float3) + 64u));
+			PreparationMemoryReservation memory(uint64_t(mesh.positions.size()) * (sizeof(float3) + 64u + (captureUV ? sizeof(uint32_t) : 0)));
 			if (!memory)
 				throw PreparationMemoryDeferred{};
-			std::unordered_map<std::array<uint32_t, 3>, uint32_t, VertexKeyHash> weld;
+			if (captureUV)
+				Weld<true>();
+			else
+				Weld<false>();
+			mesh.provenance = std::move(provenance);
+			mesh.key = MeshKey(std::as_bytes(std::span(mesh.positions)), std::as_bytes(std::span(mesh.indices)));
+			return std::make_shared<const AlphaBakeMesh>(std::move(mesh));
+		}
+
+	private:
+		template <bool WithUV>
+		void Weld()
+		{
+			using Key = std::array<uint32_t, WithUV ? 4 : 3>;
+			std::unordered_map<Key, uint32_t, VertexKeyHash> weld;
 			std::vector<float3> unique;
 			unique.reserve(mesh.positions.size());
 			for (auto& index : mesh.indices) {
 				const auto& p = mesh.positions[index];
 				const auto bits = [](float f) { return f == 0 ? 0u : std::bit_cast<uint32_t>(f); };
-				const std::array<uint32_t, 3> key{ bits(p.x), bits(p.y), bits(p.z) };
+				Key key{ bits(p.x), bits(p.y), bits(p.z) };
+				if constexpr (WithUV)
+					key[3] = mesh.packedUVs[index];
 				const auto [it, inserted] = weld.try_emplace(key, uint32_t(unique.size()));
-				if (inserted)
+				if (inserted) {
+					if constexpr (WithUV)
+						mesh.packedUVs[unique.size()] = mesh.packedUVs[index];
 					unique.push_back(p);
+				}
 				index = it->second;
 			}
 			mesh.positions = std::move(unique);
-			mesh.provenance = std::move(provenance);
-			mesh.key = MeshKey(std::as_bytes(std::span(mesh.positions)), std::as_bytes(std::span(mesh.indices)));
-			return std::make_shared<const AlphaBakeMesh>(std::move(mesh));
+			if constexpr (WithUV) {
+				mesh.packedUVs.resize(mesh.positions.size());
+				mesh.uvKey = IlluminationCapture::UVKey(mesh.packedUVs);
+			}
 		}
 	};
 
@@ -406,10 +440,10 @@ namespace DX12
 				(m.vertexAlpha && m.colorOffset > raw.stride - 4u) ||
 				!std::ranges::all_of(raw.indices, [&](uint16_t i) { return i < raw.vertexCount; }))
 				return {};
-			const std::array<uint32_t, 17> params{ std::bit_cast<uint32_t>(m.scaleU), std::bit_cast<uint32_t>(m.scaleV),
+			const std::array<uint32_t, 18> params{ std::bit_cast<uint32_t>(m.scaleU), std::bit_cast<uint32_t>(m.scaleV),
 				std::bit_cast<uint32_t>(m.offsetU), std::bit_cast<uint32_t>(m.offsetV), std::bit_cast<uint32_t>(m.materialAlpha),
 				std::bit_cast<uint32_t>(m.threshold), m.comparison, m.clampMode, m.uvOffset, m.colorOffset, uint32_t(m.vertexAlpha), raw.stride,
-				raw.attributes.uv, raw.attributes.normal, raw.attributes.tangent, raw.attributes.color, raw.attributes.bitangentX };
+				raw.attributes.uv, raw.attributes.normal, raw.attributes.tangent, raw.attributes.color, raw.attributes.bitangentX, uint32_t(bool(input.illumination)) };
 			using namespace Util::ContentHash;
 			const auto key = CombineHashes(CombineHashes(HashString(m.path), HashBytes(params.data(), sizeof(params))),
 				CombineHashes(HashBytes(raw.vertices.data(), raw.vertices.size()), HashBytes(raw.indices.data(), raw.indices.size() * sizeof(uint16_t))));
@@ -444,7 +478,7 @@ namespace DX12
 			const auto attributes = NativeGeometry::DecodeAttributes(raw.vertices.data(), raw.vertexCount, raw.stride, raw.attributes);
 			const size_t limit = std::max<size_t>(1024u, raw.indices.size() / 3u * 32u);
 			for (unsigned depth = 7;; --depth) {
-				AlphaTessellator tess(*imageIt->second, m, limit, depth, attributes);
+				AlphaTessellator tess(*imageIt->second, m, limit, depth, attributes, bool(input.illumination));
 				if (auto mesh = tess.Run(vertices, raw.indices)) {
 					meshes.emplace(key, mesh);
 					return mesh;
@@ -503,6 +537,7 @@ namespace DX12
 						}
 					}
 					const uint64_t bytes = uint64_t(mesh->positions.size()) * sizeof(float3) + uint64_t(mesh->indices.size()) * sizeof(uint32_t) +
+						(input.illumination ? sizeof(IlluminationCapture) + sizeof(IlluminationPart) + input.illumination->material.path.size() + mesh->packedUVs.size() * sizeof(uint32_t) : 0) +
 						(mesh->attributes ? mesh->attributes->Bytes() : 0u) + (mesh->provenance ? mesh->provenance->Bytes() : 0u) + input.renderingMaterial.Bytes() +
 						(input.casterSource.ValidNativeSource() ? sizeof(AlphaBakeMaterial) + input.material.path.size() : 0u);
 					PreparationMemoryReservation memory(bytes + sizeof(Shape) + sizeof(std::shared_ptr<const Shape>));
@@ -522,6 +557,13 @@ namespace DX12
 					shape->attributes = mesh->attributes;
 					shape->alphaProvenance = mesh->provenance;
 					shape->material = input.renderingMaterial;
+					if (input.illumination) {
+						auto capture = std::make_shared<IlluminationCapture>();
+						capture->packedUVs = mesh->packedUVs;
+						capture->uvKey = mesh->uvKey;
+						capture->parts.emplace_back(input.illumination->material).hasUV = !mesh->packedUVs.empty();
+						shape->illumination = std::move(capture);
+					}
 					if (shape->attributes) {
 						shape->previousTransform = input.transform;
 						shape->previousTransformValid = true;

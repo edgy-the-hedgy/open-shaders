@@ -44,6 +44,13 @@ if(NATIVE_SHADOW_DXC)
         elseif(_name STREQUAL "RaytracedIllumination")
             set(_contracts
                 "${_native_common_dir}/RaytracedIllumination.hlsli"
+                "${_native_common_dir}/IlluminationHit.hlsli"
+                "${_native_common_dir}/IlluminationMaterialFlags.hlsli"
+                "${_native_common_dir}/NativeClusterLayout.hlsli"
+                "${_native_source_dir}/IlluminationShading.hlsli"
+                "${_native_source_dir}/NativeIce.hlsli"
+                "${_native_source_dir}/NativeSnowMaterial.hlsli"
+                "${_native_source_dir}/NativeLightFalloff.hlsli"
                 "${_native_common_dir}/NativeRayVisibility.hlsli"
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
                 "${_native_common_dir}/Random.hlsli"
@@ -80,6 +87,7 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_source_dir}/NativeMaterialEvaluation.hlsli"
                 "${_native_source_dir}/NativeFootprints.hlsli"
                 "${_native_source_dir}/NativeLighting.hlsli"
+                "${_native_source_dir}/NativeLightFalloff.hlsli"
                 "${_native_source_dir}/NativeSpatialRadianceCache.hlsli"
                 "${_native_source_dir}/NativeProceduralMaterials.hlsli"
                 "${_native_source_dir}/NativeWetSurfaces.hlsli"

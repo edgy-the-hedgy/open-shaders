@@ -21,20 +21,32 @@ cbuffer IlluminationInputs : register(b0)
 	uint2 Size;
 	uint Stamp;
 	uint HasMoving;
+	uint Flags, StaticCount, MovingCount, StaticTextures;
+	float GiStrength, ReflectionStrength, GiDistance, ReflectionDistance;
+	float MaxRoughness;
+	uint LightCount;
+	uint2 Padding;
 };
 
-static const float kBounceReach = 8192.0f;
+#include "IlluminationShading.hlsli"
 static const float kOcclusionReach = 160.0f;
 static const uint kCacheLifetime = 12u;
 static const float kDepthTolerance = 0.006f;
 static const float kDepthFloor = 2.0f;
 
-float Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask)
+void Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask, bool moving, inout BounceHit hit)
 {
 	RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
 	query.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
 	while (query.Proceed()) {}
-	return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax;
+	if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT && query.CommittedRayT() < hit.distance) {
+		hit.distance = query.CommittedRayT();
+		hit.instance = query.CommittedInstanceIndex();
+		hit.primitive = query.CommittedPrimitiveIndex();
+		hit.barycentrics = query.CommittedTriangleBarycentrics();
+		hit.worldToObject = (float3x3)query.CommittedWorldToObject3x4();
+		hit.moving = moving;
+	}
 }
 
 float4 HitRadiance(float3 world, bool moving)
@@ -64,21 +76,27 @@ float4 HitRadiance(float3 world, bool moving)
 	return 0;
 }
 
-float4 TraceBounce(float3 position, float3 normal, float3 direction, out float distanceToHit)
+float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflection, out float distanceToHit)
 {
 	RayDesc ray;
 	ray.Origin = CameraAdjust.xyz + position + normal * kNativeRayMinDistance;
 	ray.Direction = direction;
 	ray.TMin = kNativeRayMinDistance;
-	ray.TMax = kBounceReach;
-	ray.TMax = Closest(Scene, ray, kStaticReceivers | kStaticCasters);
-	const float rigid = ray.TMax;
+	const float reach = reflection ? ReflectionDistance : GiDistance;
+	BounceHit hit = (BounceHit)0;
+	hit.distance = ray.TMax = reach;
+	Closest(Scene, ray, kStaticReceivers | kStaticCasters, false, hit);
+	ray.TMax = hit.distance;
 	if (HasMoving && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
-		ray.TMax = Closest(MovingScene, ray, kDynamicReceiver | kDynamicCaster);
-	distanceToHit = ray.TMax;
-	if (distanceToHit >= kBounceReach)
+		Closest(MovingScene, ray, kDynamicReceiver | kDynamicCaster, true, hit);
+	distanceToHit = hit.distance;
+	if (hit.distance >= reach)
 		return 0;
-	return HitRadiance(ray.Origin + direction * distanceToHit, distanceToHit < rigid);
+	const float3 world = ray.Origin + direction * hit.distance;
+	const float4 lit = HitRadiance(world, hit.moving);
+	if (lit.a > 0 || !(Flags & (reflection ? kHitOffscreenReflection : kHitOffscreenGI)))
+		return lit;
+	return ShadeHit(hit, world, direction, reflection);
 }
 
 float3 DiffuseDirection(float3 normal, uint2 pixel)
@@ -110,21 +128,25 @@ void main(uint3 id : SV_DispatchThreadID)
 		const float3 normal = normalize(surface.xyz);
 		const float3 bounce = DiffuseDirection(normal, id.xy);
 		float hit;
-		diffuse.rgb = TraceBounce(position, normal, bounce, hit).rgb;
-		diffuse.a = saturate(1.0f - hit / kOcclusionReach);
-		if (surface.a >= 0) {
-			const float roughness = 1.0f - surface.a;
+		if (Flags & kHitGI) {
+			diffuse.rgb = GiStrength * TraceBounce(position, normal, bounce, false, hit).rgb;
+			diffuse.a = hit < GiDistance ? saturate(1.0f - hit / kOcclusionReach) : 0;
+		}
+		const float roughness = 1.0f - surface.a;
+		if ((Flags & kHitReflection) && surface.a >= 0 && roughness <= MaxRoughness) {
 			const float3 reflection = reflect(incident, normal);
 			const float3 ray = lerp(reflection, bounce, roughness * roughness);
 			if (dot(normal, ray) > EPSILON_DOT_CLAMP)
-				specular = TraceBounce(position, normal, normalize(ray), hit);
+				specular = TraceBounce(position, normal, normalize(ray), true, hit);
+			specular.rgb *= ReflectionStrength;
 		}
-		if (plane.w != 0 && incident.z < -EPSILON_DIVISION) {
+		if ((Flags & kHitWater) && plane.w != 0 && incident.z < -EPSILON_DIVISION) {
 			const float3 waterPosition = Eye.xyz + incident * ((plane.w - Eye.z) / incident.z);
 			const float3 n = float3(plane.xy, sqrt(saturate(1.0f - dot(plane.xy, plane.xy))));
 			const float3 direction = reflect(incident, n);
 			if (direction.z > 0) {
-				water = TraceBounce(waterPosition, n, direction, hit);
+				water = TraceBounce(waterPosition, n, direction, true, hit);
+				water.rgb *= ReflectionStrength;
 				water.a *= plane.w;
 			}
 		}

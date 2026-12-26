@@ -16,6 +16,7 @@
 #include "NativePipelineStartup.h"
 #include "NativePipelineCache.h"
 #include "GraphicsInterop.h"
+#include "IlluminationMaterialCapture.h"
 #include "NativeCasterBounds.h"
 #include "NativeGeometryPolicy.h"
 #include "ScenePrepMath.h"
@@ -157,6 +158,7 @@ namespace DX12Native
 		std::shared_ptr<const CharacterAttributes> renderAttributes;
 		uint32_t vertexCount = 0;
 		winrt::com_ptr<ID3D12Resource> bindVertices;
+		std::shared_ptr<const DX12::IlluminationCapture> illumination;
 	};
 
 	/** @brief Frame-local world-space caster scene with optional Full Native rendering data. */
@@ -390,8 +392,16 @@ namespace DX12Native
 			std::vector<uint32_t> indices;
 			std::vector<BoundPart> boundParts;
 			std::vector<CharacterPart> partRecords;
+			std::shared_ptr<DX12::IlluminationCapture> illumination;
 			size_t rootParts = 0, rootVertices = 0, rootIndices = 0, rootBones = 0;
 			double furMargin = 0.0;
+
+			void AppendIllumination(DX12::IlluminationCapture&& part, size_t indexBase, uint32_t firstVertex, uint32_t vertexCount)
+			{
+				if (!illumination)
+					illumination = std::make_shared<DX12::IlluminationCapture>();
+				illumination->Append(std::move(part), uint32_t(indexBase / 3), firstVertex, vertexCount);
+			}
 
 			void DropShells()
 			{
@@ -404,7 +414,7 @@ namespace DX12Native
 				furMargin = 0.0;
 			}
 			uint64_t MetadataBytes() const {
-				uint64_t bytes = 0;
+				uint64_t bytes = illumination ? illumination->Bytes() : 0;
 				for (const auto& part : partRecords)
 					bytes += part.Bytes();
 				return bytes;
@@ -441,6 +451,7 @@ namespace DX12Native
 			std::vector<bool> validBones;
 			std::vector<std::vector<uint16_t>> partitions;
 			std::optional<CharacterPart> renderingPart;
+			std::unique_ptr<DX12::IlluminationSource> illumination;
 			// Engine capture owns the bytes. Tangent decoding, deinterleaving and
 			// influence validation use no engine pointers on the worker.
 			std::vector<uint8_t> packedVertices, packedPositions;
@@ -463,7 +474,7 @@ namespace DX12Native
 
 			void Unpack()
 			{
-				if (packedVertices.empty())
+				if (packedVertices.empty() || illumination)
 					return;
 				const auto count = uint32_t(packedVertices.size() / stride);
 				renderingPart->attributes = NativeGeometry::DecodeAttributes(packedVertices.data(), count, stride, layout,
@@ -487,7 +498,8 @@ namespace DX12Native
 				               bones.size() * sizeof(Bone) + validBones.size() + partitions.size() * sizeof(partitions.front());
 				for (const auto& partition : partitions)
 					bytes += partition.size() * sizeof(uint16_t);
-				return bytes + (renderingPart ? renderingPart->Bytes() : 0);
+				return bytes + (renderingPart ? renderingPart->Bytes() : 0) +
+				       (illumination ? sizeof(DX12::IlluminationSource) + illumination->material.path.size() : 0);
 			}
 		};
 
@@ -646,7 +658,7 @@ namespace DX12Native
 			return true;
 		}
 
-		static bool CaptureRigid(RE::BSGeometry& geometry, Snapshot& out, bool captureBounds, bool rendering = false,
+		static bool CaptureRigid(RE::BSGeometry& geometry, Snapshot& out, bool captureBounds, bool rendering, bool illumination,
 			RE::BSTextureSet* skinTextures = nullptr, bool actorMaterial = false, SkinPartInput* deferred = nullptr)
 		{
 			auto* tri = geometry.AsTriShape();
@@ -715,11 +727,13 @@ namespace DX12Native
 					deferred->renderingPart.emplace(std::move(part));
 				else
 					out.partRecords.push_back(std::move(part));
+			} else if (illumination) {
+				out.illumination = DX12::CaptureIlluminationSource(runtime.shaderProperty.get(), desc).Decode({ raw, count * stride }, stride, true);
 			}
 			return true;
 		}
 
-		static bool CapturePart(RE::BSGeometry* geometry, Snapshot& out, bool mover = false, SkinPartInput* deferred = nullptr, bool rendering = false, RE::BSTextureSet* skinTextures = nullptr)
+		static bool CapturePart(RE::BSGeometry* geometry, Snapshot& out, bool mover, SkinPartInput* deferred, bool rendering, bool illumination, RE::BSTextureSet* skinTextures)
 		{
 			if (!geometry)
 				return false;
@@ -731,7 +745,7 @@ namespace DX12Native
 			if (property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kTreeAnim))
 				return false;
 			if (!runtime.skinInstance)
-				return (rendering || !geometry->AsDynamicTriShape()) && CaptureRigid(*geometry, out, !mover, rendering, skinTextures, !mover, deferred);
+				return (rendering || !geometry->AsDynamicTriShape()) && CaptureRigid(*geometry, out, !mover, rendering, illumination, skinTextures, !mover, deferred);
 			const auto* skin = runtime.skinInstance.get();
 			const auto* partitions = skin->skinPartition.get();
 			auto* skinData = skin->skinData.get();
@@ -819,6 +833,10 @@ namespace DX12Native
 				}
 				CaptureRenderingMaterial(part, property, runtime.alphaProperty.get(), desc, skinTextures, !mover,
 					geometry, flags);
+			} else if (illumination) {
+				captured.illumination = std::make_unique<DX12::IlluminationSource>(DX12::CaptureIlluminationSource(property, desc));
+				if (captured.illumination->uvOffset <= stride - sizeof(uint32_t))
+					captured.packedVertices.resize(count * sizeof(uint32_t));
 			}
 			captured.bones = std::move(bones);
 			captured.validBones = std::move(validBones);
@@ -829,11 +847,14 @@ namespace DX12Native
 				else
 					captured.positions = std::move(dynamicPositions);
 				captured.influences.resize(count);
+				auto* packedUVs = captured.packedVertices.empty() ? nullptr : captured.packedVertices.data();
 				for (size_t i = 0; i < count; ++i) {
 					const auto* vertex = raw + i * stride;
 					if (interleaved)
 						std::memcpy(captured.positions[i].data(), vertex, sizeof(captured.positions[i]));
 					std::memcpy(captured.influences[i].data(), vertex + offset, captured.influences[i].size());
+					if (packedUVs)
+						std::memcpy(packedUVs + i * sizeof(uint32_t), vertex + captured.illumination->uvOffset, sizeof(uint32_t));
 				}
 			}
 			size_t capturedIndices = 0;
@@ -868,6 +889,11 @@ namespace DX12Native
 			auto* cached = cache ? cache->Prepare(out.parts, input.geometry, count, input.validBones) : nullptr;
 			const size_t indexBase = out.indices.size();
 			const auto publishPart = [&] {
+				if (input.illumination) {
+					input.illumination->uvOffset = 0;
+					auto capture = input.illumination->Decode(input.packedVertices, sizeof(uint32_t), true);
+					out.AppendIllumination(std::move(*capture), indexBase, vertexBase, uint32_t(count));
+				}
 				if (!input.renderingPart)
 					return;
 				auto part = std::move(*input.renderingPart);
@@ -983,6 +1009,8 @@ namespace DX12Native
 			}
 			out.vertices.insert(out.vertices.end(), part.vertices.begin(), part.vertices.end());
 			out.bones.insert(out.bones.end(), part.bones.begin(), part.bones.end());
+			if (part.illumination)
+				out.AppendIllumination(std::move(*part.illumination), out.indices.size(), vertexBase, uint32_t(part.vertices.size()));
 			for (auto& metadata : part.partRecords) {
 				metadata.firstVertex += vertexBase;
 				metadata.firstPrimitive += uint32_t(out.indices.size() / 3);
@@ -1152,7 +1180,7 @@ namespace DX12Native
 			}
 		}
 
-		static void Capture(bool playerOnly, InfluenceCache& cache, ActorInput& input, bool rendering)
+		static void Capture(bool playerOnly, InfluenceCache& cache, ActorInput& input, bool rendering, bool illumination)
 		{
 			ZoneScopedN("DX12::Characters::EngineCapture");
 			auto& result = input.snapshot;
@@ -1200,7 +1228,7 @@ namespace DX12Native
 						}
 					}
 					ActorPartInput part;
-					part.valid = CapturePart(geometry, part.rigid, false, &part.skin, rendering, skinTextures);
+					part.valid = CapturePart(geometry, part.rigid, false, &part.skin, rendering, illumination, skinTextures);
 					if (rendering && !part.valid) {
 						++result.rejected;
 						return needsMore();
@@ -1328,7 +1356,8 @@ namespace DX12Native
 		}
 
 	public:
-		explicit NativeCharacterCasters(bool rendering = false) : renderingMetadata(rendering) {}
+		explicit NativeCharacterCasters(bool rendering = false, bool illumination = false) :
+			renderingMetadata(rendering), illuminationMetadata(illumination) {}
 
 		/** @brief Cancels pending actor work and retires GPU resources. */
 		~NativeCharacterCasters()
@@ -1379,7 +1408,7 @@ namespace DX12Native
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData),
 				uintptr_t(counts.vertexCount), uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
-				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
+				(renderingMetadata || illuminationMetadata) && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
 				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0, uintptr_t(slice->first), uintptr_t(slice->second) };
 			auto transform = Rows(geometry.world);
 			if (!Finite(transform))
@@ -1393,7 +1422,7 @@ namespace DX12Native
 				Snapshot snapshot;
 				const auto* property = runtime.shaderProperty.get();
 				if (!property || property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kTreeAnim) ||
-					!CaptureRigid(geometry, snapshot, false, renderingMetadata) || snapshot.parts != 1)
+					!CaptureRigid(geometry, snapshot, false, renderingMetadata, illuminationMetadata) || snapshot.parts != 1)
 					return;
 				auto mesh = std::make_shared<RigidMesh>();
 				mesh->geometry = RE::NiPointer<RE::BSGeometry>(&geometry);
@@ -1403,6 +1432,7 @@ namespace DX12Native
 					mesh->buffers->localBounds.IncludePoint(vertex.position);
 				}
 				mesh->buffers->indices = std::move(snapshot.indices);
+				mesh->buffers->illumination = std::move(snapshot.illumination);
 				if (renderingMetadata && geometry.AsDynamicTriShape()) {
 					uint64_t hash = 14695981039346656037ull;
 					for (const auto index : mesh->buffers->indices)
@@ -1503,7 +1533,7 @@ namespace DX12Native
 			const MeshKey key{ reinterpret_cast<uintptr_t>(&geometry), reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData), uintptr_t(counts.vertexCount),
 				uintptr_t(counts.triangleCount), uintptr_t(desc.GetSize()),
-				renderingMetadata && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
+				(renderingMetadata || illuminationMetadata) && runtime.shaderProperty ? reinterpret_cast<uintptr_t>(runtime.shaderProperty->material) : 0,
 				renderingMetadata ? reinterpret_cast<uintptr_t>(runtime.alphaProperty.get()) : 0, uintptr_t(slice->first), uintptr_t(slice->second) };
 			const auto found = moverMeshes.find(key);
 			if (found == moverMeshes.end())
@@ -1878,7 +1908,7 @@ namespace DX12Native
 				input.playerViewEpoch = playerViewEpoch;
 				if (input.viewModel)
 					input.projectionCorrection = ViewModelProjection();
-				Capture(group != 0u, actorInfluences[group], input, renderingMetadata);
+				Capture(group != 0u, actorInfluences[group], input, renderingMetadata, illuminationMetadata);
 				input.rejected = input.snapshot.rejected;
 				if (input.pendingParts.empty() && (input.snapshot.vertices.empty() || input.snapshot.indices.empty())) {
 					actorInfluences[group].Trim(input.snapshot.parts);
@@ -2286,12 +2316,15 @@ namespace DX12Native
 			next->parts = snapshot.parts;
 			next->vertices = uint32_t(snapshot.vertices.size());
 			next->triangles = uint32_t(snapshot.indices.size() / 3);
-			if (renderingMetadata) {
+			if (renderingMetadata || illuminationMetadata) {
 				next->surfaces = { { group == 0 ? CharacterSurface::Kind::NPCGroup :
 					(group == kWorldBodyGroup ? CharacterSurface::Kind::WorldBody :
 						(input.viewModel ? CharacterSurface::Kind::ViewModel : CharacterSurface::Kind::PlayerGroup)),
 					next->triangles, 0, { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 } } };
-				next->surfaces.front().partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
+				if (renderingMetadata)
+					next->surfaces.front().partRecords = std::make_shared<const std::vector<CharacterPart>>(std::move(snapshot.partRecords));
+				else
+					next->surfaces.front().illumination = std::move(snapshot.illumination);
 			}
 			next->bounds = snapshot.Bounds();
 			TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
@@ -2322,12 +2355,15 @@ namespace DX12Native
 				if (!sameTopology)
 					UpdateTable(next->indices.get(), snapshot.indices);
 			}
-			if (renderingMetadata) {
+			if (renderingMetadata || illuminationMetadata) {
 				auto& surface = next->surfaces.front();
 				surface.renderPositions = next->positions;
-				surface.bindVertices = next->bind;
 				surface.renderIndices = next->indices;
 				surface.vertexCount = next->vertices;
+			}
+			if (renderingMetadata) {
+				auto& surface = next->surfaces.front();
+				surface.bindVertices = next->bind;
 				// Match the exact global BLAS vertex order, including holes for parts with no attributes.
 				std::vector<NativeGeometry::VertexAttributes> attributes(next->vertices);
 				auto publication = std::make_shared<CharacterAttributes>();
@@ -2507,6 +2543,7 @@ namespace DX12Native
 		// Only one job at a time can mutate a local mesh's GPU publication.
 		struct RigidBuffers
 		{
+			std::shared_ptr<const DX12::IlluminationCapture> illumination;
 			std::vector<std::array<float, 3>> positions;
 			CasterBounds localBounds;
 			uint64_t deformationTopology = 0;
@@ -2540,7 +2577,7 @@ namespace DX12Native
 			uint32_t frame = 0, scope = 0, capacity = 0, buildLimit = 0;
 			uint64_t signal = 0, moversVersion = 0, actorsVersion = 0, viewEpoch = 0;
 			size_t slotIndex = 0;
-			bool native = false, submitted = false;
+			bool native = false, illumination = false, submitted = false;
 			std::atomic<bool> canceled{ false }, done{ false };
 			std::string failure;
 
@@ -2674,7 +2711,7 @@ namespace DX12Native
 				instance.InstanceMask = actor->VisibilityMask();
 				instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
 				instances.push_back(instance);
-				if (work.native) {
+				if (work.native || work.illumination) {
 					if (!actor->surfaces.empty()) {
 						const auto& surface = actor->surfaces.front();
 						next->surfaces.push_back(surface);
@@ -2706,11 +2743,12 @@ namespace DX12Native
 							continue;
 						auto positions = Table(device.get(), mesh.positions, L"NativeLLF::RigidMoverPositions");
 						auto indices = Table(device.get(), mesh.indices, L"NativeLLF::RigidMoverIndices");
-						if (work.native) {
+						if (work.native || work.illumination) {
 							mesh.renderPositions = positions;
 							mesh.renderIndices = indices;
 							mesh.vertexCount = uint32_t(mesh.positions.size());
-							mesh.renderAttributes = PublishCharacterAttributes(device.get(), mover.partRecords);
+							if (work.native)
+								mesh.renderAttributes = PublishCharacterAttributes(device.get(), mover.partRecords);
 						}
 						D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 						geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -2760,8 +2798,9 @@ namespace DX12Native
 					instance.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 				instance.AccelerationStructure = blas->GetGPUVirtualAddress();
 				instances.push_back(instance);
-				if (work.native) {
-					next->rigidIdentities.push_back(mover.identity);
+				if (work.native || work.illumination) {
+					if (work.native)
+						next->rigidIdentities.push_back(mover.identity);
 					auto& surface = next->surfaces.emplace_back(CharacterSurface{ CharacterSurface::Kind::RigidMover, mesh.triangleCount,
 						mover.identity, mover.transform });
 					surface.partRecords = mover.partRecords;
@@ -2769,6 +2808,7 @@ namespace DX12Native
 					surface.renderIndices = mesh.renderIndices;
 					surface.renderAttributes = mesh.renderAttributes;
 					surface.vertexCount = mesh.vertexCount;
+					surface.illumination = mesh.illumination;
 					surface.deformationTopology = mesh.deformationTopology;
 				}
 				next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
@@ -2946,6 +2986,7 @@ namespace DX12Native
 				work->actorsVersion = actorRevision;
 				work->viewEpoch = playerViewEpoch;
 				work->native = renderingMetadata;
+				work->illumination = illuminationMetadata;
 				work->capacity = MoverCapacity();
 				work->buildLimit = NewMoverLimit();
 				work->npc = npc;
@@ -3012,6 +3053,7 @@ namespace DX12Native
 			uint32_t mask = kDynamicReceiver | kDynamicCaster;
 		};
 		const bool renderingMetadata;
+		const bool illuminationMetadata;
 		std::map<MeshKey, std::shared_ptr<RigidMesh>> moverMeshes;
 		std::vector<RigidInstance> movers;
 		std::array<std::shared_ptr<CharacterCasterFrame>, 4> moverSlots;

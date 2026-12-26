@@ -213,6 +213,47 @@ void DX12Control::DrawSimpleSettings()
 	}
 }
 
+void DX12Control::DrawIlluminationSettings()
+{
+	auto values = GetIlluminationSettings();
+	const auto slider = [](const char* label, float& value, Util::Range range, const char* format) {
+		const float previous = value;
+		if (!ImGui::SliderFloat(label, &value, range.minimum, range.maximum, format, ImGuiSliderFlags_AlwaysClamp))
+			return false;
+		value = Util::ClampFinite(value, range.minimum, range.maximum, previous);
+		return true;
+	};
+
+	ImGui::SeparatorText(T("menu.dx12.illumination.gi", "Global illumination"));
+	bool changed = ImGui::Checkbox(T("menu.dx12.illumination.enable_gi", "Enable diffuse GI"), &values.enableGI);
+	ImGui::BeginDisabled(!values.enableGI);
+	changed |= slider(T("menu.dx12.illumination.gi_strength", "GI strength"), values.giStrength, values.kStrength, "%.2f");
+	changed |= slider(T("menu.dx12.illumination.gi_distance", "GI distance (game units)"), values.giDistance, values.kDistance, "%.0f");
+	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Offscreen GI"), &values.offscreenGI,
+		T("menu.dx12.illumination.offscreen_gi_tip", "Use each material's average color for indirect light when a surface has no recent screen sample."));
+	ImGui::EndDisabled();
+
+	ImGui::SeparatorText(T("menu.dx12.illumination.reflections", "Reflections"));
+	changed |= ImGui::Checkbox(T("menu.dx12.illumination.enable_reflections", "Enable reflections"), &values.enableReflections);
+	ImGui::BeginDisabled(!values.enableReflections);
+	changed |= slider(T("menu.dx12.illumination.reflection_strength", "Reflection strength"), values.reflectionStrength, values.kStrength, "%.2f");
+	changed |= slider(T("menu.dx12.illumination.reflection_distance", "Reflection distance (game units)"), values.reflectionDistance, values.kDistance, "%.0f");
+	changed |= slider(T("menu.dx12.illumination.max_roughness", "Maximum surface roughness"), values.maxRoughness, values.kRoughness, "%.2f");
+	Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
+	changed |= ImGui::Checkbox(T("menu.dx12.illumination.water", "Trace water reflections"), &values.waterReflections);
+	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
+		T("menu.dx12.illumination.offscreen_reflections_tip", "Use low-resolution diffuse textures for reflected surfaces with no recent screen sample."));
+	ImGui::EndDisabled();
+
+	ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Offscreen lighting"));
+	ImGui::BeginDisabled(!(values.enableGI && values.offscreenGI) && !(values.enableReflections && values.offscreenReflections));
+	changed |= Util::CheckboxTip(T("menu.dx12.illumination.secondary_shadows", "Trace shadows at secondary hits"), &values.secondaryShadows,
+		T("menu.dx12.illumination.secondary_shadows_tip", "Trace additional visibility rays to reduce light leaking through walls in offscreen GI and reflections."));
+	ImGui::EndDisabled();
+	if (changed)
+		illumination.store(values, std::memory_order_relaxed);
+}
+
 void DX12Control::DrawSettings()
 {
 	DrawModeSelector();
@@ -234,6 +275,10 @@ void DX12Control::DrawSettings()
 	}
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.settings", "Settings"))) {
 		DrawSimpleSettings();
+		Util::EndPillTabItem();
+	}
+	if (ExecutesRaytracedIllumination() && Util::BeginPillTabItem(T("menu.dx12.tab.illumination", "Illumination"))) {
+		DrawIlluminationSettings();
 		Util::EndPillTabItem();
 	}
 	if (GetExecutionPolicy().fullNative && Util::BeginPillTabItem(T("menu.dx12.tab.ray_tracing", "Ray Tracing"))) {
@@ -312,6 +357,7 @@ void DX12Control::LoadSettings(json& input)
 	const Settings defaults{};
 	settings.Budget.enabled = input.value("DynamicBudget", defaults.Budget.enabled);
 	settings.Budget.targetFps = std::clamp(input.value("TargetPreFGFPS", defaults.Budget.targetFps), DX12::kMinTargetFps, DX12::kMaxTargetFps);
+	illumination.store(input.value("RaytracedIllumination", DX12::IlluminationSettings{}), std::memory_order_relaxed);
 	if (globals::game::isVR) {
 		loaded = false;
 		return;
@@ -356,7 +402,8 @@ void DX12Control::LoadSettings(json& input)
 void DX12Control::SaveSettings(json& output)
 {
 	output = { { "DynamicBudget", settings.Budget.enabled },
-		{ "TargetPreFGFPS", settings.Budget.targetFps } };
+		{ "TargetPreFGFPS", settings.Budget.targetFps },
+		{ "RaytracedIllumination", GetIlluminationSettings() } };
 	NativeLLF::LightingFeature::SaveSettings(output["NativeLLF"], services ? &services->lighting : nullptr);
 	DX12Resources::SaveSettings(output["Resources"], services ? &services->resources : nullptr);
 	DX12NativeScene::SaveSettings(output["NativeScene"], services ? &services->scene : nullptr);
@@ -402,6 +449,10 @@ void DX12Control::RegisterUxActions()
 		}));
 	if (!IsActive())
 		return;
+	if (ExecutesRaytracedIllumination()) {
+		FEATURE_QUERY("illumination", "Current Raytraced Illumination GI, reflection and secondary shadow settings. Params: none.",
+			[](const Feature*, const json&) -> json { return globals::features::dx12Control.GetIlluminationSettings(); });
+	}
 	if (GetNativeCamera()) {
 		FEATURE_QUERY("camera", "Immutable Full Native world camera diagnostics. Params: none.",
 			([](const Feature*, const json&) -> json {

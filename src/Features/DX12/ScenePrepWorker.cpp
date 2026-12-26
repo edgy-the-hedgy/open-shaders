@@ -4,6 +4,7 @@
 #include "AlphaBakeCapture.h"
 #include "DX12TaskScheduler.h"
 #include "DX12Control.h"
+#include "IlluminationMaterialCapture.h"
 #include "NativeGeometryPolicy.h"
 #include "../NativeGeometry/NativePlacement.h"
 #include "SystemMemoryBudget.h"
@@ -133,6 +134,7 @@ namespace DX12
 			std::optional<AlphaBakeMaterial> alpha;
 			NativeGeometry::AttributeLayout attributes;
 			NativeGeometry::MaterialSource material;
+			std::shared_ptr<const IlluminationSource> illumination;
 			bool primaryReceiver = true, shadowCaster = true;
 		};
 
@@ -144,7 +146,7 @@ namespace DX12
 		};
 
 		GeometryInspectResult InspectGeometry(
-			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason, bool fullNative)
+			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason, bool fullNative, bool illumination)
 		{
 			auto* tri = a_geom.AsTriShape();
 			if (a_geom.AsDynamicTriShape()) {
@@ -224,6 +226,8 @@ namespace DX12
 				a_out.attributes = NativeGeometry::CaptureLayout(desc);
 				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
 					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, &a_geom);
+			} else if (illumination) {
+				a_out.illumination = std::make_shared<const IlluminationSource>(CaptureIlluminationSource(property, desc));
 			}
 			return GeometryInspectResult::Accepted;
 		}
@@ -318,7 +322,7 @@ namespace DX12
 			const uint32_t ordinal = a_shapeOrdinal++;
 			ExtractedShapeDesc extracted{};
 			std::string_view rejectReason;
-			const auto status = InspectGeometry(*geom, extracted, rejectReason, a_request.fullNative);
+			const auto status = InspectGeometry(*geom, extracted, rejectReason, a_request.fullNative, a_request.illumination);
 			if (status == GeometryInspectResult::SkippedNonShadow)
 				return;
 			if (status == GeometryInspectResult::Rejected) {
@@ -385,14 +389,14 @@ namespace DX12
 						reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 						extracted.stride, extracted.firstIndex };
 				a_request.alphaShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
-					std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source, source });
+					std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source, source, std::move(extracted.illumination) });
 				return;
 			}
 			a_request.attachedShapes.push_back({ MakeShapeIdentity(a_ownerFormID, ordinal), std::move(mesh), rows,
 				{ reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
 					reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 					extracted.stride, extracted.firstIndex },
-				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source });
+				extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_source, std::move(extracted.illumination) });
 		}
 
 		struct CachedDecodedMesh
@@ -417,6 +421,7 @@ namespace DX12
 			bool primaryReceiver = true, shadowCaster = true;
 			NativeGeometry::MaterialSource material;
 			SwitchPath switchPath;
+			std::shared_ptr<const IlluminationCapture> illumination;
 		};
 
 		struct CachedModelExtraction
@@ -431,6 +436,7 @@ namespace DX12
 				bool primaryReceiver, shadowCaster;
 				NativeGeometry::MaterialSource renderingMaterial;
 				SwitchPath switchPath;
+				std::shared_ptr<const IlluminationSource> illumination;
 			};
 			std::vector<AlphaModelShape> alphaShapes;
 			uint32_t missing = 0;
@@ -440,7 +446,7 @@ namespace DX12
 
 		void WalkDemandModelSubtree(
 			RE::NiAVObject* a_obj, const AffineTransform& a_parentTransform, uint32_t& a_shapeOrdinal,
-			uint32_t a_depth, CachedModelExtraction& a_out, bool fullNative, const SwitchPath& a_path = {})
+			uint32_t a_depth, CachedModelExtraction& a_out, bool fullNative, bool illumination, const SwitchPath& a_path = {})
 		{
 			if (!a_obj || a_obj->GetAppCulled())
 				return;
@@ -460,7 +466,7 @@ namespace DX12
 			const auto currentTransform = ComposeAffine(a_parentTransform, FromNiTransform(a_obj->local));
 			if (auto* node = a_obj->AsNode()) {
 				ForEachDrawnChild(*node, a_depth, a_path, [&](RE::NiAVObject* a_child, const SwitchPath& path) {
-					WalkDemandModelSubtree(a_child, currentTransform, a_shapeOrdinal, a_depth + 1, a_out, fullNative, path);
+					WalkDemandModelSubtree(a_child, currentTransform, a_shapeOrdinal, a_depth + 1, a_out, fullNative, illumination, path);
 				});
 				return;
 			}
@@ -471,7 +477,7 @@ namespace DX12
 			const uint32_t ordinal = a_shapeOrdinal++;
 			ExtractedShapeDesc extracted{};
 			std::string_view rejectReason;
-			const auto status = InspectGeometry(*geom, extracted, rejectReason, fullNative);
+			const auto status = InspectGeometry(*geom, extracted, rejectReason, fullNative, illumination);
 			if (status == GeometryInspectResult::SkippedNonShadow)
 				return;
 			if (status == GeometryInspectResult::Rejected) {
@@ -501,10 +507,10 @@ namespace DX12
 				const auto* first = extracted.rawIndices + extracted.firstIndex;
 				owned->indices.assign(first, first + extracted.indexCount);
 				a_out.bytes += bytes + extracted.material.Bytes() + extracted.alpha->path.size();
-				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_path });
+				a_out.alphaShapes.push_back({ ordinal, std::move(owned), currentTransform, std::move(*extracted.alpha), extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_path, std::move(extracted.illumination) });
 				return;
 			}
-			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * (sizeof(float3) + (extracted.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0)) +
+			PreparationMemoryReservation reservation(uint64_t(extracted.vertexCount) * (sizeof(float3) + (extracted.attributes.Present() ? sizeof(NativeGeometry::VertexAttributes) : 0) + (illumination ? sizeof(uint32_t) : 0)) +
 													 uint64_t(extracted.indexCount) * sizeof(uint32_t) + sizeof(CachedDecodedMesh) + sizeof(ExtractedModelShape));
 			if (!reservation)
 				throw PreparationMemoryDeferred{};
@@ -522,8 +528,10 @@ namespace DX12
 			              uint64_t(mesh->indices.size()) * sizeof(uint32_t) + (mesh->attributes ? mesh->attributes->Bytes() : 0);
 			if (fullNative)
 				mesh->ComputeKey();
-			a_out.bytes += 128ull + mesh->bytes;
-			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_path });
+			auto capture = extracted.illumination ? extracted.illumination->Decode(
+				{ extracted.rawVertices, size_t(extracted.vertexCount) * extracted.stride }, extracted.stride) : nullptr;
+			a_out.bytes += 128ull + mesh->bytes + (capture ? capture->Bytes() : 0);
+			a_out.shapes.push_back({ ordinal, std::move(mesh), currentTransform, extracted.primaryReceiver, extracted.shadowCaster, std::move(extracted.material), a_path, std::move(capture) });
 		}
 
 		struct CaptureVisitContext
@@ -961,7 +969,8 @@ namespace DX12
 
 		ZoneScopedN("DX12::Preparation::Capture");
 		const auto captureStarted = Util::GetQpcTicks();
-		const bool nativeOnly = globals::features::dx12Control.GetExecutionPolicy().fullNative;
+		const auto policy = globals::features::dx12Control.GetExecutionPolicy();
+		const bool nativeOnly = policy.fullNative;
 		if (a_progress && (!a_cell->IsAttached() || (!a_world && !a_consolidate))) {
 			*a_progress = {};
 			return std::nullopt;
@@ -972,13 +981,14 @@ namespace DX12
 		auto& captureCache = a_sharedCache ? *a_sharedCache : (a_progress ? a_progress->meshCache : localCache);
 		captureCache.verifyBytes = a_sharedCache || a_progress;
 		if (a_progress && a_progress->initialized) {
-			if (request.fullNative != nativeOnly || request.key != a_key || request.size != a_size || request.loading != a_loading ||
+			if (request.fullNative != nativeOnly || request.illumination != policy.raytracedIllumination || request.key != a_key || request.size != a_size || request.loading != a_loading ||
 				request.worldspace != bool(a_world) || request.consolidate != a_consolidate) {
 				*a_progress = {};
 				return std::nullopt;
 			}
 		} else {
 			request.fullNative = nativeOnly;
+			request.illumination = policy.raytracedIllumination;
 			request.key = a_key;
 			request.size = a_size;
 			request.worldspace = a_world != nullptr;
@@ -1248,7 +1258,8 @@ namespace DX12
 			const std::vector<uint32_t>& a_indices, const std::array<float, 12>& a_transform,
 			std::string_view a_nifPath, CasterSource a_source = {}, bool primaryReceiver = true, bool shadowCaster = true,
 			std::shared_ptr<const NativeGeometry::AttributeMesh> attributes = {}, const NativeGeometry::MaterialSource& material = {},
-			const ReferencePlacement& placement = {}, const Util::ContentHash::Hash128* meshKey = nullptr)
+			const ReferencePlacement& placement = {}, const Util::ContentHash::Hash128* meshKey = nullptr,
+			std::shared_ptr<const IlluminationCapture> illumination = {}, const CapturedAttachedShape* attached = nullptr)
 		{
 			const auto& a_request = request;
 			auto& pub = result.publication;
@@ -1271,7 +1282,9 @@ namespace DX12
 
 			++pub.eligibleShapes;
 			const uint64_t bytes = uint64_t(a_positions.size()) * sizeof(float3) +
-			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.Bytes();
+			                       uint64_t(a_indices.size()) * sizeof(uint32_t) + (attributes ? attributes->Bytes() : 0) + material.Bytes() +
+			                       (illumination ? illumination->Bytes() : 0) + (attached && attached->illumination ?
+			                           sizeof(IlluminationCapture) + sizeof(IlluminationPart) + attached->illumination->material.path.size() + a_positions.size() * sizeof(uint32_t) : 0);
 			if (!a_identity || !emittedIdentities.insert(a_identity).second) {
 				RecordRejection(pub.rejectionReasons, pub.failedShapes, kRejectDuplicateShapeIdentity);
 				return;
@@ -1292,6 +1305,8 @@ namespace DX12
 			shape->indices = a_indices;
 			shape->attributes = std::move(attributes);
 			shape->material = material;
+			shape->illumination = attached && attached->illumination ?
+				attached->illumination->Decode(attached->mesh->vertices, attached->mesh->stride) : std::move(illumination);
 			shape->mesh = meshKey ? *meshKey : MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices)));
 			shape->transform = a_transform;
 			if (shape->attributes) {
@@ -1524,7 +1539,7 @@ namespace DX12
 					rawCacheBytes = 0;
 				}
 				EmitShape(attached.identity, decoded->positions, decoded->indices, attached.transform, {}, attached.casterSource, attached.primaryReceiver, attached.shadowCaster, decoded->attributes, attached.material, attached.source,
-					a_request.fullNative ? &decoded->key : nullptr);
+					a_request.fullNative ? &decoded->key : nullptr, {}, &attached);
 			}
 			rawCache.clear();
 			a_request.attachedShapes.clear();
@@ -1587,7 +1602,7 @@ namespace DX12
 					++fresh->missing;
 				} else {
 					uint32_t ordinal = 0;
-					WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh, request.fullNative);
+					WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh, request.fullNative, request.illumination);
 					if (fresh->shapes.empty() && fresh->alphaShapes.empty() && !fresh->missing) {
 						uint32_t ignored = 0;
 						RecordRejection(fresh->rejections, ignored, kRejectNoOpaqueTriangles);
@@ -1628,7 +1643,7 @@ namespace DX12
 				PreparationMemoryReservation reservation(sizeof(AlphaBakeInput) * 2u + alpha.material.path.size() + alpha.renderingMaterial.Bytes());
 				if (!reservation)
 					throw PreparationMemoryDeferred{};
-				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial, placement.source.WithSwitchPath(alpha.switchPath) });
+				request.alphaShapes.push_back({ MakeShapeIdentity(placement.refFormID, alpha.ordinal), alpha.mesh, rows, alpha.material, alpha.primaryReceiver, alpha.shadowCaster, alpha.renderingMaterial, placement.source.WithSwitchPath(alpha.switchPath), {}, alpha.illumination });
 				NativeMaterials::BindProjection(request.alphaShapes.back().renderingMaterial, placement.projection);
 			}
 			for (const auto& modelShape : extraction->shapes) {
@@ -1655,7 +1670,7 @@ namespace DX12
 					MakeShapeIdentity(placement.refFormID, modelShape.ordinal),
 					modelShape.mesh->positions, modelShape.mesh->indices, rows,
 					placement.nifPath, {}, modelShape.primaryReceiver, modelShape.shadowCaster, modelShape.mesh->attributes, *material, placement.source.WithSwitchPath(modelShape.switchPath),
-					request.fullNative ? &modelShape.mesh->key : nullptr);
+					request.fullNative ? &modelShape.mesh->key : nullptr, modelShape.illumination);
 			}
 		}
 

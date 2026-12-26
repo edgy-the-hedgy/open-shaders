@@ -35,6 +35,7 @@ namespace DX12Native
 		NativeGeometry::MaterialSource material;
 		bool coalesceFrameObservations = false;
 		DX12::ReferencePlacement source;
+		const RE::BSGeometry* illuminationGeometry = nullptr;
 	};
 
 	/** @brief Captures observed rigid geometry on the CPU and publishes it asynchronously. */
@@ -79,6 +80,7 @@ namespace DX12Native
 			std::vector<uint16_t> indices;
 			NativeGeometry::AttributeLayout attributes;
 			NativeGeometry::MaterialSource material;
+			std::shared_ptr<const DX12::IlluminationSource> illumination;
 			std::weak_ptr<const DX12::Shape> covering;
 			bool recheck = false;
 			DX12::ReferencePlacement source;

@@ -1,5 +1,7 @@
 #include "Features/DX12/DX12MeshKey.h"
+#include "Features/DX12/IlluminationCapture.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
+#include "Features/DX12/IlluminationMip.h"
 #include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/ReferencePlacement.h"
 #include "Features/DX12/ScenePrepMath.h"
@@ -20,6 +22,105 @@
 #include <vector>
 
 using Catch::Approx;
+
+namespace
+{
+	struct DiffuseSource
+	{
+		DirectX::Blob dds;
+		size_t bytesRead = 0;
+		DX12::IlluminationTexture tile;
+
+		bool Read(size_t truncated = 0)
+		{
+			const size_t length = dds.GetBufferSize() - truncated;
+			bytesRead = 0;
+			const auto read = [&](size_t offset, std::span<uint8_t> data) {
+				if (offset > length || data.size() > length - offset)
+					return false;
+				std::memcpy(data.data(), static_cast<uint8_t*>(dds.GetBufferPointer()) + offset, data.size());
+				bytesRead += data.size();
+				return true;
+			};
+			return DX12::ReadIlluminationMip(length, read, tile);
+		}
+	};
+}
+
+TEST_CASE("Illumination reads only the reflection mip and averages albedo in linear space", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	DiffuseSource source;
+	ScratchImage image;
+	constexpr auto side = DX12::IlluminationTexture::kSide;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, side * 2, side * 2, 1, 2)));
+	std::memset(image.GetPixels(), 0, image.GetPixelsSize());
+	const auto* low = image.GetImage(1, 0, 0);
+	REQUIRE(low);
+	for (size_t y = 0; y < side; ++y)
+		for (size_t x = 0; x < side; ++x) {
+			const uint32_t color = x < side / 2 ? 0xFF0080FF : 0xFFFF8000;
+			std::memcpy(low->pixels + y * low->rowPitch + x * sizeof(color), &color, sizeof(color));
+		}
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_FORCE_DX10_EXT, source.dds)));
+	REQUIRE(source.Read());
+	CHECK(source.bytesRead == NativeTextures::kDDSMaximumHeaderBytes + low->slicePitch);
+	CHECK(source.tile.valid);
+	CHECK(source.tile.pixels.front() == 0xFF0080FF);
+	CHECK(source.tile.pixels.back() == 0xFFFF8000);
+	CHECK(source.tile.average.x == Approx(0.5f));
+	CHECK(source.tile.average.y == Approx(0.21586f).margin(0.0001f));
+	CHECK(source.tile.average.z == Approx(0.5f));
+	CHECK_FALSE(source.Read(1));
+	CHECK_FALSE(source.tile.valid);
+}
+
+TEST_CASE("Illumination decodes legacy BC1 diffuse blocks and rejects truncated headers", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	DiffuseSource source;
+	std::array<uint8_t, 8> red{ 0, 0xF8 };
+	Image image{ 4, 4, DXGI_FORMAT_BC1_UNORM, red.size(), red.size(), red.data() };
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image, DDS_FLAGS_NONE, source.dds)));
+	REQUIRE(source.Read());
+	CHECK(source.bytesRead == NativeTextures::kDDSMinimumHeaderBytes + red.size());
+	CHECK(source.tile.pixels.back() == 0xFF0000FF);
+	CHECK(source.tile.average.x == Approx(1.0f));
+	CHECK(source.tile.average.y == 0.0f);
+	CHECK_FALSE(source.Read(red.size() + 1));
+}
+
+TEST_CASE("Illumination rejects texture arrays before reading texels", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	DiffuseSource source;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 1)));
+	std::memset(image.GetPixels(), 0, image.GetPixelsSize());
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_FORCE_DX10_EXT, source.dds)));
+	CHECK_FALSE(source.Read());
+	CHECK(source.bytesRead == NativeTextures::kDDSMaximumHeaderBytes);
+}
+
+TEST_CASE("Illumination samples bounded rows of a single-level BGRA diffuse", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	DiffuseSource source;
+	constexpr size_t side = DX12::IlluminationTexture::kSide;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_B8G8R8A8_UNORM, side, side * 8, 1, 1)));
+	std::memset(image.GetPixels(), 0, image.GetPixelsSize());
+	for (size_t y = 0; y < side * 8; ++y) {
+		auto* row = image.GetPixels() + y * image.GetImage(0, 0, 0)->rowPitch;
+		for (size_t x = 0; x < side; ++x)
+			row[x * 4 + 2] = uint8_t(y);
+	}
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(*image.GetImage(0, 0, 0), DDS_FLAGS_NONE, source.dds)));
+	REQUIRE(source.Read());
+	CHECK(source.bytesRead <= NativeTextures::kDDSMaximumHeaderBytes + side * side * 4);
+	CHECK(source.tile.pixels.front() == 4);
+	CHECK(source.tile.pixels.back() == 252);
+}
 
 TEST_CASE("Illumination distinguishes winter textures from unrelated item names", "[dx12][scene-prep]")
 {
@@ -364,4 +465,62 @@ TEST_CASE("Switch paths reject inactive, missing and replaced branches", "[dx12]
 	CHECK(branch == base.WithSwitchPath(std::make_shared<const std::vector<DX12::SwitchStep>>(*branch.switchPath)));
 	CHECK(branch != base.WithSwitchPath(std::make_shared<const std::vector<DX12::SwitchStep>>(
 						std::vector{ node, DX12::SwitchStep{ 0, true } })));
+}
+
+TEST_CASE("Illumination UVs include texture transforms and distinguish BLAS variants", "[dx12][scene-prep]")
+{
+	using namespace DirectX::PackedVector;
+	constexpr uint32_t stride = sizeof(uint32_t) * 2;
+	const std::array<uint16_t, 4> vertex{ 0, 0, XMConvertFloatToHalf(0.5f), XMConvertFloatToHalf(-1.f) };
+	std::array<uint8_t, stride> bytes{};
+	std::memcpy(bytes.data(), vertex.data(), sizeof(vertex));
+	DX12::IlluminationSource source;
+	source.material.path = "textures/test.dds";
+	source.uvOffset = sizeof(uint32_t);
+	source.scale = { 2, 3 };
+	source.offset = { 1, 2 };
+	const auto capture = source.Decode(bytes, stride);
+	REQUIRE(capture->packedUVs.size() == 1);
+	REQUIRE(capture->parts.size() == 1);
+	CHECK(capture->parts.front().hasUV);
+	CHECK(XMConvertHalfToFloat(uint16_t(capture->packedUVs[0])) == 2);
+	CHECK(XMConvertHalfToFloat(uint16_t(capture->packedUVs[0] >> 16)) == -1);
+	CHECK(capture->uvKey != 0);
+	CHECK(capture->uvKey == source.Decode(bytes, stride)->uvKey);
+	source.offset.x += 1;
+	CHECK(capture->uvKey != source.Decode(bytes, stride)->uvKey);
+	CHECK(source.Decode(bytes, stride, true)->uvKey == 0);
+	CHECK(source.Decode(bytes, 0)->packedUVs.empty());
+	CHECK(source.Decode(bytes, stride - 1)->packedUVs.empty());
+	source.scale = { 1, 1 };
+	source.offset = { 0, 0 };
+	CHECK(source.Decode(bytes, stride, true)->packedUVs.front() == DX12::PackHitUV({ 0.5f, -1.f }));
+	const auto nonFinite = XMConvertFloatToHalf(std::numeric_limits<float>::infinity());
+	std::memcpy(bytes.data() + source.uvOffset, &nonFinite, sizeof(nonFinite));
+	CHECK_FALSE(source.Decode(bytes, stride)->parts.front().hasUV);
+	source.uvOffset = UINT32_MAX;
+	const auto unmapped = source.Decode(bytes, stride);
+	CHECK(unmapped->packedUVs.empty());
+	CHECK_FALSE(unmapped->parts.front().hasUV);
+	CHECK(unmapped->parts.front().path == source.material.path);
+}
+
+TEST_CASE("Illumination merges actor parts in primitive order across missing UVs", "[dx12][scene-prep]")
+{
+	DX12::IlluminationCapture actor, body, armor;
+	body.parts.emplace_back().path = "body.dds";
+	armor.parts.emplace_back().path = "armor.dds";
+	armor.parts.front().hasUV = true;
+	armor.packedUVs = { DX12::PackHitUV({ 1, 1 }), DX12::PackHitUV({ 1, 0 }), DX12::PackHitUV({ 0, 1 }) };
+	actor.Append(std::move(body), 0, 0, 4);
+	actor.Append(std::move(armor), 2, 4, 3);
+	REQUIRE(actor.parts.size() == 2);
+	REQUIRE(actor.packedUVs.size() == 7);
+	CHECK(actor.parts[0].firstTriangle == 0);
+	CHECK_FALSE(actor.parts[0].hasUV);
+	CHECK(actor.parts[1].firstTriangle == 2);
+	CHECK(actor.parts[1].path == "armor.dds");
+	CHECK(actor.parts[1].hasUV);
+	CHECK(actor.packedUVs[4] == DX12::PackHitUV({ 1, 1 }));
+	CHECK(actor.packedUVs[5] == DX12::PackHitUV({ 1, 0 }));
 }

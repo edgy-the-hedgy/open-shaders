@@ -26,6 +26,7 @@ namespace DX12
 		bool primaryReceiver = true, shadowCaster = true;
 		NativeGeometry::MaterialSource material;
 		ReferencePlacement source;
+		std::shared_ptr<const IlluminationSource> illumination;
 	};
 
 	/** @brief Placement description for an unattached model reference. */
@@ -92,6 +93,7 @@ namespace DX12
 		uint32_t failedShapes = 0;
 		uint32_t rejectedLights = 0;
 		bool fullNative = false;
+		bool illumination = false;
 	};
 
 	/** @brief Weak cache of captured meshes keyed by buffer identity. */

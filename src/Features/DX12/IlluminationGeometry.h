@@ -1,0 +1,50 @@
+#pragma once
+
+#include "DX12MeshKey.h"
+#include "../../../package/Shaders/Common/IlluminationHit.hlsli"
+
+#include <d3d12.h>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <winrt/base.h>
+
+namespace DX12
+{
+	struct IlluminationCapture;
+}
+
+namespace DX12Native
+{
+	struct SceneInputs;
+
+	/** @brief Byte offsets in this directory are local to one exact TLAS publication. */
+	struct HitDirectory
+	{
+		std::vector<HitInstance> instances;
+		std::vector<HitPart> parts;
+		std::vector<std::string> paths;
+		std::unordered_map<std::string, uint32_t> indices;
+
+		void Append(const DX12::IlluminationCapture* capture, uint32_t geometry, uint32_t offset);
+		size_t Bytes() const { return instances.size() * sizeof(HitInstance) + parts.size() * sizeof(HitPart); }
+		void Upload(ID3D12Resource* buffer) const;
+	};
+
+	/** @brief Immutable triangle pages can outlive a TLAS and be shared across placement changes. */
+	struct IlluminationGeometry
+	{
+		struct Slice
+		{
+			uint32_t page, offset;
+		};
+		std::unordered_map<Util::ContentHash::Hash128, Slice, DX12::MeshKeyHash> meshes;
+		std::vector<winrt::com_ptr<ID3D12Resource>> pages;
+		std::vector<std::string> paths;
+		winrt::com_ptr<ID3D12Resource> directory;
+
+		static std::shared_ptr<const IlluminationGeometry> Build(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
+			const SceneInputs& inputs, const IlluminationGeometry* previous, std::vector<winrt::com_ptr<ID3D12Resource>>& staging);
+	};
+}

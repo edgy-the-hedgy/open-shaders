@@ -17,6 +17,7 @@
 #include "Features/NativeGeometry/CharacterReconciliation.h"
 #include "Features/NativeGeometry/NativePlacementPolicy.h"
 #include "Features/DX12/DX12ControlMode.h"
+#include "Features/DX12/IlluminationSettings.h"
 #include "Features/NativeComposite/EffectBlend.h"
 #include "Features/NativeComposite/NativeCompositeTypes.h"
 #include "Features/DX12/NativeCameraPolicy.h"
@@ -250,6 +251,52 @@ TEST_CASE("Renderer mode remains boot-latched when the next-boot choice changes"
 	CHECK(boot.HasPendingChange(settings, &RendererModeSettings::mode));
 	settings.mode = RendererMode::RTShadows;
 	CHECK_FALSE(boot.HasPendingChange(settings, &RendererModeSettings::mode));
+}
+
+TEST_CASE("Raytraced Illumination loads independent GI and reflection settings", "[dx12][illumination]")
+{
+	using DX12::IlluminationSettings;
+	using nlohmann::json;
+	const auto defaults = json::object().value("RaytracedIllumination", IlluminationSettings{});
+	CHECK(defaults.enableGI);
+	CHECK(defaults.enableReflections);
+	CHECK(defaults.waterReflections);
+	CHECK(defaults.offscreenGI);
+	CHECK(defaults.offscreenReflections);
+	CHECK(defaults.secondaryShadows);
+	CHECK(defaults.giDistance == defaults.kDefaultDistance);
+	CHECK(defaults.reflectionDistance == defaults.kDefaultDistance);
+
+	const json profile{ { "enableGI", false }, { "enableReflections", true }, { "waterReflections", false },
+		{ "offscreenGI", true }, { "offscreenReflections", false }, { "secondaryShadows", false },
+		{ "giStrength", 0.5f }, { "reflectionStrength", 1.5f }, { "giDistance", 4096.0f },
+		{ "reflectionDistance", 16384.0f }, { "maxRoughness", 0.75f } };
+	const auto values = profile.get<IlluminationSettings>();
+	CHECK(json(values) == profile);
+	CHECK_FALSE(values.enableGI);
+	CHECK(values.enableReflections);
+	CHECK(values.giStrength == 0.5f);
+	CHECK(values.reflectionDistance == 16384.0f);
+}
+
+TEST_CASE("Raytraced Illumination bounds numeric inputs and ignores malformed fields", "[dx12][illumination]")
+{
+	using DX12::IlluminationSettings;
+	const nlohmann::json profile{ { "enableReflections", false }, { "waterReflections", "false" },
+		{ "offscreenGI", false }, { "giStrength", -1 }, { "reflectionStrength", 100 },
+		{ "giDistance", 1 }, { "reflectionDistance", 65536 }, { "maxRoughness", -1 } };
+	const auto values = profile.get<IlluminationSettings>();
+	CHECK_FALSE(values.enableReflections);
+	CHECK_FALSE(values.offscreenGI);
+	CHECK(values.waterReflections);
+	CHECK(values.giStrength == values.kStrength.minimum);
+	CHECK(values.reflectionStrength == values.kStrength.maximum);
+	CHECK(values.giDistance == values.kDistance.minimum);
+	CHECK(values.reflectionDistance == values.kDistance.maximum);
+	CHECK(values.maxRoughness == values.kRoughness.minimum);
+	const nlohmann::json invalid{ { "giStrength", std::numeric_limits<float>::infinity() }, { "maxRoughness", nullptr } };
+	CHECK(invalid.get<IlluminationSettings>().giStrength == IlluminationSettings{}.giStrength);
+	CHECK(invalid.get<IlluminationSettings>().maxRoughness == IlluminationSettings{}.maxRoughness);
 }
 
 TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-task]")

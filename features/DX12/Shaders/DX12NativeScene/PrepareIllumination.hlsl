@@ -1,4 +1,5 @@
 #include "Common/Color.hlsli"
+#include "Common/IlluminationHit.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/NativeWaterWaves.hlsli"
 #include "Common/PreExposure.hlsli"
@@ -15,6 +16,28 @@ Texture2D<SCENE_DEPTH_FORMAT> DepthTexture : register(t3);
 Texture2DArray<uint> ShadowVisibility : register(t4);
 RWTexture2DArray<float4> Receivers : register(u0);
 RWTexture2DArray<uint> RadianceCache : register(u1);
+
+// The extra row is outside the hashed cache and travels over the same DX11 capture fence.
+void CaptureLighting(uint column)
+{
+	float3 value;
+	if (column < kHitAmbientAxes) {
+		const uint component = column / 2;
+		const float3 axis = float3(component == 0, component == 1, component == 2) * ((column & 1u) ? -1.0f : 1.0f);
+		value = Color::IrradianceToLinear(Color::Ambient(max(0, SharedData::GetAmbient(axis))));
+	} else if (column == kHitAmbientAxes) {
+		value = SharedData::DirLightDirection.xyz;
+	} else {
+		const float scale = SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear ?
+		                        SharedData::linearLightingSettings.dirLightMult : 1.0f;
+		value = Color::IrradianceToLinear(Color::DirectionalLight(max(0, SharedData::DirLightColor.rgb) / max(scale, EPSILON_DIVISION),
+			SharedData::linearLightingSettings.isDirLightLinear) * scale);
+	}
+	if (!all(isfinite(value)))
+		value = 0;
+	[unroll] for (uint channel = 0; channel < 3; ++channel)
+		RadianceCache[uint3(column, kIlluminationCacheSide, channel)] = asuint(value[channel]);
+}
 
 void RememberRadiance(float3 world, float3 radiance)
 {
@@ -45,6 +68,8 @@ float4 WaterReceiver(float3 position, float3 eye)
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
+	if (id.y == 0 && id.x < kHitLightVectors)
+		CaptureLighting(id.x);
 	uint width, height, layers;
 	Receivers.GetDimensions(width, height, layers);
 	if (any(id.xy >= uint2(width, height)))
