@@ -150,6 +150,14 @@
             { "defines": ["BLUR"] },
             { "defines": ["COMPOSITE"] }
         ],
+        "PhysicalSnow/ElevatedSurvey.hlsl": [
+            { "profile": "cs_5_0", "entry": "SurveyCS", "defines": ["SURVEY_CS=1"] }
+        ],
+        "PhysicalSnow/SnowRedistribution.hlsl": [
+            { "profile": "cs_5_0", "entry": "PrepareSnow", "defines": ["PREPARE_SNOW=1"] },
+            { "profile": "cs_5_0", "entry": "ProfileSnow", "defines": ["PROFILE_SNOW=1"] },
+            { "profile": "cs_5_0", "entry": "StepSnow", "defines": [] }
+        ],
         "Skylighting/UpdateProbesCS.hlsl": [
             { "profile": "cs_5_0", "defines": [] },
             { "profile": "cs_5_0", "defines": ["OCCLUSION_ONLY"] }
