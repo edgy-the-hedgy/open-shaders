@@ -35,6 +35,8 @@ namespace DX12Native
 				if (shape->illumination->HasCutout())
 					inputs->illuminationCutouts += placements;
 			}
+			if (shape->illumination && shape->illumination->motion)
+				inputs->movingVegetation += placements;
 			if (shape->illumination && shape->casterSource.geometry)
 				represented.insert(shape->casterSource.geometry);
 			if (shape->casterSource.Valid() || (shape->material.identity && shape->casterSource.ValidNativeSource()))

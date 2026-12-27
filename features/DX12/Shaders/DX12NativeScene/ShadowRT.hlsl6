@@ -347,20 +347,11 @@ bool AdaptiveStaticOccluded(RayDesc ray, uint lane, uint lightIndex, float3 worl
 	return first != 0u;
 }
 
-bool EmitterOccluded(bool adaptive, uint lane, uint lightIndex, float3 receiver, uint2 surface,
+bool AdaptiveEmitterOccluded(uint lane, uint lightIndex, float3 receiver, uint2 surface,
 	bool dynamicReceiver, float3 direction, float distance, float exclusionRadius, bool dynamicEligible)
 {
 	RayDesc ray = StaticReceiverRay(receiver, direction, distance, exclusionRadius);
-	bool blocked;
-	[branch] if (!adaptive)
-	{
-		blocked = StaticOccluded(ray);
-	}
-	else
-	{
-		blocked = AdaptiveStaticOccluded(ray, lane, lightIndex, receiver, surface, dynamicReceiver);
-	}
-	if (blocked)
+	if (AdaptiveStaticOccluded(ray, lane, lightIndex, receiver, surface, dynamicReceiver))
 		return true;
 
 	ray.TMax = min(distance - kNativeRayMinDistance, kNativeRayMaxDistance);
@@ -382,31 +373,6 @@ void WriteDiagnostic(uint2 pixel, float distance, uint2 surface, bool dynamicRec
 }
 
 #if defined(NATIVE_SOFT_SHADOWS)
-// Three independent light samples map directly to the four levels of the packed shadow mask.
-uint SampleEmitter(uint lane, uint lightIndex, float3 world, uint2 surface, bool dynamicReceiver,
-	float3 delta, float distance, float exclusionRadius, bool dynamicEligible, float radius)
-{
-	static const float kMaxExtent = 0.5f;
-	static const float kPoleThreshold = 0.95f;
-	static const float kSin120 = 0.8660254f;
-	static const float2 kSamples[kSurfaceOcclusionMax] = { float2(1, 0), float2(-0.5f, kSin120), float2(-0.5f, -kSin120) };
-	const float extent = min(radius, kMaxExtent * distance) * saturate(ShadowSoftness);
-	const float3 direction = delta / distance;
-	const float3 axis = abs(direction.z) < kPoleThreshold ? float3(0, 0, 1) : float3(0, 1, 0);
-	const float3 tangent = normalize(cross(axis, direction));
-	const float3 bitangent = cross(direction, tangent);
-	const float sampleDistance = sqrt(distance * distance + extent * extent);
-	uint hits = 0u;
-	[loop] for (uint i = 0; i < kSurfaceOcclusionMax; ++i)
-	{
-		const float3 offset = extent * (tangent * kSamples[i].x + bitangent * kSamples[i].y);
-		const bool hit = EmitterOccluded(false, lane, lightIndex, world, surface, dynamicReceiver,
-			(delta + offset) / sampleDistance, sampleDistance, exclusionRadius, dynamicEligible);
-		hits += uint(hit);
-	}
-	return hits;
-}
-
 static const int2 kSoftNeighborOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 
 uint SoftOcclusion(bool occluded, uint lane, uint lightIndex, uint2 surface, bool dynamicReceiver, float3 world, float receiverDistance)
@@ -557,29 +523,14 @@ uint SoftOcclusion(bool occluded, uint lane, uint lightIndex, uint2 surface, boo
 
 		const float exclusionRadius = NearExclusionRadius * max(1.0f, Lights[lightIndex * LightStride + 3u].x);
 		const bool dynamicEligible = emission.z > 0.0f;
-		uint occlusion;
-		bool occluded;
+		const bool hit = AdaptiveEmitterOccluded(lane, lightIndex, world, surface, dynamicReceiver,
+			delta / d, d, exclusionRadius, dynamicEligible);
+		const float visibility = hit ? 1.0f - gradualFalloff : 1.0f;
+		const bool occluded = lightIndex < LightCount && visibility < 1.0f;
+		uint occlusion = occluded ? kSurfaceOcclusionMax : 0u;
 #if defined(NATIVE_SOFT_SHADOWS)
-		[branch] if (ShareReceiver != 0u)
-		{
-			static const float kFallbackRadiusFraction = 1.0f / 32.0f;
-			const float emitterRadius = emission.y > 0 ? sqrt(emission.y) : min(kNativeNearExclusionRadius, light.w * kFallbackRadiusFraction);
-			occlusion = SampleEmitter(lane, lightIndex, world, surface, dynamicReceiver, delta, d, exclusionRadius, dynamicEligible, emitterRadius);
-			occluded = occlusion > kSurfaceOcclusionMax / 2u;
-		}
-		else
+		occlusion = SoftOcclusion(occluded, lane, lightIndex, surface, dynamicReceiver, world, receiverDistance);
 #endif
-		{
-			const bool hit = EmitterOccluded(ShareReceiver == 0u, lane, lightIndex, world, surface, dynamicReceiver,
-				delta / d, d, exclusionRadius, dynamicEligible);
-			const float visibility = hit ? 1.0f - gradualFalloff : 1.0f;
-			occluded = lightIndex < LightCount && visibility < 1.0f;
-#if defined(NATIVE_SOFT_SHADOWS)
-			occlusion = SoftOcclusion(occluded, lane, lightIndex, surface, dynamicReceiver, world, receiverDistance);
-#else
-			occlusion = occluded ? kSurfaceOcclusionMax : 0u;
-#endif
-		}
 		occludedBits |= occlusion << ((lightIndex % kSurfaceLightsPerWord) * kSurfaceVisibilityBits);
 		if (DiagnosticStride != 0u && lightIndex == DiagnosticLight)
 			diagnosticState = occluded ? 3u : 2u;

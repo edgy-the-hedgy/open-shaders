@@ -20,6 +20,7 @@ namespace NativeGeometry { struct Publication; }
 namespace DX12Native
 {
 	struct IlluminationGeometry;
+	struct VegetationInstances;
 
 	/** @brief Built bottom-level acceleration structure for one mesh. */
 	struct BottomLevel
@@ -38,6 +39,7 @@ namespace DX12Native
 		std::vector<std::shared_ptr<const BottomLevel>> bottoms;
 		std::shared_ptr<const NativeGeometry::Publication> renderGeometry;
 		std::shared_ptr<const IlluminationGeometry> illumination;
+		std::shared_ptr<const VegetationInstances> vegetation;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		winrt::com_ptr<ID3D12Fence> producerFence;
 		uint64_t producerValue = 0;

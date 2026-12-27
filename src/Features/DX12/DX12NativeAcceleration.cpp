@@ -6,6 +6,7 @@
 #include "IlluminationCapture.h"
 #include "IlluminationCoverage.h"
 #include "IlluminationGeometry.h"
+#include "IlluminationMotionData.h"
 #include "NativeResourceUpload.h"
 #include "SurfaceVisibilityDeadline.h"
 #include "Utils/TracyZones.h"
@@ -407,6 +408,11 @@ namespace DX12Native
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
+		std::shared_ptr<VegetationInstances> vegetation;
+		if (target->movingVegetation) {
+			vegetation = std::make_shared<VegetationInstances>();
+			vegetation->fixed.reserve(target->InstanceCount() - target->movingVegetation);
+		}
 		bool hasHitMaterials = false;
 		UINT geometryIndex = 0;
 		for (const auto& input : target->geometry) {
@@ -423,6 +429,7 @@ namespace DX12Native
 			if (desc.InstanceMask == kIlluminationReceiver && input->illumination->HasCutout())
 				desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
+			const size_t first = instances.size();
 			instances.push_back(desc);
 			// Static hit records are indexed by InstanceID so all placements use one material and one BLAS.
 			if (desc.InstanceMask == kIlluminationReceiver) {
@@ -431,6 +438,8 @@ namespace DX12Native
 					instances.push_back(desc);
 				}
 			}
+			if (vegetation)
+				vegetation->Append(std::span(instances).subspan(first), input->illumination ? input->illumination->motion.get() : nullptr);
 			hasHitMaterials |= bool(input->illumination);
 			if (geometryBuilder)
 				geometryBuilder->Append(*input, *found->second);
@@ -447,6 +456,7 @@ namespace DX12Native
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
 
+		top->vegetation = std::move(vegetation);
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
 		if (!a_build.sourceUpload || a_build.sourceUpload->GetDesc().Width < bytes)
 			a_build.sourceUpload = Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD,

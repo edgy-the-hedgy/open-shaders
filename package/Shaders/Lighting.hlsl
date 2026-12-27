@@ -1086,6 +1086,9 @@ float3 GetWorldMapBaseColor(float3 originalBaseColor, float3 rawBaseColor, float
 #	endif
 
 #	include "Common/LightingCommon.hlsli"
+#	if defined(RAYTRACED_ILLUMINATION) && defined(DEFERRED) && !defined(TRUE_PBR)
+#		include "Common/RaytracedIllumination.hlsli"
+#	endif
 #	if defined(RAYTRACED_ILLUMINATION) && defined(DEFERRED) && !defined(TRUE_PBR) && !defined(SKINNED) && !defined(SKIN) && !defined(EYE) && !defined(HAIR) && !defined(WORLD_MAP)
 #		define ILLUMINATION_WINTER
 #		include "Common/IlluminationWinter.hlsli"
@@ -2594,6 +2597,16 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 	material.F0 = max((enableVanillaFresnel ? SharedData::vanillaFresnelSettings.MinF0 : 0.0), material.F0 * SharedData::vanillaFresnelSettings.BaseF0Multiplier);
 	const float3 baseF0 = material.F0;
 #		endif  // VANILLA_FRESNEL
+#		if defined(RAYTRACED_ILLUMINATION) && defined(DEFERRED)
+#			if defined(VANILLA_FRESNEL)
+	if (!enableVanillaFresnel)
+#			endif
+	{
+		const float minimumRoughness = 0.045f;
+		material.F0 = RaytracedIllumination::LegacyF0(material.SpecularColor, material.Glossiness);
+		material.Roughness = clamp(ShininessToRoughness(material.Shininess), minimumRoughness, 1.0f);
+	}
+#		endif
 #	endif      // TRUE_PBR
 
 #	if defined(CS_SKIN_SHADING)
@@ -2759,11 +2772,27 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 
 		if (!dynamicCubemap) {
 #		if defined(RAYTRACED_ILLUMINATION) && defined(DEFERRED)
-			const float dielectricF0 = 0.04f;
-			if (!any(material.F0 > 0.0f)) {
-				material.F0 = dielectricF0;
-				material.Roughness = ShininessToRoughness(material.Shininess);
-			}
+#			if !defined(TRUE_PBR)
+#				if defined(EYE)
+			const float eyeF0 = 0.08f;
+			const float eyeRoughness = 0.1f;
+#					if defined(VANILLA_FRESNEL)
+			if (!enableVanillaFresnel || !SharedData::vanillaFresnelSettings.EnableEyeSpecialHandling)
+#					endif
+				material.F0 = saturate(eyeF0 * envMask);
+			material.Roughness = eyeRoughness;
+#				else
+			float environmentF0 = 1.0f;
+#					if defined(VANILLA_FRESNEL)
+			if (enableVanillaFresnel)
+				environmentF0 = saturate(SharedData::vanillaFresnelSettings.CubemapToF0Multiplier);
+#					endif
+			material.F0 = lerp(material.F0, environmentF0, saturate(envMask));
+			const float defaultEnvironmentRoughness = 1.0f / 8.0f;
+			if (!hasSpecular)
+				material.Roughness = defaultEnvironmentRoughness;
+#				endif
+#			endif
 #		else
 			float3 envColorBase = Color::CompensateConvertedColor(Color::SkyrimGammaToLinear(TexEnvSampler.Sample(SampEnvSampler, envSamplingPoint).xyz));
 			envColor = envColorBase.xyz * envMask;
@@ -4080,6 +4109,10 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 #		endif
 #	endif
 #	if defined(ENVMAP) || defined(MULTI_LAYER_PARALLAX) || defined(EYE)
+#		if defined(RAYTRACED_ILLUMINATION) && defined(DEFERRED) && !defined(TRUE_PBR)
+	// Static cubemap replacement already folded the mask into F0.
+	envMask = dynamicCubemap ? envMask : 1.0f;
+#		endif
 #		if defined(VANILLA_FRESNEL)
 	if (!enableVanillaFresnel
 #			if defined(MULTI_LAYER_PARALLAX)

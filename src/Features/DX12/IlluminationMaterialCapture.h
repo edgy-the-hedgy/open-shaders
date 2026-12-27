@@ -52,11 +52,16 @@ namespace DX12
 		source.landscape = std::move(landscape);
 	}
 
+	/** @brief Retains tree probes from the live model so all trunk and leaf pieces bend together. */
+	[[nodiscard]] std::shared_ptr<const VegetationMotion> CaptureTreeMotion(const RE::BSGeometry* geometry);
+
 	/** @brief Copies diffuse parameters once from a live lighting surface, without retaining game resources. */
 	[[nodiscard]] inline IlluminationSource CaptureIlluminationSource(const RE::BSShaderProperty* property, RE::BSGraphics::VertexDesc desc,
-		const RE::NiAlphaProperty* cutout = nullptr)
+		const RE::NiAlphaProperty* cutout = nullptr, const RE::BSGeometry* geometry = nullptr)
 	{
 		IlluminationSource source;
+		if (geometry)
+			source.motion = CaptureTreeMotion(geometry);
 		if (cutout && (!cutout->GetAlphaTesting() || NativeMaterials::IsTerrain(property)))
 			cutout = nullptr;
 		if (cutout)

@@ -17,7 +17,7 @@ namespace DX12Native
 		uint64_t geometryRevision = 0;
 		size_t preparedShapes = 0, observedShapes = 0, duplicateShapes = 0;
 		size_t preparedInstanceCount = 0, illuminationOnly = 0, illuminationCutouts = 0;
-		size_t extraPlacements = 0;
+		size_t extraPlacements = 0, movingVegetation = 0;
 		uint64_t triangles = 0;
 
 		/** @brief Includes the additional transforms sharing each vegetation mesh. */

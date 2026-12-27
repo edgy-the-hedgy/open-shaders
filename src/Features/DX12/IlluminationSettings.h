@@ -13,10 +13,11 @@ namespace DX12
 		bool pipeline = false;
 		bool checkerboard = false;
 		bool rayRegeneration = false;
+		bool denoise = true;
 		bool operator==(const IlluminationTrace&) const = default;
 	};
 
-	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(IlluminationTrace, pipeline, checkerboard, rayRegeneration)
+	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(IlluminationTrace, pipeline, checkerboard, rayRegeneration, denoise)
 
 	inline void from_json(const nlohmann::json& input, IlluminationTrace& values)
 	{
@@ -25,7 +26,16 @@ namespace DX12
 			return entry != input.end() && entry->is_boolean() && entry->get<bool>();
 		};
 		values = { enabled("pipeline"), enabled("checkerboard"), enabled("rayRegeneration") };
+		if (const auto it = input.find("denoise"); it != input.end() && it->is_boolean())
+			values.denoise = it->get<bool>();
 	}
+
+	enum class AmbientOcclusion : uint32_t
+	{
+		Off,
+		ScreenSpace,
+		RayTraced
+	};
 
 	/** @brief Live secondary ray settings for the raster renderer. */
 	struct IlluminationSettings
@@ -33,6 +43,8 @@ namespace DX12
 		static constexpr Util::Range kStrength{ 0.0f, 3.0f };
 		static constexpr Util::Range kDistance{ 128.0f, 32768.0f };
 		static constexpr Util::Range kRoughness{ 0.0f, 1.0f };
+		static constexpr Util::Range kAORadius{ 4.0f, kDistance.minimum };
+		static constexpr Util::Range kAOStrength{ 0.0f, 1.0f };
 		static constexpr float kDefaultDistance = 8192.0f;
 
 		bool enableGI = true;
@@ -46,13 +58,32 @@ namespace DX12
 		float giDistance = kDefaultDistance;
 		float reflectionDistance = kDefaultDistance;
 		float maxRoughness = kRoughness.maximum;
+		AmbientOcclusion occlusion = AmbientOcclusion::Off;
+		float aoRadius = 64.0f;
+		float aoStrength = 0.75f;
 		IlluminationTrace giTrace, reflectionTrace;
 		bool operator==(const IlluminationSettings&) const = default;
+
+		bool TraceGI() const { return enableGI && giStrength > 0; }
+		bool TraceAO() const { return occlusion == AmbientOcclusion::RayTraced && aoStrength > 0; }
+
+		/** @brief Keep the shared trace constants within one 256-byte CBV. */
+		uint32_t OcclusionFlags() const
+		{
+			using namespace DX12Native;
+			if (occlusion == AmbientOcclusion::Off || aoStrength <= 0)
+				return 0;
+			static_assert(kAORadius.maximum <= kHitAOQuantization);
+			return (TraceAO() ? kHitRayAO : kHitScreenAO) |
+			       (uint32_t(aoRadius + 0.5f) << kHitAORadiusShift) |
+			       (uint32_t(aoStrength * kHitAOQuantization + 0.5f) << kHitAOStrengthShift);
+		}
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
 		IlluminationSettings, enableGI, enableReflections, waterReflections, offscreenGI, offscreenReflections,
-		secondaryShadows, giStrength, reflectionStrength, giDistance, reflectionDistance, maxRoughness, giTrace, reflectionTrace)
+		secondaryShadows, giStrength, reflectionStrength, giDistance, reflectionDistance, maxRoughness, giTrace, reflectionTrace,
+		occlusion, aoRadius, aoStrength)
 
 	/** @brief Load valid overrides individually, falling back to defaults for missing or malformed values. */
 	inline void from_json(const nlohmann::json& input, IlluminationSettings& values)
@@ -82,12 +113,17 @@ namespace DX12
 		slider("giDistance", values.giDistance, values.kDistance);
 		slider("reflectionDistance", values.reflectionDistance, values.kDistance);
 		slider("maxRoughness", values.maxRoughness, values.kRoughness);
+		if (const auto mode = input.find("occlusion"); mode != input.end() && mode->is_number_integer() &&
+			*mode >= 0 && *mode <= uint32_t(AmbientOcclusion::RayTraced))
+			values.occlusion = mode->get<AmbientOcclusion>();
+		slider("aoRadius", values.aoRadius, values.kAORadius);
+		slider("aoStrength", values.aoStrength, values.kAOStrength);
 	}
 
 	/** @brief Assign each output to one dispatch, including clears for inactive signals. */
 	struct IlluminationPlan
 	{
-		uint32_t active = 0, pipeline = 0, checker = 0, regeneration = 0;
+		uint32_t active = 0, pipeline = 0, checker = 0, regeneration = 0, denoise = 0;
 
 		explicit IlluminationPlan(const IlluminationSettings& settings)
 		{
@@ -100,14 +136,23 @@ namespace DX12
 					checker |= signal;
 				if (options.rayRegeneration)
 					regeneration |= signal;
+				if (options.denoise)
+					denoise |= signal;
 			};
-			if (settings.enableGI && settings.giStrength > 0)
+			if (settings.TraceGI() || settings.TraceAO())
 				add(kHitGI, settings.giTrace);
+			if (!settings.TraceGI())
+				regeneration &= ~kHitGI;
 			if (settings.enableReflections && settings.reflectionStrength > 0)
 				add(kHitReflection, settings.reflectionTrace);
 		}
 
 		uint32_t PipelineOutputs() const { return pipeline && active == pipeline ? DX12Native::kHitSignals : pipeline; }
 		uint32_t InlineOutputs() const { return DX12Native::kHitSignals & ~PipelineOutputs(); }
+		/** @brief FSR handles radiance only. Occlusion still needs the diffuse history. */
+		uint32_t DenoiseOutputs(uint32_t regenerated, bool traceAO) const
+		{
+			return denoise & (~regenerated | (traceAO ? DX12Native::kHitGI : 0u));
+		}
 	};
 }

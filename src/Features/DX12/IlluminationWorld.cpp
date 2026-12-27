@@ -287,7 +287,7 @@ namespace DX12Native
 				capture.identity = signature;
 				capture.transform = transform;
 				capture.stride = stride;
-				capture.material = DX12::CaptureIlluminationSource(property, desc, runtime.alphaProperty.get());
+				capture.material = DX12::CaptureIlluminationSource(property, desc, runtime.alphaProperty.get(), &geometry);
 				if (readback) {
 					capture.vertices.resize(vertexBytes);
 					capture.indices.resize(indices);
@@ -373,7 +373,7 @@ namespace DX12Native
 		if (globals::state->isMapMenuOpen || (manager && manager->mapMode))
 			return grid;
 		const auto active = DX12::IlluminationPlan(settings).active;
-		const float distance = std::max((active & kHitGI) ? settings.giDistance : 0.f,
+		const float distance = std::max((active & kHitGI) ? (settings.TraceGI() ? settings.giDistance : settings.aoRadius) : 0.f,
 			(active & kHitReflection) ? settings.reflectionDistance : 0.f);
 		if (!std::isfinite(distance) || distance <= 0.f) {
 			Reset();

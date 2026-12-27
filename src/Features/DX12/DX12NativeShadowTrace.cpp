@@ -279,8 +279,6 @@ namespace DX12Native
 		{
 			auto selection = std::make_shared<Selection>();
 			selection->mapping.resize(count, UINT32_MAX);
-			if (!controls.UsesStaticGuides())
-				return selection;
 			device = backend.d3d12Device;
 			if (pending && pending->done.load(std::memory_order_acquire)) {
 				const auto finished = pending->submitted ? pending->fence->GetCompletedValue() : 0u;
@@ -977,12 +975,13 @@ namespace DX12Native
 	{
 		if (!scene || !inventory || scene->scope != inventory->scope || !scene->acceleration || !scene->producerFence)
 			return;
-		if (!controls.UsesStaticGuides())
+		const auto lightCount = InputPreparation::Count(*inventory);
+		if (!UseStaticShadowGuides(lightCount, controls.staticLightGuides, controls.diagnosticGeometryMask))
 			return;
 		try {
 			if (!staticGuides)
 				staticGuides = std::make_shared<StaticGuideCache>();
-			staticGuides->Select(requested, scene, *inventory, frame, controls, InputPreparation::Count(*inventory));
+			staticGuides->Select(requested, scene, *inventory, frame, controls, lightCount);
 		} catch (...) {
 		}
 	}
@@ -1265,7 +1264,7 @@ namespace DX12Native
 			auto inputs = SelectInputs(requested, inventoryOwner);
 			std::shared_ptr<StaticGuideCache::Selection> guides;
 			try {
-				if (controls.UsesStaticGuides()) {
+				if (UseStaticShadowGuides(lightCount, controls.staticLightGuides, controls.diagnosticGeometryMask)) {
 					if (!staticGuides)
 						staticGuides = std::make_shared<StaticGuideCache>();
 					guides = staticGuides->Select(requested, scene, inventory, frame, controls, lightCount);

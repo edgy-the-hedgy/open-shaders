@@ -24,6 +24,12 @@
             { "defines": ["SAMPLE_COUNT=184"] },
             { "defines": ["SAMPLE_COUNT=184", "TERRAIN_BLENDING"] }
         ],
+        "DX12NativeScene/DeformIllumination.hlsl": [
+            { "profile": "cs_5_0", "defines": [] },
+            { "profile": "cs_5_0", "defines": ["TREE_WIND"] },
+            { "profile": "cs_5_0", "defines": ["ILLUMINATION_GRASS"] },
+            { "profile": "cs_5_0", "defines": ["ILLUMINATION_GRASS", "GRASS_COLLISION"] }
+        ],
         "DX12NativeScene/PrepareIllumination.hlsl": [
             { "profile": "cs_5_0", "defines": [] },
             { "profile": "cs_5_0", "defines": ["TERRAIN_BLENDING"] }

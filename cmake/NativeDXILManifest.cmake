@@ -4,6 +4,7 @@ set(NATIVE_DXIL_OUTPUT_NAMES
     RaytracedIllumination
     IlluminationPipeline
     IlluminationRegeneration
+    IlluminationDenoise
     CharacterSkinning
     CharacterSkinningNative
     BuildLightClusters

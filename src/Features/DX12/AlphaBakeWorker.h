@@ -559,6 +559,7 @@ namespace DX12
 					shape->material = input.renderingMaterial;
 					if (input.illumination) {
 						auto capture = std::make_shared<IlluminationCapture>();
+						capture->motion = input.illumination->motion;
 						capture->packedUVs = mesh->packedUVs;
 						capture->uvKey = mesh->uvKey;
 						capture->parts.emplace_back(input.illumination->material).hasUV = !mesh->packedUVs.empty();

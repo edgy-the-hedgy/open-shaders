@@ -25,4 +25,8 @@ float3 NativeWaterNormal(float2 worldXY, float distanceToCamera, float time)
 	return normalize(float3(-slope, 1.0f));
 }
 
+static const float2 NativeWaveRoughnessRange = float2(0.045f, 0.075f);
+static const float NativeWaveRoughnessScale = 5.0f;
+#define NATIVE_WATER_ROUGHNESS(SLOPE) lerp(NativeWaveRoughnessRange.x, NativeWaveRoughnessRange.y, saturate(length(SLOPE) * NativeWaveRoughnessScale))
+
 #endif

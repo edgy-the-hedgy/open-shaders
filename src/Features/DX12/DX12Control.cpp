@@ -57,6 +57,7 @@ namespace
 		if (policy.raytracedIllumination) {
 			requireShader("RaytracedIllumination.dxil");
 			requireShader("PrepareIllumination.hlsl");
+			requireShader("DeformIllumination.hlsl");
 		}
 		GraphicsBackend::AdoptSharedDevice(std::move(device));
 		return desc.AdapterLuid;
@@ -224,7 +225,7 @@ void DX12Control::DrawIlluminationSettings()
 		return true;
 	};
 
-	const auto trace = [](const char* id, DX12::IlluminationTrace& signal) {
+	const auto trace = [](const char* id, DX12::IlluminationTrace& signal, bool radiance) {
 		ImGui::PushID(id);
 		const char* backends[]{
 			T("menu.dx12.illumination.ray_query", "Inline RayQuery"),
@@ -235,8 +236,12 @@ void DX12Control::DrawIlluminationSettings()
 		signal.pipeline = selection != 0;
 		edited |= Util::CheckboxTip(T("menu.dx12.illumination.checker", "Checkerboard"), &signal.checkerboard,
 			T("menu.dx12.illumination.checker_tip", "Trace alternating pixels on the half-resolution grid. The pattern swaps each frame."));
+		edited |= Util::CheckboxTip(T("menu.dx12.illumination.denoise", "Temporal denoising"), &signal.denoise,
+			T("menu.dx12.illumination.denoise_tip", "Reuse matching surfaces from previous frames. FSR Ray Regeneration takes priority for radiance when available. Ray-traced ambient occlusion uses the GI denoiser."));
+		ImGui::BeginDisabled(!radiance);
 		edited |= Util::CheckboxTip(T("menu.dx12.illumination.regenerate", "FSR Ray Regeneration"), &signal.rayRegeneration,
-			T("menu.dx12.illumination.regenerate_tip", "Reconstruct this signal with its own FidelityFX history. Uses extra GPU memory. Spatial filtering remains available if initialization fails."));
+			T("menu.dx12.illumination.regenerate_tip", "Reconstruct this signal with its own FidelityFX history. Uses extra GPU memory. Temporal denoising can serve as a fallback."));
+		ImGui::EndDisabled();
 		ImGui::PopID();
 		return edited;
 	};
@@ -248,7 +253,24 @@ void DX12Control::DrawIlluminationSettings()
 	changed |= slider(T("menu.dx12.illumination.gi_distance", "GI distance (game units)"), values.giDistance, values.kDistance, "%.0f");
 	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Offscreen GI"), &values.offscreenGI,
 		T("menu.dx12.illumination.offscreen_gi_tip", "Use each material's average color for indirect light when a surface has no recent screen sample."));
-	changed |= trace("GI", values.giTrace);
+	ImGui::EndDisabled();
+	ImGui::BeginDisabled(!values.TraceGI() && !values.TraceAO());
+	changed |= trace("GI", values.giTrace, values.TraceGI());
+	ImGui::EndDisabled();
+
+	ImGui::SeparatorText(T("menu.dx12.illumination.ao", "Ambient occlusion"));
+	const char* modes[]{
+		T("menu.dx12.illumination.ao_off", "Off"),
+		T("menu.dx12.illumination.ao_screen", "Screen space"),
+		T("menu.dx12.illumination.ao_ray", "Ray traced")
+	};
+	int mode = int(values.occlusion);
+	changed |= ImGui::Combo(T("menu.dx12.illumination.ao_method", "Occlusion method"), &mode, modes, IM_ARRAYSIZE(modes));
+	values.occlusion = DX12::AmbientOcclusion(mode);
+	Util::HoverTip(T("menu.dx12.illumination.ao_tip", "Screen space samples nearby depth. Ray traced reuses the GI ray or traces a short ray when GI is off. Both affect only ambient lighting."));
+	ImGui::BeginDisabled(values.occlusion == DX12::AmbientOcclusion::Off);
+	changed |= slider(T("menu.dx12.illumination.ao_radius", "AO radius (game units)"), values.aoRadius, values.kAORadius, "%.0f");
+	changed |= slider(T("menu.dx12.illumination.ao_strength", "AO strength"), values.aoStrength, values.kAOStrength, "%.2f");
 	ImGui::EndDisabled();
 
 	ImGui::SeparatorText(T("menu.dx12.illumination.reflections", "Reflections"));
@@ -260,7 +282,7 @@ void DX12Control::DrawIlluminationSettings()
 	Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
 	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
 		T("menu.dx12.illumination.offscreen_reflections_tip", "Use low-resolution diffuse textures for reflected surfaces with no recent screen sample."));
-	changed |= trace("Reflections", values.reflectionTrace);
+	changed |= trace("Reflections", values.reflectionTrace, true);
 	changed |= ImGui::Checkbox(T("menu.dx12.illumination.water", "Trace water reflections"), &values.waterReflections);
 	Util::HoverTip(T("menu.dx12.illumination.water_tip", "Water uses the same ray, checkerboard pattern and regeneration settings as other reflections. A water surface takes priority over the surface beneath it."));
 	ImGui::EndDisabled();
@@ -470,7 +492,7 @@ void DX12Control::RegisterUxActions()
 	if (!IsActive())
 		return;
 	if (ExecutesRaytracedIllumination()) {
-		FEATURE_QUERY("illumination", "Current Raytraced Illumination GI, reflection and secondary shadow settings. Params: none.",
+		FEATURE_QUERY("illumination", "Current Raytraced Illumination GI, reflection, occlusion, denoising and secondary shadow settings. Params: none.",
 			[](const Feature*, const json&) -> json { return globals::features::dx12Control.GetIlluminationSettings(); });
 	}
 	if (GetNativeCamera()) {

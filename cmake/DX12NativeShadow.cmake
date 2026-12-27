@@ -43,6 +43,7 @@ if(NATIVE_SHADOW_DXC)
             )
         elseif(_name MATCHES "^(RaytracedIllumination|IlluminationPipeline)$")
             set(_contracts
+                "${_native_common_dir}/NativeWaterWaves.hlsli"
                 "${_native_common_dir}/RaytracedIllumination.hlsli"
                 "${_native_common_dir}/IlluminationHit.hlsli"
                 "${_native_common_dir}/IlluminationMaterialFlags.hlsli"
@@ -64,8 +65,9 @@ if(NATIVE_SHADOW_DXC)
                     "${_native_source_dir}/IlluminationTraceRay.hlsli"
                 )
             endif()
-        elseif(_name STREQUAL "IlluminationRegeneration")
+        elseif(_name MATCHES "^(IlluminationRegeneration|IlluminationDenoise)$")
             set(_contracts
+                "${_native_common_dir}/NativeWaterWaves.hlsli"
                 "${_native_common_dir}/NativeRayRegeneration.hlsli"
                 "${_native_common_dir}/Math.hlsli"
                 "${_native_common_dir}/Random.hlsli"

@@ -40,6 +40,18 @@ namespace DX12
 		uint32_t alphaCutoff = 0;
 	};
 
+	/** @brief One model-space motion profile shared by all placements of the same mesh. */
+	struct VegetationMotion
+	{
+		enum Kind : uint32_t { Grass, Billboard, Trunk };
+		float3 root{};
+		Kind kind = Grass;
+		float3 tip{};
+		float weight = 1;
+		float4 response{};
+	};
+	static_assert(sizeof(VegetationMotion) == 48);
+
 	/** @brief Secondary-hit data kept independently of the Full Native attribute stream. */
 	struct IlluminationCapture
 	{
@@ -47,6 +59,7 @@ namespace DX12
 		std::vector<IlluminationPart> parts;
 		std::vector<std::array<float, 12>> extraPlacements;
 		uint64_t uvKey = 0;
+		std::shared_ptr<const VegetationMotion> motion;
 
 		/** @brief Distinguishes UV variants sharing identical positions and indices. */
 		[[nodiscard]] static uint64_t UVKey(std::span<const uint32_t> values)
@@ -67,7 +80,7 @@ namespace DX12
 			                 extraPlacements.size() * sizeof(extraPlacements.front());
 			for (const auto& part : parts)
 				bytes += part.path.size();
-			return bytes;
+			return bytes + (motion ? sizeof(VegetationMotion) : 0);
 		}
 
 		/** @brief Appends a validated actor part after skinning has rejected invalid triangles. */
@@ -119,11 +132,13 @@ namespace DX12
 		uint32_t uvOffset = UINT32_MAX;
 		float2 scale{ 1, 1 }, offset{};
 		std::shared_ptr<const IlluminationLandscape> landscape;
+		std::shared_ptr<const VegetationMotion> motion;
 
 		/** @brief Decodes just the diffuse coordinates from a bounded interleaved stream. */
 		[[nodiscard]] std::shared_ptr<IlluminationCapture> Decode(std::span<const uint8_t> vertices, uint32_t stride, bool moving = false) const
 		{
 			auto capture = std::make_shared<IlluminationCapture>();
+			capture->motion = motion;
 			auto& part = capture->parts.emplace_back(material);
 			if (landscape) {
 				const auto& path = landscape->Dominant(vertices, stride);

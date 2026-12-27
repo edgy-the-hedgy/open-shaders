@@ -58,7 +58,7 @@ void Pack(uint2 p)
 	const float4 reflected = valid ? Specular[q] : 0;
 	const bool water = (Signals & kIlluminationRRSpecular) && reflected.a >= RaytracedIllumination::kWaterHit;
 	const float3 n = water ? RaytracedIllumination::WaveNormal(plane) : surface.xyz;
-	const float roughness = water ? RaytracedIllumination::kWaterRoughness : saturate(1 - surface.w);
+	const float roughness = water ? RaytracedIllumination::WaveRoughness(plane) : saturate(1 - surface.w);
 	const float3 diffAlbedo = water ? kAlbedoFloor : max(diffuse.rgb, kAlbedoFloor);
 	const float3 specAlbedo = water ? kWaterF0 : max(specular.rgb, kAlbedoFloor);
 	const float4 bounced = valid ? Diffuse[q] : 0;
@@ -109,6 +109,29 @@ float ReflectionCoverage(uint2 p)
 	return center;
 }
 
+float DiffuseOcclusion(uint2 p)
+{
+	const float center = DiffuseAlbedo[p].a;
+	if (center >= 0)
+		return center;
+	static const int2 kAdjacent[] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+	const float3 normal = Receivers[uint3(p, RaytracedIllumination::kSurface)].xyz;
+	const float depth = LinearDepth[p];
+	float total = 0, count = 0;
+	[unroll] for (uint i = 0; i < 4; ++i) {
+		const int2 q = int2(p) + kAdjacent[i];
+		if (any(q < 0) || any(q >= int2(Size)))
+			continue;
+		const float a = DiffuseAlbedo[q].a;
+		const float3 other = Receivers[uint3(q, RaytracedIllumination::kSurface)].xyz;
+		if (a >= 0 && dot(other, normal) >= 0.8f && abs(LinearDepth[q] - depth) <= max(1.0f, abs(depth) * 0.015f)) {
+			total += a;
+			count++;
+		}
+	}
+	return total / max(1.0f, count);
+}
+
 void Apply(uint2 p)
 {
 	if (LinearDepth[p] == 0)
@@ -117,7 +140,7 @@ void Apply(uint2 p)
 	if (Signals & kIlluminationRRGI) {
 		const float3 value = DiffuseOutput[p].rgb;
 		if (all(isfinite(value)) && all(value >= 0))
-			Diffuse[p] = float4(min(value, kMaxSignal), 0);
+			Diffuse[p] = float4(min(value, kMaxSignal), DiffuseOcclusion(p));
 	}
 	if (Signals & kIlluminationRRSpecular) {
 		const float alpha = ReflectionCoverage(p);

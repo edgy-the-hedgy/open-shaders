@@ -220,7 +220,7 @@ namespace DX12
 					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, &a_geom);
 			} else if (illumination) {
 				a_out.illumination = std::make_shared<const IlluminationSource>(CaptureIlluminationSource(property, desc,
-					supplemental ? runtime.alphaProperty.get() : nullptr));
+					supplemental ? runtime.alphaProperty.get() : nullptr, &a_geom));
 			}
 			return GeometryInspectResult::Accepted;
 		}

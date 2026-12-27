@@ -210,7 +210,7 @@ void DX12NativeScene::DrawSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.ExecutesLegacyShadows()) {
 		if (control.ExecutesRaytracedIllumination())
-			ImGui::TextWrapped("%s", T("menu.dx12.scene.illumination_shadows", "Shadows trace at full internal resolution without denoising. Soft shadows sample three points on each light."));
+			ImGui::TextWrapped("%s", T("menu.dx12.scene.illumination_shadows", "Shadows use RT Shadows settings at full internal resolution. GI and reflection denoising leave shadows unchanged."));
 		bool overdrive = RTShadowsOverdrive();
 		if (ImGui::Checkbox(T("menu.dx12.overdrive.rt_shadows", "RT Shadows Overdrive"), &overdrive))
 			rtShadowsOverdrive.store(overdrive, std::memory_order_relaxed);

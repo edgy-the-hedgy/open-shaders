@@ -98,7 +98,7 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 	if (HasMoving && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
 		Closest(MovingScene, ray, kDynamicReceiver | kDynamicCaster, true, hit);
 	distanceToHit = hit.distance;
-	if (hit.distance >= reach)
+	if (hit.distance >= reach || (!reflection && GiStrength <= 0))
 		return 0;
 	const float3 world = ray.Origin + direction * hit.distance;
 	const float4 lit = HitRadiance(world, hit.moving);
@@ -117,6 +117,26 @@ float3 DiffuseDirection(float3 normal, uint seed, uint signal)
 	const float3 sphere = float3(float2(cos(phi), sin(phi)) * sqrt(saturate(1.0f - z * z)), z);
 	const float3 direction = normal + sphere;
 	return dot(direction, direction) > EPSILON_LENGTH_SQ_DEGENERATE ? normalize(direction) : normal;
+}
+
+float ScreenOcclusion(int2 center, float3 position, float3 normal, float radius)
+{
+	static const int2 kTaps[] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+		int2(-3, -3), int2(3, -3), int2(-3, 3), int2(3, 3) };
+	static const float kHorizonBias = 0.075f;
+	float occlusion = 0;
+	[unroll] for (uint i = 0; i < 8; ++i) {
+		const int2 p = center + kTaps[i];
+		const float depth = Receivers.Load(int4(p, RaytracedIllumination::kRadiance, 0)).a;
+		const float2 uv = (float2(p) * kIlluminationScale + 0.5f) / Size;
+		const float4 mid = mul(InverseViewProjection, float4(uv * float2(2, -2) + float2(-1, 1), 0.5f, 1));
+		if (depth > 0 && abs(mid.w) > EPSILON_DIVISION_FINE) {
+			const float3 delta = Eye.xyz + normalize(mid.xyz / mid.w - Eye.xyz) * depth - position;
+			const float distanceToTap = max(length(delta), EPSILON_DIVISION);
+			occlusion += saturate(dot(normal, delta) / distanceToTap - kHorizonBias) * saturate(1 - distanceToTap / radius);
+		}
+	}
+	return saturate(occlusion * (2.0f / 8.0f));
 }
 
 void TraceIllumination(uint3 id)
@@ -147,9 +167,17 @@ void TraceIllumination(uint3 id)
 			diffuse.rgb = GiStrength * TraceBounce(position, normal, DiffuseDirection(normal, seed, kHitGI), false, hit).rgb;
 			distances.x = hit < GiDistance ? hit : -1;
 		}
+		if ((owned & kHitGI) && !(skipped & kHitGI) && (Flags & (kHitRayAO | kHitScreenAO))) {
+			const float radius = max(1u, (Flags >> kHitAORadiusShift) & kHitAOQuantization);
+			const float strength = float(Flags >> kHitAOStrengthShift) / kHitAOQuantization;
+			[branch] if (Flags & kHitScreenAO)
+				diffuse.a = strength * ScreenOcclusion(int2(id.xy), position, normal, radius);
+			else if (distances.x > 0)
+				diffuse.a = strength * saturate(1.0f - distances.x / radius);
+		}
 
 		const bool water = (Flags & kHitWater) && plane.w != 0 && incident.z < -EPSILON_DIVISION;
-		const float roughness = water ? RaytracedIllumination::kWaterRoughness : 1.0f - surface.a;
+		const float roughness = water ? RaytracedIllumination::WaveRoughness(plane) : 1.0f - surface.a;
 		const bool reflective = water || (surface.a >= 0 && roughness <= MaxRoughness);
 		if (reflective && (skipped & kHitReflection))
 			specular.a = water ? RaytracedIllumination::kWaterHole : -1;

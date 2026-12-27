@@ -341,7 +341,7 @@ namespace DX12Native
 					const auto& runtime = candidate.illuminationGeometry->GetGeometryRuntimeData();
 					packet.illumination = std::make_shared<const DX12::IlluminationSource>(
 						DX12::CaptureIlluminationSource(runtime.shaderProperty.get(), runtime.vertexDesc,
-							!candidate.primaryReceiver && !candidate.shadowCaster ? runtime.alphaProperty.get() : nullptr));
+							!candidate.primaryReceiver && !candidate.shadowCaster ? runtime.alphaProperty.get() : nullptr, candidate.illuminationGeometry));
 				}
 				packet.vertices.resize(static_cast<size_t>(vertexBytes));
 				std::memcpy(packet.vertices.data(), candidate.vertices, packet.vertices.size());

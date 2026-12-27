@@ -40,9 +40,6 @@ namespace DX12Native
 		uint32_t diagnosticLight = 0, diagnosticGeometryMask = 0xff;
 		bool diagnosticOverlay = false;
 		std::shared_ptr<const CharacterCasterFrame> characters;
-
-		/** @brief Reports whether static guides participate in this dispatch. */
-		bool UsesStaticGuides() const { return !shareReceiver && staticLightGuides && diagnosticGeometryMask == 0xffu; }
 	};
 
 	/** @brief Edge length in pixels of the shadow diagnostic capture. */

@@ -10,6 +10,28 @@ namespace DX12Native
 	inline constexpr size_t kTreeRecordBytes = 8 * sizeof(uint16_t);
 	inline constexpr size_t kGrassRecordBytes = 16 * sizeof(uint16_t);
 
+	/** @brief Fit a rooted instance shear through the highest authored grass tip or billboard corner. */
+	[[nodiscard]] inline std::shared_ptr<const DX12::VegetationMotion> CaptureVegetationMotion(
+		std::span<const float3> positions, std::span<const uint8_t> vertices, uint32_t stride, uint32_t color,
+		const DX12::AffineTransform& world, bool tree, float period)
+	{
+		if (positions.empty() || !std::isfinite(period))
+			return {};
+		const auto tip = std::ranges::max_element(positions, {}, &float3::z);
+		if (!(tip->z > 0) || !std::isfinite(tip->z))
+			return {};
+		float weight = 1;
+		if (!tree && stride >= sizeof(uint32_t) && color <= stride - sizeof(uint32_t) && vertices.size() / stride >= positions.size()) {
+			const size_t alpha = size_t(tip - positions.begin()) * stride + color + 3;
+			weight = float(vertices[alpha]) / UINT8_MAX;
+		}
+		const auto& y = world.rotate[1];
+		return std::make_shared<const DX12::VegetationMotion>(DX12::VegetationMotion{
+			world.translate, tree ? DX12::VegetationMotion::Billboard : DX12::VegetationMotion::Grass,
+			{ 0, 0, tip->z }, weight, { period, y[0], y[1], world.scale }
+		});
+	}
+
 	/** @brief Match DistantTree and RunGrass rest-pose transforms before vertex wind and collision. */
 	[[nodiscard]] inline std::optional<VegetationTransform> VegetationPlacement(
 		std::span<const uint8_t> record, bool tree, bool uniform, const DX12::AffineTransform& world)

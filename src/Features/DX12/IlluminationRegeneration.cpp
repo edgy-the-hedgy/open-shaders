@@ -58,7 +58,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12DescriptorHeap> heap;
 			uint32_t mask = 0;
 
-			void Prepare(ID3D12Device* device, const IlluminationRRInputs& inputs, uint32_t signals, uint32_t width, uint32_t height)
+			void Prepare(ID3D12Device* device, const IlluminationFilterInputs& inputs, uint32_t signals, uint32_t width, uint32_t height)
 			{
 				if (!rr.Load()) {
 					logger::warn("[Raytraced Illumination] FSR RR {} provider unavailable (Win32 {}). Keeping raw samples.", SignalName(signals), rr.loadError);
@@ -104,15 +104,32 @@ namespace DX12Native
 		};
 	}
 
-	struct IlluminationRegeneration::State
+	void IlluminationFilter::Load(ID3D12Device* device, UINT srvs, UINT uavs, UINT words, const char* program, const wchar_t* name)
 	{
-		winrt::com_ptr<ID3D12RootSignature> root;
-		winrt::com_ptr<ID3D12PipelineState> pipeline;
+		CD3DX12_DESCRIPTOR_RANGE ranges[2]{};
+		ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, srvs, 0);
+		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, uavs, 0);
+		CD3DX12_ROOT_PARAMETER params[2]{};
+		params[0].InitAsDescriptorTable(UINT(std::size(ranges)), ranges);
+		params[1].InitAsConstants(words, 0);
+		const CD3DX12_ROOT_SIGNATURE_DESC signature(UINT(std::size(params)), params);
+		winrt::com_ptr<ID3DBlob> serialized, errors;
+		DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
+		const auto* data = serialized->GetBufferPointer();
+		const auto bytes = serialized->GetBufferSize();
+		DX::ThrowIfFailed(device->CreateRootSignature(0, data, bytes, IID_PPV_ARGS(root.put())));
+		root->SetName(name);
+		pipeline = LoadNativeCompute(device, root.get(), PipelineFingerprint(data, bytes), program, kMaxProgramBytes);
+		pipeline->SetName(name);
+	}
+
+	struct IlluminationRegeneration::State : IlluminationFilter
+	{
 		std::array<std::optional<Context>, 2> contexts;
 		bool separateGuides = false;
 		uint32_t signals = 0, checker = 0, width = 0, height = 0, lastFrame = 0, lastScope = 0;
 
-		void Initialize(ID3D12Device* device, const IlluminationRRInputs& inputs)
+		void Initialize(ID3D12Device* device, const IlluminationFilterInputs& inputs)
 		{
 			const auto desc = inputs.diffuse->GetDesc();
 			width = UINT(desc.Width);
@@ -124,21 +141,7 @@ namespace DX12Native
 				if (d.Width != width || d.Height != height || d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
 					throw std::runtime_error("incompatible regeneration surfaces");
 			}
-			CD3DX12_DESCRIPTOR_RANGE ranges[2]{};
-			ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
-			ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kUavCount, 0);
-			CD3DX12_ROOT_PARAMETER params[2]{};
-			params[0].InitAsDescriptorTable(UINT(std::size(ranges)), ranges);
-			params[1].InitAsConstants(kWords, 0);
-			const CD3DX12_ROOT_SIGNATURE_DESC signature(UINT(std::size(params)), params);
-			winrt::com_ptr<ID3DBlob> serialized, errors;
-			DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
-			const auto* data = serialized->GetBufferPointer();
-			const auto bytes = serialized->GetBufferSize();
-			DX::ThrowIfFailed(device->CreateRootSignature(0, data, bytes, IID_PPV_ARGS(root.put())));
-			root->SetName(L"RaytracedIllumination::RegenerationRoot");
-			pipeline = LoadNativeCompute(device, root.get(), PipelineFingerprint(data, bytes), "IlluminationRegeneration.dxil", kMaxProgramBytes);
-			pipeline->SetName(L"RaytracedIllumination::Regeneration");
+			Load(device, 1, kUavCount, kWords, "IlluminationRegeneration.dxil", L"RaytracedIllumination::Regeneration");
 
 			const auto prepare = [&](std::optional<Context>& context, uint32_t requested) {
 				if (!requested)
@@ -158,7 +161,7 @@ namespace DX12Native
 				prepare(contexts[1], kIlluminationRRSpecular);
 		}
 
-		uint32_t Dispatch(ID3D12GraphicsCommandList* commands, const IlluminationRRInputs& inputs)
+		uint32_t Dispatch(ID3D12GraphicsCommandList* commands, const IlluminationFilterInputs& inputs)
 		{
 			if (!contexts[0] && !contexts[1])
 				return 0;
@@ -212,7 +215,7 @@ namespace DX12Native
 	};
 
 	uint32_t IlluminationRegeneration::Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
-		const IlluminationRRInputs& inputs, std::shared_ptr<void>& retain) noexcept
+		const IlluminationFilterInputs& inputs, std::shared_ptr<void>& retain) noexcept
 	{
 		retain.reset();
 		const uint32_t signals = inputs.signals & kAll;

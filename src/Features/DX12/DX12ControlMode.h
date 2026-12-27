@@ -118,6 +118,13 @@ namespace DX12Native
 	/** @brief Returns the static shadow reach for the overdrive toggle. */
 	constexpr float StaticShadowReach(bool overdrive) { return ExecutionPolicy(overdrive).reach; }
 
+	/** @brief Static guides are valid only for the full, unfiltered shadow scene. */
+	constexpr bool UseStaticShadowGuides(uint32_t lightCount, bool enabled, uint32_t diagnosticGeometryMask)
+	{
+		constexpr uint32_t allGeometry = 0xffu;
+		return lightCount != 0 && enabled && diagnosticGeometryMask == allGeometry;
+	}
+
 	/** @brief Reports whether an emitter is within the proximity shadow radius. */
 	inline bool ProximityShadowEligible(double distanceSquared, double radius, const ShadowExecutionPolicy& policy)
 	{

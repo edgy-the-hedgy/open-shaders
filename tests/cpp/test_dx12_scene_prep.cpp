@@ -3,6 +3,7 @@
 #include "Features/DX12/IlluminationCoverage.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/IlluminationMip.h"
+#include "Features/DX12/IlluminationMotionData.h"
 #include "Features/DX12/IlluminationVegetationPolicy.h"
 #include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/ReferencePlacement.h"
@@ -721,6 +722,68 @@ TEST_CASE("Grass placements decode the engine half layout and scale mask", "[dx1
 	CHECK_FALSE(VegetationPlacement(std::span(bytes).first(kGrassRecordBytes - 1), false, false, world));
 	halves[13] = XMConvertFloatToHalf(-1);
 	CHECK_FALSE(VegetationPlacement(std::bit_cast<std::array<uint8_t, kGrassRecordBytes>>(halves), false, true, world));
+}
+
+TEST_CASE("Vegetation motion follows authored blade weights and rejects invalid tips", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	const std::array<float3, 3> positions{ float3{}, float3{ 1, 2, 20 }, float3{ 0, 0, 10 } };
+	std::array<uint8_t, 12> colors{};
+	colors[7] = 192;
+	DX12::AffineTransform world;
+	world.translate = { 90, 14, -13 };
+	const auto grass = CaptureVegetationMotion(positions, colors, 4, 0, world, false, 1.25f);
+	REQUIRE(grass);
+	CHECK(grass->kind == DX12::VegetationMotion::Grass);
+	CHECK(grass->tip.z == 20);
+	CHECK(grass->weight == Approx(192.f / 255));
+	CHECK(grass->root.x == 90);
+	CHECK(grass->response.x == 1.25f);
+	const auto tree = CaptureVegetationMotion(positions, colors, 4, 0, world, true, 0);
+	REQUIRE(tree);
+	CHECK(tree->kind == DX12::VegetationMotion::Billboard);
+	CHECK(tree->weight == 1);
+	CHECK_FALSE(CaptureVegetationMotion({}, {}, 0, 0, world, false, 0));
+	CHECK_FALSE(CaptureVegetationMotion(std::span(positions).first(1), colors, 4, 0, world, false, 0));
+	CHECK_FALSE(CaptureVegetationMotion(positions, colors, 4, 0, world, false, std::numeric_limits<float>::quiet_NaN()));
+	DX12::IlluminationSource source{};
+	source.motion = grass;
+	CHECK(source.Decode({}, 0)->motion == grass);
+}
+
+TEST_CASE("Vegetation refits preserve source BLAS addresses and material IDs across row boundaries", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	std::array<VegetationInstances::Instance, VegetationInstances::kRow> instances{};
+	for (auto& instance : instances) {
+		instance.InstanceID = 5;
+		instance.InstanceMask = 0x40;
+		instance.AccelerationStructure = 0x1200;
+	}
+	VegetationInstances batch;
+	batch.Append(std::span(instances).first(1), nullptr);
+	DX12::VegetationMotion trunk{};
+	trunk.kind = DX12::VegetationMotion::Trunk;
+	batch.Append(std::span(instances).last(1), &trunk);
+	CHECK(batch.First() + 1 == VegetationInstances::kRow);
+	CHECK(batch.hasTrunks);
+	CHECK_FALSE(batch.hasBillboards);
+	DX12::VegetationMotion grass{};
+	batch.Append(std::span(instances).subspan(1), &grass);
+	CHECK(batch.Rows() == 1);
+	CHECK(batch.First() == 0);
+	DX12::VegetationMotion billboard{};
+	billboard.kind = DX12::VegetationMotion::Billboard;
+	batch.Append(std::span(instances).first(2), &billboard);
+	REQUIRE(batch.trees.size() == 3);
+	REQUIRE(batch.grass.size() == instances.size() - 1);
+	CHECK(batch.fixed.size() == 1);
+	CHECK(batch.hasBillboards);
+	CHECK(batch.Rows() == 2);
+	CHECK(batch.First() + batch.MovingCount() == batch.Rows() * VegetationInstances::kRow);
+	CHECK(unsigned(batch.grass[0].desc.InstanceID) == 5u);
+	CHECK(unsigned(batch.trees[1].desc.InstanceMask) == 0x40u);
+	CHECK(batch.trees[2].desc.AccelerationStructure == instances.front().AccelerationStructure);
 }
 
 TEST_CASE("Distant tree records skip hidden or degenerate placements and crop the atlas per model", "[dx12][scene-prep]")

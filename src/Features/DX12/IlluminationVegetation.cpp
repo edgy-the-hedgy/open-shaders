@@ -1,6 +1,9 @@
 #include "IlluminationVegetation.h"
 
 #include "../GrassLighting.h"
+#include "../Wind/Trees/TreeWindPatcher.h"
+#include "../Wind/Wind.h"
+#include "RE/B/BSGrassShaderProperty.h"
 #include "DX12Resources.h"
 #include "DX12TaskScheduler.h"
 #include "IlluminationMaterialCapture.h"
@@ -19,6 +22,22 @@
 #include <bit>
 #include <type_traits>
 #include <unordered_map>
+
+namespace DX12
+{
+	std::shared_ptr<const VegetationMotion> CaptureTreeMotion(const RE::BSGeometry* geometry)
+	{
+		if (!globals::features::wind.loaded || !Wind::IsTreeBendGeometry(geometry))
+			return {};
+		const auto model = TreeWindPatcher::GetSensitivities(geometry);
+		if (!model.bendEnabled || !model.hasBounds || !(model.boundHeight > 0))
+			return {};
+		return std::make_shared<const VegetationMotion>(VegetationMotion{
+			model.probeBase, VegetationMotion::Trunk, model.probeTop, model.bend,
+			{ model.maximumDisplacementPercent, model.upperBendRange, model.transientWindInfluence, model.transientMaximumBendMultiplier }
+		});
+	}
+}
 
 namespace DX12Native
 {
@@ -58,6 +77,8 @@ namespace DX12Native
 			uint64_t identity;
 			bool tree, uniform;
 			uint32_t vertexStride, instanceStride;
+			float period = 0;
+			uint32_t colorOffset = UINT32_MAX;
 			std::vector<uint8_t> vertices, records;
 			std::vector<uint16_t> indices;
 
@@ -75,6 +96,7 @@ namespace DX12Native
 				auto capture = material.Decode(vertices, vertexStride);
 				if (!capture->parts.front().hasUV || (tree && !CropTreeBillboard(*capture)))
 					return {};
+				capture->motion = CaptureVegetationMotion(shape->positions, vertices, vertexStride, colorOffset, world, tree, period);
 				bool placed = false;
 				capture->extraPlacements.reserve(records.size() / instanceStride - 1);
 				for (size_t offset = 0; offset < records.size(); offset += instanceStride) {
@@ -282,6 +304,7 @@ namespace DX12Native
 					IsMaterialOfType<BSLightingShaderMaterialPBR>(property->material);
 				const float threshold = !model.tree && !pbr && globals::features::grassLighting.loaded ?
 				                            globals::features::grassLighting.settings.ComplexGrassThreshold : 0.f;
+				const auto period = model.tree ? 0.f : static_cast<RE::BSGrassShaderProperty*>(property)->GetGrassRuntimeData().wavePeriod;
 				uint64_t signature = Util::Fnv1a64(model.tree ? "illumination-tree" : "illumination-grass");
 				const auto add = [&](auto value) { Util::AppendFnv1a64LittleEndian(signature, value); };
 				add(reinterpret_cast<uintptr_t>(model.mesh.get()));
@@ -290,6 +313,7 @@ namespace DX12Native
 				add(reinterpret_cast<uintptr_t>(property->material));
 				add(descriptor);
 				add(std::bit_cast<uint32_t>(threshold));
+				add(std::bit_cast<uint32_t>(period));
 				add(uint32_t(counts.vertexCount));
 				add(uint32_t(counts.triangleCount));
 				for (auto value : rows)
@@ -340,6 +364,8 @@ namespace DX12Native
 
 				source.identity = signature;
 				source.tree = model.tree;
+				source.period = period;
+				source.colorOffset = NativeGeometry::CaptureLayout(desc).color;
 				source.uniform = property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kUniformScale);
 				source.world = world;
 				source.vertexStride = stride;

@@ -6,7 +6,9 @@
 #include "IlluminationGeometry.h"
 #include "IlluminationAtlas.h"
 #include "IlluminationPipeline.h"
+#include "IlluminationMotion.h"
 #include "IlluminationRegeneration.h"
+#include "IlluminationDenoise.h"
 #include "../NativeRays/LightPublication.h"
 #include "Utils/TracyZones.h"
 #include "NativeResourceUpload.h"
@@ -73,13 +75,15 @@ namespace DX12Native
 			std::unique_ptr<WrappedResource> receivers, cache, diffuse, specular;
 			winrt::com_ptr<ID3D12DescriptorHeap> heap;
 			IlluminationRegeneration regeneration;
+			IlluminationDenoise denoise;
+			IlluminationOutputs outputs;
 			winrt::com_ptr<ID3D12Resource> distances;
 			DX12::IlluminationSettings lastSettings;
 			uint32_t scope = 0;
-			bool requestedRR = false;
+			bool requestedGuides = false;
 
-			Targets(const GraphicsBackend& backend, UINT w, UINT h, bool rr) :
-				width(w), height(h), requestedRR(rr)
+			Targets(const GraphicsBackend& backend, UINT w, UINT h, bool guides) :
+				width(w), height(h), requestedGuides(guides)
 			{
 				auto* device = backend.d3d12Device.get();
 				D3D11_TEXTURE2D_DESC desc{};
@@ -88,14 +92,14 @@ namespace DX12Native
 				desc.MipLevels = desc.SampleDesc.Count = 1;
 				desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-				if (rr) {
+				if (guides) {
 					D3D12_FEATURE_DATA_FORMAT_SUPPORT format{ desc.Format };
 					DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &format, sizeof(format)));
 					if (!(format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD))
 						throw std::runtime_error("RGBA16F UAV loads are unavailable");
 				}
-				const UINT layers = rr ? kIlluminationRRInputLayers : kIlluminationInputLayers;
-				const uint64_t pixelBytes = 8 * (layers + kOutputCount - (rr ? 0u : 1u));
+				const UINT layers = guides ? kIlluminationRRInputLayers : kIlluminationInputLayers;
+				const uint64_t pixelBytes = 8 * (layers + kOutputCount - (guides ? 0u : 1u));
 				constexpr uint64_t kCacheBytes = sizeof(uint32_t) * kIlluminationCacheLayers * kIlluminationCacheSide * (kIlluminationCacheSide + 1);
 				if (pixelBytes * desc.Width * desc.Height + kCacheBytes > VideoMemoryBudget{}.Query(device, 0).effectiveBytes)
 					throw std::runtime_error("insufficient local memory for illumination surfaces");
@@ -106,7 +110,7 @@ namespace DX12Native
 				receivers = wrap(layers, "RaytracedIllumination::Receivers");
 				diffuse = wrap(1, "RaytracedIllumination::Diffuse");
 				specular = wrap(1, "RaytracedIllumination::Specular");
-				if (rr) {
+				if (guides) {
 					const auto distanceDesc = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format, desc.Width, desc.Height, 1, 1, 1, 0,
 						D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 					distances = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, distanceDesc,
@@ -151,7 +155,9 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList> list;
 			HitUpload upload;
-			std::shared_ptr<void> regeneration;
+			std::shared_ptr<void> regeneration, filter;
+			std::shared_ptr<void> vegetation;
+			D3D12_GPU_VIRTUAL_ADDRESS secondaryScene = 0;
 			uint64_t completion = 0;
 		};
 
@@ -176,6 +182,7 @@ namespace DX12Native
 		SharedFence captured, traced;
 		IlluminationAtlas atlas;
 		IlluminationPipeline rayPipeline;
+		IlluminationMotion motion;
 		std::array<Submission, kCommandSlots> submissions{};
 		std::shared_ptr<Targets> current;
 		uint64_t lastSubmission = 0;
@@ -216,7 +223,7 @@ namespace DX12Native
 			traced.Create(device, raster, "RaytracedIllumination::Traced");
 		}
 
-		Submission* Begin(UINT width, UINT height, bool rr)
+		Submission* Begin(UINT width, UINT height, bool guides)
 		{
 			const auto completed = traced.fence12->GetCompletedValue();
 			if (completed == UINT64_MAX)
@@ -226,8 +233,10 @@ namespace DX12Native
 				if (slot.completion > completed)
 					continue;
 				slot.scene.reset();
+				slot.vegetation.reset();
 				slot.moving.reset();
 				slot.regeneration.reset();
+				slot.filter.reset();
 				slot.targets.reset();
 				slot.upload.clusters.reset();
 				if (!available)
@@ -235,16 +244,16 @@ namespace DX12Native
 			}
 			if (!available)
 				return nullptr;
-			if (!current || current->width != width || current->height != height || current->requestedRR != rr) {
+			if (!current || current->width != width || current->height != height || current->requestedGuides != guides) {
 				try {
-					current = std::make_shared<Targets>(backend, width, height, rr);
+					current = std::make_shared<Targets>(backend, width, height, guides);
 				} catch (const std::exception& error) {
-					if (!rr)
+					if (!guides)
 						throw;
-					logger::warn("[Raytraced Illumination] RR guides unavailable: {}. Using spatial resolve.", error.what());
+					logger::warn("[Raytraced Illumination] Reconstruction guides unavailable: {}. Using spatial resolve.", error.what());
 					if (!current || current->width != width || current->height != height)
 						current = std::make_shared<Targets>(backend, width, height, false);
-					current->requestedRR = true;
+					current->requestedGuides = true;
 				}
 			}
 			auto& slot = *available;
@@ -336,17 +345,17 @@ namespace DX12Native
 			auto* list = slot.list.get();
 			auto& upload = slot.upload;
 			const bool reflection = (plan.active & kHitReflection) != 0;
-			const bool shade = ((plan.active & kHitGI) && settings.offscreenGI) || (reflection && settings.offscreenReflections);
+			const bool shade = (settings.TraceGI() && settings.offscreenGI) || (reflection && settings.offscreenReflections);
 			const bool hitData = shade || (plan.active && slot.scene->inputs->illuminationCutouts);
-			constants.flags = plan.active | (reflection && settings.waterReflections ? kHitWater : 0) |
+			constants.flags = plan.active | settings.OcclusionFlags() | (reflection && settings.waterReflections ? kHitWater : 0) |
 			                  (settings.offscreenGI ? kHitOffscreenGI : 0) |
 			                  (settings.offscreenReflections ? kHitOffscreenReflection : 0) |
 			                  (settings.secondaryShadows ? kHitShadows : 0) |
 			                  (slot.targets->distances ? kHitRecordDistances : 0);
 			constants.checkerMask = plan.checker;
-			constants.giStrength = settings.giStrength;
+			constants.giStrength = settings.TraceGI() ? settings.giStrength : 0.f;
 			constants.reflectionStrength = settings.reflectionStrength;
-			constants.giDistance = settings.giDistance;
+			constants.giDistance = settings.TraceGI() ? settings.giDistance : settings.aoRadius;
 			constants.reflectionDistance = settings.reflectionDistance;
 			constants.maxRoughness = settings.maxRoughness;
 			const auto geometry = hitData ? slot.scene->illumination : nullptr;
@@ -436,7 +445,7 @@ namespace DX12Native
 				slot.moving ? slot.moving->bounds.Pack() : CasterBounds::Packed{},
 				targets.width, targets.height, globals::state->frameCount + 1u, slot.moving ? 1u : 0u
 			};
-			const auto scene = slot.scene->acceleration->GetGPUVirtualAddress();
+			const auto scene = slot.secondaryScene;
 			list->SetComputeRootSignature(root.get());
 			list->SetComputeRootShaderResourceView(StaticScene, scene);
 			list->SetComputeRootShaderResourceView(MovingScene, slot.moving ? slot.moving->acceleration->GetGPUVirtualAddress() : scene);
@@ -475,12 +484,16 @@ namespace DX12Native
 				}
 				list->Dispatch(targets.Groups(targets.width), targets.Groups(targets.height), 1);
 			}
+			targets.outputs = { targets.diffuse->srv, targets.specular->srv, targets.receivers->srv };
 			if (targets.distances) {
 				const bool reset = globals::state->ShouldResetHistory() || targets.lastSettings != settings;
-				[[maybe_unused]] const auto regenerated = targets.regeneration.Record(device, list, {
+				IlluminationFilterInputs inputs{
 					targets.receivers->resource.get(), targets.diffuse->resource.get(), targets.specular->resource.get(),
 					targets.distances.get(), constants.stamp, targets.scope,
-					plan.regeneration, plan.checker, reset, settings.waterReflections }, slot.regeneration);
+					plan.regeneration, plan.checker, reset, settings.waterReflections };
+				const auto regenerated = targets.regeneration.Record(device, list, inputs, slot.regeneration);
+				inputs.signals = plan.DenoiseOutputs(regenerated, settings.TraceAO());
+				targets.denoise.Record(backend, list, inputs, regenerated, targets.outputs, slot.filter);
 				targets.lastSettings = settings;
 				TracyPlot("DX12.Illumination.Regenerated", int64_t(regenerated));
 			}
@@ -543,11 +556,16 @@ namespace DX12Native
 				resources = std::make_shared<Resources>(backend);
 			const auto settings = globals::features::dx12Control.GetIlluminationSettings();
 			const DX12::IlluminationPlan plan(settings);
-			auto* slot = resources->Begin(UINT(viewport.x), UINT(viewport.y), plan.regeneration && inputs.albedo && inputs.motion);
+			const bool guides = (plan.regeneration || plan.denoise) && inputs.albedo && inputs.motion;
+			auto* slot = resources->Begin(UINT(viewport.x), UINT(viewport.y), guides);
 			if (!slot)
 				return false;
 			slot->scene = std::move(scene);
-			slot->moving = std::move(moving);
+			slot->secondaryScene = slot->scene->acceleration->GetGPUVirtualAddress();
+			if (plan.active) {
+				slot->moving = std::move(moving);
+				slot->secondaryScene = resources->motion.Record(backend, slot->scene, slot->list.get(), slot->vegetation);
+			}
 			resources->Capture(inputs, slot->scene->scope);
 			resources->Record(*slot, settings, plan);
 			resources->Execute(*slot);
@@ -571,7 +589,6 @@ namespace DX12Native
 			failed = true;
 			return {};
 		}
-		const auto& t = *gpu.current;
-		return { t.diffuse->srv, t.specular->srv, t.receivers->srv };
+		return gpu.current->outputs;
 	}
 }

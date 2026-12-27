@@ -311,6 +311,65 @@ TEST_CASE("Illumination assigns independent secondary backends and reconstructio
 	CHECK(clear.regeneration == 0);
 }
 
+TEST_CASE("Ambient occlusion shares the diffuse path without enabling unwanted radiance", "[dx12][illumination]")
+{
+	using namespace DX12Native;
+	DX12::IlluminationSettings settings;
+	settings.enableGI = settings.enableReflections = false;
+	settings.giTrace = { true, true, true, true };
+	CHECK(settings.OcclusionFlags() == 0);
+	settings.occlusion = DX12::AmbientOcclusion::ScreenSpace;
+	CHECK((settings.OcclusionFlags() & kHitScreenAO) != 0);
+	CHECK(DX12::IlluminationPlan(settings).active == 0);
+	settings.occlusion = DX12::AmbientOcclusion::RayTraced;
+	CHECK(nlohmann::json(settings).get<DX12::IlluminationSettings>() == settings);
+	CHECK_FALSE(settings.TraceGI());
+	CHECK(settings.TraceAO());
+	const auto flags = settings.OcclusionFlags();
+	CHECK((flags & (kHitRayAO | kHitScreenAO | kHitSignals)) == kHitRayAO);
+	CHECK(((flags >> kHitAORadiusShift) & kHitAOQuantization) == 64);
+	CHECK((flags >> kHitAOStrengthShift) == 191);
+	const DX12::IlluminationPlan ao(settings);
+	CHECK(ao.active == kHitGI);
+	CHECK(ao.pipeline == kHitGI);
+	CHECK(ao.checker == kHitGI);
+	CHECK(ao.regeneration == 0);
+	CHECK(ao.denoise == kHitGI);
+	settings.enableGI = true;
+	const DX12::IlluminationPlan shared(settings);
+	CHECK(shared.active == kHitGI);
+	CHECK(shared.regeneration == kHitGI);
+	CHECK(shared.DenoiseOutputs(kHitGI, settings.TraceAO()) == kHitGI);
+	settings.giStrength = 0;
+	CHECK_FALSE(settings.TraceGI());
+	settings.aoStrength = 0;
+	CHECK(settings.OcclusionFlags() == 0);
+	CHECK(DX12::IlluminationPlan(settings).active == 0);
+}
+
+TEST_CASE("Illumination denoising honors per-signal provider successes and old profiles", "[dx12][illumination]")
+{
+	using namespace DX12Native;
+	const nlohmann::json legacy{ { "giTrace", { { "rayRegeneration", true } } },
+		{ "reflectionTrace", { { "rayRegeneration", true }, { "denoise", 1 } } },
+		{ "occlusion", 42 }, { "aoStrength", -1 }, { "aoRadius", 500 } };
+	auto settings = legacy.get<DX12::IlluminationSettings>();
+	CHECK(settings.occlusion == DX12::AmbientOcclusion::Off);
+	CHECK(settings.aoRadius == settings.kAORadius.maximum);
+	CHECK(settings.aoStrength == 0);
+	const DX12::IlluminationPlan plan(settings);
+	CHECK(plan.regeneration == kHitSignals);
+	for (uint32_t success = 0; success <= kHitSignals; ++success) {
+		CHECK(plan.DenoiseOutputs(success, false) == (kHitSignals & ~success));
+		CHECK(plan.DenoiseOutputs(success, true) == ((kHitSignals & ~success) | kHitGI));
+	}
+	settings.giTrace.denoise = false;
+	CHECK(nlohmann::json(settings).get<DX12::IlluminationSettings>() == settings);
+	CHECK(DX12::IlluminationPlan(settings).DenoiseOutputs(0, true) == kHitReflection);
+	settings.reflectionTrace.denoise = false;
+	CHECK(DX12::IlluminationPlan(settings).denoise == 0);
+}
+
 TEST_CASE("Illumination never overlaps output ownership across dispatches", "[dx12][illumination]")
 {
 	using namespace DX12Native;
@@ -636,6 +695,17 @@ TEST_CASE("DX12 empty tile classification distinguishes failure from completed e
 	CHECK(ClassifyTilePreparation(false, true, true, false) == TilePreparationOutcome::Retry);
 	CHECK(ClassifyTilePreparation(true, true, false, true) == TilePreparationOutcome::Partial);
 	CHECK(ClassifyTilePreparation(true, true, true, true) == TilePreparationOutcome::Ready);
+}
+
+TEST_CASE("Static guides skip receiver-only frames and filtered geometry", "[dx12][shadow]")
+{
+	using namespace DX12Native;
+	CHECK_FALSE(UseStaticShadowGuides(0u, true, 0xffu));
+	CHECK_FALSE(UseStaticShadowGuides(1u, false, 0xffu));
+	for (const auto mask : { 1u, 2u, 3u, 0x1ffu })
+		CHECK_FALSE(UseStaticShadowGuides(1u, true, mask));
+	CHECK(UseStaticShadowGuides(1u, true, 0xffu));
+	CHECK(UseStaticShadowGuides(kMaxLightVisibilitySlots, true, 0xffu));
 }
 
 TEST_CASE("Packed native visibility bounds array capacity", "[dx12][shadow]")

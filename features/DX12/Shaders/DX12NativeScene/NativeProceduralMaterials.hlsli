@@ -373,7 +373,7 @@ void ApplyWaterMaterial(inout MaterialSample m, NativeGeometrySurface s, float3 
     m.ior = 1.333f;
     m.specular = 0.0204f;
     m.baseColor = float3(0.012f, 0.035f, 0.048f);
-    m.roughness = lerp(0.045f, 0.075f, saturate(length(slope) * 5.0f));
+    m.roughness = NATIVE_WATER_ROUGHNESS(slope);
     m.transmission = 1.0f;
     m.scatterColor = float3(0.76f, 0.90f, 0.96f);
     m.waterFogDistance = 768.0f;

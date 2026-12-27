@@ -6,6 +6,8 @@ namespace DX12Native
 {
 #	define RTI_CONST inline constexpr unsigned
 #else
+#	include "Common/Math.hlsli"
+#	include "Common/NativeWaterWaves.hlsli"
 #	include "Common/Random.hlsli"
 #	define RTI_CONST static const uint
 #endif
@@ -36,11 +38,32 @@ namespace RaytracedIllumination
 	static const float kWaterHit = 2.0f;
 	static const float kWaterHole = 3.0f;
 	static const float kWaterMiss = 4.0f;
-	static const float kWaterRoughness = 0.05f;
+
+	float3 LegacyF0(float3 specular, float gloss)
+	{
+		const float dielectric = 0.04f;
+		const float maximum = 0.95f;
+		specular = max(specular, 0.0f) * dielectric;
+		const float peak = max(specular.r, max(specular.g, specular.b));
+		return specular * (saturate(gloss) * maximum / max(maximum, peak));
+	}
+
+	float ReflectionFilter(float roughness)
+	{
+		const float mirror = 0.15f;
+		const float diffuse = 0.55f;
+		return smoothstep(mirror, diffuse, roughness);
+	}
 
 	float3 WaveNormal(float4 plane)
 	{
 		return float3(plane.xy, sqrt(saturate(1 - dot(plane.xy, plane.xy))));
+	}
+
+	float WaveRoughness(float4 plane)
+	{
+		const float3 normal = WaveNormal(plane);
+		return NATIVE_WATER_ROUGHNESS(normal.xy / max(normal.z, EPSILON_DIVISION));
 	}
 
 	uint CacheKey(float3 world)
