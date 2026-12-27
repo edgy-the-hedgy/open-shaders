@@ -1,6 +1,8 @@
 #pragma once
 
 #include "IlluminationCapture.h"
+#include "IlluminationCoverage.h"
+#include "RE/N/NiAlphaProperty.h"
 #include "IlluminationMaterialPolicy.h"
 #include "../NativeGeometry/NativeVertexLayout.h"
 #include "../NativeMaterials/MaterialPolicy.h"
@@ -51,15 +53,25 @@ namespace DX12
 	}
 
 	/** @brief Copies diffuse parameters once from a live lighting surface, without retaining game resources. */
-	[[nodiscard]] inline IlluminationSource CaptureIlluminationSource(const RE::BSShaderProperty* property, RE::BSGraphics::VertexDesc desc)
+	[[nodiscard]] inline IlluminationSource CaptureIlluminationSource(const RE::BSShaderProperty* property, RE::BSGraphics::VertexDesc desc,
+		const RE::NiAlphaProperty* cutout = nullptr)
 	{
 		IlluminationSource source;
+		if (cutout && (!cutout->GetAlphaTesting() || NativeMaterials::IsTerrain(property)))
+			cutout = nullptr;
+		if (cutout)
+			source.material.alphaCutoff = 1;  // A missing material or UV must still reject the card.
 		const auto layout = NativeGeometry::CaptureLayout(desc);
 		source.uvOffset = layout.uv;
 		if (!property || !property->material || property->material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 			return source;
 		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(property->material);
 		auto& part = source.material;
+		if (cutout) {
+			const auto comparison = RE::NiAlphaProperty::TestFunction((cutout->alphaFlags >> 10u) & 7u);
+			part.alphaCutoff = DX12Native::IlluminationAlphaCutoff(cutout->alphaThreshold, lighting.materialAlpha,
+				comparison == RE::NiAlphaProperty::TestFunction::kGreater);
+		}
 		if (const auto* path = lighting.diffuseTexture ? lighting.diffuseTexture->name.c_str() : nullptr)
 			part.path = Util::NormalizeTexturePath(path);
 		if (!Util::IsValidTexturePath(part.path)) {

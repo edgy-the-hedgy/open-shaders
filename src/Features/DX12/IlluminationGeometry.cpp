@@ -2,6 +2,7 @@
 
 #include "DX12NativeSceneInputs.h"
 #include "IlluminationCapture.h"
+#include "IlluminationCrop.h"
 #include "NativeResourceUpload.h"
 #include "VideoMemoryBudget.h"
 #include "Utils/TracyZones.h"
@@ -51,13 +52,17 @@ namespace DX12Native
 			for (const auto& source : capture->parts) {
 				uint32_t texture = kHitNoResource;
 				if (!source.path.empty()) {
-					const auto [it, inserted] = indices.try_emplace(source.path, uint32_t(paths.size()));
+					// Cutouts average visible color only. Grass and tree atlas paths already carry a region key.
+					const auto row = uint32_t(paths.size());
+					const auto [it, inserted] = source.alphaCutoff && !source.path.contains('|') ?
+					                                indices.try_emplace(DX12::IlluminationCropKey(source.path, 0, 0, 1, 1), row) :
+					                                indices.try_emplace(source.path, row);
 					if (inserted)
-						paths.push_back(source.path);
+						paths.push_back(it->first);
 					texture = it->second;
 				}
 				parts.push_back({ source.firstTriangle, texture, source.flags, uint32_t(source.hasUV),
-					source.tint, 0, source.emission, 0 });
+					source.tint, source.alphaCutoff, source.emission, 0 });
 				++instance.partCount;
 			}
 		}

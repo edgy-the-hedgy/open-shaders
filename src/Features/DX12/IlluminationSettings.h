@@ -46,13 +46,13 @@ namespace DX12
 		float giDistance = kDefaultDistance;
 		float reflectionDistance = kDefaultDistance;
 		float maxRoughness = kRoughness.maximum;
-		IlluminationTrace giTrace, reflectionTrace, waterTrace;
+		IlluminationTrace giTrace, reflectionTrace;
 		bool operator==(const IlluminationSettings&) const = default;
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
 		IlluminationSettings, enableGI, enableReflections, waterReflections, offscreenGI, offscreenReflections,
-		secondaryShadows, giStrength, reflectionStrength, giDistance, reflectionDistance, maxRoughness, giTrace, reflectionTrace, waterTrace)
+		secondaryShadows, giStrength, reflectionStrength, giDistance, reflectionDistance, maxRoughness, giTrace, reflectionTrace)
 
 	/** @brief Load valid overrides individually, falling back to defaults for missing or malformed values. */
 	inline void from_json(const nlohmann::json& input, IlluminationSettings& values)
@@ -61,8 +61,8 @@ namespace DX12
 		if (!input.is_object())
 			return;
 		values.giTrace = input.value("giTrace", IlluminationTrace{});
-		values.reflectionTrace = input.value("reflectionTrace", IlluminationTrace{});
-		values.waterTrace = input.value("waterTrace", IlluminationTrace{});
+		// Prefer the existing reflection settings when upgrading profiles with separate water controls.
+		values.reflectionTrace = input.value("reflectionTrace", input.value("waterTrace", IlluminationTrace{}));
 		const auto toggle = [&](const char* key, bool& value) {
 			if (const auto it = input.find(key); it != input.end() && it->is_boolean())
 				value = it->get<bool>();
@@ -103,11 +103,8 @@ namespace DX12
 			};
 			if (settings.enableGI && settings.giStrength > 0)
 				add(kHitGI, settings.giTrace);
-			if (settings.enableReflections && settings.reflectionStrength > 0) {
+			if (settings.enableReflections && settings.reflectionStrength > 0)
 				add(kHitReflection, settings.reflectionTrace);
-				if (settings.waterReflections)
-					add(kHitWater, settings.waterTrace);
-			}
 		}
 
 		uint32_t PipelineOutputs() const { return pipeline && active == pipeline ? DX12Native::kHitSignals : pipeline; }

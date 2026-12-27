@@ -18,11 +18,18 @@ void IlluminationMiss(inout IlluminationPayload hit)
 	hit.distance = kIlluminationMiss;
 }
 
+[shader("anyhit")]
+void IlluminationAnyHit(inout IlluminationPayload hit, BuiltInTriangleIntersectionAttributes attributes)
+{
+	if (!AcceptFoliage(InstanceID(), PrimitiveIndex(), attributes.barycentrics))
+		IgnoreHit();
+}
+
 [shader("closesthit")]
 void IlluminationClosestHit(inout IlluminationPayload hit, BuiltInTriangleIntersectionAttributes attributes)
 {
 	hit.distance = RayTCurrent();
-	hit.instance = InstanceIndex();
+	hit.instance = hit.instance ? InstanceIndex() : InstanceID();
 	hit.primitive = PrimitiveIndex();
 	hit.barycentrics = attributes.barycentrics;
 	const float3x4 transform = WorldToObject3x4();
@@ -34,7 +41,9 @@ void IlluminationClosestHit(inout IlluminationPayload hit, BuiltInTriangleInters
 void Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask, bool moving, inout BounceHit hit)
 {
 	IlluminationPayload candidate = (IlluminationPayload)0;
-	TraceRay(scene, RAY_FLAG_FORCE_OPAQUE, mask, 0, 0, 0, ray, candidate);
+	// This field selects the hit directory until the closest hit writes its row.
+	candidate.instance = moving ? 1u : 0u;
+	TraceRay(scene, moving ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE, mask, 0, 0, 0, ray, candidate);
 	if (candidate.distance != kIlluminationMiss && candidate.distance < hit.distance) {
 		hit.distance = candidate.distance;
 		hit.instance = candidate.instance;

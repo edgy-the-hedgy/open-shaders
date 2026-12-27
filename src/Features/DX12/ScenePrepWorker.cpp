@@ -131,7 +131,8 @@ namespace DX12
 		};
 
 		GeometryInspectResult InspectGeometry(
-			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason, bool fullNative, bool illumination)
+			RE::BSGeometry& a_geom, ExtractedShapeDesc& a_out, std::string_view& a_outReason, bool fullNative, bool illumination,
+			bool vegetation = false)
 		{
 			auto* tri = a_geom.AsTriShape();
 			if (a_geom.AsDynamicTriShape()) {
@@ -148,19 +149,22 @@ namespace DX12
 				return GeometryInspectResult::Rejected;
 			}
 			const bool nativeTerrain = fullNative && NativeMaterials::IsTerrain(runtime.shaderProperty.get());
-			auto participation = DX12Native::ClassifyGeometry(a_geom, true, false, UINT32_MAX, nativeTerrain);
+			auto participation = DX12Native::ClassifyGeometry(a_geom, !vegetation, false, UINT32_MAX, nativeTerrain);
 			if (illumination)
 				participation = DX12Native::ExtendIlluminationCoverage(a_geom, participation, UINT32_MAX);
 			const bool terrain = nativeTerrain || (participation.illuminationOnly && NativeMaterials::IsTerrain(runtime.shaderProperty.get()));
 			if (!participation)
 				return GeometryInspectResult::SkippedNonShadow;
-			a_out.primaryReceiver = participation.receiver;
-			a_out.shadowCaster = participation.caster;
+			// Live TREE and FLOR references are additional secondary geometry. Existing prepared
+			// static casters retain the same alpha-baked BLAS and masks as RT Shadows.
+			const bool supplemental = vegetation || participation.illuminationOnly;
+			a_out.primaryReceiver = !supplemental && participation.receiver;
+			a_out.shadowCaster = !supplemental && participation.caster;
 			const auto* property = runtime.shaderProperty.get();
 			if (fullNative && !terrain && runtime.alphaProperty && (runtime.alphaProperty->GetAlphaBlending() ||
 				runtime.alphaProperty->GetControllers() || runtime.shaderProperty->GetControllers()))
 				return GeometryInspectResult::SkippedNonShadow; // Blended and controller-driven coverage stays on the dynamic TLAS.
-			if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
+			if (!supplemental && !terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting()) {
 				if (!property->material ||
 					property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
 					a_outReason = kRejectUnsupportedAlphaMaterial;
@@ -172,7 +176,7 @@ namespace DX12
 					a_outReason = kRejectUnsupportedAlphaMaterial;
 					return GeometryInspectResult::Rejected;
 				}
-			} else if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending()) {
+			} else if (!terrain && runtime.alphaProperty && runtime.alphaProperty->GetAlphaBlending() && !runtime.alphaProperty->GetAlphaTesting()) {
 				a_outReason = kRejectAlphaBlendedGeometry;
 				return GeometryInspectResult::Rejected;
 			}
@@ -215,7 +219,8 @@ namespace DX12
 				a_out.material = NativeGeometry::CaptureMaterial(property ? property->material : nullptr,
 					a_out.alpha ? std::string_view(a_out.alpha->path) : std::string_view{}, property, nullptr, false, &a_geom);
 			} else if (illumination) {
-				a_out.illumination = std::make_shared<const IlluminationSource>(CaptureIlluminationSource(property, desc));
+				a_out.illumination = std::make_shared<const IlluminationSource>(CaptureIlluminationSource(property, desc,
+					supplemental ? runtime.alphaProperty.get() : nullptr));
 			}
 			return GeometryInspectResult::Accepted;
 		}
@@ -280,9 +285,15 @@ namespace DX12
 				a_visit(child.get(), path);
 		}
 
+		struct FoliageSource
+		{
+			RE::TESObjectREFR* owner = nullptr;
+			bool vegetation = false;
+		};
+
 		void CaptureAttachedSubtree(
 			RE::NiAVObject* a_obj, uint32_t a_ownerFormID, std::string_view a_nifPath, uint32_t& a_shapeOrdinal, uint32_t a_depth, ScenePrepRequest& a_request, CaptureCache& a_cache, const ReferencePlacement& a_source = {},
-			const NativeMaterials::ProjectionSnapshot& projection = {})
+			const NativeMaterials::ProjectionSnapshot& projection = {}, FoliageSource foliage = {})
 		{
 			if (a_request.captureBudgetExceeded || !a_obj || a_obj->GetAppCulled())
 				return;
@@ -299,7 +310,7 @@ namespace DX12
 			}
 			if (auto* node = a_obj->AsNode()) {
 				ForEachDrawnChild(*node, a_depth, a_source.switchPath, [&](RE::NiAVObject* a_child, const SwitchPath& path) {
-					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache, a_source.WithSwitchPath(path), projection);
+					CaptureAttachedSubtree(a_child, a_ownerFormID, a_nifPath, a_shapeOrdinal, a_depth + 1, a_request, a_cache, a_source.WithSwitchPath(path), projection, foliage);
 				});
 				return;
 			}
@@ -310,10 +321,23 @@ namespace DX12
 			const uint32_t ordinal = a_shapeOrdinal++;
 			ExtractedShapeDesc extracted{};
 			std::string_view rejectReason;
-			const auto status = InspectGeometry(*geom, extracted, rejectReason, a_request.fullNative, a_request.illumination);
+			const auto status = InspectGeometry(*geom, extracted, rejectReason, a_request.fullNative, a_request.illumination, foliage.vegetation);
 			if (status == GeometryInspectResult::SkippedNonShadow)
 				return;
 			if (status == GeometryInspectResult::Rejected) {
+				// Queue a weak reference only. The live draw buffers are copied on the
+				// render thread after resolving the handle again, never by this worker.
+				if (foliage.owner && rejectReason == kRejectMissingCpuMesh) {
+					const auto& runtime = geom->GetGeometryRuntimeData();
+					auto& handles = a_request.foliageReadbacks;
+					if ((foliage.vegetation || (runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting())) &&
+						runtime.rendererData && runtime.rendererData->vertexBuffer && runtime.rendererData->indexBuffer &&
+						handles.size() < DX12Native::kMaxFoliageReadbacks) {
+						const auto handle = foliage.owner->GetHandle();
+						if (handle && (handles.empty() || handles.back() != handle))
+							handles.push_back(handle);
+					}
+				}
 				RecordRejection(a_request.rejectionReasons, a_request.failedShapes, rejectReason);
 				AddMissingShape(a_request.missingShapes, a_nifPath);
 				return;
@@ -372,7 +396,7 @@ namespace DX12
 					return;
 				}
 				CasterSource source{};
-				if (a_request.fullNative)
+				if (a_request.fullNative || a_request.illumination)
 					source = { reinterpret_cast<uintptr_t>(geom), reinterpret_cast<uintptr_t>(extracted.rawVertices),
 						reinterpret_cast<uintptr_t>(extracted.rawIndices), extracted.vertexCount, extracted.indexCount,
 						extracted.stride, extracted.firstIndex };
@@ -631,7 +655,12 @@ namespace DX12
 			});
 			if (nativeOnly && NativeGeometry::ClassifyPlacement(a_ref) != NativeGeometry::Placement::Fixed)
 				return RE::BSContainer::ForEachResult::kContinue;
-			const bool supportedStatic = base->Is(
+			const bool vegetation = request.illumination && base->Is(RE::FormType::Tree, RE::FormType::Flora);
+			// Unattached vegetation is represented by streamed LOD. Demanding the full tree
+			// without an active root would overlap its distant card and ignore harvest state.
+			if (vegetation && !root)
+				return RE::BSContainer::ForEachResult::kContinue;
+			const bool supportedStatic = vegetation || base->Is(
 				RE::FormType::Static, RE::FormType::StaticCollection,
 				RE::FormType::Furniture, RE::FormType::MovableStatic);
 			if (request.consolidate && (supportedStatic || hasModelPath)) {
@@ -660,7 +689,8 @@ namespace DX12
 					return RE::BSContainer::ForEachResult::kContinue;
 				uint32_t ordinal = 0;
 				CaptureAttachedSubtree(root, refID, nifView, ordinal, 0, request, captureCache, ReadPlacement(*a_ref),
-					nativeOnly ? NativeMaterials::CaptureProjection(base) : nullptr);
+					nativeOnly ? NativeMaterials::CaptureProjection(base) : nullptr,
+					{ request.illumination && request.worldspace ? a_ref : nullptr, vegetation });
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
 
@@ -1667,6 +1697,8 @@ namespace DX12
 			auto& a_request = request;
 			auto& pub = result.publication;
 			pub.validated = true;
+			if (!a_request.foliageReadbacks.empty())
+				pub.foliageReadbacks = std::make_shared<const std::vector<RE::ObjectRefHandle>>(std::move(a_request.foliageReadbacks));
 			if (!a_request.alphaShapes.empty())
 				pub.alphaInputs = std::make_shared<const std::vector<AlphaBakeInput>>(std::move(a_request.alphaShapes));
 			pub.enumerationComplete = a_request.enumerationComplete;

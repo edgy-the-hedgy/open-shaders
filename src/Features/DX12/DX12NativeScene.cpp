@@ -209,6 +209,8 @@ void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
 	if (control.ExecutesLegacyShadows()) {
+		if (control.ExecutesRaytracedIllumination())
+			ImGui::TextWrapped("%s", T("menu.dx12.scene.illumination_shadows", "Shadows trace at full internal resolution without denoising. Soft shadows sample three points on each light."));
 		bool overdrive = RTShadowsOverdrive();
 		if (ImGui::Checkbox(T("menu.dx12.overdrive.rt_shadows", "RT Shadows Overdrive"), &overdrive))
 			rtShadowsOverdrive.store(overdrive, std::memory_order_relaxed);
@@ -1795,6 +1797,7 @@ void DX12NativeScene::PreShadowMaps()
 DX12Native::ShadowTraceControls DX12NativeScene::ShadowControls(bool overdrive) const
 {
 	return {
+		.shareReceiver = globals::features::dx12Control.ExecutesRaytracedIllumination(),
 		.reach = DX12Native::StaticShadowReach(overdrive),
 		.staticLightGuides = staticLightGuides.load(std::memory_order_relaxed),
 		.softness = softShadows.load(std::memory_order_relaxed) ? shadowSoftness.load(std::memory_order_relaxed) : 0.0f
@@ -2008,7 +2011,7 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	if (!nativeFrame || !built || !built->acceleration ||
 		built->scope != nativeSceneScope.load(std::memory_order_acquire) || nativeFrame->scope != built->scope)
 		return runtime->shadows->ReportSkipped(DX12Native::ShadowMaskTrace::Outcome::NoScene);
-	if (nativeFrame->sources.empty())
+	if (nativeFrame->sources.empty() && !globals::features::dx12Control.ExecutesRaytracedIllumination())
 		return runtime->shadows->ReportSkipped(DX12Native::ShadowMaskTrace::Outcome::NoLights);
 
 	if (!EnsureShadowBackend())
@@ -2025,7 +2028,6 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	controls.viewportWidth = viewportWidth;
 	controls.viewportHeight = viewportHeight;
 	controls.captureDebugLights = WantsLightPreview();
-	controls.shareReceiver = globals::features::dx12Control.ExecutesRaytracedIllumination();
 	controls.debugPreparedCount = nativeFrame->preparedShadowCount;
 	controls.diagnosticLight = shadowDiagnosticLight.load(std::memory_order_relaxed);
 	controls.diagnosticGeometryMask = (filter == 0 ? 0xffu : filter) | (developer && shadowDiagnosticReceiverOnly.load(std::memory_order_relaxed) ? 0x100u : 0u);
@@ -2554,9 +2556,9 @@ json DX12NativeScene::GetStatus() const
 	}
 	if (const auto scene = runtime->acceleration.GetScene(); scene && scene->acceleration && scene->inputs) {
 		status["tlas"] = { { "published", true }, { "scope", scene->scope }, { "revision", scene->geometryRevision },
-			{ "instances", scene->inputs->geometry.size() }, { "preparedShapes", scene->inputs->preparedShapes },
+			{ "instances", scene->inputs->InstanceCount() }, { "preparedShapes", scene->inputs->preparedShapes },
 			{ "observedShapes", scene->inputs->observedShapes }, { "duplicateShapes", scene->inputs->duplicateShapes },
-			{ "illuminationOnly", scene->inputs->illuminationOnly },
+			{ "illuminationOnly", scene->inputs->illuminationOnly }, { "illuminationCutouts", scene->inputs->illuminationCutouts },
 			{ "triangles", scene->inputs->triangles }, { "blasBytes", scene->blasBytes }, { "tlasBytes", scene->tlasBytes }, { "uniqueBlas", scene->bottoms.size() } };
 		if (const auto& geometry = scene->renderGeometry)
 			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },

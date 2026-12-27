@@ -168,7 +168,10 @@ namespace DX12Native
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		if (!property || property->flags.any(Flag::kCloudLOD, Flag::kMenuScreen) || HasBillboardAncestor(geometry.parent, frame))
 			return roles;
-		return WithIlluminationCoverage(roles, NativeMaterials::IsTerrain(property));
+		// Blend-only sheets and visual effects keep their original rejection.
+		const bool cutout = runtime.alphaProperty && runtime.alphaProperty->GetAlphaTesting() &&
+			!runtime.alphaProperty->GetControllers() && !property->GetControllers();
+		return WithIlluminationCoverage(roles, NativeMaterials::IsTerrain(property), cutout);
 	}
 
 	/** @brief Classifies geometry participation from the geometry's own runtime data. */

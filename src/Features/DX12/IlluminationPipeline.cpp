@@ -43,6 +43,7 @@ namespace DX12Native
 		auto* group = description.CreateSubobject<CD3DX12_HIT_GROUP_SUBOBJECT>();
 		group->SetHitGroupExport(kNames[HitGroup]);
 		group->SetHitGroupType(D3D12_HIT_GROUP_TYPE_TRIANGLES);
+		group->SetAnyHitShaderImport(L"IlluminationAnyHit");
 		group->SetClosestHitShaderImport(L"IlluminationClosestHit");
 		description.CreateSubobject<CD3DX12_GLOBAL_ROOT_SIGNATURE_SUBOBJECT>()->SetRootSignature(root);
 		description.CreateSubobject<CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT>()->Config(kBouncePayloadBytes, kTriangleAttributeBytes);

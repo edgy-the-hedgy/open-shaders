@@ -22,7 +22,7 @@ namespace DX12Native
 	HIT_CONST kHitClusters = 64u;
 	HIT_CONST kHitRecordDistances = 128u;
 	HIT_CONST kHitSecondPass = 256u;
-	HIT_CONST kHitSignals = kHitGI | kHitReflection | kHitWater;
+	HIT_CONST kHitSignals = kHitGI | kHitReflection;
 	HIT_CONST kHitAmbientAxes = 6;
 	HIT_CONST kHitLightVectors = kHitAmbientAxes + 2;
 
@@ -35,7 +35,7 @@ namespace DX12Native
 	{
 		HIT_UINT firstTriangle, textureIndex, flags, hasUV;
 		float3 tint;
-		HIT_UINT padding;
+		HIT_UINT alphaCutoff;
 		float3 emission;
 		HIT_UINT reserved;
 	};

@@ -1,9 +1,9 @@
 #include "GrassBucketStore.h"
 
 #include "TruePBR/BSLightingShaderMaterialPBR.h"
+#include "Utils/InstanceGroupLock.h"
 
 #include <numbers>
-#include <thread>
 
 GrassBucketStore::~GrassBucketStore()
 {
@@ -70,7 +70,7 @@ void GrassBucketStore::RegisterModel(RE::BSMultiStreamInstanceTriShape* shape, c
 
 	std::vector<uint32_t> groupIndices;
 	{
-		EngineGroupLock lock;
+		Util::InstanceGroupLock lock;
 		const auto& engineGroups = shape->GetMultiStreamTrishapeRuntimeData().instanceGroups;
 
 		for (uint32_t i = 0; i < engineGroups.size(); ++i) {
@@ -93,7 +93,7 @@ void GrassBucketStore::CaptureEngineGroup(RE::BSMultiStreamInstanceTriShape* sha
 	if (stopping || entry == shapes.end())
 		return;
 
-	EngineGroupLock engineLock;
+	Util::InstanceGroupLock engineLock;
 	CaptureEngineGroup(entry->second, engineGroup);
 }
 
@@ -103,7 +103,7 @@ void GrassBucketStore::CaptureQueuedGroups()
 	if (stopping)
 		return;
 
-	EngineGroupLock engineLock;
+	Util::InstanceGroupLock engineLock;
 	for (const auto& [native, registration] : shapes) {
 		const auto& data = native->GetMultiStreamTrishapeRuntimeData();
 		if (registration->groups.size() == data.activeGroupCount)
@@ -171,17 +171,6 @@ void GrassBucketStore::StageRemoval(RE::BSMultiStreamInstanceTriShape* shape)
 			QueueEvent(Removal{ retired.mapped() });
 		}
 	}
-}
-
-GrassBucketStore::EngineGroupLock::EngineGroupLock()
-{
-	while (_InterlockedCompareExchange(word.get(), 1, 0))
-		std::this_thread::yield();
-}
-
-GrassBucketStore::EngineGroupLock::~EngineGroupLock()
-{
-	_InterlockedExchange(word.get(), 0);
 }
 
 std::optional<PendingCapture> GrassBucketStore::CaptureMetadata(RE::BSMultiStreamInstanceTriShape* shape, uint32_t count, uint32_t stride)

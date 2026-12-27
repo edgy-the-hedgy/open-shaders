@@ -11,7 +11,6 @@ namespace RaytracedIllumination
 	struct Lighting
 	{
 		float3 diffuse;
-		float occlusion;
 		float4 specular;
 	};
 
@@ -28,7 +27,8 @@ namespace RaytracedIllumination
 		static const float kMirrorFalloff = 3.0f;
 		static const float kGlossFalloff = 10.0f;
 		const float depthWidth = max(kMinDepthWidth, distanceToEye * kRelativeDepth);
-		float4 diffuse = 0, specular = 0;
+		float3 diffuse = 0;
+		float4 specular = 0;
 		float weightSum = 0, specularSum = 0;
 		[loop] for (int y = -1; y <= 1; ++y) {
 			[unroll] for (int x = -1; x <= 1; ++x) {
@@ -43,17 +43,15 @@ namespace RaytracedIllumination
 				const float4 reflection = Reflected.Load(int3(tap, 0));
 				// Checkerboard holes carry negative alpha. Zero is a valid traced miss.
 				const float d = bounce.a < 0 ? 0 : w;
-				diffuse += d * bounce;
+				diffuse += d * bounce.rgb;
 				weightSum += d;
-				const float s = surface.w < 0 || reflection.a < 0 ? 0 : w * exp2(-kMirrorFalloff * gloss * r2 - kGlossFalloff * abs(gloss - surface.w));
+				const float s = surface.w < 0 || reflection.a < 0 || reflection.a > 1 ? 0 : w * exp2(-kMirrorFalloff * gloss * r2 - kGlossFalloff * abs(gloss - surface.w));
 				specular += s * reflection;
 				specularSum += s;
 			}
 		}
 		static const float kMinSupport = 0.25f;
-		diffuse /= max(kMinSupport, weightSum);
-		result.diffuse = diffuse.rgb;
-		result.occlusion = diffuse.a;
+		result.diffuse = diffuse / max(kMinSupport, weightSum);
 		result.specular = specular / max(kMinSupport, specularSum);
 		return result;
 	}

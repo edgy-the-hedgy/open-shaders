@@ -3,6 +3,7 @@
 #include "Features/DX12/IlluminationCoverage.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/IlluminationMip.h"
+#include "Features/DX12/IlluminationVegetationPolicy.h"
 #include "Features/DX12/NativeCasterSource.h"
 #include "Features/DX12/ReferencePlacement.h"
 #include "Features/DX12/ScenePrepMath.h"
@@ -32,7 +33,7 @@ namespace
 		size_t bytesRead = 0;
 		DX12::IlluminationTexture tile;
 
-		bool Read(size_t truncated = 0)
+		bool Read(size_t truncated = 0, DX12::IlluminationCrop crop = {})
 		{
 			const size_t length = dds.GetBufferSize() - truncated;
 			bytesRead = 0;
@@ -43,7 +44,7 @@ namespace
 				bytesRead += data.size();
 				return true;
 			};
-			return DX12::ReadIlluminationMip(length, read, tile);
+			return DX12::ReadIlluminationMip(length, read, tile, crop);
 		}
 	};
 }
@@ -89,6 +90,35 @@ TEST_CASE("Illumination decodes legacy BC1 diffuse blocks and rejects truncated 
 	CHECK(source.tile.average.x == Approx(1.0f));
 	CHECK(source.tile.average.y == 0.0f);
 	CHECK_FALSE(source.Read(red.size() + 1));
+}
+
+TEST_CASE("Tree LOD samples its own diffuse and alpha rectangle at tile resolution", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	constexpr size_t side = DX12::IlluminationTexture::kSide;
+	DiffuseSource source;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, side * 4, side * 4, 1, 3)));
+	std::memset(image.GetPixels(), 0, image.GetPixelsSize());
+	const auto* first = image.GetImage(0, 0, 0);
+	REQUIRE(first);
+	const uint32_t leaf = 0x8100ff00;
+	for (size_t y = side; y < side * 2; ++y)
+		for (size_t x = side * 2; x < side * 3; ++x)
+			std::memcpy(first->pixels + y * first->rowPitch + x * sizeof(leaf), &leaf, sizeof(leaf));
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_NONE, source.dds)));
+	const auto key = DX12::IlluminationCropKey("trees.dds", 0.5f, 0.25f, 0.75f, 0.5f);
+	DX12::IlluminationCrop crop;
+	std::string_view path = key;
+	REQUIRE(crop.Parse(path));
+	CHECK(path == "trees.dds");
+	REQUIRE(source.Read(0, crop));
+	CHECK(source.tile.pixels.front() == leaf);
+	CHECK(source.tile.pixels.back() == leaf);
+	CHECK(source.tile.average.y == Approx(1.0f));
+	CHECK(DX12::IlluminationCropKey("trees.dds", 0, 1, 1, 0).empty());
+	path = "trees.dds|invalid";
+	CHECK_FALSE(crop.Parse(path));
 }
 
 TEST_CASE("Illumination rejects texture arrays before reading texels", "[dx12][scene-prep]")
@@ -542,7 +572,7 @@ TEST_CASE("Secondary world coverage never changes camera or shadow masks", "[dx1
 	}
 }
 
-TEST_CASE("Secondary receivers include landscape paint and unshadowed opaque materials only", "[dx12][scene-prep]")
+TEST_CASE("Secondary receivers leave shadows, landscape paint and blend-only effects independent", "[dx12][scene-prep]")
 {
 	using namespace DX12Native;
 	using enum GeometryRejection;
@@ -560,6 +590,60 @@ TEST_CASE("Secondary receivers include landscape paint and unshadowed opaque mat
 		for (auto reason : { Blended, UnbakedAlpha })
 			CHECK(WithIlluminationCoverage({ false, false, reason }, terrain).illuminationOnly == terrain);
 	}
+}
+
+TEST_CASE("Foliage uses valid world texture paths after separating tree atlas coordinates", "[dx12][scene-prep]")
+{
+	for (const auto* name : { R"(Textures\Terrain\Tamriel\Trees\TamrielTreeLOD.DDS)", "Landscape/Grass/Tundra.dds", "Trees/PineBranches.dds" }) {
+		const auto texture = Util::NormalizeTexturePath(name);
+		const auto key = DX12::IlluminationCropKey(texture, 0, 0, 0.25f, 0.5f);
+		std::string_view path = key;
+		DX12::IlluminationCrop crop;
+		REQUIRE(crop.Parse(path));
+		CHECK(path == texture);
+		CHECK(Util::IsValidTexturePath(path));
+		CHECK(NativeTextures::WorldDDS(path));
+	}
+}
+
+TEST_CASE("Supplemental foliage uses texture alpha without acquiring a shadow or camera role", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	using enum GeometryRejection;
+	const auto foliage = WithIlluminationCoverage({ false, false, UnbakedAlpha }, false, true);
+	CHECK(foliage.illuminationOnly);
+	CHECK_FALSE(foliage.receiver);
+	CHECK_FALSE(foliage.caster);
+	CHECK(StaticGeometryMask(true, foliage.receiver, foliage.caster, foliage.illuminationOnly) == kIlluminationReceiver);
+	const auto baked = WithIlluminationCoverage({ true, true, None }, false, true);
+	CHECK(baked.receiver);
+	CHECK(baked.caster);
+	CHECK_FALSE(baked.illuminationOnly);
+	for (auto reason : { Hidden, NonLighting, VisualEffect, Blended, Billboard })
+		CHECK_FALSE(bool(WithIlluminationCoverage({ false, false, reason }, false, true)));
+
+	CHECK(IlluminationAlphaCutoff(127, 1, true) == 128);
+	CHECK(IlluminationAlphaCutoff(127, 1, false) == 127);
+	CHECK(IlluminationAlphaCutoff(127, 0.5f, false) == 254);
+	CHECK(IlluminationAlphaCutoff(0, 1, false) == 1);
+	CHECK(IlluminationAlphaCutoff(255, 1, true) > 255);
+	CHECK(IlluminationAlphaCutoff(127, 0, false) > 255);
+	CHECK(IlluminationAlphaCutoff(127, std::numeric_limits<float>::quiet_NaN(), false) > 255);
+
+	DX12::IlluminationSource source;
+	source.material.path = "textures/trees/needles.dds";
+	source.uvOffset = 0;
+	const std::array<uint8_t, 4> vertex{};
+	CHECK_FALSE(source.Decode(vertex, sizeof(vertex))->HasCutout());
+	source.material.alphaCutoff = 96;
+	const auto valid = source.Decode(vertex, sizeof(vertex));
+	REQUIRE(valid->HasCutout());
+	CHECK(valid->parts.front().alphaCutoff == 96);
+	CHECK(valid->parts.front().hasUV);
+	source.uvOffset = UINT32_MAX;
+	const auto unmapped = source.Decode(vertex, sizeof(vertex));
+	CHECK(unmapped->HasCutout());
+	CHECK_FALSE(unmapped->parts.front().hasUV);
 }
 
 TEST_CASE("LOD coverage packs active ranges without filling disabled terrain or reading past the mesh", "[dx12][scene-prep]")
@@ -611,4 +695,114 @@ TEST_CASE("Terrain selects the dominant available paint layer while retaining pa
 	CHECK(layers->Dominant(bytes, stride - 1) == layers->paths[0]);
 	layers->paths[5].clear();
 	CHECK(layers->Dominant(bytes, stride) == layers->paths[0]);
+}
+
+TEST_CASE("Grass placements decode the engine half layout and scale mask", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	using DirectX::PackedVector::XMConvertFloatToHalf;
+	std::array<uint16_t, 16> halves{};
+	halves[0] = XMConvertFloatToHalf(4);
+	halves[1] = XMConvertFloatToHalf(-2);
+	halves[2] = XMConvertFloatToHalf(6);
+	halves[5] = XMConvertFloatToHalf(-1);
+	halves[8] = halves[11] = XMConvertFloatToHalf(1);
+	halves[13] = XMConvertFloatToHalf(0.5f);
+	DX12::AffineTransform world;
+	world.translate = { 10, 20, -32 };
+	world.scale = 2;
+	const auto bytes = std::bit_cast<std::array<uint8_t, kGrassRecordBytes>>(halves);
+	auto placement = VegetationPlacement(bytes, false, false, world);
+	REQUIRE(placement);
+	CHECK(*placement == VegetationTransform{ 0, -2, 0, 18, 2, 0, 0, 16, 0, 0, 3, -20 });
+	placement = VegetationPlacement(bytes, false, true, world);
+	REQUIRE(placement);
+	CHECK(*placement == VegetationTransform{ 0, -3, 0, 18, 3, 0, 0, 16, 0, 0, 3, -20 });
+	CHECK_FALSE(VegetationPlacement(std::span(bytes).first(kGrassRecordBytes - 1), false, false, world));
+	halves[13] = XMConvertFloatToHalf(-1);
+	CHECK_FALSE(VegetationPlacement(std::bit_cast<std::array<uint8_t, kGrassRecordBytes>>(halves), false, true, world));
+}
+
+TEST_CASE("Distant tree records skip hidden or degenerate placements and crop the atlas per model", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	using DirectX::PackedVector::XMConvertFloatToHalf;
+	std::array<uint16_t, 8> halves{};
+	halves[1] = XMConvertFloatToHalf(128);
+	halves[3] = XMConvertFloatToHalf(2);
+	halves[5] = XMConvertFloatToHalf(1);
+	const auto decode = [&] { return VegetationPlacement(std::bit_cast<std::array<uint8_t, kTreeRecordBytes>>(halves), true, false, {}); };
+	CHECK_FALSE(decode());
+	halves[6] = XMConvertFloatToHalf(1);
+	const auto placement = decode();
+	REQUIRE(placement);
+	CHECK(*placement == VegetationTransform{ 0, -2, 0, 0, 2, 0, 0, 128, 0, 0, 2, 0 });
+	halves[5] = 0;
+	CHECK_FALSE(decode());
+	DX12::IlluminationCapture capture;
+	capture.parts.emplace_back().path = "textures/terrain/trees.dds";
+	capture.packedUVs = { DX12::PackHitUV({ 0.125f, 0.5f }), DX12::PackHitUV({ 0.25f, 0.75f }), DX12::PackHitUV({ 0.25f, 0.5f }) };
+	REQUIRE(CropTreeBillboard(capture));
+	CHECK(capture.parts.front().path == DX12::IlluminationCropKey("textures/terrain/trees.dds", 0.125f, 0.5f, 0.25f, 0.75f));
+	CHECK(capture.packedUVs[0] == 0);
+	CHECK(capture.packedUVs[1] == DX12::PackHitUV({ 1, 1 }));
+	CHECK(capture.packedUVs[2] == DX12::PackHitUV({ 1, 0 }));
+	CHECK(capture.uvKey == DX12::IlluminationCapture::UVKey(capture.packedUVs));
+	const auto before = capture.Bytes();
+	capture.extraPlacements.push_back(*placement);
+	CHECK(capture.Bytes() == before + sizeof(VegetationTransform));
+	capture.packedUVs.resize(1);
+	CHECK_FALSE(CropTreeBillboard(capture));
+}
+
+TEST_CASE("Grass atlas detection filters the lower normal map and alpha-weights only keyed surfaces", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	constexpr size_t side = DX12::IlluminationTexture::kSide;
+	DiffuseSource source;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, side, side * 2, 1, 1)));
+	const auto* first = image.GetImage(0, 0, 0);
+	REQUIRE(first);
+	const uint32_t normal = 0xffff8080, leaf = 0xff00ff00, transparent = 0x000000ff;
+	for (size_t y = 0; y < side * 2; ++y)
+		for (size_t x = 0; x < side; ++x) {
+			const auto texel = y >= side ? normal : x < side / 2 ? leaf : transparent;
+			std::memcpy(first->pixels + y * first->rowPitch + x * sizeof(texel), &texel, sizeof(texel));
+		}
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_NONE, source.dds)));
+	const auto key = DX12::IlluminationGrassKey("grass.dds", 0.03f);
+	CHECK(DX12::IlluminationCropKey(key, 0, 0, 1, 1) == key);
+	DX12::IlluminationCrop crop;
+	std::string_view path = key;
+	REQUIRE(crop.Parse(path));
+	CHECK(path == "grass.dds");
+	CHECK(crop.grassThreshold == 0.03f);
+	REQUIRE(source.Read(0, crop));
+	CHECK(source.tile.pixels.front() == leaf);
+	CHECK(source.tile.pixels.back() == transparent);
+	CHECK(source.tile.average.x == 0);
+	CHECK(source.tile.average.y == Approx(1.f));
+	REQUIRE(source.Read());
+	CHECK(source.tile.pixels.back() == normal);
+	CHECK(source.tile.average.x > 0);
+	path = "grass.dds|g7fc00000";
+	CHECK_FALSE(crop.Parse(path));
+}
+
+TEST_CASE("Grass mip probe accepts a BC1 diffuse and reads only one extra block", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	DiffuseSource source;
+	std::array<uint8_t, 8> red{ 0, 0xF8 };
+	Image image{ 4, 4, DXGI_FORMAT_BC1_UNORM, red.size(), red.size(), red.data() };
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image, DDS_FLAGS_NONE, source.dds)));
+	DX12::IlluminationCrop crop;
+	const auto key = DX12::IlluminationGrassKey("grass.dds", 0.03f);
+	std::string_view path = key;
+	REQUIRE(crop.Parse(path));
+	REQUIRE(source.Read(0, crop));
+	CHECK(source.bytesRead == NativeTextures::kDDSMinimumHeaderBytes + red.size() * 2);
+	CHECK(source.tile.pixels.back() == 0xff0000ff);
+	CHECK(source.tile.average.x == Approx(1.f));
 }

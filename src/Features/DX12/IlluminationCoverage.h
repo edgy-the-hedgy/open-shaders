@@ -2,6 +2,8 @@
 
 #include "../../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace DX12Native
@@ -28,6 +30,9 @@ namespace DX12Native
 		/** @brief Reports whether the geometry participates in any role. */
 		constexpr explicit operator bool() const { return receiver || caster || illuminationOnly; }
 	};
+
+	/** @brief Cap GPU-only foliage lookups per tile and per render-thread world scan. */
+	inline constexpr size_t kMaxFoliageReadbacks = 512;
 
 	/** @brief One active range of an engine LOD mesh, in index units. */
 	struct IlluminationSlice
@@ -57,13 +62,25 @@ namespace DX12Native
 		return true;
 	}
 
-	/** @brief Retain shadow roles exactly. Landscape alpha also carries texture weights. */
-	[[nodiscard]] constexpr GeometryParticipation WithIlluminationCoverage(GeometryParticipation roles, bool terrain)
+	/** @brief Keep the shadow masks of existing surfaces. Additional cutouts require a sampled alpha test. */
+	[[nodiscard]] constexpr GeometryParticipation WithIlluminationCoverage(GeometryParticipation roles, bool terrain, bool cutout = false)
 	{
 		if (!roles && (roles.rejection == GeometryRejection::NonSolid ||
-				(terrain && (roles.rejection == GeometryRejection::Blended || roles.rejection == GeometryRejection::UnbakedAlpha))))
+				(terrain && roles.rejection == GeometryRejection::Blended) ||
+				((terrain || cutout) && roles.rejection == GeometryRejection::UnbakedAlpha)))
 			return { false, false, GeometryRejection::None, true };
 		return roles;
+	}
+
+	/** @brief Convert a material-modulated alpha reference to a texture-space cutoff. Zero is reserved for opaque meshes. */
+	[[nodiscard]] inline uint32_t IlluminationAlphaCutoff(uint8_t reference, float materialAlpha, bool strict)
+	{
+		constexpr uint32_t kRejectAll = 256;
+		if (!std::isfinite(materialAlpha) || materialAlpha <= 0)
+			return kRejectAll;
+		const float threshold = float(reference) / materialAlpha;
+		const float firstAccepted = strict ? std::floor(threshold) + 1.f : std::ceil(threshold);
+		return uint32_t(std::clamp(firstAccepted, 1.f, float(kRejectAll)));
 	}
 
 	/** @brief Secondary-only instances cannot occlude primary or shadow rays. */

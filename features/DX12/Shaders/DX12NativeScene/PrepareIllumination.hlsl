@@ -65,7 +65,9 @@ float4 WaterReceiver(float3 position, float3 eye)
 	if (SharedData::GetWaterData(plane).w != height)
 		return 0;
 	const float2 world = plane.xy + FrameBuffer::CameraPosAdjust[0].xy;
-	return float4(NativeWaterNormal(world, length(plane - eye), SharedData::Timer), height);
+	// Zero means the segment did not cross water. Preserve sea level within the half-float tolerance.
+	const float minNormalHalf = 0.00006103515625f;
+	return float4(NativeWaterNormal(world, length(plane - eye), SharedData::Timer), height == 0 ? minNormalHalf : height);
 }
 
 float4 MotionDepth(float3 position)

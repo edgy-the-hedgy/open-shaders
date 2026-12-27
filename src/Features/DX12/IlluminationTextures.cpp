@@ -9,6 +9,7 @@
 
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -41,24 +42,34 @@ namespace DX12
 			return true;
 		}
 
-		bool ReadDiffuse(const std::string& path, IlluminationTexture& output)
+		bool ReadDiffuse(std::string_view path, IlluminationTexture& output)
 		{
 			ZoneScopedN("RaytracedIllumination::ReadDiffuse");
-			RE::BSResourceNiBinaryStream file(path);
-			if (!file.good() || !file.stream)
+			IlluminationCrop crop;
+			if (!crop.Parse(path))
+				return false;
+			const std::string name(path);
+			std::optional<RE::BSResourceNiBinaryStream> file(std::in_place, name);
+			if (!file->good() || !file->stream)
 				return false;
 			using namespace RE::BSResource;
 			uint64_t cursor = 0;
 			const auto read = [&](size_t offset, std::span<uint8_t> bytes) {
-				if (cursor != offset && !SeekMip(*file.stream, cursor, offset))
-					return false;
+				if (cursor != offset && !SeekMip(*file->stream, cursor, offset)) {
+					// A single-mip grass texture can require one rewind after probing its last texel row.
+					if (offset >= cursor || !crop.grassThreshold)
+						return false;
+					file.emplace(name);
+					if (!file->good() || !file->stream || !SeekMip(*file->stream, 0, offset))
+						return false;
+				}
 				uint64_t count = 0;
-				if (file.stream->DoRead(bytes.data(), bytes.size(), count) != ErrorCode::kNone || count != bytes.size())
+				if (file->stream->DoRead(bytes.data(), bytes.size(), count) != ErrorCode::kNone || count != bytes.size())
 					return false;
 				cursor = offset + count;
 				return true;
 			};
-			return ReadIlluminationMip(file.stream->totalSize, read, output);
+			return ReadIlluminationMip(file->stream->totalSize, read, output, crop);
 		}
 	}
 
@@ -116,11 +127,14 @@ namespace DX12
 
 	std::shared_ptr<const IlluminationTexture> IlluminationTextures::Request(std::string_view path)
 	{
-		if (path.empty() || path.size() >= MAX_PATH)
+		const auto full = path;
+		IlluminationCrop crop;
+		if (!crop.Parse(path) || path.empty() || path.size() >= MAX_PATH)
 			return state->unavailable;
 		auto key = Util::NormalizeTexturePath(path);
 		if (!Util::IsValidTexturePath(key) || !NativeTextures::WorldDDS(key))
 			return state->unavailable;
+		key.append(full.substr(path.size()));
 		std::scoped_lock lock(state->mutex);
 		if (state->failed)
 			return state->unavailable;

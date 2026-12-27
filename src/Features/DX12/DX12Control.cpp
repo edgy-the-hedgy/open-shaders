@@ -260,12 +260,9 @@ void DX12Control::DrawIlluminationSettings()
 	Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
 	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
 		T("menu.dx12.illumination.offscreen_reflections_tip", "Use low-resolution diffuse textures for reflected surfaces with no recent screen sample."));
-	changed |= trace("OpaqueReflections", values.reflectionTrace);
-	ImGui::SeparatorText(T("menu.dx12.illumination.water_section", "Water reflections"));
+	changed |= trace("Reflections", values.reflectionTrace);
 	changed |= ImGui::Checkbox(T("menu.dx12.illumination.water", "Trace water reflections"), &values.waterReflections);
-	ImGui::BeginDisabled(!values.waterReflections);
-	changed |= trace("WaterReflections", values.waterTrace);
-	ImGui::EndDisabled();
+	Util::HoverTip(T("menu.dx12.illumination.water_tip", "Water uses the same ray, checkerboard pattern and regeneration settings as other reflections. A water surface takes priority over the surface beneath it."));
 	ImGui::EndDisabled();
 
 	ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Offscreen lighting"));

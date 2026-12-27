@@ -449,9 +449,12 @@ namespace DX12Native
 			try {
 				submission = std::make_shared<Upload>();
 				const auto count = Count(*inventory);
-				if (!count)
-					return;
 				auto* device = requested.d3d12Device.get();
+				if (!count) {
+					// The receiver-only dispatch still binds both root SRVs but never indexes them.
+					lightRecords = sourceWords = UploadBuffer(device, sizeof(PackedNativeLight), L"NativeLLF::ReceiverOnly");
+					return;
+				}
 				const auto bytes = uint64_t(count) * sizeof(PackedNativeLight);
 				const auto wordBytes = sizeof(inventory->shadowSourceWords);
 				submission->light = UploadBuffer(device, bytes, L"NativeLLF::ShadowInputLightUpload");
@@ -673,7 +676,7 @@ namespace DX12Native
 					}))
 					warmup = std::move(job);
 			}
-			if (!inventory || !InputPreparation::Count(*inventory) || !width || !height)
+			if (!inventory || (!shareReceiver && !InputPreparation::Count(*inventory)) || !width || !height)
 				return;
 			if (!inputPreparation || inputPreparation->done.load(std::memory_order_acquire))
 				SelectInputs(requested, inventory);
@@ -1025,7 +1028,7 @@ namespace DX12Native
 		slot->inputOwner = prepared;
 		params.prepared = prepared;
 		const auto& cluster = params.cluster;
-		const bool useClusters = inventory.shadowClusterMappingValid && cluster.resource && cluster.owner && cluster.size[0] &&
+		const bool useClusters = params.lightCount && inventory.shadowClusterMappingValid && cluster.resource && cluster.owner && cluster.size[0] &&
 		                         params.lightCount <= kClusterLightLimit && params.controls.reach > 0.0f && params.controls.reach <= kNativeSurfaceShadowReach &&
 		                         (cluster.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
 		slot->clusterOwner = useClusters ? cluster.owner : nullptr;
@@ -1243,7 +1246,7 @@ namespace DX12Native
 		if (!scene || !scene->acceleration || !scene->producerFence) {
 			return ReportSkipped(Outcome::NoScene);
 		}
-		if (lights.empty() || inventory.shadowEmitters.size() != lights.size()) {
+		if ((!controls.shareReceiver && lights.empty()) || inventory.shadowEmitters.size() != lights.size()) {
 			return ReportSkipped(Outcome::NoLights);
 		}
 		CS_GPU_PASS("NativeLLF::DispatchShadowVisibility");

@@ -42,7 +42,7 @@ namespace DX12Native
 		std::shared_ptr<const CharacterCasterFrame> characters;
 
 		/** @brief Reports whether static guides participate in this dispatch. */
-		bool UsesStaticGuides() const { return staticLightGuides && diagnosticGeometryMask == 0xffu; }
+		bool UsesStaticGuides() const { return !shareReceiver && staticLightGuides && diagnosticGeometryMask == 0xffu; }
 	};
 
 	/** @brief Edge length in pixels of the shadow diagnostic capture. */

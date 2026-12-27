@@ -1,5 +1,6 @@
 #include "DX12NativeSceneInputs.h"
 #include "DX12ShapeEquivalence.h"
+#include "IlluminationCapture.h"
 
 #include <unordered_set>
 #include <utility>
@@ -18,6 +19,7 @@ namespace DX12Native
 
 		std::unordered_set<uint64_t> seenShapes;
 		std::unordered_set<uintptr_t> represented;
+		std::vector<std::shared_ptr<const DX12::Shape>> supplemental;
 		const auto appendShape = [&](const std::shared_ptr<const DX12::Shape>& shape) {
 			if (!shape)
 				return;
@@ -25,22 +27,32 @@ namespace DX12Native
 				++inputs->duplicateShapes;
 				return;
 			}
-			if (!shape->primaryReceiver && !shape->shadowCaster && shape->illumination)
-				++inputs->illuminationOnly;
-			if (!grid.illuminationWorld.empty() && shape->casterSource.geometry)
+			size_t placements = 1;
+			if (!shape->primaryReceiver && !shape->shadowCaster && shape->illumination) {
+				placements += shape->illumination->extraPlacements.size();
+				inputs->extraPlacements += placements - 1;
+				inputs->illuminationOnly += placements;
+				if (shape->illumination->HasCutout())
+					inputs->illuminationCutouts += placements;
+			}
+			if (shape->illumination && shape->casterSource.geometry)
 				represented.insert(shape->casterSource.geometry);
 			if (shape->casterSource.Valid() || (shape->material.identity && shape->casterSource.ValidNativeSource()))
 				inputs->casterSources.emplace(shape->casterSource.geometry, inputs->geometry.size());
-			inputs->triangles += shape->indices.size() / 3;
+			inputs->triangles += placements * (shape->indices.size() / 3);
 			inputs->geometry.push_back(shape);
 		};
 		for (const auto& tile : grid.resident) {
 			if (!tile)
 				continue;
 			for (const auto& shape : tile->shapes) {
-				if (shape)
-					++inputs->preparedShapes;
-				appendShape(shape);
+				if (!shape)
+					continue;
+				++inputs->preparedShapes;
+				if (!shape->primaryReceiver && !shape->shadowCaster && shape->illumination)
+					supplemental.push_back(shape);
+				else
+					appendShape(shape);
 			}
 		}
 		const size_t preparedCount = inputs->geometry.size();
@@ -49,17 +61,29 @@ namespace DX12Native
 			if (!observed.shape)
 				continue;
 			++inputs->observedShapes;
-			if (DX12::ContainsPreparedGeometry(grid, *observed.shape)) {
+			// A prepared alpha-baked mesh owns the live source even though its tessellated
+			// indices no longer match the original cutout seen by the runtime observer.
+			const auto& shape = *observed.shape;
+			if ((!shape.primaryReceiver && !shape.shadowCaster && shape.illumination && represented.contains(shape.casterSource.geometry)) ||
+				DX12::ContainsPreparedGeometry(grid, shape)) {
 				++inputs->duplicateShapes;
 				continue;
 			}
 			appendShape(observed.shape);
 		}
-		// Near terrain and ordinary rigid draws can already own these meshes.
-		for (const auto& shape : grid.illuminationWorld) {
-			if (shape && !represented.contains(shape->casterSource.geometry))
-				appendShape(shape);
-		}
+		// A trunk can also be present as an ordinary shadow receiver. Preserve that
+		// observation and skip its duplicate. Generated instances have no source object.
+		const auto appendSupplement = [&](const auto& shape) {
+			if (shape && shape->casterSource.geometry && represented.contains(shape->casterSource.geometry)) {
+				++inputs->duplicateShapes;
+				return;
+			}
+			appendShape(shape);
+		};
+		for (const auto& shape : supplemental)
+			appendSupplement(shape);
+		for (const auto& shape : grid.illuminationWorld)
+			appendSupplement(shape);
 
 		return inputs;
 	}

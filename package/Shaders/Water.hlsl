@@ -815,7 +815,14 @@ FlowmapData GetFlowmapDataWorldSpace(FlowmapData textureSpaceData)
 #			elif defined(RAYTRACED_ILLUMINATION)
 #				include "Common/NativeWaterWaves.hlsli"
 #				include "Common/RaytracedIllumination.hlsli"
-Texture2D<float4> WaterReflectionRadiance : register(t30);
+Texture2D<float4> ReflectionRadiance : register(t30);
+Texture2DArray<float4> ReflectionReceivers : register(t31);
+
+bool MatchesWaterReceiver(int2 tap, float4 reflected, float height, float tolerance)
+{
+	return reflected.a == RaytracedIllumination::kWaterHit && all(isfinite(reflected.rgb)) &&
+	       abs(height - ReflectionReceivers.Load(int4(tap, RaytracedIllumination::kWater, 0)).w) <= tolerance;
+}
 
 float4 ResolveWaterRadiance(uint2 pixel, float waterHeight)
 {
@@ -830,10 +837,10 @@ float4 ResolveWaterRadiance(uint2 pixel, float waterHeight)
 	[unroll] for (uint y = 0; y < 2; ++y) {
 		[unroll] for (uint x = 0; x < 2; ++x) {
 			const uint2 offset = uint2(x, y);
-			const float4 reflected = WaterReflectionRadiance.Load(int3(center + offset, 0));
+			const float4 reflected = ReflectionRadiance.Load(int3(center + offset, 0));
 			if (x == 0 && y == 0)
-				missingCenter = reflected.w == 0 && reflected.x < 0;
-			if (reflected.w != 0.0f && all(isfinite(reflected)) && abs(waterHeight - reflected.w) <= tolerance) {
+				missingCenter = reflected.a == RaytracedIllumination::kWaterHole;
+			if (MatchesWaterReceiver(int2(center + offset), reflected, waterHeight, tolerance)) {
 				const float2 weight = lerp(1.0f - blend, blend, float2(offset));
 				radiance += float4(reflected.rgb, 1.0f) * weight.x * weight.y;
 			}
@@ -844,8 +851,8 @@ float4 ResolveWaterRadiance(uint2 pixel, float waterHeight)
 		static const int2 neighbors[] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 		[unroll] for (uint i = 0; i < 4; ++i) {
 			const int2 tap = int2(center) + neighbors[i];
-			const float4 reflected = WaterReflectionRadiance.Load(int3(tap, 0));
-			if (reflected.w != 0.0f && all(isfinite(reflected)) && abs(waterHeight - reflected.w) <= tolerance)
+			const float4 reflected = ReflectionRadiance.Load(int3(tap, 0));
+			if (MatchesWaterReceiver(tap, reflected, waterHeight, tolerance))
 				radiance += float4(reflected.rgb, 1.0f);
 		}
 	}

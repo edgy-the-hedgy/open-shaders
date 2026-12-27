@@ -86,6 +86,7 @@ namespace DX12
 		double captureMs = 0.0;
 		std::vector<CapturedAttachedShape> attachedShapes;
 		std::vector<AlphaBakeInput> alphaShapes;
+		std::vector<RE::ObjectRefHandle> foliageReadbacks;
 		std::vector<UnattachedModelPlacement> unattachedPlacements;
 		std::vector<PreparedLight> lights;
 		uint32_t nifSources = 0, missingShapes = 0;

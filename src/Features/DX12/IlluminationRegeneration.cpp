@@ -17,14 +17,13 @@ namespace DX12Native
 	{
 		using Denoiser = NativeRays::AmdRayRegeneration;
 		constexpr uint32_t kIndirectDiffuse = 2, kIndirectSpecular = 3;
-		constexpr uint32_t kOpaque = kIlluminationRRGI | kIlluminationRRSpecular;
-		constexpr uint32_t kAll = kOpaque | kIlluminationRRWater;
+		constexpr uint32_t kAll = kIlluminationRRGI | kIlluminationRRSpecular;
 		constexpr std::array<uint32_t, 9> kResources{
 			Denoiser::Depth, Denoiser::Motion, Denoiser::Normals, Denoiser::Specular, Denoiser::Diffuse,
 			Denoiser::Input + kIndirectDiffuse, Denoiser::Input + kIndirectSpecular,
 			Denoiser::Output + kIndirectDiffuse, Denoiser::Output + kIndirectSpecular
 		};
-		constexpr UINT kUavCount = 4 + UINT(kResources.size());
+		constexpr UINT kUavCount = 3 + UINT(kResources.size());
 		constexpr size_t kMaxProgramBytes = 4 * VideoMemoryBudget::kMiB;
 
 		struct Constants
@@ -36,7 +35,7 @@ namespace DX12Native
 		constexpr uint32_t ToSdkSignals(uint32_t signals)
 		{
 			return ((signals & kIlluminationRRGI) ? 1u << kIndirectDiffuse : 0u) |
-			       ((signals & (kIlluminationRRSpecular | kIlluminationRRWater)) ? 1u << kIndirectSpecular : 0u);
+			       ((signals & kIlluminationRRSpecular) ? 1u << kIndirectSpecular : 0u);
 		}
 
 		const char* SignalName(uint32_t signals)
@@ -46,9 +45,7 @@ namespace DX12Native
 				return "GI";
 			case kIlluminationRRSpecular:
 				return "reflections";
-			case kIlluminationRRWater:
-				return "water";
-			case kOpaque:
+			case kAll:
 				return "GI and reflections";
 			default:
 				return "illumination";
@@ -96,7 +93,7 @@ namespace DX12Native
 					dst.ptr += step;
 					device->CreateUnorderedAccessView(resource, nullptr, &view, dst);
 				};
-				for (auto* output : { inputs.diffuse, inputs.specular, inputs.water, inputs.distances })
+				for (auto* output : { inputs.diffuse, inputs.specular, inputs.distances })
 					append(output, output->GetDesc().Format);
 				for (const auto index : kResources)
 					append(rr.textures[index].get(), Denoiser::Format(index));
@@ -112,6 +109,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
 		std::array<std::optional<Context>, 2> contexts;
+		bool separateGuides = false;
 		uint32_t signals = 0, checker = 0, width = 0, height = 0, lastFrame = 0, lastScope = 0;
 
 		void Initialize(ID3D12Device* device, const IlluminationRRInputs& inputs)
@@ -121,7 +119,7 @@ namespace DX12Native
 			height = desc.Height;
 			if (!width || !height || inputs.receivers->GetDesc().DepthOrArraySize < kIlluminationRRInputLayers)
 				throw std::runtime_error("missing raster guides");
-			for (auto* surface : { inputs.receivers, inputs.specular, inputs.water, inputs.distances }) {
+			for (auto* surface : { inputs.receivers, inputs.specular, inputs.distances }) {
 				const auto d = surface->GetDesc();
 				if (d.Width != width || d.Height != height || d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
 					throw std::runtime_error("incompatible regeneration surfaces");
@@ -154,8 +152,10 @@ namespace DX12Native
 				}
 				context.reset();
 			};
-			prepare(contexts[0], signals & kOpaque);
-			prepare(contexts[1], signals & kIlluminationRRWater);
+			// GI sees the opaque surface below water. Never feed it the reflection plane's guides.
+			prepare(contexts[0], separateGuides ? kIlluminationRRGI : signals);
+			if (separateGuides)
+				prepare(contexts[1], kIlluminationRRSpecular);
 		}
 
 		uint32_t Dispatch(ID3D12GraphicsCommandList* commands, const IlluminationRRInputs& inputs)
@@ -217,16 +217,18 @@ namespace DX12Native
 		retain.reset();
 		const uint32_t signals = inputs.signals & kAll;
 		const uint32_t checker = inputs.checker & signals;
-		if (!signals || !inputs.receivers || !inputs.diffuse || !inputs.specular || !inputs.water || !inputs.distances) {
+		if (!signals || !inputs.receivers || !inputs.diffuse || !inputs.specular || !inputs.distances) {
 			active.reset();
 			return 0;
 		}
 		CS_GPU_PASS("RaytracedIllumination::RayRegeneration");
 		try {
-			if (!active || active->signals != signals || active->checker != checker) {
+			const bool separate = inputs.waterReflections && signals == kAll;
+			if (!active || active->signals != signals || active->checker != checker || active->separateGuides != separate) {
 				active = std::make_shared<State>();
 				active->signals = signals;
 				active->checker = checker;
+				active->separateGuides = separate;
 				active->Initialize(device, inputs);
 			}
 			retain = active;

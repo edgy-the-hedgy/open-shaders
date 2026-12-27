@@ -275,7 +275,7 @@ TEST_CASE("Raytraced Illumination loads independent GI and reflection settings",
 	CHECK(json(values).get<IlluminationSettings>() == values);
 	CHECK(values.giTrace == DX12::IlluminationTrace{});
 	CHECK(values.reflectionTrace == DX12::IlluminationTrace{});
-	CHECK(values.waterTrace == DX12::IlluminationTrace{});
+	CHECK_FALSE(json(values).contains("waterTrace"));
 	CHECK_FALSE(values.enableGI);
 	CHECK(values.enableReflections);
 	CHECK(values.giStrength == 0.5f);
@@ -288,12 +288,11 @@ TEST_CASE("Illumination assigns independent secondary backends and reconstructio
 	DX12::IlluminationSettings settings;
 	settings.giTrace = { false, true, true };
 	settings.reflectionTrace = { true, false, true };
-	settings.waterTrace = { true, true, false };
 	CHECK(nlohmann::json(settings).get<DX12::IlluminationSettings>() == settings);
 	const DX12::IlluminationPlan mixed(settings);
 	CHECK(mixed.InlineOutputs() == kHitGI);
-	CHECK(mixed.PipelineOutputs() == (kHitReflection | kHitWater));
-	CHECK(mixed.checker == (kHitGI | kHitWater));
+	CHECK(mixed.PipelineOutputs() == kHitReflection);
+	CHECK(mixed.checker == kHitGI);
 	CHECK(mixed.regeneration == (kHitGI | kHitReflection));
 
 	settings.enableGI = false;
@@ -319,7 +318,6 @@ TEST_CASE("Illumination never overlaps output ownership across dispatches", "[dx
 		DX12::IlluminationSettings settings;
 		settings.giTrace.pipeline = (mask & kHitGI) != 0;
 		settings.reflectionTrace.pipeline = (mask & kHitReflection) != 0;
-		settings.waterTrace.pipeline = (mask & kHitWater) != 0;
 		const DX12::IlluminationPlan plan(settings);
 		CHECK(plan.PipelineOutputs() == mask);
 		CHECK((plan.PipelineOutputs() & plan.InlineOutputs()) == 0);
@@ -329,7 +327,12 @@ TEST_CASE("Illumination never overlaps output ownership across dispatches", "[dx
 	const auto settings = invalid.get<DX12::IlluminationSettings>();
 	CHECK_FALSE(settings.giTrace.pipeline);
 	CHECK(settings.giTrace.checkerboard);
-	CHECK(settings.waterTrace == DX12::IlluminationTrace{});
+	CHECK(settings.reflectionTrace == DX12::IlluminationTrace{});
+	const nlohmann::json oldProfile{ { "reflectionTrace", { { "checkerboard", true } } }, { "waterTrace", { { "pipeline", true } } } };
+	const auto migrated = oldProfile.get<DX12::IlluminationSettings>();
+	CHECK(migrated.reflectionTrace.checkerboard);
+	CHECK_FALSE(migrated.reflectionTrace.pipeline);
+	CHECK_FALSE(nlohmann::json(migrated).contains("waterTrace"));
 }
 
 TEST_CASE("Raytraced Illumination bounds numeric inputs and ignores malformed fields", "[dx12][illumination]")
@@ -652,7 +655,7 @@ TEST_CASE("Packed native visibility bounds array capacity", "[dx12][shadow]")
 		uint32_t visibility;
 		uint32_t withReceiver;
 	} cases[]{
-		{ 0u, 0u, 0u },
+		{ 0u, 0u, 2u },
 		{ 1u, 2u, 3u },
 		{ 16u, 2u, 3u },
 		{ 17u, 2u, 3u },

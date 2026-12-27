@@ -226,13 +226,8 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 	if (depth != FrameBuffer::FarPlaneDepth() && all(isfinite(positionWS.xyz))) {
 		const RaytracedIllumination::Lighting light = RaytracedIllumination::Resolve(dispatchID.xy, positionWS.xyz, normalWS, glossiness);
 		const float3 receiver = Color::IrradianceToLinear(albedo / Color::PBRLightingScale);
-		const float vertexAO = subsurfaceSkin ? 1.0f : masks2AO;
-		const float visibility = saturate((1.0f - light.occlusion) / max(vertexAO, EPSILON_DIVISION));
-		const float3 ambient = Color::Ambient(max(0, SharedData::GetAmbient(normalWS))) * albedo;
-		float3 ambientYCoCg = Color::RGBToYCoCg(ambient);
-		ambientYCoCg.x = MasksTexture[dispatchID.xy].z;
-		const float3 ambientLinear = min(linDiffuseColor, Color::IrradianceToLinear(max(0, Color::YCoCgToRGB(ambientYCoCg))));
-		color += light.diffuse * receiver - ambientLinear * (1.0f - MultiBounceAO(saturate(receiver), visibility));
+		// NativeLLF already applied each light's visibility before the opaque snapshot.
+		color += light.diffuse * receiver;
 
 		const float3 reflectance = ReflectanceTexture[dispatchID.xy];
 		if (any(reflectance > 0)) {

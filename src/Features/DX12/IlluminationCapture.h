@@ -36,6 +36,8 @@ namespace DX12
 		float3 tint{ 1, 1, 1 }, emission{};
 		uint32_t flags = 0;
 		bool hasUV = false;
+		// Nonzero only for supplemental foliage. Existing alpha-baked shadow meshes retain their exact geometry.
+		uint32_t alphaCutoff = 0;
 	};
 
 	/** @brief Secondary-hit data kept independently of the Full Native attribute stream. */
@@ -43,6 +45,7 @@ namespace DX12
 	{
 		std::vector<uint32_t> packedUVs;
 		std::vector<IlluminationPart> parts;
+		std::vector<std::array<float, 12>> extraPlacements;
 		uint64_t uvKey = 0;
 
 		/** @brief Distinguishes UV variants sharing identical positions and indices. */
@@ -51,10 +54,17 @@ namespace DX12
 			return values.empty() ? 0 : std::max<uint64_t>(1, Util::ContentHash::HashBytes(values.data(), values.size_bytes()).low);
 		}
 
+		/** @brief Only unbaked secondary cutouts need candidate alpha checks during traversal. */
+		[[nodiscard]] bool HasCutout() const
+		{
+			return std::ranges::any_of(parts, [](const auto& part) { return part.alphaCutoff != 0; });
+		}
+
 		/** @brief Returns the size of the retained CPU snapshot. */
 		[[nodiscard]] uint64_t Bytes() const
 		{
-			uint64_t bytes = sizeof(*this) + packedUVs.size() * sizeof(uint32_t) + parts.size() * sizeof(IlluminationPart);
+			uint64_t bytes = sizeof(*this) + packedUVs.size() * sizeof(uint32_t) + parts.size() * sizeof(IlluminationPart) +
+			                 extraPlacements.size() * sizeof(extraPlacements.front());
 			for (const auto& part : parts)
 				bytes += part.path.size();
 			return bytes;

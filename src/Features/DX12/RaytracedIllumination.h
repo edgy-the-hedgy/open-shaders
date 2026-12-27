@@ -26,7 +26,6 @@ namespace DX12Native
 		ID3D11ShaderResourceView* diffuse = nullptr;
 		ID3D11ShaderResourceView* specular = nullptr;
 		ID3D11ShaderResourceView* receivers = nullptr;
-		ID3D11ShaderResourceView* water = nullptr;
 
 		/** @brief Publish this frame's water result or explicitly unbind it. */
 		void BindWater() const;

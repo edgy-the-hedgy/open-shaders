@@ -27,7 +27,9 @@ namespace DX12Native
 
 	NATIVE_POLICY_FUNC uint ShadowVisibilityLayers(uint count, bool shareReceiver)
 	{
-		return ShadowVisibilityCapacity(count) + (shareReceiver && count ? 1u : 0u);
+		// A single slice creates a Texture2D view. Pad receiver-only frames to keep the array binding.
+		const uint minimumArrayLayers = 2u;
+		return shareReceiver && !count ? minimumArrayLayers : ShadowVisibilityCapacity(count) + (shareReceiver ? 1u : 0u);
 	}
 #ifdef __cplusplus
 }

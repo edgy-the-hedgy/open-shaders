@@ -3,6 +3,7 @@
 #include "AccelerationBatchPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "GraphicsInterop.h"
+#include "IlluminationCapture.h"
 #include "IlluminationCoverage.h"
 #include "IlluminationGeometry.h"
 #include "NativeResourceUpload.h"
@@ -383,7 +384,7 @@ namespace DX12Native
 	bool AccelerationScene::BuildTop(Build& a_build)
 	{
 		ZoneScopedN("DX12::Acceleration::BuildTLAS");
-		if (!target || target->geometry.empty() || target->geometry.size() > kMaximumInstances)
+		if (!target || target->geometry.empty() || target->InstanceCount() > kMaximumInstances)
 			return false;
 		std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
 		auto top = std::make_shared<TopLevel>();
@@ -391,7 +392,7 @@ namespace DX12Native
 		top->geometryRevision = targetRevision;
 		top->scope = targetScope;
 		top->producerFence = completion;
-		instances.reserve(target->geometry.size());
+		instances.reserve(target->InstanceCount());
 		top->bottoms.reserve(target->geometry.size());
 
 		// A BLAS compaction changes only acceleration addresses. The input
@@ -407,19 +408,29 @@ namespace DX12Native
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
 		bool hasHitMaterials = false;
+		UINT geometryIndex = 0;
 		for (const auto& input : target->geometry) {
 			const auto found = bottoms.find(input->mesh);
 			if (found == bottoms.end())
 				return false;
 			D3D12_RAYTRACING_INSTANCE_DESC desc{};
 			std::memcpy(desc.Transform, input->transform.data(), sizeof(desc.Transform));
-			desc.InstanceID = UINT(instances.size());
-			const bool prepared = instances.size() < target->preparedInstanceCount;
+			const bool prepared = geometryIndex < target->preparedInstanceCount;
+			desc.InstanceID = geometryIndex++;
 			desc.InstanceMask = StaticGeometryMask(prepared, input->primaryReceiver, input->shadowCaster, bool(input->illumination)) |
 			                    (renderingGeometry && input->material.weatherOccluder ? kStaticWeatherOccluder : 0u);
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+			if (desc.InstanceMask == kIlluminationReceiver && input->illumination->HasCutout())
+				desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
+			// Static hit records are indexed by InstanceID so all placements use one material and one BLAS.
+			if (desc.InstanceMask == kIlluminationReceiver) {
+				for (const auto& placement : input->illumination->extraPlacements) {
+					std::memcpy(desc.Transform, placement.data(), sizeof(desc.Transform));
+					instances.push_back(desc);
+				}
+			}
 			hasHitMaterials |= bool(input->illumination);
 			if (geometryBuilder)
 				geometryBuilder->Append(*input, *found->second);

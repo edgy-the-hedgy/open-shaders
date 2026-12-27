@@ -4,6 +4,7 @@
 #include "DX12TaskScheduler.h"
 #include "IlluminationMaterialCapture.h"
 #include "IlluminationSettings.h"
+#include "IlluminationVegetation.h"
 #include "NativeGeometryPolicy.h"
 #include "ScenePrepEngineBridge.h"
 #include "SystemMemoryBudget.h"
@@ -187,25 +188,27 @@ namespace DX12Native
 			Snapshots live;
 			std::shared_ptr<Batch> batch = std::make_shared<Batch>();
 
-			void Visit(RE::NiAVObject* object, uint32_t depth = 0)
+			void Visit(RE::NiAVObject* object, uint32_t depth = 0, bool readbackOnly = false)
 			{
 				if (!object || depth >= kWorldDepth || object->GetAppCulled() || seen.size() >= kWorldShapeLimit)
+					return;
+				if (readbackOnly && object->GetControllers())
 					return;
 				if (auto* node = object->AsNode()) {
 					if (auto* selector = node->AsSwitchNode()) {
 						const auto active = selector->GetSwitchRuntimeData().index;
 						if (active >= 0 && size_t(active) < node->GetChildren().free_idx())
-							Visit(node->GetChildren()[uint16_t(active)].get(), depth + 1);
+							Visit(node->GetChildren()[uint16_t(active)].get(), depth + 1, readbackOnly);
 						return;
 					}
 					for (const auto& child : node->GetChildren())
-						Visit(child.get(), depth + 1);
+						Visit(child.get(), depth + 1, readbackOnly);
 				} else if (auto* geometry = object->AsGeometry()) {
-					Inspect(*geometry);
+					Inspect(*geometry, readbackOnly);
 				}
 			}
 
-			void Inspect(RE::BSGeometry& geometry)
+			void Inspect(RE::BSGeometry& geometry, bool readbackOnly)
 			{
 				const auto& bound = geometry.worldBound;
 				const auto& center = grid.requested.front();
@@ -223,12 +226,10 @@ namespace DX12Native
 				if (!mesh || runtime.skinInstance || !IsLightingProperty(property))
 					return;
 				const bool readback = !mesh->rawVertexData || !mesh->rawIndexData;
-				if (readback && (!mesh->vertexBuffer || !mesh->indexBuffer))
+				if ((readbackOnly && !readback) || (readback && (!mesh->vertexBuffer || !mesh->indexBuffer)))
 					return;
 				using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
-				if (property->flags.any(Flag::kCloudLOD, Flag::kMenuScreen) ||
-					(!NativeMaterials::IsTerrain(property) && runtime.alphaProperty &&
-						(runtime.alphaProperty->GetAlphaTesting() || runtime.alphaProperty->GetAlphaBlending())))
+				if (property->flags.any(Flag::kCloudLOD, Flag::kMenuScreen))
 					return;
 				if (!ExtendIlluminationCoverage(geometry, ClassifyGeometryWithRuntime(geometry, runtime, false, false, frame, true), frame))
 					return;
@@ -252,6 +253,10 @@ namespace DX12Native
 					Util::AppendFnv1a64LittleEndian(signature, reinterpret_cast<uintptr_t>(mesh->indexBuffer));
 				}
 				Util::AppendFnv1a64LittleEndian(signature, reinterpret_cast<uintptr_t>(property->material));
+				if (runtime.alphaProperty) {
+					Util::AppendFnv1a64LittleEndian(signature, uint32_t(runtime.alphaProperty->alphaFlags));
+					Util::AppendFnv1a64Byte(signature, runtime.alphaProperty->alphaThreshold);
+				}
 				Util::AppendFnv1a64LittleEndian(signature, std::bit_cast<uint64_t>(desc));
 				Util::AppendFnv1a64LittleEndian(signature, uint32_t(counts.vertexCount));
 				for (float value : transform)
@@ -282,7 +287,7 @@ namespace DX12Native
 				capture.identity = signature;
 				capture.transform = transform;
 				capture.stride = stride;
-				capture.material = DX12::CaptureIlluminationSource(property, desc);
+				capture.material = DX12::CaptureIlluminationSource(property, desc, runtime.alphaProperty.get());
 				if (readback) {
 					capture.vertices.resize(vertexBytes);
 					capture.indices.resize(indices);
@@ -319,6 +324,28 @@ namespace DX12Native
 				}
 				Visit(RE::BGSTerrainManager::GetLODLandRoot().get());
 				Visit(RE::BGSTerrainManager::GetLODObjectRoot().get());
+
+				// Scene preparation has already enumerated references. Revisit only
+				// exterior foliage whose CPU buffers were discarded by the engine.
+				std::unordered_set<uint32_t> resolved;
+				for (const auto& tile : grid.resident) {
+					if (!tile || !tile->foliageReadbacks)
+						continue;
+					for (const auto& handle : *tile->foliageReadbacks) {
+						if (resolved.size() >= kMaxFoliageReadbacks || seen.size() >= kWorldShapeLimit)
+							return;
+						if (!resolved.insert(handle.native_handle()).second)
+							continue;
+						const auto ref = handle.get();
+						if (!ref || ref->IsDisabled() || ref->IsDeleted() || ref->IsDynamicForm())
+							continue;
+						const auto* cell = ref->GetParentCell();
+						if (!cell || !cell->IsAttached() || !cell->IsExteriorCell())
+							continue;
+						const RE::NiPointer<RE::NiAVObject> root(ref->Get3D());
+						Visit(root.get(), 0, true);
+					}
+				}
 			}
 		};
 	}
@@ -329,6 +356,7 @@ namespace DX12Native
 		uint32_t lastScan = 0;
 		uint64_t baseRevision = 0;
 		Snapshots cached;
+		IlluminationVegetation vegetation;
 		std::shared_ptr<Batch> pending;
 		std::shared_ptr<const DX12::Grid> augmented;
 	};
@@ -346,7 +374,7 @@ namespace DX12Native
 			return grid;
 		const auto active = DX12::IlluminationPlan(settings).active;
 		const float distance = std::max((active & kHitGI) ? settings.giDistance : 0.f,
-			(active & (kHitReflection | kHitWater)) ? settings.reflectionDistance : 0.f);
+			(active & kHitReflection) ? settings.reflectionDistance : 0.f);
 		if (!std::isfinite(distance) || distance <= 0.f) {
 			Reset();
 			return grid;
@@ -367,7 +395,7 @@ namespace DX12Native
 			}
 			Scan scan{ *grid, world.cached, frame, distance };
 			scan.Gather();
-			if (world.cached.size() != scan.live.size())
+			if (world.vegetation.Update(*grid, distance) || world.cached.size() != scan.live.size())
 				world.augmented.reset();
 			world.cached = std::move(scan.live);
 			world.center = center;
@@ -382,13 +410,14 @@ namespace DX12Native
 			world.pending->submitted = scheduler &&
 				scheduler->TrySubmit(DX12::TaskLane::RuntimeGeometry, [batch = world.pending] { batch->Decode(); });
 		}
-		if (world.cached.empty())
+		if (world.cached.empty() && world.vegetation.Empty())
 			return grid;
 		if (!world.augmented || world.baseRevision != grid->geometryRevision) {
 			auto next = std::make_shared<DX12::Grid>(*grid);
 			next->illuminationWorld.reserve(world.cached.size());
 			for (const auto& [_, shape] : world.cached)
 				next->illuminationWorld.push_back(shape);
+			world.vegetation.Append(next->illuminationWorld);
 			world.baseRevision = grid->geometryRevision;
 			next->geometryRevision = DX12::NextGeometryRevision();
 			world.augmented = std::move(next);

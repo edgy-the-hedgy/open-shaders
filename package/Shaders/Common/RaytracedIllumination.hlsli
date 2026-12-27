@@ -17,7 +17,6 @@ namespace DX12Native
 	RTI_CONST kIlluminationRRInputLayers = 7u;
 	RTI_CONST kIlluminationRRGI = 1u;
 	RTI_CONST kIlluminationRRSpecular = 2u;
-	RTI_CONST kIlluminationRRWater = 4u;
 #undef RTI_CONST
 #ifdef __cplusplus
 }
@@ -33,6 +32,16 @@ namespace RaytracedIllumination
 	static const uint kWaterMotionDepth = 6u;
 	static const float kMaxDistance = 60000.0f;
 	static const float kCacheCell = 12.0f;
+
+	static const float kWaterHit = 2.0f;
+	static const float kWaterHole = 3.0f;
+	static const float kWaterMiss = 4.0f;
+	static const float kWaterRoughness = 0.05f;
+
+	float3 WaveNormal(float4 plane)
+	{
+		return float3(plane.xy, sqrt(saturate(1 - dot(plane.xy, plane.xy))));
+	}
 
 	uint CacheKey(float3 world)
 	{

@@ -37,7 +37,7 @@ namespace DX12Native
 		constexpr UINT kWaterReflectionSlot = 30;
 		constexpr UINT kCommandSlots = 4;
 		constexpr UINT kMaxProgramBytes = 4 * VideoMemoryBudget::kMiB;
-		constexpr UINT kInputCount = 2, kOutputCount = 4;
+		constexpr UINT kInputCount = 2, kOutputCount = 3;
 		enum RootSlot : UINT
 		{
 			StaticScene,
@@ -64,13 +64,13 @@ namespace DX12Native
 			uint32_t lightCount, signalMask, checkerMask;
 		};
 		static_assert(sizeof(TraceConstants) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-		static_assert(kHitGI == kIlluminationRRGI && kHitReflection == kIlluminationRRSpecular && kHitWater == kIlluminationRRWater);
+		static_assert(kHitGI == kIlluminationRRGI && kHitReflection == kIlluminationRRSpecular);
 		constexpr UINT kGeometryStart = kInputCount + kOutputCount + 1;
 
 		struct Targets
 		{
 			UINT width, height;
-			std::unique_ptr<WrappedResource> receivers, cache, diffuse, specular, water;
+			std::unique_ptr<WrappedResource> receivers, cache, diffuse, specular;
 			winrt::com_ptr<ID3D12DescriptorHeap> heap;
 			IlluminationRegeneration regeneration;
 			winrt::com_ptr<ID3D12Resource> distances;
@@ -106,7 +106,6 @@ namespace DX12Native
 				receivers = wrap(layers, "RaytracedIllumination::Receivers");
 				diffuse = wrap(1, "RaytracedIllumination::Diffuse");
 				specular = wrap(1, "RaytracedIllumination::Specular");
-				water = wrap(1, "RaytracedIllumination::Water");
 				if (rr) {
 					const auto distanceDesc = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format, desc.Width, desc.Height, 1, 1, 1, 0,
 						D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -127,7 +126,7 @@ namespace DX12Native
 					device->CreateShaderResourceView(input->resource.get(), nullptr, handle);
 					handle.ptr += step;
 				}
-				for (auto* output : { diffuse.get(), specular.get(), water.get() }) {
+				for (auto* output : { diffuse.get(), specular.get() }) {
 					device->CreateUnorderedAccessView(output->resource.get(), nullptr, nullptr, handle);
 					handle.ptr += step;
 				}
@@ -338,7 +337,9 @@ namespace DX12Native
 			auto& upload = slot.upload;
 			const bool reflection = (plan.active & kHitReflection) != 0;
 			const bool shade = ((plan.active & kHitGI) && settings.offscreenGI) || (reflection && settings.offscreenReflections);
-			constants.flags = plan.active | (settings.offscreenGI ? kHitOffscreenGI : 0) |
+			const bool hitData = shade || (plan.active && slot.scene->inputs->illuminationCutouts);
+			constants.flags = plan.active | (reflection && settings.waterReflections ? kHitWater : 0) |
+			                  (settings.offscreenGI ? kHitOffscreenGI : 0) |
 			                  (settings.offscreenReflections ? kHitOffscreenReflection : 0) |
 			                  (settings.secondaryShadows ? kHitShadows : 0) |
 			                  (slot.targets->distances ? kHitRecordDistances : 0);
@@ -348,7 +349,7 @@ namespace DX12Native
 			constants.giDistance = settings.giDistance;
 			constants.reflectionDistance = settings.reflectionDistance;
 			constants.maxRoughness = settings.maxRoughness;
-			const auto geometry = shade ? slot.scene->illumination : nullptr;
+			const auto geometry = hitData ? slot.scene->illumination : nullptr;
 			const auto* moving = shade ? slot.moving.get() : nullptr;
 
 			constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -412,14 +413,14 @@ namespace DX12Native
 			if (directory.Bytes())
 				directory.Upload(dynamic);
 
-			auto* tiles = shade ? atlas.Update(device, list, upload, slot.scene->scope, geometry, directory.paths) : dynamic;
+			auto* tiles = hitData ? atlas.Update(device, list, upload, slot.scene->scope, geometry, directory.paths) : dynamic;
 			ID3D12DescriptorHeap* heaps[]{ upload.heap.get() };
 			list->SetDescriptorHeaps(1, heaps);
 			list->SetComputeRootDescriptorTable(Textures, upload.heap->GetGPUDescriptorHandleForHeapStart());
 			list->SetComputeRootShaderResourceView(Atlas, tiles->GetGPUVirtualAddress());
 			list->SetComputeRootShaderResourceView(StaticHits, geometry ? geometry->directory->GetGPUVirtualAddress() : dynamic->GetGPUVirtualAddress());
 			list->SetComputeRootShaderResourceView(MovingHits, dynamic->GetGPUVirtualAddress());
-			list->SetComputeRootShaderResourceView(Materials, shade ? upload.materials->GetGPUVirtualAddress() : dynamic->GetGPUVirtualAddress());
+			list->SetComputeRootShaderResourceView(Materials, hitData ? upload.materials->GetGPUVirtualAddress() : dynamic->GetGPUVirtualAddress());
 			list->SetComputeRootShaderResourceView(Lights, upload.lights->GetGPUVirtualAddress());
 		}
 
@@ -456,8 +457,7 @@ namespace DX12Native
 				transition(targets.receivers, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
 				transition(targets.cache, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
 				transition(targets.diffuse, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-				transition(targets.specular, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-				transition(targets.water, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+				transition(targets.specular, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 			};
 			list->ResourceBarrier(UINT(std::size(barriers)), barriers);
 			auto* device = backend.d3d12Device.get();
@@ -479,8 +479,8 @@ namespace DX12Native
 				const bool reset = globals::state->ShouldResetHistory() || targets.lastSettings != settings;
 				[[maybe_unused]] const auto regenerated = targets.regeneration.Record(device, list, {
 					targets.receivers->resource.get(), targets.diffuse->resource.get(), targets.specular->resource.get(),
-					targets.water->resource.get(), targets.distances.get(), constants.stamp, targets.scope,
-					plan.regeneration, plan.checker, reset }, slot.regeneration);
+					targets.distances.get(), constants.stamp, targets.scope,
+					plan.regeneration, plan.checker, reset, settings.waterReflections }, slot.regeneration);
 				targets.lastSettings = settings;
 				TracyPlot("DX12.Illumination.Regenerated", int64_t(regenerated));
 			}
@@ -507,7 +507,8 @@ namespace DX12Native
 
 	void IlluminationOutputs::BindWater() const
 	{
-		globals::d3d::context->PSSetShaderResources(kWaterReflectionSlot, 1, &water);
+		ID3D11ShaderResourceView* surfaces[]{ specular, receivers };
+		globals::d3d::context->PSSetShaderResources(kWaterReflectionSlot, UINT(std::size(surfaces)), surfaces);
 	}
 
 	IlluminationPass::~IlluminationPass()
@@ -571,6 +572,6 @@ namespace DX12Native
 			return {};
 		}
 		const auto& t = *gpu.current;
-		return { t.diffuse->srv, t.specular->srv, t.receivers->srv, t.water->srv };
+		return { t.diffuse->srv, t.specular->srv, t.receivers->srv };
 	}
 }

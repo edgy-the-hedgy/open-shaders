@@ -6,6 +6,7 @@
 #include "Feature.h"
 #include "IlluminationCapture.h"
 #include "NativeCasterSource.h"
+#include "RE/B/BSPointerHandle.h"
 #include "RE/B/BSTEvent.h"
 #include "RE/P/PositionPlayerEvent.h"
 #include "RE/T/TESFormDeleteEvent.h"
@@ -107,6 +108,7 @@ namespace DX12
 		uint32_t nifSources = 0, missingShapes = 0;
 		bool memoryDeferred = false;
 		std::shared_ptr<const std::vector<AlphaBakeInput>> alphaInputs;
+		std::shared_ptr<const std::vector<RE::ObjectRefHandle>> foliageReadbacks;
 		size_t alphaCursor = 0;
 		AlphaBakeStats alphaStats;
 	};
@@ -132,6 +134,7 @@ namespace DX12
 		uint32_t nifSources = 0, missingShapes = 0;
 		bool memoryDeferred = false;
 		std::shared_ptr<const std::vector<AlphaBakeInput>> alphaInputs;
+		std::shared_ptr<const std::vector<RE::ObjectRefHandle>> foliageReadbacks;
 	};
 
 	/** @brief Renderer-observed static geometry that does not prove full shadow coverage. */

@@ -435,6 +435,7 @@ namespace DX12
 		tile->missingShapes = publication.missingShapes;
 		tile->shapes = std::move(publication.shapes);
 		tile->alphaInputs = std::move(publication.alphaInputs);
+		tile->foliageReadbacks = std::move(publication.foliageReadbacks);
 		tile->alphaStats.discovered = tile->alphaInputs ? tile->alphaInputs->size() : 0;
 		tile->bytes = publication.geometryBytes;
 		tile->lights = std::move(publication.lights);
