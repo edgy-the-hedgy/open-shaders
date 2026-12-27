@@ -3,6 +3,7 @@
 #include "Common/GBuffer.hlsli"
 #include "Common/NativeWaterWaves.hlsli"
 #include "Common/PreExposure.hlsli"
+#include "Common/MotionBlur.hlsli"
 #include "Common/RaytracedIllumination.hlsli"
 
 Texture2D<float3> MainTexture : register(t0);
@@ -14,6 +15,8 @@ Texture2D<float> DepthTexture : register(t3);
 Texture2D<SCENE_DEPTH_FORMAT> DepthTexture : register(t3);
 #endif
 Texture2DArray<uint> ShadowVisibility : register(t4);
+Texture2D<unorm float3> AlbedoTexture : register(t5);
+Texture2D<float2> MotionTexture : register(t6);
 RWTexture2DArray<float4> Receivers : register(u0);
 RWTexture2DArray<uint> RadianceCache : register(u1);
 
@@ -65,6 +68,17 @@ float4 WaterReceiver(float3 position, float3 eye)
 	return float4(NativeWaterNormal(world, length(plane - eye), SharedData::Timer), height);
 }
 
+float4 MotionDepth(float3 position)
+{
+	const float3 previous = position + (FrameBuffer::CameraPosAdjust[0].xyz - FrameBuffer::CameraPreviousPosAdjust[0].xyz);
+	const float4 previousClip = mul(FrameBuffer::CameraPreviousViewProjUnjittered[0], float4(previous, 1));
+	const float4 previousView = mul(FrameBuffer::CameraProjUnjitteredInverse[0], previousClip);
+	const float depth = mul(FrameBuffer::CameraView[0], float4(position, 1)).z;
+	const float4 value = float4(MotionBlur::GetSSMotionVector(float4(position, 1), float4(previous, 1)),
+		depth, abs(previousView.w) > EPSILON_DIVISION_FINE ? previousView.z / previousView.w - depth : 0);
+	return all(isfinite(value)) && all(abs(value) < RaytracedIllumination::kMaxDistance) ? value : 0;
+}
+
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -81,6 +95,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	const float4 projected = mul(FrameBuffer::CameraViewProjInverse[0], float4(uv * float2(2, -2) + float2(-1, 1), depth, 1));
 	const float3 eye = mul(FrameBuffer::CameraViewInverse[0], float4(0, 0, 0, 1)).xyz;
 	float4 outgoing = 0, surface = 0, water = 0;
+	float4 diffuse = 0, specular = 0, motion = 0, waterMotion = 0;
 	if (depth != FrameBuffer::FarPlaneDepth() && abs(projected.w) > EPSILON_DIVISION_FINE) {
 		float3 position = projected.xyz / projected.w;
 		float distanceToEye = length(position - eye);
@@ -107,6 +122,17 @@ void main(uint3 id : SV_DispatchThreadID)
 			outgoing = float4(clamp(radiance, 0, kMaxBounceRadiance), distanceToEye);
 			surface = float4(normalize(normal), any(ReflectanceTexture[pixel] > 0) ? encoded.z : -1.0f);
 			water = WaterReceiver(position, eye);
+			if (layers >= kIlluminationRRInputLayers) {
+				const float4 guide = MotionDepth(position);
+				const float2 mv = MotionTexture[pixel];
+				motion.xy = all(isfinite(mv)) && all(abs(mv) <= 1) ? mv : guide.xy;
+				motion.z = guide.z - f16tof32(f32tof16(guide.z));
+				diffuse = float4(saturate(Color::IrradianceToLinear(AlbedoTexture[pixel] / Color::PBRLightingScale)), guide.z);
+				specular = float4(saturate(ReflectanceTexture[pixel]), guide.w);
+				if (water.w != 0 && position.z < eye.z)
+					waterMotion = MotionDepth(lerp(eye, position, (water.w - eye.z) / (position.z - eye.z)));
+				motion.w = waterMotion.z - f16tof32(f32tof16(waterMotion.z));
+			}
 			// Store the half-float residual in the redundant positive wave-normal Z channel.
 			water.z = distanceToEye - f16tof32(f32tof16(distanceToEye));
 			if (reuseHit && primary > 0)
@@ -116,4 +142,10 @@ void main(uint3 id : SV_DispatchThreadID)
 	Receivers[uint3(id.xy, RaytracedIllumination::kRadiance)] = outgoing;
 	Receivers[uint3(id.xy, RaytracedIllumination::kSurface)] = surface;
 	Receivers[uint3(id.xy, RaytracedIllumination::kWater)] = water;
+	if (layers >= kIlluminationRRInputLayers) {
+		Receivers[uint3(id.xy, RaytracedIllumination::kDiffuseDepth)] = diffuse;
+		Receivers[uint3(id.xy, RaytracedIllumination::kSpecularDepthDelta)] = specular;
+		Receivers[uint3(id.xy, RaytracedIllumination::kMotion)] = motion;
+		Receivers[uint3(id.xy, RaytracedIllumination::kWaterMotionDepth)] = waterMotion;
+	}
 }

@@ -513,7 +513,8 @@ void Deferred::DeferredPasses()
 	auto& ssgi = globals::features::screenSpaceGI;
 	const bool raytraced = globals::features::dx12Control.ExecutesRaytracedIllumination();
 	auto* illumination = raytraced ? globals::features::dx12NativeScene().SubmitIllumination({
-		Util::AsReal(main.SRV), Util::AsReal(normalRoughness.SRV), Util::AsReal(reflectance.SRV), Util::GetCurrentSceneDepthSRV(false) }) : nullptr;
+		Util::AsReal(main.SRV), Util::AsReal(normalRoughness.SRV), Util::AsReal(reflectance.SRV), Util::GetCurrentSceneDepthSRV(false),
+		Util::AsReal(albedo.SRV), Util::AsReal(motionVectors.SRV) }) : nullptr;
 	if (ssgi.loaded)
 		ssgi.DrawSSGI();
 	auto [ssgi_ao, ssgi_y, ssgi_cocg, ssgi_gi_spec] = ssgi.GetOutputTextures();

@@ -93,6 +93,30 @@ namespace
 	};
 }
 
+TEST_CASE_METHOD(IncludeFixture, "Raster winter materials compile with the shader root include handler", "[shader-include][dx12]")
+{
+	const auto shaders = directory / "Data/Shaders";
+	const auto source = shaders / "Winter.hlsl";
+	const auto native = std::filesystem::path(CPP_TEST_SOURCE_ROOT) / "features/DX12/Shaders/DX12NativeScene";
+	const auto target = shaders / "DX12NativeScene";
+	std::filesystem::create_directories(target);
+	for (const auto* name : { "NativeIce.hlsli", "NativeSnowMaterial.hlsli" })
+		std::filesystem::copy_file(native / name, target / name);
+	std::ofstream(source) << R"(
+#include "DX12NativeScene/NativeIce.hlsli"
+float4 main(float3 position : TEXCOORD0) : SV_Target
+{
+	float3 normal = float3(0, 0, 1);
+	float noise;
+	return float4(NativeIceReflectance(normal, position, length(position), 1, noise), 1);
+})";
+	Util::CustomInclude handler(source);
+	winrt::com_ptr<ID3DBlob> blob, errors;
+	const auto result = D3DCompileFromFile(source.c_str(), nullptr, &handler, "main", "ps_5_0", 0, 0, blob.put(), errors.put());
+	INFO((errors ? static_cast<const char*>(errors->GetBufferPointer()) : ""));
+	REQUIRE(SUCCEEDED(result));
+}
+
 TEST_CASE_METHOD(IncludeFixture, "Restoring a nested include repairs a cached shader dependency scan", "[shader-include]")
 {
 	const auto shaders = directory / "Data/Shaders";

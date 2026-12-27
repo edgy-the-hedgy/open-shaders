@@ -597,29 +597,8 @@ namespace DX12Native
 					rr->Describe(extent.width, extent.height, sampling);
 					if (rr->Load()) {
 						for (uint32_t group = 0; group < RayRegeneration::GroupCount; ++group) {
-							auto& g = rr->groups[group];
-							if (!g.signals) continue;
-							std::array<D3D12_RESOURCE_DESC, RayRegeneration::TextureCount> descriptions{};
-							uint64_t bytes = rr->QueryBytes(device, g);
-							const auto describe = [&](uint32_t slot, uint32_t width) {
-								descriptions[slot] = CD3DX12_RESOURCE_DESC::Tex2D(RayRegeneration::Format(slot), width, g.height,
-									1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-								bytes += device->GetResourceAllocationInfo(0, 1, &descriptions[slot]).SizeInBytes;
-							};
-							for (uint32_t guide = 0; guide < RayRegeneration::Input; guide += 2)
-								describe(guide + group, g.width);
-							for (uint32_t i = 0; i < RayRegeneration::SignalCount; ++i) if (g.signals & (1u << i)) {
-								describe(RayRegeneration::Input + i, g.checker & (1u << i) ? g.width / 2 : g.width);
-								describe(RayRegeneration::Output + i, g.width);
-							}
-							if (tracked + result->bytes <= allowance && bytes <= allowance - tracked - result->bytes && rr->Create(device, g)) {
-								for (uint32_t i = 0; i < descriptions.size(); ++i)
-									if (descriptions[i].Width)
-										rr->textures[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, descriptions[i],
-											D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RayRegeneration");
-								rr->bytes += bytes;
-								result->bytes += bytes;
-							} else g.failed = true;
+							const auto remaining = allowance - std::min(allowance, tracked + result->bytes);
+							result->bytes += rr->AllocateGroup(device, group, remaining);
 						}
 						if (rr->ActiveMask()) result->regeneration = std::move(rr);
 					}

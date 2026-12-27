@@ -9,17 +9,53 @@
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSLightingShaderMaterialFacegenTint.h"
 #include "RE/B/BSLightingShaderMaterialHairTint.h"
+#include "RE/B/BSLightingShaderMaterialLandscape.h"
+#include "RE/B/BSLightingShaderMaterialLODLandscape.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiSourceTexture.h"
+#include "TruePBR/BSLightingShaderMaterialPBRLandscape.h"
 
 namespace DX12
 {
-	/** @brief Copies diffuse parameters once from a live shadow caster, without retaining its game resources. */
+	/** @brief Collect only terrain diffuse paths. TruePBR and vanilla report the same material feature. */
+	inline void CaptureIlluminationLandscape(IlluminationSource& source, const RE::BSLightingShaderMaterialBase& lighting,
+		uint32_t weightOffset)
+	{
+		const auto texturePath = [](const auto& texture) {
+			auto path = texture ? Util::NormalizeTexturePath(texture->name.c_str()) : std::string{};
+			return Util::IsValidTexturePath(path) ? path : std::string{};
+		};
+		const auto vtable = *reinterpret_cast<const uintptr_t*>(&lighting);
+		if (!NativeMaterials::IsLayeredTerrain(lighting.GetFeature())) {
+			if (source.material.path.empty() && vtable == RE::VTABLE_BSLightingShaderMaterialLODLandscape[0].address())
+				source.material.path = texturePath(static_cast<const RE::BSLightingShaderMaterialLODLandscape&>(lighting).parentDiffuseTexture);
+			return;
+		}
+		auto landscape = std::make_shared<IlluminationLandscape>();
+		auto& paths = landscape->paths;
+		if (globals::features::truePBR.loaded && IsMaterialOfType<BSLightingShaderMaterialPBRLandscape>(&lighting)) {
+			const auto& layers = static_cast<const BSLightingShaderMaterialPBRLandscape&>(lighting).landscapeBaseColorTextures;
+			for (size_t layer = 0; layer < paths.size(); ++layer)
+				paths[layer] = texturePath(layers[layer]);
+		} else if (vtable == RE::VTABLE_BSLightingShaderMaterialLandscape[0].address()) {
+			const auto& layers = static_cast<const RE::BSLightingShaderMaterialLandscape&>(lighting).landscapeDiffuseTexture;
+			paths.front() = source.material.path;
+			for (size_t layer = 1; layer < paths.size(); ++layer)
+				paths[layer] = texturePath(layers[layer - 1]);
+		} else {
+			return;
+		}
+		landscape->weightOffset = weightOffset;
+		source.landscape = std::move(landscape);
+	}
+
+	/** @brief Copies diffuse parameters once from a live lighting surface, without retaining game resources. */
 	[[nodiscard]] inline IlluminationSource CaptureIlluminationSource(const RE::BSShaderProperty* property, RE::BSGraphics::VertexDesc desc)
 	{
 		IlluminationSource source;
-		source.uvOffset = NativeGeometry::CaptureLayout(desc).uv;
+		const auto layout = NativeGeometry::CaptureLayout(desc);
+		source.uvOffset = layout.uv;
 		if (!property || !property->material || property->material->GetType() != RE::BSShaderMaterial::Type::kLighting)
 			return source;
 		const auto& lighting = *static_cast<const RE::BSLightingShaderMaterialBase*>(property->material);
@@ -41,6 +77,8 @@ namespace DX12
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		using Feature = RE::BSShaderMaterial::Feature;
 		const auto feature = lighting.GetFeature();
+		if (NativeMaterials::IsTerrain(property))
+			CaptureIlluminationLandscape(source, lighting, layout.landWeights);
 		const auto tint = [](const auto& color) {
 			const auto channel = [](float value) { return std::isfinite(value) ? std::clamp(value, 0.f, 1.f) : 1.f; };
 			return float3{ channel(color.red), channel(color.green), channel(color.blue) };

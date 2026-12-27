@@ -1,6 +1,6 @@
 #ifndef NATIVE_ICE_HLSLI
 #define NATIVE_ICE_HLSLI
-#include "NativeSnowMaterial.hlsli"
+#include "DX12NativeScene/NativeSnowMaterial.hlsli"
 
 static const float kIceTintStrength = 0.35f;
 

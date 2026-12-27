@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Utils/ContentHash.h"
+#include "../NativeGeometry/NativeGeometryData.h"
+#include "IlluminationMaterialPolicy.h"
 #include <DirectXPackedVector.h>
 #include <algorithm>
 #include <array>
@@ -73,18 +75,53 @@ namespace DX12
 		}
 	};
 
+	/** @brief A terrain proxy uses the most heavily painted available diffuse tile per mesh. */
+	struct IlluminationLandscape
+	{
+		std::array<std::string, 6> paths;
+		uint32_t weightOffset = UINT32_MAX;
+
+		[[nodiscard]] const std::string& Dominant(std::span<const uint8_t> vertices, uint32_t stride) const
+		{
+			std::array<uint64_t, 6> weights{};
+			using PackedWeights = std::array<uint32_t, 2>;
+			if (stride >= sizeof(PackedWeights) && weightOffset == stride - sizeof(PackedWeights) && vertices.size() % stride == 0) {
+				for (size_t i = weightOffset; i < vertices.size(); i += stride) {
+					PackedWeights packed;
+					std::memcpy(packed.data(), vertices.data() + i, sizeof(packed));
+					if (NativeGeometry::ValidPackedLandscapeWeights(packed))
+						for (size_t layer = 0; layer < weights.size(); ++layer)
+							weights[layer] += vertices[i + layer];
+				}
+			}
+			size_t best = 0;
+			for (size_t layer = 1; layer < paths.size(); ++layer)
+				if (!paths[layer].empty() && (paths[best].empty() || weights[layer] > weights[best]))
+					best = layer;
+			return paths[best];
+		}
+	};
+
 	/** @brief Immutable material and vertex layout captured while the engine owns the source. */
 	struct IlluminationSource
 	{
 		IlluminationPart material;
 		uint32_t uvOffset = UINT32_MAX;
 		float2 scale{ 1, 1 }, offset{};
+		std::shared_ptr<const IlluminationLandscape> landscape;
 
 		/** @brief Decodes just the diffuse coordinates from a bounded interleaved stream. */
 		[[nodiscard]] std::shared_ptr<IlluminationCapture> Decode(std::span<const uint8_t> vertices, uint32_t stride, bool moving = false) const
 		{
 			auto capture = std::make_shared<IlluminationCapture>();
 			auto& part = capture->parts.emplace_back(material);
+			if (landscape) {
+				const auto& path = landscape->Dominant(vertices, stride);
+				if (!path.empty()) {
+					part.path = path;
+					part.flags = (part.flags & kIlluminationProjectedSnow) | IlluminationSurface(path);
+				}
+			}
 			using PackedUV = std::array<uint16_t, 2>;
 			if (stride < sizeof(PackedUV) || uvOffset > stride - sizeof(PackedUV) || vertices.empty() || vertices.size() % stride)
 				return capture;

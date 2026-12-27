@@ -1,9 +1,9 @@
 #include "DX12NativeAcceleration.h"
 #include "../NativeGeometry/NativeGeometry.h"
-#include "../../../package/Shaders/Common/NativeGeometryMasks.hlsli"
 #include "AccelerationBatchPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "GraphicsInterop.h"
+#include "IlluminationCoverage.h"
 #include "IlluminationGeometry.h"
 #include "NativeResourceUpload.h"
 #include "SurfaceVisibilityDeadline.h"
@@ -415,9 +415,8 @@ namespace DX12Native
 			std::memcpy(desc.Transform, input->transform.data(), sizeof(desc.Transform));
 			desc.InstanceID = UINT(instances.size());
 			const bool prepared = instances.size() < target->preparedInstanceCount;
-			desc.InstanceMask = (input->primaryReceiver ? (prepared ? kPreparedReceiver : kRuntimeReceiver) : 0u) |
-			                    (input->shadowCaster ? (prepared ? kPreparedCaster : kRuntimeCaster) : 0u) |
-					(renderingGeometry && input->material.weatherOccluder ? kStaticWeatherOccluder : 0u);
+			desc.InstanceMask = StaticGeometryMask(prepared, input->primaryReceiver, input->shadowCaster, bool(input->illumination)) |
+			                    (renderingGeometry && input->material.weatherOccluder ? kStaticWeatherOccluder : 0u);
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);

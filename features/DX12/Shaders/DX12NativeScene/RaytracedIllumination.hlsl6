@@ -9,6 +9,7 @@ Texture2DArray<uint> RadianceCache : register(t3);
 RWTexture2D<float4> Diffuse : register(u0);
 RWTexture2D<float4> Specular : register(u1);
 RWTexture2D<float4> Water : register(u2);
+RWTexture2D<float4> HitDistances : register(u3);
 
 cbuffer IlluminationInputs : register(b0)
 {
@@ -25,7 +26,7 @@ cbuffer IlluminationInputs : register(b0)
 	float GiStrength, ReflectionStrength, GiDistance, ReflectionDistance;
 	float MaxRoughness;
 	uint LightCount;
-	uint2 Padding;
+	uint SignalMask, CheckerMask;
 };
 
 #include "IlluminationShading.hlsli"
@@ -34,6 +35,9 @@ static const uint kCacheLifetime = 12u;
 static const float kDepthTolerance = 0.006f;
 static const float kDepthFloor = 2.0f;
 
+#ifdef RTI_PIPELINE
+#	include "IlluminationTraceRay.hlsli"
+#else
 void Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask, bool moving, inout BounceHit hit)
 {
 	RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
@@ -48,6 +52,8 @@ void Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask, bool
 		hit.moving = moving;
 	}
 }
+
+#endif
 
 float4 HitRadiance(float3 world, bool moving)
 {
@@ -85,7 +91,7 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 	const float reach = reflection ? ReflectionDistance : GiDistance;
 	BounceHit hit = (BounceHit)0;
 	hit.distance = ray.TMax = reach;
-	Closest(Scene, ray, kStaticReceivers | kStaticCasters, false, hit);
+	Closest(Scene, ray, kIlluminationGeometry, false, hit);
 	ray.TMax = hit.distance;
 	if (HasMoving && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
 		Closest(MovingScene, ray, kDynamicReceiver | kDynamicCaster, true, hit);
@@ -109,13 +115,18 @@ float3 DiffuseDirection(float3 normal, uint2 pixel)
 	return dot(direction, direction) > EPSILON_LENGTH_SQ_DEGENERATE ? normalize(direction) : normal;
 }
 
-[numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+void TraceIllumination(uint3 id)
 {
 	const uint2 pixel = id.xy * kIlluminationScale;
 	if (any(pixel >= Size))
 		return;
 
+	const uint owned = SignalMask ? SignalMask : kHitSignals;
+	const uint skipped = ((id.x + id.y + Stamp) & 1u) ? (CheckerMask & Flags & owned) : 0;
+	const uint trace = owned & Flags & ~skipped;
+	float4 distances = -1;
+	if (Flags & kHitSecondPass)
+		distances = HitDistances[id.xy];
 	float4 diffuse = 0, specular = 0, water = 0;
 	const float4 plane = Receivers[uint3(id.xy, RaytracedIllumination::kWater)];
 	const float distanceToEye = Receivers[uint3(id.xy, RaytracedIllumination::kRadiance)].a + plane.z;
@@ -128,30 +139,48 @@ void main(uint3 id : SV_DispatchThreadID)
 		const float3 normal = normalize(surface.xyz);
 		const float3 bounce = DiffuseDirection(normal, id.xy);
 		float hit;
-		if (Flags & kHitGI) {
+		if (trace & kHitGI) {
 			diffuse.rgb = GiStrength * TraceBounce(position, normal, bounce, false, hit).rgb;
+			distances.x = hit < GiDistance ? hit : -1;
 			diffuse.a = hit < GiDistance ? saturate(1.0f - hit / kOcclusionReach) : 0;
 		}
 		const float roughness = 1.0f - surface.a;
-		if ((Flags & kHitReflection) && surface.a >= 0 && roughness <= MaxRoughness) {
+		const bool reflective = surface.a >= 0 && roughness <= MaxRoughness;
+		if (reflective && (skipped & kHitReflection))
+			specular.a = -1;
+		if (reflective && (trace & kHitReflection)) {
 			const float3 reflection = reflect(incident, normal);
 			const float3 ray = lerp(reflection, bounce, roughness * roughness);
-			if (dot(normal, ray) > EPSILON_DOT_CLAMP)
+			if (dot(normal, ray) > EPSILON_DOT_CLAMP) {
 				specular = TraceBounce(position, normal, normalize(ray), true, hit);
+				distances.y = hit < ReflectionDistance ? hit : -1;
+			}
 			specular.rgb *= ReflectionStrength;
 		}
-		if ((Flags & kHitWater) && plane.w != 0 && incident.z < -EPSILON_DIVISION) {
+		if ((trace & kHitWater) && plane.w != 0 && incident.z < -EPSILON_DIVISION) {
 			const float3 waterPosition = Eye.xyz + incident * ((plane.w - Eye.z) / incident.z);
 			const float3 n = float3(plane.xy, sqrt(saturate(1.0f - dot(plane.xy, plane.xy))));
 			const float3 direction = reflect(incident, n);
 			if (direction.z > 0) {
 				water = TraceBounce(waterPosition, n, direction, true, hit);
+				distances.z = hit < ReflectionDistance ? hit : -1;
 				water.rgb *= ReflectionStrength;
 				water.a *= plane.w;
 			}
 		}
 	}
-	Diffuse[id.xy] = diffuse;
-	Specular[id.xy] = specular;
-	Water[id.xy] = water;
+	if (owned & kHitGI)
+		Diffuse[id.xy] = (skipped & kHitGI) ? float4(0, 0, 0, -1) : diffuse;
+	if (owned & kHitReflection)
+		Specular[id.xy] = specular;
+	if (owned & kHitWater)
+		Water[id.xy] = (skipped & kHitWater) ? float4(-1, 0, 0, 0) : water;
+	if (Flags & kHitRecordDistances)
+		HitDistances[id.xy] = distances;
 }
+
+#ifndef RTI_PIPELINE
+[numthreads(kIlluminationGroup, kIlluminationGroup, 1)] void main(uint3 id : SV_DispatchThreadID) {
+	TraceIllumination(id);
+}
+#endif

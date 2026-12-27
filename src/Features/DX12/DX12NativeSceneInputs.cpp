@@ -17,6 +17,7 @@ namespace DX12Native
 		inputs->geometryRevision = grid.geometryRevision;
 
 		std::unordered_set<uint64_t> seenShapes;
+		std::unordered_set<uintptr_t> represented;
 		const auto appendShape = [&](const std::shared_ptr<const DX12::Shape>& shape) {
 			if (!shape)
 				return;
@@ -24,6 +25,10 @@ namespace DX12Native
 				++inputs->duplicateShapes;
 				return;
 			}
+			if (!shape->primaryReceiver && !shape->shadowCaster && shape->illumination)
+				++inputs->illuminationOnly;
+			if (!grid.illuminationWorld.empty() && shape->casterSource.geometry)
+				represented.insert(shape->casterSource.geometry);
 			if (shape->casterSource.Valid() || (shape->material.identity && shape->casterSource.ValidNativeSource()))
 				inputs->casterSources.emplace(shape->casterSource.geometry, inputs->geometry.size());
 			inputs->triangles += shape->indices.size() / 3;
@@ -49,6 +54,11 @@ namespace DX12Native
 				continue;
 			}
 			appendShape(observed.shape);
+		}
+		// Near terrain and ordinary rigid draws can already own these meshes.
+		for (const auto& shape : grid.illuminationWorld) {
+			if (shape && !represented.contains(shape->casterSource.geometry))
+				appendShape(shape);
 		}
 
 		return inputs;

@@ -143,6 +143,9 @@ namespace DX12
 		PreparationBounds bounds;
 	};
 
+	/** @brief Allocates a unique scene serial for a changed instance list. */
+	[[nodiscard]] uint64_t NextGeometryRevision();
+
 	/** @brief Immutable view of the active and predictive runtime cells. */
 	struct Grid
 	{
@@ -156,6 +159,7 @@ namespace DX12
 		std::vector<RuntimeShape> runtimeShapes;
 		uint64_t runtimeBytes = 0;
 		std::shared_ptr<const PreparedGeometryIndex> preparedGeometry;
+		std::vector<std::shared_ptr<const Shape>> illuminationWorld;
 
 		/** @brief A consolidated cell may only be replaced by another complete capture. */
 		[[nodiscard]] bool NeedsWholeCellRefresh() const noexcept

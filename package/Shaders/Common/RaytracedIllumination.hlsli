@@ -14,6 +14,10 @@ namespace DX12Native
 	RTI_CONST kIlluminationCacheSide = 512u;
 	RTI_CONST kIlluminationCacheLayers = 4u;
 	RTI_CONST kIlluminationInputLayers = 3u;
+	RTI_CONST kIlluminationRRInputLayers = 7u;
+	RTI_CONST kIlluminationRRGI = 1u;
+	RTI_CONST kIlluminationRRSpecular = 2u;
+	RTI_CONST kIlluminationRRWater = 4u;
 #undef RTI_CONST
 #ifdef __cplusplus
 }
@@ -23,6 +27,10 @@ namespace RaytracedIllumination
 	static const uint kRadiance = 0u;
 	static const uint kSurface = 1u;
 	static const uint kWater = 2u;
+	static const uint kDiffuseDepth = 3u;
+	static const uint kSpecularDepthDelta = 4u;
+	static const uint kMotion = 5u;
+	static const uint kWaterMotionDepth = 6u;
 	static const float kMaxDistance = 60000.0f;
 	static const float kCacheCell = 12.0f;
 

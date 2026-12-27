@@ -16,6 +16,8 @@ struct FfxApiFloatBounds { float min, max; };
 #endif
 #include <FidelityFX/denoisers/include/ffx_denoiser.h>
 #include "SamplingPolicy.h"
+#include "../DX12/NativeResourceUpload.h"
+#include <directx/d3dx12.h>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -37,10 +39,12 @@ namespace NativeRays
 			ffxContext context = nullptr;
 			uint32_t width = 0, height = 0, signals = 0, checker = 0;
 			bool failed = false, reset = true;
+			uint32_t status = FFX_API_RETURN_OK;
 		};
 		std::array<Group, GroupCount> groups{};
 		std::array<winrt::com_ptr<ID3D12Resource>, TextureCount> textures{};
 		uint64_t bytes = 0;
+		DWORD loadError = ERROR_SUCCESS;
 
 		AmdRayRegeneration() = default;
 		AmdRayRegeneration(const AmdRayRegeneration&) = delete;
@@ -65,10 +69,15 @@ namespace NativeRays
 			const auto directory = std::filesystem::absolute(L"Data\\Shaders\\Upscaling\\FidelityFX");
 			constexpr DWORD loadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
 			loader = LoadLibraryExW((directory / L"amd_fidelityfx_loader_dx12.dll").c_str(), nullptr, loadFlags);
-			if (!loader) return false;
-			ffxLoadFunctions(&api, loader);
-			provider = LoadLibraryExW((directory / L"amd_fidelityfx_denoiser_dx12.dll").c_str(), nullptr, loadFlags);
-			return provider && api.CreateContext && api.DestroyContext && api.Dispatch;
+			if (loader) {
+				ffxLoadFunctions(&api, loader);
+				provider = LoadLibraryExW((directory / L"amd_fidelityfx_denoiser_dx12.dll").c_str(), nullptr, loadFlags);
+			}
+			if (!loader || !provider)
+				loadError = GetLastError();
+			else if (!api.CreateContext || !api.DestroyContext || !api.Dispatch)
+				loadError = ERROR_PROC_NOT_FOUND;
+			return loadError == ERROR_SUCCESS;
 		}
 
 		void Describe(uint32_t width, uint32_t height, const SamplingPolicy& sampling)
@@ -126,7 +135,43 @@ namespace NativeRays
 			create.maxRenderSize = { g.width, g.height };
 			create.signalFlags = SdkFlags(g.signals);
 			create.checkerboardSignalFlags = SdkFlags(g.checker);
-			return api.CreateContext(&g.context, &create.header, nullptr) == FFX_API_RETURN_OK && g.context;
+			g.status = api.CreateContext(&g.context, &create.header, nullptr);
+			return g.status == FFX_API_RETURN_OK && g.context;
+		}
+
+		/** @brief Admit and allocate one complete set of guides and signals against the remaining budget. */
+		uint64_t AllocateGroup(ID3D12Device* device, uint32_t group, uint64_t allowance)
+		{
+			auto& g = groups[group];
+			if (!g.signals)
+				return 0;
+			std::array<D3D12_RESOURCE_DESC, TextureCount> descriptions{};
+			uint64_t required = QueryBytes(device, g);
+			const auto describe = [&](uint32_t slot, uint32_t width) {
+				descriptions[slot] = CD3DX12_RESOURCE_DESC::Tex2D(Format(slot), width, g.height,
+					1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+				const auto size = device->GetResourceAllocationInfo(0, 1, &descriptions[slot]).SizeInBytes;
+				if (!size || size > UINT64_MAX - required)
+					g.failed = true;
+				else
+					required += size;
+			};
+			for (uint32_t guide = 0; guide < Input; guide += GroupCount)
+				describe(guide + group, g.width);
+			for (uint32_t i = 0; i < SignalCount; ++i) if (g.signals & (1u << i)) {
+				describe(Input + i, g.checker & (1u << i) ? g.width / 2 : g.width);
+				describe(Output + i, g.width);
+			}
+			if (g.failed || required > allowance || !Create(device, g)) {
+				g.failed = true;
+				return 0;
+			}
+			for (uint32_t i = 0; i < descriptions.size(); ++i)
+				if (descriptions[i].Width)
+					textures[i] = Util::CreateNativeResource(device, D3D12_HEAP_TYPE_DEFAULT, descriptions[i],
+						D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NativeRays::RayRegeneration");
+			bytes += required;
+			return required;
 		}
 
 		uint32_t Dispatch(ID3D12GraphicsCommandList* commands, uint32_t frame, bool reset,
@@ -177,7 +222,8 @@ namespace NativeRays
 					tail->pNext = headers[i];
 					tail = headers[i];
 				}
-				if (api.Dispatch(&g.context, &dispatch.header) != FFX_API_RETURN_OK) g.failed = true;
+				g.status = api.Dispatch(&g.context, &dispatch.header);
+				if (g.status != FFX_API_RETURN_OK) g.failed = true;
 				else { g.reset = false; succeeded |= g.signals; }
 			}
 			return succeeded;

@@ -16,6 +16,8 @@ namespace DX12Native
 		ID3D11ShaderResourceView* normalGloss;
 		ID3D11ShaderResourceView* reflectance;
 		ID3D11ShaderResourceView* depth;
+		ID3D11ShaderResourceView* albedo;
+		ID3D11ShaderResourceView* motion;
 		ID3D11ShaderResourceView* shadowVisibility = nullptr;
 	};
 

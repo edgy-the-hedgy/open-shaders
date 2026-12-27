@@ -1890,8 +1890,13 @@ void DX12NativeScene::PrepareNativeFrame()
 		TracyPlot("DX12.SceneCapture.Observed", int64_t(grid->runtimeShapes.size()));
 	}
 #endif
-	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context, globals::features::dx12Control.GetExecutionPolicy().fullNative))
+	if (runtime->acceleration.Start(globals::d3d::device, globals::d3d::context, globals::features::dx12Control.GetExecutionPolicy().fullNative)) {
+		if (location->worldspace && globals::features::dx12Control.ExecutesRaytracedIllumination())
+			grid = illuminationWorld.Update(std::move(grid), frame, globals::features::dx12Control.GetIlluminationSettings());
+		else
+			illuminationWorld.Reset();
 		runtime->acceleration.Request(std::move(grid));
+	}
 	const bool legacy = globals::features::dx12Control.ExecutesLegacyShadows();
 	if (legacy ? EnsureShadowBackend() : EnsureGeometryBackend()) {
 		if (legacy)
@@ -2095,8 +2100,19 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		}
 		return;
 	}
-	const auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, fullNative && bool(geometryRuntime.alphaProperty), false, frame,
+	const bool extendCoverage = globals::features::dx12Control.ExecutesRaytracedIllumination();
+	// The draw observation knows the full buffer, not which segments are currently
+	// active. Only the streamed world snapshot owns distant LOD draws in this mode.
+	if (extendCoverage && (geometry.AsSubIndexTriShape() || geometry.GetType() == RE::BSGeometry::Type::kMeshLODTriShape) &&
+		(NativeGeometry::IsUnderRoot(&geometry, RE::BGSTerrainManager::GetLODLandRoot().get()) ||
+			NativeGeometry::IsUnderRoot(&geometry, RE::BGSTerrainManager::GetLODObjectRoot().get()))) {
+		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
+		return;
+	}
+	auto participation = DX12Native::ClassifyGeometryWithRuntime(geometry, geometryRuntime, fullNative && bool(geometryRuntime.alphaProperty), false, frame,
 		verifiedLightingProperty && geometryRuntime.shaderProperty.get() == verifiedLightingProperty, fullNative);
+	if (extendCoverage)
+		participation = DX12Native::ExtendIlluminationCoverage(geometry, participation, frame);
 	if (!participation) {
 		if (globals::state && globals::state->IsDeveloperMode())
 			geometryRejectionCounts[size_t(participation.rejection)].fetch_add(1, std::memory_order_relaxed);
@@ -2117,7 +2133,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 	// Full Native validates ownership before accepting a pose cache hit.
 	const auto counts = tri->GetTrishapeRuntimeData();
 	uint32_t firstIndex = 0, triangleCount = counts.triangleCount;
-	if (fullNative && geometry.GetType() == RE::BSGeometry::Type::kMeshLODTriShape) {
+	if ((fullNative || participation.illuminationOnly) && geometry.GetType() == RE::BSGeometry::Type::kMeshLODTriShape) {
 		const auto& lodCounts = static_cast<const RE::BSMeshLODTriShape&>(geometry).GetMeshLODTriShapeRuntimeData().lodTriangleCounts;
 		const auto slice = DX12::ResolveMeshLODSlice(geometry.GetLODMode(), lodCounts, triangleCount);
 		if (!slice)
@@ -2149,7 +2165,7 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		fullNative ? NativeGeometry::kSceneOwnerDepth : 16u, fullNative);
 	if (!ancestryRead)
 		return;
-	if (fullNative && IsSkySurface(geometry, reference)) {
+	if ((fullNative || participation.illuminationOnly) && IsSkySurface(geometry, reference)) {
 		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
 		if (characterCasters)
 			characterCasters->ExcludeRigidMover(geometry, frame, nativeSceneScope.load(std::memory_order_acquire));
@@ -2244,6 +2260,11 @@ void DX12NativeScene::ObserveRigidCasterReady(RE::BSGeometry& geometry, uint32_t
 		}
 		if (grid && runtime->geometryCapture.ObservedThisFrame(heldKey, *grid, frame))
 			return;
+	}
+	if (participation.illuminationOnly && reference &&
+		(actorOwned || reference->IsDynamicForm() || reference->IsDeleted() || reference->IsDisabled())) {
+		runtime->geometryCapture.Reject(reinterpret_cast<uintptr_t>(&geometry));
+		return;
 	}
 	if (fullNative ? placement != NativeGeometry::Placement::Fixed : reference && (actorOwned || reference->IsDynamicForm())) {
 		if (fullNative)
@@ -2353,6 +2374,7 @@ void DX12NativeScene::ResetNativeFrameState()
 {
 	primaryVisibility.Reset();
 	illumination.Reset();
+	illuminationWorld.Reset();
 	nativeSnowHours = -1.0f;
 	nativeWeatherSnow = 0.0f;
 	nativeWinterScope = 0;
@@ -2534,6 +2556,7 @@ json DX12NativeScene::GetStatus() const
 		status["tlas"] = { { "published", true }, { "scope", scene->scope }, { "revision", scene->geometryRevision },
 			{ "instances", scene->inputs->geometry.size() }, { "preparedShapes", scene->inputs->preparedShapes },
 			{ "observedShapes", scene->inputs->observedShapes }, { "duplicateShapes", scene->inputs->duplicateShapes },
+			{ "illuminationOnly", scene->inputs->illuminationOnly },
 			{ "triangles", scene->inputs->triangles }, { "blasBytes", scene->blasBytes }, { "tlasBytes", scene->tlasBytes }, { "uniqueBlas", scene->bottoms.size() } };
 		if (const auto& geometry = scene->renderGeometry)
 			status["nativeGeometry"] = { { "published", true }, { "surfaces", geometry->surfaces },

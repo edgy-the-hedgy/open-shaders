@@ -107,21 +107,6 @@ namespace DX12
 				++request.nifSources;
 		}
 
-		bool IsSupportedRigidGeometryType(RE::BSGeometry::Type a_type) noexcept
-		{
-			switch (a_type) {
-			case RE::BSGeometry::Type::kTriShape:
-			case RE::BSGeometry::Type::kMeshLODTriShape:
-			case RE::BSGeometry::Type::kLODMultiIndexTriShape:
-			case RE::BSGeometry::Type::kMultiIndexTriShape:
-			case RE::BSGeometry::Type::kSubIndexTriShape:
-			case RE::BSGeometry::Type::kSubIndexLandTriShape:
-				return true;
-			default:
-				return false;
-			}
-		}
-
 		struct ExtractedShapeDesc
 		{
 			const RE::BSGraphics::TriShape* rendererData = nullptr;
@@ -153,7 +138,7 @@ namespace DX12
 				a_outReason = kRejectDynamicTriShape;
 				return GeometryInspectResult::Rejected;
 			}
-			if (!tri || !IsSupportedRigidGeometryType(a_geom.GetType().get())) {
+			if (!tri || !DX12Native::IsSupportedRigidGeometryType(a_geom.GetType().get())) {
 				a_outReason = kRejectUnsupportedGeometryType;
 				return GeometryInspectResult::Rejected;
 			}
@@ -162,8 +147,11 @@ namespace DX12
 				a_outReason = kRejectSkinnedGeometry;
 				return GeometryInspectResult::Rejected;
 			}
-			const bool terrain = fullNative && NativeMaterials::IsTerrain(runtime.shaderProperty.get());
-			const auto participation = DX12Native::ClassifyGeometry(a_geom, true, false, UINT32_MAX, terrain);
+			const bool nativeTerrain = fullNative && NativeMaterials::IsTerrain(runtime.shaderProperty.get());
+			auto participation = DX12Native::ClassifyGeometry(a_geom, true, false, UINT32_MAX, nativeTerrain);
+			if (illumination)
+				participation = DX12Native::ExtendIlluminationCoverage(a_geom, participation, UINT32_MAX);
+			const bool terrain = nativeTerrain || (participation.illuminationOnly && NativeMaterials::IsTerrain(runtime.shaderProperty.get()));
 			if (!participation)
 				return GeometryInspectResult::SkippedNonShadow;
 			a_out.primaryReceiver = participation.receiver;

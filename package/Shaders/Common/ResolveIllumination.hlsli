@@ -39,10 +39,14 @@ namespace RaytracedIllumination
 				const float r2 = dot(delta, delta);
 				const float w = saturate(1.0f - abs(distanceToEye - distanceToTap) / depthWidth) *
 				                pow(saturate(dot(normal, surface.xyz)), kNormalPower) * exp2(-r2);
-				diffuse += w * Bounced.Load(int3(tap, 0));
-				weightSum += w;
-				const float s = surface.w < 0 ? 0 : w * exp2(-kMirrorFalloff * gloss * r2 - kGlossFalloff * abs(gloss - surface.w));
-				specular += s * Reflected.Load(int3(tap, 0));
+				const float4 bounce = Bounced.Load(int3(tap, 0));
+				const float4 reflection = Reflected.Load(int3(tap, 0));
+				// Checkerboard holes carry negative alpha. Zero is a valid traced miss.
+				const float d = bounce.a < 0 ? 0 : w;
+				diffuse += d * bounce;
+				weightSum += d;
+				const float s = surface.w < 0 || reflection.a < 0 ? 0 : w * exp2(-kMirrorFalloff * gloss * r2 - kGlossFalloff * abs(gloss - surface.w));
+				specular += s * reflection;
 				specularSum += s;
 			}
 		}

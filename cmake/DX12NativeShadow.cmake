@@ -41,7 +41,7 @@ if(NATIVE_SHADOW_DXC)
                 ${_shadow_contracts}
                 "${_native_source_dir}/ShadowRT.hlsl6"
             )
-        elseif(_name STREQUAL "RaytracedIllumination")
+        elseif(_name MATCHES "^(RaytracedIllumination|IlluminationPipeline)$")
             set(_contracts
                 "${_native_common_dir}/RaytracedIllumination.hlsli"
                 "${_native_common_dir}/IlluminationHit.hlsli"
@@ -55,6 +55,22 @@ if(NATIVE_SHADOW_DXC)
                 "${_native_common_dir}/NativeGeometryMasks.hlsli"
                 "${_native_common_dir}/Random.hlsli"
                 "${_native_common_dir}/Math.hlsli"
+            )
+            if(_name STREQUAL "IlluminationPipeline")
+                set(_profile lib_6_5)
+                set(_entry)
+                list(APPEND _contracts
+                    "${_native_source_dir}/RaytracedIllumination.hlsl6"
+                    "${_native_source_dir}/IlluminationTraceRay.hlsli"
+                )
+            endif()
+        elseif(_name STREQUAL "IlluminationRegeneration")
+            set(_contracts
+                "${_native_common_dir}/NativeRayRegeneration.hlsli"
+                "${_native_common_dir}/Math.hlsli"
+                "${_native_common_dir}/Random.hlsli"
+                "${_native_common_dir}/IlluminationHit.hlsli"
+                "${_native_common_dir}/RaytracedIllumination.hlsli"
             )
         elseif(_name STREQUAL "CharacterSkinningNative")
             set(_source_name "CharacterSkinning")
@@ -80,6 +96,7 @@ if(NATIVE_SHADOW_DXC)
             endif()
             set(_contracts
                 "${_native_source_dir}/NativePrimaryRay.hlsli"
+                "${_native_common_dir}/NativeRayRegeneration.hlsli"
                 "${_native_source_dir}/NativeFrameInputs.hlsli"
                 "${_native_source_dir}/NativeWeatherField.hlsli"
                 "${_native_common_dir}/WetnessEffectsSettings.hlsli"
@@ -165,7 +182,8 @@ if(NATIVE_SHADOW_DXC)
             COMMAND
                 "${NATIVE_SHADOW_DXC}" -T ${_profile} ${_entry} -HV 2021 -O3
                 ${NATIVE_SHADER_VALIDATION_FLAGS} ${_defines} -I
-                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -I "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders" -Fo "${_dxil}"
+                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -I "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12/Shaders"
+                -I "${NATIVE_SHADER_SOURCE_ROOT}/features/Wetness Effects/Shaders" -Fo "${_dxil}"
                 "${_source}"
             DEPENDS "${_source}" ${_contracts}
             VERBATIM

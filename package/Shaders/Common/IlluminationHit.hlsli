@@ -20,6 +20,9 @@ namespace DX12Native
 	HIT_CONST kHitOffscreenReflection = 16u;
 	HIT_CONST kHitShadows = 32u;
 	HIT_CONST kHitClusters = 64u;
+	HIT_CONST kHitRecordDistances = 128u;
+	HIT_CONST kHitSecondPass = 256u;
+	HIT_CONST kHitSignals = kHitGI | kHitReflection | kHitWater;
 	HIT_CONST kHitAmbientAxes = 6;
 	HIT_CONST kHitLightVectors = kHitAmbientAxes + 2;
 

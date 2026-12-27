@@ -1,5 +1,6 @@
 #include "Features/DX12/DX12MeshKey.h"
 #include "Features/DX12/IlluminationCapture.h"
+#include "Features/DX12/IlluminationCoverage.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/IlluminationMip.h"
 #include "Features/DX12/NativeCasterSource.h"
@@ -523,4 +524,91 @@ TEST_CASE("Illumination merges actor parts in primitive order across missing UVs
 	CHECK(actor.parts[1].hasUV);
 	CHECK(actor.packedUVs[4] == DX12::PackHitUV({ 1, 1 }));
 	CHECK(actor.packedUVs[5] == DX12::PackHitUV({ 1, 0 }));
+}
+
+TEST_CASE("Secondary world coverage never changes camera or shadow masks", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	for (bool prepared : { false, true }) {
+		for (bool receiver : { false, true }) {
+			for (bool caster : { false, true }) {
+				const auto baseline = StaticGeometryMask(prepared, receiver, caster, false);
+				const auto extended = StaticGeometryMask(prepared, receiver, caster, true);
+				CHECK((extended & (kStaticReceivers | kAllCasters | kStaticWeatherOccluder)) == baseline);
+				CHECK((extended & kIlluminationGeometry) == extended);
+				CHECK(extended == (receiver || caster ? baseline : kIlluminationReceiver));
+			}
+		}
+	}
+}
+
+TEST_CASE("Secondary receivers include landscape paint and unshadowed opaque materials only", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	using enum GeometryRejection;
+	const auto caster = WithIlluminationCoverage({ false, true, None }, true);
+	CHECK(caster.caster);
+	CHECK_FALSE(caster.receiver);
+	CHECK_FALSE(caster.illuminationOnly);
+	for (bool terrain : { false, true }) {
+		const auto extra = WithIlluminationCoverage({ false, false, NonSolid }, terrain);
+		CHECK(extra.illuminationOnly);
+		CHECK_FALSE(extra.receiver);
+		CHECK_FALSE(extra.caster);
+		for (auto reason : { Hidden, NonLighting, VisualEffect, Billboard })
+			CHECK_FALSE(bool(WithIlluminationCoverage({ false, false, reason }, terrain)));
+		for (auto reason : { Blended, UnbakedAlpha })
+			CHECK(WithIlluminationCoverage({ false, false, reason }, terrain).illuminationOnly == terrain);
+	}
+}
+
+TEST_CASE("LOD coverage packs active ranges without filling disabled terrain or reading past the mesh", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	std::vector<IlluminationSlice> slices;
+	REQUIRE(AddIlluminationSegment(slices, 8, true, false, 0, 2));
+	REQUIRE(AddIlluminationSegment(slices, 8, true, false, 6, 1));
+	REQUIRE(AddIlluminationSegment(slices, 8, false, false, 9, 3));
+	REQUIRE(AddIlluminationSegment(slices, 8, true, false, 18, 2));
+	REQUIRE(slices.size() == 2);
+	CHECK(slices.front().first == 0);
+	CHECK(slices.front().count == 9);
+	CHECK(slices.back().first == 18);
+	CHECK(slices.back().count == 6);
+	CHECK_FALSE(AddIlluminationSegment(slices, 8, true, false, 18, 3));
+	CHECK_FALSE(AddIlluminationSegment(slices, 8, true, false, 1, 1));
+	CHECK_FALSE(AddIlluminationSegment(slices, 8, true, false, 3, UINT32_MAX));
+	slices.clear();
+	REQUIRE(AddIlluminationSegment(slices, 8, true, true, 18, 2));
+	REQUIRE(slices.size() == 1);
+	CHECK(slices.front().first == 0);
+	CHECK(slices.front().count == 24);
+}
+
+TEST_CASE("Terrain selects the dominant available paint layer while retaining packed UVs", "[dx12][scene-prep]")
+{
+	DX12::IlluminationSource source;
+	source.uvOffset = 16;
+	auto layers = std::make_shared<DX12::IlluminationLandscape>();
+	layers->weightOffset = 20;
+	layers->paths[0] = "landscape/rock.dds";
+	layers->paths[5] = "landscape/snow.dds";
+	source.landscape = layers;
+	constexpr uint32_t stride = 28;
+	std::array<uint8_t, stride * 3> bytes{};
+	for (uint32_t i = 0; i < 3; ++i) {
+		const auto uv = DX12::PackHitUV({ 1, 0.5f });
+		std::memcpy(bytes.data() + i * stride + source.uvOffset, &uv, sizeof(uv));
+		bytes[i * stride + layers->weightOffset + (i ? 5 : 0)] = 255;
+	}
+	const auto capture = source.Decode(bytes, stride);
+	REQUIRE(capture->parts.size() == 1);
+	CHECK(capture->parts[0].path == layers->paths[5]);
+	CHECK(capture->parts[0].flags == DX12::kIlluminationSnow);
+	REQUIRE(capture->packedUVs.size() == 3);
+	CHECK(capture->packedUVs.front() == DX12::PackHitUV({ 1, 0.5f }));
+	CHECK(layers->Dominant(bytes, 0) == layers->paths[0]);
+	CHECK(layers->Dominant(bytes, stride - 1) == layers->paths[0]);
+	layers->paths[5].clear();
+	CHECK(layers->Dominant(bytes, stride) == layers->paths[0]);
 }

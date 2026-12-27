@@ -9,6 +9,7 @@
 #include "NativeCamera.h"
 #include "NativePrimaryVisibility.h"
 #include "RaytracedIllumination.h"
+#include "IlluminationWorld.h"
 #include "../NativeRays/SamplingPolicy.h"
 #include "../NativeRays/RadianceCachePolicy.h"
 
@@ -132,6 +133,7 @@ private:
 	std::optional<GraphicsBackend> backend, shadowBackend;
 	DX12Native::PrimaryVisibility primaryVisibility;
 	DX12Native::IlluminationPass illumination;
+	DX12Native::IlluminationWorld illuminationWorld;
 	float nativeSnowHours = -1.0f, nativeWeatherSnow = 0.0f;
 	uint32_t nativeWinterScope = 0;
 	NativeRays::SkyDomeCache skyDomeCache;

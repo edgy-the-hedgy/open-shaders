@@ -118,11 +118,12 @@ class ShaderStagingConfigure(unittest.TestCase):
         self.configure()
         native = self.build / "aio" / "Shaders" / "DX12NativeScene"
         native.mkdir(parents=True)
-        for name in ("ShadowRTRawSlices.dxil", "RaytracedIllumination.dxil", "TraceNativeShadowMask.dxil", "ShadowMask.dxil"):
+        active = ("ShadowRTRawSlices.dxil", "RaytracedIllumination.dxil", "IlluminationPipeline.dxil", "IlluminationRegeneration.dxil")
+        for name in (*active, "TraceNativeShadowMask.dxil", "ShadowMask.dxil"):
             (native / name).write_bytes(b"dxil")
         copies = self.copies()
-        self.assertIn("Shaders/DX12NativeScene/ShadowRTRawSlices.dxil", copies)
-        self.assertIn("Shaders/DX12NativeScene/RaytracedIllumination.dxil", copies)
+        for name in active:
+            self.assertIn(f"Shaders/DX12NativeScene/{name}", copies)
         self.assertNotIn("Shaders/DX12NativeScene/TraceNativeShadowMask.dxil", copies)
         self.assertNotIn("Shaders/DX12NativeScene/ShadowMask.dxil", copies)
 

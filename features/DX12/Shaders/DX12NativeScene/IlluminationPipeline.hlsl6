@@ -1,0 +1,7 @@
+#define RTI_PIPELINE 1
+bool IlluminationOccluder(RaytracingAccelerationStructure scene, RayDesc ray, uint mask);
+#include "RaytracedIllumination.hlsl6"
+
+[shader("raygeneration")] void IlluminationRayGen() {
+	TraceIllumination(DispatchRaysIndex());
+}

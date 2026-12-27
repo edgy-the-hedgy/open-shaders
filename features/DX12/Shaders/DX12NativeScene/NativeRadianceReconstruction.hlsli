@@ -238,14 +238,7 @@ void ApplyAmdCacheRayGen()
 uint RRGroup(uint signal) { return (NativeSignalLayout(signal) >> 1u) & 1u; }
 uint2 RRPhase() { return uint2(GuidePadding.x & 1u, (GuidePadding.x >> 1u) & 1u); }
 
-float2 RROctNormal(float3 normal)
-{
-    normal = SafeNormal(normal, float3(0, 0, 1));
-    float2 oct = normal.xy / max(dot(abs(normal), 1.0f.xxx), 1e-6f);
-    if (normal.z < 0.0f)
-        oct = (1.0f - abs(oct.yx)) * float2(oct.x >= 0.0f ? 1.0f : -1.0f, oct.y >= 0.0f ? 1.0f : -1.0f);
-    return oct * 0.5f + 0.5f;
-}
+#include "Common/NativeRayRegeneration.hlsli"
 
 uint2 RRInputPixel(uint2 pixel, uint signal)
 {

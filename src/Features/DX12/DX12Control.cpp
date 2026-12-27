@@ -224,6 +224,23 @@ void DX12Control::DrawIlluminationSettings()
 		return true;
 	};
 
+	const auto trace = [](const char* id, DX12::IlluminationTrace& signal) {
+		ImGui::PushID(id);
+		const char* backends[]{
+			T("menu.dx12.illumination.ray_query", "Inline RayQuery"),
+			T("menu.dx12.illumination.pipeline", "DXR pipeline (DispatchRays)")
+		};
+		int selection = signal.pipeline ? 1 : 0;
+		bool edited = ImGui::Combo(T("menu.dx12.illumination.traversal", "Ray traversal"), &selection, backends, IM_ARRAYSIZE(backends));
+		signal.pipeline = selection != 0;
+		edited |= Util::CheckboxTip(T("menu.dx12.illumination.checker", "Checkerboard"), &signal.checkerboard,
+			T("menu.dx12.illumination.checker_tip", "Trace alternating pixels on the half-resolution grid. The pattern swaps each frame."));
+		edited |= Util::CheckboxTip(T("menu.dx12.illumination.regenerate", "FSR Ray Regeneration"), &signal.rayRegeneration,
+			T("menu.dx12.illumination.regenerate_tip", "Reconstruct this signal with its own FidelityFX history. Uses extra GPU memory. Spatial filtering remains available if initialization fails."));
+		ImGui::PopID();
+		return edited;
+	};
+
 	ImGui::SeparatorText(T("menu.dx12.illumination.gi", "Global illumination"));
 	bool changed = ImGui::Checkbox(T("menu.dx12.illumination.enable_gi", "Enable diffuse GI"), &values.enableGI);
 	ImGui::BeginDisabled(!values.enableGI);
@@ -231,6 +248,7 @@ void DX12Control::DrawIlluminationSettings()
 	changed |= slider(T("menu.dx12.illumination.gi_distance", "GI distance (game units)"), values.giDistance, values.kDistance, "%.0f");
 	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Offscreen GI"), &values.offscreenGI,
 		T("menu.dx12.illumination.offscreen_gi_tip", "Use each material's average color for indirect light when a surface has no recent screen sample."));
+	changed |= trace("GI", values.giTrace);
 	ImGui::EndDisabled();
 
 	ImGui::SeparatorText(T("menu.dx12.illumination.reflections", "Reflections"));
@@ -240,9 +258,14 @@ void DX12Control::DrawIlluminationSettings()
 	changed |= slider(T("menu.dx12.illumination.reflection_distance", "Reflection distance (game units)"), values.reflectionDistance, values.kDistance, "%.0f");
 	changed |= slider(T("menu.dx12.illumination.max_roughness", "Maximum surface roughness"), values.maxRoughness, values.kRoughness, "%.2f");
 	Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
-	changed |= ImGui::Checkbox(T("menu.dx12.illumination.water", "Trace water reflections"), &values.waterReflections);
 	changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
 		T("menu.dx12.illumination.offscreen_reflections_tip", "Use low-resolution diffuse textures for reflected surfaces with no recent screen sample."));
+	changed |= trace("OpaqueReflections", values.reflectionTrace);
+	ImGui::SeparatorText(T("menu.dx12.illumination.water_section", "Water reflections"));
+	changed |= ImGui::Checkbox(T("menu.dx12.illumination.water", "Trace water reflections"), &values.waterReflections);
+	ImGui::BeginDisabled(!values.waterReflections);
+	changed |= trace("WaterReflections", values.waterTrace);
+	ImGui::EndDisabled();
 	ImGui::EndDisabled();
 
 	ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Offscreen lighting"));
