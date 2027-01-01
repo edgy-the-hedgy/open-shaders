@@ -280,6 +280,8 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 			extra = ExtraLampCount();
 		count += extra;
 	}
+	// Reading this inside the loop gives some pixels another cluster's lamps where a wave spans two clusters.
+	const uint clusterStart = UseClusters ? NativePackedClusterStart(Clusters, cluster) : 0;
 	[loop] for (uint i = 0; i < count; ++i)
 	{
 		uint index = i;
@@ -288,7 +290,7 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 		else if (UseClusters == kCoarseClusters && !patched)
 			index = NextLamp(bins);
 		else if (UseClusters) {
-			index = NativePackedLightIndex(Clusters, cluster, i - extra);
+			index = NativePackedLightAt(Clusters, clusterStart, i - extra);
 			[branch] if (patched && index < LightCount)
 				if (ReplacedLamp(index)) continue;
 		}
