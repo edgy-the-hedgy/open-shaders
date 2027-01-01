@@ -96,6 +96,30 @@ namespace DX12
 		return float(total) / float(side * side * UINT8_MAX);
 	}
 
+	/** @brief Texels of a decoded level that one crop covers. */
+	struct IlluminationRegion
+	{
+		size_t left, top, width, height;
+	};
+
+	/** @brief Mean openness of the texels that one cell of a square mask covers, at least one. */
+	inline uint8_t AverageOpenness(const DirectX::Image& source, const IlluminationRegion& region, size_t side, size_t x, size_t y)
+	{
+		const auto range = [side](size_t cell, size_t extent) {
+			const size_t first = cell * extent / side;
+			return std::pair{ first, std::max(first + 1, (cell + 1) * extent / side) };
+		};
+		const auto [left, right] = range(x, region.width);
+		const auto [top, bottom] = range(y, region.height);
+		constexpr size_t kTexelBytes = 4, kAlphaByte = 3;
+		uint64_t closed = 0;
+		for (size_t row = top; row < bottom; ++row)
+			for (size_t column = left; column < right; ++column)
+				closed += source.pixels[(region.top + row) * source.rowPitch + (region.left + column) * kTexelBytes + kAlphaByte];
+		const uint64_t count = (bottom - top) * (right - left);
+		return uint8_t(UINT8_MAX - (closed + count / 2) / count);
+	}
+
 	/** @brief Reads the nearest small DDS mip, sampling a bounded set of rows if the chain ends early. */
 	template <class ReadAt>
 	bool ReadIlluminationMip(size_t length, ReadAt read, IlluminationTexture& result, IlluminationCrop crop = {},
@@ -163,13 +187,15 @@ namespace DX12
 		const size_t firstRow = top % block;
 		source.height = firstRow + height;
 		source.slicePitch = (source.height + block - 1) / block * source.rowPitch;
-		const bool sparse = height > side * block;
+		// Single-level or malformed ultrawide sources must not expand into an unbounded RGBA allocation.
+		constexpr size_t kMaxDecodedPixels = 16 * 1024 * 1024;
+		// Skipping texels of a mask without mips would give its straight bars stepped edges.
+		const bool averaged = crop.mask && source.width * source.height <= kMaxDecodedPixels;
+		const bool sparse = !averaged && height > side * block;
 		if (sparse) {
 			source.height = side * block;
 			source.slicePitch = side * source.rowPitch;
 		}
-		// Single-level or malformed ultrawide sources must not expand into an unbounded RGBA allocation.
-		constexpr size_t kMaxDecodedPixels = 16 * 1024 * 1024;
 		if (source.width * source.height > kMaxDecodedPixels)
 			return false;
 		std::vector<uint8_t> data(source.slicePitch);
@@ -202,7 +228,7 @@ namespace DX12
 				PackedVector::XMUBYTEN4 rgba;
 				std::memcpy(&rgba, row + (left + sample(x, width)) * sizeof(rgba), sizeof(rgba));
 				if (crop.mask) {
-					result.mask.push_back(uint8_t(UINT8_MAX - rgba.w));
+					result.mask.push_back(averaged ? AverageOpenness(source, { left, firstRow, width, height }, side, x, y) : uint8_t(UINT8_MAX - rgba.w));
 					continue;
 				}
 				if (twoChannel) {

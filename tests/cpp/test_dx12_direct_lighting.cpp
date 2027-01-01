@@ -668,6 +668,35 @@ TEST_CASE("Window masks keep narrow bars sharp and average them for coarse reade
 	CHECK(tile.mask.empty());
 }
 
+TEST_CASE("Window masks without mips average the texels they shrink", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	using DX12::IlluminationTexture;
+	constexpr size_t side = IlluminationTexture::kMaskSide, scale = 4;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, side * scale, side * scale, 1, 1)));
+	const auto* first = image.GetImage(0, 0, 0);
+	REQUIRE(first);
+	for (size_t y = 0; y < first->height; ++y)
+		for (size_t x = 0; x < first->width; ++x) {
+			const uint32_t texel = x < y ? 0xff000000 : 0;
+			std::memcpy(first->pixels + y * first->rowPitch + x * sizeof(texel), &texel, sizeof(texel));
+		}
+	Blob dds;
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_NONE, dds)));
+	const auto key = DX12::IlluminationMaskKey("window_mask.dds");
+	DX12::IlluminationCrop crop;
+	std::string_view path = key;
+	REQUIRE(crop.Parse(path));
+	IlluminationTexture tile;
+	REQUIRE(DX12::ReadIlluminationMip(dds.GetBufferSize(), ReadDDS(dds), tile, crop));
+	constexpr float closed = float(scale * (scale - 1) / 2) / float(scale * scale);
+	for (const size_t i : { size_t{ 0 }, side / 2, side - 1 })
+		CHECK(tile.mask[i * side + i] == Approx((1.0f - closed) * UINT8_MAX).margin(1));
+	CHECK(tile.mask[1] == UINT8_MAX);
+	CHECK(tile.mask[side] == 0);
+}
+
 TEST_CASE("Actor capture honors live body partition visibility and keeps missing tables compatible", "[dx12][character]")
 {
 	struct Partition
