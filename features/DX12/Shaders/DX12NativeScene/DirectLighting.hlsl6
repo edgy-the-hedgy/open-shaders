@@ -1015,6 +1015,7 @@ void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool s
 	float4 total = 1;
 	// Each pass leaves less noise, so the next one may keep finer differences.
 	const float blockedSigma = kBlockedFilterNoise / FilterStep;
+	const float sunSigma = sigma / FilterStep;
 	float4 blockedSum = centreBlocked, blockedTotal = 1;
 	[unroll] for (int y = -1; y <= 1; ++y)
 		[unroll] for (int x = -1; x <= 1; ++x)
@@ -1040,7 +1041,7 @@ void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool s
 		blockedSum += shade * shadeWeight;
 		blockedTotal += shadeWeight;
 		const float3 colour = LoadSun(p, FilterSource);
-		const float sun = exp(-max(abs(value.a - centre.a), PeakChannel(abs(colour - centreSun))) / sigma);
+		const float sun = exp(-max(abs(value.a - centre.a), PeakChannel(abs(colour - centreSun))) / sunSigma);
 		const float4 weight = geometry * float4(lamps.xxx, sun);
 		sum += value * weight;
 		sunSum += colour * weight.a;
