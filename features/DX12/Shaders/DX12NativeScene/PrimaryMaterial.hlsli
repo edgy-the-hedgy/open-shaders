@@ -73,6 +73,7 @@ void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 r
 	if (marked || (m.flags & (kPhysicalSkin | kPhysicalHair | kPhysicalDecal | kPhysicalParallax | kPhysicalComplex)) || part.firstLayer != kHitNoResource) {
 		m.base = m.shifted ? rasterBase * m.reliefTint : rasterBase;
 	}
+	const float mapOpenness = dot(m.normal, f.n);
 	// Rotate from the original atlas normal toward the displaced one, preserving fine raster detail.
 	m.normal = m.shifted && any(f.t) ? SafeDirection(ReorientNormal(rasterNormal, m.normal, m.referenceNormal), rasterNormal) : rasterNormal;
 	if (!(m.flags & kPhysicalCoatNormal))
@@ -98,6 +99,7 @@ void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 r
 		m.normal = rasterNormal;
 	}
 	m.rmaos.r = max(m.rmaos.r, kMinimumRoughness);
+	m.smoothing = max(0, mapOpenness - dot(m.normal, f.n));
 	m.base = saturate(m.base);
 }
 

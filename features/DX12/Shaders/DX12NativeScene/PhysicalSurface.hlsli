@@ -30,6 +30,8 @@ struct PhysicalSurface
 	float front, back, backRoughness, thickness;
 	float subsurfaceBalance;
 	float height, glint, glintRoughness;
+	// How far the raster normal bends away from the face without a normal map. Bump shadows must ignore it.
+	float smoothing;
 	float4 horizon;
 	uint flags, map;
 };
@@ -472,7 +474,7 @@ float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3
 		}
 		return back;
 	}
-	const float openness = saturate(dot(m.normal, f.n));
+	const float openness = saturate(dot(m.normal, f.n) + m.smoothing);
 	const float bump = saturate(dot(f.n, light) + 2 * openness * openness - 1);
 	const float relief = any(m.horizon > 0) ? HeightVisibility(m, f, light) : lerp(1, bump, micro);
 	const float visibility = relief * lerp(1, ApproximateDirectOcculusion(m.rmaos.b, nl), micro);
