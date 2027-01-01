@@ -1,5 +1,6 @@
 #include "Features/DX12/DX12MeshKey.h"
 #include "Features/DX12/IlluminationCoverage.h"
+#include "Features/DX12/IlluminationDetailPolicy.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/MemoryHeadroomPolicy.h"
 #include "Features/DX12/NativeCasterSource.h"
@@ -446,4 +447,72 @@ TEST_CASE("Switch paths reject inactive, missing and replaced branches", "[dx12]
 	CHECK(branch == base.WithSwitchPath(std::make_shared<const std::vector<DX12::SwitchStep>>(*branch.switchPath)));
 	CHECK(branch != base.WithSwitchPath(std::make_shared<const std::vector<DX12::SwitchStep>>(
 						std::vector{ node, DX12::SwitchStep{ 0, true } })));
+}
+
+TEST_CASE("Sharp textures go to the surfaces that fill the screen", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	const std::string hidden = "a_hidden.dds", boots = "boots.dds", stone = "stone.dds", empty = "empty.dds";
+	std::vector<DetailCandidate> candidates{
+		{ &empty, 100.f, 128 },
+		{ &hidden, 1024.f, 1024 },
+		{ &boots, 1536.f, 1024, 50.f },
+		{ &stone, 1024.f, 1024, 9000.f },
+	};
+	RankDetail(candidates);
+	CHECK(*candidates[0].path == stone);
+	CHECK(*candidates[1].path == boots);
+	CHECK(*candidates[2].path == hidden);
+	CHECK(*candidates[3].path == empty);
+
+	CHECK(HoldDetail(100.f, 1024, 1024) > 150.f);
+	CHECK(HoldDetail(100.f, 1024, 512) == 100.f);
+	CHECK(HoldDetail(300.f, 1024, 512) > HoldDetail(100.f, 1024, 1024));
+
+	CHECK(SettleDetail(256, 512, true) == 512);
+	CHECK(SettleDetail(256, 1024, true) == 256);
+	CHECK(SettleDetail(128, 1024, false) == 1024);
+	CHECK(SettleDetail(512, 256, false) == 512);
+
+	const float behind = RememberDetail(200000.f);
+	CHECK(behind < 1.f);
+	CHECK(behind > RememberDetail(5000.f));
+	CHECK(RememberDetail(behind) == behind);
+}
+
+TEST_CASE("Sharp texture pools keep the old copy while a new one loads", "[dx12][scene-prep]")
+{
+	using namespace DX12Native;
+	constexpr uint32_t first = 100;
+	DetailPools pools(first, 48, 128, 32);
+	CHECK(pools.Admit(1024) == 128);
+	CHECK(pools.Admit(128) == 128 / 2);
+	CHECK(pools.Admit(32) == 0);
+
+	DetailPools slots(first, 64, 128, 32);
+	REQUIRE(slots.Admit(128) == 128);
+	REQUIRE(slots.Admit(128) == 128);
+	REQUIRE(slots.Admit(64) == 64);
+	slots.Avoid(first, 0);
+	const auto replacement = slots.Allocate(128);
+	CHECK(replacement == first + 16);
+	CHECK(slots.Kept(first));
+	CHECK(slots.Allocate(128) == first);
+	CHECK_FALSE(slots.Kept(first));
+
+	DetailPools crowded(first, 64, 128, 32);
+	crowded.Avoid(first, 7);
+	crowded.Avoid(first + 16, 3);
+	CHECK(crowded.Allocate(128) == first);
+	CHECK(crowded.Kept(first + 16));
+
+	constexpr uint32_t spare = 2;
+	DetailPools large(first, 16 * spare * 16, 128, 32);
+	uint32_t admitted = 0;
+	while (large.Admit(128) == 128)
+		++admitted;
+	CHECK(admitted == 16 - spare);
+
+	slots.Claim(first + 32);
+	CHECK(slots.Allocate(64) == first + 36);
 }

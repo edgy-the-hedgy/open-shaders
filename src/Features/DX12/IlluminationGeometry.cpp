@@ -129,6 +129,7 @@ namespace DX12Native
 		HitInstance instance{ geometry, offset, uint32_t(parts.size()), 0 };
 		auto& range = coverage.ranges.emplace_back();
 		range.first = uint32_t(coverage.textures.size());
+		range.instance = uint32_t(instances.size());
 		bool hasResponse = false, hasThinSheet = false;
 		const auto textureRow = [&](const std::string& path, bool visible) {
 			if (path.empty())

@@ -18,6 +18,7 @@
 #include "IlluminationBins.h"
 #include "IlluminationCapture.h"
 #include "IlluminationDenoise.h"
+#include "IlluminationFeedback.h"
 #include "IlluminationGeometry.h"
 #include "IlluminationLights.h"
 #include "DX12NativeShadowTrace.h"
@@ -81,6 +82,7 @@ namespace DX12Native
 			MaterialPolicy,
 			MaterialCamera,
 			MaterialTargets,
+			VisibleInstances,
 			RootCount
 		};
 
@@ -215,6 +217,7 @@ namespace DX12Native
 			HitUpload upload;
 			IlluminationBins bins;
 			IlluminationTelemetry telemetry;
+			IlluminationFeedback feedback;
 			std::shared_ptr<const CutoutSet> cutouts;
 			LampClearances clearances;
 			std::shared_ptr<void> recurrent, filter;
@@ -272,6 +275,7 @@ namespace DX12Native
 			materialRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 4);
 			materialRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12);
 			params[MaterialTargets].InitAsDescriptorTable(UINT(std::size(materialRanges)), materialRanges);
+			params[VisibleInstances].InitAsUnorderedAccessView(6);
 			const CD3DX12_ROOT_SIGNATURE_DESC signature(RootCount, params);
 			winrt::com_ptr<ID3DBlob> serialized, errors;
 			DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
@@ -336,6 +340,8 @@ namespace DX12Native
 				if (!slot.completion || slot.completion > completed)
 					continue;
 				slot.telemetry.Collect();
+				if (slot.scene)
+					atlas.Observe(slot.scene->illumination.get(), slot.upload, slot.feedback);
 				slot.scene.reset();
 				slot.primary.reset();
 				slot.moving.reset();
@@ -648,8 +654,11 @@ namespace DX12Native
 					transition(targets.cache, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 				};
 				list->ResourceBarrier(UINT(std::size(resolve)), resolve);
+				slot.feedback.Prepare(backend.d3d12Device.get(), list, constants.staticCount, constants.movingCount);
+				list->SetComputeRootUnorderedAccessView(VisibleInstances, slot.feedback.views->GetGPUVirtualAddress());
 				list->SetPipelineState(materialPipeline.get());
 				list->Dispatch(targets.Groups(targets.width), targets.Groups(targets.height), 1);
+				slot.feedback.Finish(list);
 				barriers[0].Transition.StateBefore = barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 			}
 			list->ResourceBarrier(UINT(std::size(barriers)), barriers);

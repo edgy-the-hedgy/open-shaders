@@ -109,6 +109,12 @@ HIT_CONST kPrimaryBaryMax = 65535u;
 		HIT_UINT reference, clearances0, clearances1, reserved;
 	};
 
+	// What primary rays saw of one instance: sampled pixels and the texels per UV unit of the closest one.
+	struct HitView
+	{
+		HIT_UINT pixels, side;
+	};
+
 #ifdef __cplusplus
 	static_assert(sizeof(HitInstance) == 36 && sizeof(HitPart) == 72 && sizeof(HitTexture) == 32 && sizeof(HitLight) == 80);
 	static_assert(sizeof(HitPhysical) == sizeof(HitPhysicalParams) + 16);

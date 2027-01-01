@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IlluminationDetailPolicy.h"
 #include "IlluminationGeometry.h"
 #include "IlluminationTextures.h"
 #include "Utils/ContentHash.h"
@@ -15,6 +16,7 @@ namespace globals
 namespace DX12Native
 {
 	struct CharacterSurface;
+	struct IlluminationFeedback;
 
 	/** @brief Immutable alpha samples shared by the visibility, guide and indirect queues. */
 	struct CutoutSet
@@ -112,13 +114,17 @@ namespace DX12Native
 		ID3D12Resource* Update(ID3D12Device* device, ID3D12GraphicsCommandList* list, HitUpload& slot, uint32_t scope,
 			const std::shared_ptr<const IlluminationGeometry>& geometry, DX12::IlluminationTextures& textures,
 			const globals::FrameBuffer* camera = nullptr, uint32_t height = 0);
+		/** @brief Remember which textures a retired submission showed, for the next choice of sharp copies. */
+		void Observe(const IlluminationGeometry* geometry, const HitUpload& slot, IlluminationFeedback& feedback);
 
 	private:
 		struct Detail
 		{
-			uint32_t tile, requested;
+			uint32_t tile, requested, target = kHitNoResource;
 			uint32_t side = 0, mip = 0;
 			bool resolved = false;
+			float pixels = 0;
+			uint32_t rank = 0;
 		};
 		struct Copy
 		{
@@ -136,6 +142,7 @@ namespace DX12Native
 		std::vector<HitTexture> records, combined;
 		std::unordered_map<std::string, Detail> details;
 		std::deque<std::string> requested;
+		std::unordered_map<std::string, DetailView> views;
 		uint32_t detailCapacity = 0, untilPlan = 0;
 		std::deque<uint32_t> pending;
 		std::unordered_map<std::string, HitTexture> resident;

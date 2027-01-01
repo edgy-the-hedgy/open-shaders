@@ -38,6 +38,7 @@ StructuredBuffer<HitTexture> Textures : register(t7);
 Texture2D<uint> PrimaryDepth : register(t12);
 RWTexture2DArray<float4> Receivers : register(u4);
 RWTexture2DArray<uint> RadianceCache : register(u5);
+RWStructuredBuffer<HitView> VisibleInstances : register(u6);
 
 #define RTI_SURFACE_MATERIALS 1
 #include "IlluminationSurface.hlsli"
@@ -170,6 +171,19 @@ void ResolveOpacity(uint2 p)
 	}
 }
 
+// Report a sparse grid of pixels, so the CPU can load sharp textures for what fills the screen.
+void ReportView(uint2 pixel, uint instance, bool moving, SurfaceFrame frame)
+{
+	static const uint kFeedbackStep = 4;
+	const uint index = instance & ~kPrimaryMoving;
+	if (any(pixel % kFeedbackStep) || instance == kHitNoResource || index >= (moving ? MovingCount : StaticCount))
+		return;
+	const uint view = index + (moving ? StaticCount : 0);
+	InterlockedAdd(VisibleInstances[view].pixels, 1);
+	if (any(frame.t) && frame.span > 0)
+		InterlockedMax(VisibleInstances[view].side, uint(min(rcp(frame.span), 65536.0f)));
+}
+
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -243,6 +257,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			diffuse = energy.ambient;
 		}
 	}
+	ReportView(p, record.x, moving, frame);
 	const float peak = RaytracedIllumination::PeakChannel(lobe);
 	float gloss = 0, weight = 0;
 	[branch] if ((Flags & kHitReflection) && peak > 0) {
