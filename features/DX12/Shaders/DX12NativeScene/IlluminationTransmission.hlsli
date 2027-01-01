@@ -115,7 +115,7 @@ bool CasterOccluded(RaytracingAccelerationStructure scene, RayDesc ray, bool mov
 	return IntersectsNativeScene(scene, ray, moving);
 #else
 	RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-	query.TraceRayInline(scene, RAY_FLAG_NONE, moving ? kDynamicCaster : kStaticCasters, ray);
+	query.TraceRayInline(scene, RAY_FLAG_NONE, moving ? kDynamicCaster : kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const uint index = moving ? query.CandidateInstanceIndex() : query.CandidateInstanceID();
 		if (AcceptCutout(moving, index, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
@@ -145,12 +145,13 @@ bool IsOwnFixture(HitInstance instance, uint reference)
 bool SurroundingsOccluded(RaytracingAccelerationStructure scene, RayDesc ray, uint reference)
 {
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-	query.TraceRayInline(scene, RAY_FLAG_NONE, kStaticCasters, ray);
+	query.TraceRayInline(scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const uint index = query.CandidateInstanceID();
 		if (index >= StaticCount)
 			return true;
-		if (!IsOwnFixture(StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance)), reference))
+		if (!IsOwnFixture(StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance)), reference) &&
+			AcceptCutout(false, index, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
 			return true;
 	}
 	return false;
@@ -226,15 +227,18 @@ float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAcceler
 	float3 pane = 1;
 	float nearest = kNativeRayMaxDistance, opening = 1;
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-	query.TraceRayInline(scene, RAY_FLAG_NONE, kStaticCasters, ray);
+	query.TraceRayInline(scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const uint index = query.CandidateInstanceID(), primitive = query.CandidatePrimitiveIndex();
 		if (index >= StaticCount)
 			return 0;
 		const HitInstance instance = StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance));
 		const HitPart part = FindPart(StaticDirectory, instance, StaticCount, primitive);
-		if (!instance.partCount || !(part.flags & kIlluminationWindow))
-			return 0;
+		if (!instance.partCount || !(part.flags & kIlluminationWindow)) {
+			if (AcceptCutout(false, index, primitive, query.CandidateTriangleBarycentrics()))
+				return 0;
+			continue;
+		}
 		// Sheets of one window repeat the bars slightly apart, so only the nearest one draws them.
 		[branch] if (query.CandidateTriangleRayT() < nearest)
 		{

@@ -761,6 +761,26 @@ TEST_CASE("Caster-only actor shells force per-part visibility without requesting
 	CHECK(actor.NeedsHitUVs(false));
 }
 
+TEST_CASE("Cutouts block sampled light rays only when they cast shadows", "[dx12][scene-prep][direct]")
+{
+	const auto cutout = WithIlluminationCoverage({ false, false, GeometryRejection::UnbakedAlpha }, false, true);
+	REQUIRE(cutout.illuminationOnly);
+	DX12::IlluminationCapture capture;
+	capture.parts.push_back({ .alphaCutoff = 128, .castsShadow = true });
+	const auto mask = [&] {
+		return StaticGeometryMask(true, cutout.receiver, cutout.caster, true, capture.HasTranslucent(), capture.CutoutCastsShadow());
+	};
+	CHECK((mask() & kSampledStaticCasters) != 0);
+	CHECK((mask() & kIlluminationReceiver) != 0);
+	CHECK((mask() & (kAllCasters | kStaticReceivers)) == 0);
+	capture.parts.front().castsShadow = false;
+	CHECK(mask() == kIlluminationReceiver);
+	capture.parts.front() = { .alphaCutoff = 0, .castsShadow = true };
+	CHECK(mask() == kIlluminationReceiver);
+	capture.parts.front() = { .flags = DX12::TranslucentSurface(true), .alphaCutoff = 128, .castsShadow = true };
+	CHECK(mask() == kTranslucentCaster);
+}
+
 TEST_CASE("Blended glass tints light without blocking shadow, camera or bounce rays", "[dx12][scene-prep][direct]")
 {
 	using enum GeometryRejection;

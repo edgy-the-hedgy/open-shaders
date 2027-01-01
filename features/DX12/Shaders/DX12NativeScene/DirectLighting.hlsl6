@@ -611,11 +611,12 @@ static const uint kProbeRays = 64u;
 static const uint4 kProbeOpenRays = uint4(16, 21, 26, 32);
 static const float kProbeMargin = 0.25f;
 
+// Cutouts count as solid here, because a cached measurement must not depend on which alpha tiles were loaded.
 float LastFixtureSurface(HitLight light, RayDesc ray)
 {
 	float last = 0;
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
-	query.TraceRayInline(Scene, RAY_FLAG_NONE, kStaticCasters, ray);
+	query.TraceRayInline(Scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const float distance = query.CandidateTriangleRayT();
 		const uint index = query.CandidateInstanceID();

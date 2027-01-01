@@ -65,6 +65,7 @@ namespace DX12
 		bool hasUV = false;
 		// Baked meshes already encode the silhouette in their triangles. Translucent parts store their opacity here.
 		uint32_t alphaCutoff = 0;
+		bool castsShadow = false;
 		uint32_t responseScales = kIlluminationUnitScales;
 
 		/** @brief Reports a surface bright enough to light its surroundings. */
@@ -171,6 +172,14 @@ namespace DX12
 		{
 			return std::ranges::any_of(parts, [](const auto& part) {
 				return (part.flags & kIlluminationCasterOnly) || (part.alphaCutoff && !(part.flags & kIlluminationTranslucent));
+			});
+		}
+
+		/** @brief Reports a cutout that blocks direct light where its texture is solid. */
+		[[nodiscard]] bool CutoutCastsShadow() const
+		{
+			return std::ranges::any_of(parts, [](const auto& part) {
+				return part.castsShadow && part.alphaCutoff && !(part.flags & kIlluminationTranslucent);
 			});
 		}
 

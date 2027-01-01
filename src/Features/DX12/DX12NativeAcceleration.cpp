@@ -417,7 +417,7 @@ namespace DX12Native
 			const bool prepared = geometryIndex < target->preparedInstanceCount;
 			desc.InstanceID = geometryIndex++;
 			desc.InstanceMask = StaticGeometryMask(prepared, input->primaryReceiver, input->shadowCaster, bool(input->illumination),
-				input->illumination && input->illumination->HasTranslucent());
+				input->illumination && input->illumination->HasTranslucent(), input->illumination && input->illumination->CutoutCastsShadow());
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			if (!input->alphaBaked && input->illumination && input->illumination->HasCutout())
 				desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
@@ -425,7 +425,7 @@ namespace DX12Native
 			const size_t first = instances.size();
 			instances.push_back(desc);
 			// Static hit records are indexed by InstanceID so all placements use one material and one BLAS.
-			if (desc.InstanceMask == kIlluminationReceiver) {
+			if (desc.InstanceMask & kIlluminationReceiver) {
 				for (const auto& placement : input->illumination->extraPlacements) {
 					std::memcpy(desc.Transform, placement.data(), sizeof(desc.Transform));
 					instances.push_back(desc);

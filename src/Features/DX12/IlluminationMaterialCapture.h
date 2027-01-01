@@ -156,8 +156,10 @@ namespace DX12
 		const bool translucent = cutout && cutout->GetAlphaBlending() && !cutout->GetAlphaTesting() && !IlluminationTerrain::IsTerrain(property);
 		if (cutout && (!cutout->GetAlphaTesting() || IlluminationTerrain::IsTerrain(property)))
 			cutout = nullptr;
-		if (cutout)
+		if (cutout) {
 			source.material.alphaCutoff = 1;  // A missing material or UV must still reject the card.
+			source.material.castsShadow = property && property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kCastShadows);
+		}
 		if (translucent)
 			source.material.flags = TranslucentSurface(false);
 		const auto layout = IlluminationTerrain::CaptureLayout(desc);

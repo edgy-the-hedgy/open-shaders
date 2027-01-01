@@ -2072,6 +2072,8 @@ TEST_CASE("Native geometry source and ray purpose masks are disjoint", "[dx12][r
 	CHECK(kMovingGeometry == (kDynamicReceiver | kDynamicCaster));
 	CHECK((kIlluminationGeometry & kMovingGeometry) == 0u);
 	CHECK((kIlluminationReceiver & kAllCasters) == 0u);
+	CHECK((kStaticCutoutCaster & (kAllCasters | kIlluminationGeometry | kTranslucentCaster)) == 0u);
+	CHECK(kSampledStaticCasters == (kStaticCasters | kStaticCutoutCaster));
 	CHECK((kPreparedReceiver & kRuntimeReceiver) == 0u);
 	CHECK((kPreparedCaster & kRuntimeCaster) == 0u);
 	CHECK((kDynamicReceiver & (kStaticReceivers | kAllCasters)) == 0u);

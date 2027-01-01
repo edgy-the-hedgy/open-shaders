@@ -101,10 +101,11 @@ namespace DX12Native
 	}
 
 	/** @brief The illumination passes include supplements via a dedicated instance bit. */
-	[[nodiscard]] constexpr uint32_t StaticGeometryMask(bool prepared, bool receiver, bool caster, bool illumination, bool translucent = false)
+	[[nodiscard]] constexpr uint32_t StaticGeometryMask(bool prepared, bool receiver, bool caster, bool illumination, bool translucent = false,
+		bool cutoutCaster = false)
 	{
 		if (!receiver && !caster && illumination)
-			return translucent ? kTranslucentCaster : kIlluminationReceiver;
+			return translucent ? kTranslucentCaster : kIlluminationReceiver | (cutoutCaster ? kStaticCutoutCaster : 0u);
 		return (receiver ? (prepared ? kPreparedReceiver : kRuntimeReceiver) : 0u) |
 		       (caster ? (prepared ? kPreparedCaster : kRuntimeCaster) : 0u);
 	}
