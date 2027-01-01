@@ -36,6 +36,10 @@ namespace DX12
 	void IndexIlluminationLandMaterials();
 	[[nodiscard]] bool IlluminationMaterialsReady();
 	[[nodiscard]] const TruePBR::PBRTextureSetData* IlluminationTextureSet(const RE::BGSTextureSet* set);
+	/** @brief Reports a material whose glow map the raster draw binds. */
+	[[nodiscard]] bool BindsIlluminationGlow(const RE::BSShaderMaterial* material);
+	/** @brief Bind the glow map that vanilla materials do not carry. Call after the vanilla material setup. */
+	void BindIlluminationGlow(const RE::BSLightingShaderMaterialBase* material);
 	[[nodiscard]] bool IsIlluminationPhysicalDraw(const RE::BSGeometry* geometry);
 	/** @brief True for opaque legacy draws with a height or environment mask available to native shading. */
 	[[nodiscard]] bool IsIlluminationExtendedDraw(const RE::BSGeometry* geometry);

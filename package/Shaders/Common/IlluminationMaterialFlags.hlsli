@@ -40,6 +40,7 @@ namespace DX12
 	// ExtraFeatureDescriptor uses bits 0-11 for other features and 25-30 for terrain layers.
 	// Window and caster-only bits live exclusively in HitPart.flags.
 	MATERIAL_FLAG kIlluminationOpaqueDraw = 1u << 17;
+	MATERIAL_FLAG kIlluminationGlowMapDraw = 1u << 18;
 	MATERIAL_FLAG kIlluminationActorDraw = 1u << 31;
 	// HitPart.flags preserves caster-only filtering independently of actor ownership.
 	MATERIAL_FLAG kIlluminationActorPart = 1u << 0;

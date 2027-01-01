@@ -29,6 +29,7 @@ namespace DX12
 			uint64_t original = 0;
 			bool layered = false;
 			std::array<float, 5> payload{ 1.f, 0.04f, 0.f, 0.f, 1.f };
+			RE::NiPointer<RE::NiSourceTexture> glowTexture;
 
 			// LinkObject frees its temporary scrap allocation, so the interned copy needs its own heap storage.
 			RE::BSShaderMaterial* Create() override { return new NifMaterial{}; }
@@ -41,6 +42,7 @@ namespace DX12
 					original = nif.original;
 					layered = nif.layered;
 					payload = nif.payload;
+					glowTexture = nif.glowTexture;
 				}
 			}
 
@@ -62,7 +64,11 @@ namespace DX12
 					textureSet.reset();
 				// Retain the incoming swap across vanilla loading. It can replace or clear the previous set.
 				RE::NiPointer<RE::BSTextureSet> incoming{ valid(set) ? set : nullptr };
+				// The engine passes no set when the material should load from the one it already holds.
+				const auto source = incoming ? incoming : textureSet;
 				BSLightingShaderMaterialBase::OnLoadTextureSet(arg, incoming.get());
+				if (const char* name = source ? source->GetTexturePath(kEmission) : nullptr; name && *name)
+					source->SetTexture(kEmission, glowTexture);
 				if (incoming) {
 					auto* lock = reinterpret_cast<volatile long*>(&textureSetLock);
 					while (_InterlockedCompareExchange(lock, 1, 0))
@@ -70,6 +76,20 @@ namespace DX12
 					std::swap(textureSet, incoming);
 					_InterlockedExchange(lock, 0);
 				}
+			}
+
+			void ClearTextures() override
+			{
+				BSLightingShaderMaterialBase::ClearTextures();
+				glowTexture.reset();
+			}
+
+			uint32_t GetTextures(RE::NiSourceTexture** textures) override
+			{
+				auto count = BSLightingShaderMaterialBase::GetTextures(textures);
+				if (glowTexture)
+					textures[count++] = glowTexture.get();
+				return count;
 			}
 
 			uint32_t ComputeCRC32(uint32_t seed) override
@@ -490,6 +510,26 @@ namespace DX12
 				return &it->second.data;
 		}
 		return nullptr;
+	}
+
+	bool BindsIlluminationGlow(const RE::BSShaderMaterial* material)
+	{
+		return material && IsMaterialOfType<NifMaterial>(material);
+	}
+
+	void BindIlluminationGlow(const RE::BSLightingShaderMaterialBase* material)
+	{
+		if (!BindsIlluminationGlow(material))
+			return;
+		constexpr uint32_t kGlowRegister = 6;
+		const auto& glow = static_cast<const NifMaterial*>(material)->glowTexture;
+		const auto& texture = glow ? glow : globals::game::graphicsState->GetRuntimeData().defaultTextureBlack;
+		if (!texture)
+			return;
+		auto* shadowState = globals::game::shadowState;
+		shadowState->SetPSTexture(kGlowRegister, texture->rendererTexture);
+		shadowState->SetPSTextureAddressMode(kGlowRegister, static_cast<RE::BSGraphics::TextureAddressMode>(material->textureClampMode));
+		shadowState->SetPSTextureFilterMode(kGlowRegister, RE::BSGraphics::TextureFilterMode::kAnisotropic);
 	}
 
 	bool IsIlluminationPhysicalDraw(const RE::BSGeometry* geometry)

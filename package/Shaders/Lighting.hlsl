@@ -4885,16 +4885,31 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 
 	// sRGB by default, linear if LL on
 	float3 emitColor = Color::EmitColor(EmitColor, Permutation::MaterialEmissiveMultiplier);
+#	if defined(RAYTRACED_ILLUMINATION) && !defined(TRUE_PBR) && !defined(WORLD_MAP)
+	const bool pbrGlow = pbrTextures && (Permutation::ExtraFeatureDescriptor & kIlluminationGlowMapDraw) != 0;
+#	else
+	const bool pbrGlow = false;
+#	endif
 #	if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 	bool hasGlowmap = (0x3F & (Permutation::PixelShaderDescriptor >> 24)) == Permutation::LightingTechnique::Glowmap;
 #		if defined(TRUE_PBR)
 	hasGlowmap = hasGlowmap || ((PBRFlags & PBR::Flags::HasEmissive) != 0);
+#		else
+	hasGlowmap = hasGlowmap || pbrGlow;
 #		endif
 	[branch] if (hasGlowmap)
 	{
 		// PBR glowmaps are decoded by the sRGB texture view.
-		float3 glowColor = Color::Glowmap(TexGlowSampler.Sample(SampGlowSampler, uv).xyz);
+		float3 glowTexel = TexGlowSampler.Sample(SampGlowSampler, uv).xyz;
+		if (pbrGlow && !ENABLE_LL)
+			glowTexel = Color::LinearToSrgb(glowTexel);
+		float3 glowColor = Color::Glowmap(glowTexel);
 		emitColor *= glowColor;
+		[branch] if (pbrGlow)
+		{
+			const float3 glowTint = Color::CompensateConvertedColor(Color::SrgbToLinear(input.Color.xyz));
+			emitColor = ENABLE_LL ? Color::ApplyLinearSrgbTint(emitColor, glowTint) : emitColor * Color::LinearToSrgb(glowTint);
+		}
 
 #		if defined(TRUE_PBR)
 		float3 emitVertexColor = PBR::ApplyVertexAOStrength(Color::CompensateConvertedColor(Color::SrgbToLinear(input.Color.xyz)), SharedData::truePBRSettings.VertexAOStrength);
@@ -4910,7 +4925,8 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 #	endif
 
 #	if !defined(TRUE_PBR)
-	diffuseColor += emitColor.xyz;
+	if (!pbrGlow)
+		diffuseColor += emitColor.xyz;
 #	endif
 
 	IndirectContext indirectContext = (IndirectContext)0;
@@ -5116,6 +5132,8 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 	}
 #	else
 	color.xyz += diffuseColor * material.BaseColor;
+	if (pbrGlow)
+		color.xyz += emitColor.xyz * Color::PBRLightingScale;
 #	endif
 
 	color.xyz += indirectLobeWeights.diffuse * directionalAmbientColor;
