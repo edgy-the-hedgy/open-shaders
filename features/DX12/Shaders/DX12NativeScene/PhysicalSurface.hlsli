@@ -21,7 +21,7 @@ struct SurfaceFrame
 struct PhysicalSurface
 {
 	float3 base, normal, emission;
-	float3 reliefTint, referenceNormal, referenceBase;
+	float3 reliefTint, referenceNormal, referenceBase, expectedBase;
 	float glowRelief;
 	bool sharpBase, sharpNormal;
 	float2 climate;
@@ -304,6 +304,7 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 		const float kMinModulation = 0.02f;
 		const float kMaxModulation = 3.0f;
 		m.referenceBase = BaseSample(f, part, f.uv);
+		m.expectedBase = saturate(m.referenceBase * part.tint * vertexTint);
 		m.sharpBase = SharpMap(f, part.textureIndex);
 		m.reliefTint = min(kMaxModulation, (base + kMinModulation) / (m.referenceBase + kMinModulation));
 	}

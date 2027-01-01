@@ -65,8 +65,18 @@ void BuildFrame(uint2 p, uint3 record, HitInstance instance, HitPart part, inout
 	f.footprint = kHitSecondaryFootprint * saturate(f.span * kHitTextureSide);
 }
 
+/** @brief Rejects a traced surface that the raster did not draw, such as the tinted back of a fringe or its baked cutout edge. */
+float RasterAgreement(float3 rasterBase, float3 expectedBase)
+{
+	static const float2 kTolerance = float2(1.25f, 1.6f);
+	static const float kDarkFloor = 0.02f;
+	const float drawn = RaytracedIllumination::PeakChannel(rasterBase) + kDarkFloor;
+	const float traced = RaytracedIllumination::PeakChannel(expectedBase) + kDarkFloor;
+	return 1 - smoothstep(kTolerance.x, kTolerance.y, max(drawn / traced, traced / drawn));
+}
+
 /** @brief Moves the raster normal to the displaced texel without leaving the relief of the original texel behind. */
-float3 DisplacedNormal(SurfaceFrame f, PhysicalSurface m, float3 rasterNormal)
+float3 DisplacedNormal(SurfaceFrame f, PhysicalSurface m, float3 rasterNormal, float agreement)
 {
 	// One minus the cosine of about 8 and 20 degrees.
 	static const float2 kDisagreement = float2(0.01f, 0.06f);
@@ -77,7 +87,7 @@ float3 DisplacedNormal(SurfaceFrame f, PhysicalSurface m, float3 rasterNormal)
 	const float slope = 1 - min(dot(m.referenceNormal, f.n), dot(m.normal, f.n));
 	const float mismatch = 1 - dot(rasterNormal, m.referenceNormal);
 	const float direct = smoothstep(kDisagreement.x, kDisagreement.y, slope) * smoothstep(kDisagreement.x, kDisagreement.y, mismatch);
-	return SafeDirection(lerp(moved, m.normal, direct), moved);
+	return SafeDirection(lerp(moved, m.normal, direct * agreement), moved);
 }
 
 void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 rasterBase, float gloss, float3 lobe, float overlay, inout PhysicalSurface m)
@@ -85,14 +95,14 @@ void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 r
 	const float3 atlasBase = m.base;
 	const bool extended = overlay >= kIlluminationExtendedMask;
 	const bool marked = overlay >= kIlluminationDryMask && !extended;
+	const float agreement = m.shifted && marked ? RasterAgreement(rasterBase, m.expectedBase) : 1;
 	if (marked || (m.flags & (kPhysicalSkin | kPhysicalHair | kPhysicalDecal | kPhysicalParallax | kPhysicalComplex)) || part.firstLayer != kHitNoResource) {
 		// The raster holds finer detail than the atlas, and scaling it would leave that detail at the original texel.
-		if (!(m.shifted && m.sharpBase && marked))
-			m.base = m.shifted ? rasterBase * m.reliefTint : rasterBase;
+		m.base = lerp(m.shifted ? rasterBase * m.reliefTint : rasterBase, atlasBase, m.shifted && m.sharpBase && marked ? agreement : 0);
 	}
 	const float mapOpenness = dot(m.normal, f.n);
 	// Rotate from the original atlas normal toward the displaced one, preserving fine raster detail.
-	m.normal = m.shifted && any(f.t) ? DisplacedNormal(f, m, rasterNormal) : rasterNormal;
+	m.normal = m.shifted && any(f.t) ? DisplacedNormal(f, m, rasterNormal, agreement) : rasterNormal;
 	if (!(m.flags & kPhysicalCoatNormal))
 		m.coatNormal = m.normal;
 	ApplyClimate(f, part.flags, m);
