@@ -298,6 +298,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D11ComputeShader> prepare;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		SharedFence captured, traced;
+		winrt::com_ptr<ID3D11Query> captureMarker;
 		IlluminationAtlas atlas;
 		IlluminationPipeline rayPipeline;
 		winrt::com_ptr<ID3D12PipelineState> materialPipeline;
@@ -323,6 +324,9 @@ namespace DX12Native
 			}
 			rayPipeline = std::move(program.rays);
 			captured.Create(device, raster, "RaytracedIllumination::Captured");
+			constexpr D3D11_QUERY_DESC marker{ D3D11_QUERY_EVENT };
+			DX::ThrowIfFailed(raster->CreateQuery(&marker, captureMarker.put()));
+			Util::SetResourceName(captureMarker.get(), "RaytracedIllumination::CaptureMarker");
 			traced.Create(device, raster, "RaytracedIllumination::Traced");
 		}
 
@@ -447,6 +451,8 @@ namespace DX12Native
 			context->CSSetUnorderedAccessViews(0, UINT(std::size(outputs)), outputs, nullptr);
 			context->CSSetShader(nullptr, nullptr, 0);
 			inputs.visibility->BindCompute(context, frame);
+			// Without the event the fence can signal before the dispatch writes, so DX12 reads the previous frame.
+			context->End(captureMarker.get());
 			DX::ThrowIfFailed(context->Signal(captured.fence11.get(), captured.Next()));
 			context->Flush();
 		}
