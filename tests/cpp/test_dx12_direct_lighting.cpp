@@ -732,6 +732,8 @@ TEST_CASE("Opaque direct lighting requires a compatible part and an intact draw 
 	CHECK(armor.DirectOwner(false) == kIlluminationExtendedPart);
 	surface->params.flags = kPhysicalMarked | kPhysicalCoat;
 	CHECK(armor.DirectOwner(false) == kIlluminationPhysicalPart);
+	surface->params.flags |= kPhysicalLiveGlow;
+	CHECK(armor.DirectOwner(false) == kIlluminationPhysicalPart);
 	surface->params.flags |= kPhysicalSkin;
 	CHECK(armor.DirectOwner(true) == 0u);
 

@@ -680,6 +680,8 @@ namespace DX12
 				part.glowPath = swap ? swap->glow : SlotPath(textures, kEmission);
 				if (part.glowPath.empty())
 					part.emission = {};
+			} else if (property.flags.any(Flag::kExternalEmittance)) {
+				part.glowPath = swap ? swap->glow : SlotPath(textures, kEmission);
 			}
 			if (decal) {
 				if (auto path = SlotPath(set, kBase); !path.empty())
@@ -701,6 +703,8 @@ namespace DX12
 			flags |= kPhysicalSkin;
 		if (decal || property.flags.any(Flag::kDecal, Flag::kDynamicDecal))
 			flags |= kPhysicalDecal;
+		if (property.flags.any(Flag::kExternalEmittance))
+			flags |= kPhysicalLiveGlow;
 		physical->params.flags = flags;
 		if (!height.empty()) {
 			const auto& rgb = lighting.specularColor;

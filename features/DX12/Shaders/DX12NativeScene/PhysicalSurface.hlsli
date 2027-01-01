@@ -22,6 +22,7 @@ struct PhysicalSurface
 {
 	float3 base, normal, emission;
 	float3 reliefTint, referenceNormal, referenceBase;
+	float glowRelief;
 	float2 climate;
 	bool shifted, layered;
 	float4 rmaos;
@@ -156,6 +157,17 @@ float3 EmissiveSample(SurfaceFrame f, HitPart part, float2 uv, float4 vertex, ui
 	return emission;
 }
 
+/** @brief Scales the raster glow for a texel that the relief shifted into view. */
+float GlowRelief(SurfaceFrame f, HitPart part, float2 uv)
+{
+	// Half of one 8-bit sRGB step above black, so the dark bars of a window still divide safely.
+	static const float kGlowModulation = 0.002f;
+	static const float kMaxGlowRelief = 3.0f;
+	const float shifted = RaytracedIllumination::PeakChannel(MapAt(f, part.glowTexture, part.addressFlags, uv, 0).rgb);
+	const float original = RaytracedIllumination::PeakChannel(MapAt(f, part.glowTexture, part.addressFlags, f.uv, 0).rgb);
+	return min(kMaxGlowRelief, (shifted + kGlowModulation) / (original + kGlowModulation));
+}
+
 void ReadFeatures(SurfaceFrame f, HitPhysical data, float2 uv, float3 vertexTint, inout PhysicalSurface m)
 {
 	const HitPhysicalParams a = data.params;
@@ -282,6 +294,9 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 		m.reliefTint = min(kMaxModulation, (base + kMinModulation) / (m.referenceBase + kMinModulation));
 	}
 	m.emission = EmissiveSample(f, part, uv, vertex, m.flags);
+	m.glowRelief = 1;
+	[branch] if (m.shifted && (m.flags & kPhysicalLiveGlow) && part.glowTexture != kHitNoResource)
+		m.glowRelief = GlowRelief(f, part, uv);
 	[branch] if (f.mapped && any(f.t) && data.normalTexture != kHitNoResource && !(m.flags & kPhysicalModelNormal)) {
 		const float3 raw = MapAt(f, data.normalTexture, part.addressFlags, uv, float4(0.5f, 0.5f, 1, 1)).xyz;
 		m.normal = TangentNormal(f, raw);

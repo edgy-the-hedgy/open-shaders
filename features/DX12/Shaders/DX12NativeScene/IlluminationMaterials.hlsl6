@@ -276,6 +276,7 @@ void main(uint3 id : SV_DispatchThreadID)
 		// Atlas residency can change after the opaque draw. Rebuild only the skipped direct
 		// term from the G-buffer in that case, preserving raster ambient and emission.
 		const bool fallback = handedOff && !authored;
+		const bool liveGlow = authored && (material.flags & kPhysicalLiveGlow) != 0;
 		[branch] if (fallback) {
 			frame = (SurfaceFrame)0;
 			frame.primary = true;
@@ -292,11 +293,11 @@ void main(uint3 id : SV_DispatchThreadID)
 			energy = ResolveEnergy(material, frame.v);
 		}
 		// Skin keeps its raster scattering pass. Its material still guides secondary rays.
-		if ((authored || fallback) && HasDirectInventory && visibility.w < 0 && sun.w >= 0 && !(material.flags & kPhysicalSkin)) {
+		if ((handedOff || (authored && !liveGlow)) && HasDirectInventory && visibility.w < 0 && sun.w >= 0 && !(material.flags & kPhysicalSkin)) {
 			const float3 ambient = MaterialAmbient(material, energy, frame.v, water.w == 0 ? 1 - weight : 1);
 			const float3 direct = PrimaryLighting(frame, material, energy, visibility.rgb, sun.rgb);
 			const float4 prior = Receivers[outgoing];
-			const float3 base = fallback && water.w == 0 ? prior.rgb : ambient + material.emission;
+			const float3 base = (fallback || liveGlow) && water.w == 0 ? prior.rgb * (liveGlow ? material.glowRelief : 1) : ambient + material.emission;
 			const float3 value = direct + base;
 			if (all(isfinite(value))) {
 				Receivers[outgoing] = float4(clamp(value, 0, 65504.0f), prior.a);
