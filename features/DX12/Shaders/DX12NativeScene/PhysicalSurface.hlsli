@@ -23,6 +23,7 @@ struct PhysicalSurface
 	float3 base, normal, emission;
 	float3 reliefTint, referenceNormal, referenceBase;
 	float glowRelief;
+	bool sharpBase, sharpNormal;
 	float2 climate;
 	bool shifted, layered;
 	float4 rmaos;
@@ -155,6 +156,14 @@ float3 EmissiveSample(SurfaceFrame f, HitPart part, float2 uv, float4 vertex, ui
 			emission *= PhysicalTint(saturate(vertex.rgb));
 	}
 	return emission;
+}
+
+/** @brief Reports a loaded map that resolves about as much detail as the screen shows. */
+bool SharpMap(SurfaceFrame f, uint textureIndex)
+{
+	static const float kMinTexelsPerPixel = 0.25f;
+	const HitTexture map = Textures[textureIndex + (f.moving ? StaticTextures : 0)];
+	return map.detailTile != kHitNoResource && (map.mip == 0 || f.span * map.side >= kMinTexelsPerPixel);
 }
 
 /** @brief Scales the raster glow for a texel that the relief shifted into view. */
@@ -291,6 +300,7 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 		const float kMinModulation = 0.02f;
 		const float kMaxModulation = 3.0f;
 		m.referenceBase = BaseSample(f, part, f.uv);
+		m.sharpBase = SharpMap(f, part.textureIndex);
 		m.reliefTint = min(kMaxModulation, (base + kMinModulation) / (m.referenceBase + kMinModulation));
 	}
 	m.emission = EmissiveSample(f, part, uv, vertex, m.flags);
@@ -300,6 +310,7 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 	[branch] if (f.mapped && any(f.t) && data.normalTexture != kHitNoResource && !(m.flags & kPhysicalModelNormal)) {
 		const float3 raw = MapAt(f, data.normalTexture, part.addressFlags, uv, float4(0.5f, 0.5f, 1, 1)).xyz;
 		m.normal = TangentNormal(f, raw);
+		m.sharpNormal = SharpMap(f, data.normalTexture);
 		m.referenceNormal = m.shifted ? TangentNormal(f, MapAt(f, data.normalTexture, part.addressFlags, f.uv, float4(0.5f, 0.5f, 1, 1)).xyz) : m.normal;
 	} else {
 		m.referenceNormal = m.normal;
@@ -491,7 +502,7 @@ float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3
 	}
 	const float openness = saturate(dot(m.normal, f.n) + m.smoothing);
 	const float bump = saturate(dot(f.n, light) + 2 * openness * openness - 1);
-	const float relief = any(m.horizon > 0) ? HeightVisibility(m, f, light) : lerp(1, bump, micro);
+	const float relief = lerp(1, bump, micro) * HeightVisibility(m, f, light);
 	const float visibility = relief * lerp(1, ApproximateDirectOcculusion(m.rmaos.b, nl), micro);
 	float3 value = e.diffuse * nl + transmission;
 	[branch] if (specular) {

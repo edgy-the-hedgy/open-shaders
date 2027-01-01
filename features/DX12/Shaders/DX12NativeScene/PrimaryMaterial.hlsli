@@ -65,17 +65,34 @@ void BuildFrame(uint2 p, uint3 record, HitInstance instance, HitPart part, inout
 	f.footprint = kHitSecondaryFootprint * saturate(f.span * kHitTextureSide);
 }
 
+/** @brief Moves the raster normal to the displaced texel without leaving the relief of the original texel behind. */
+float3 DisplacedNormal(SurfaceFrame f, PhysicalSurface m, float3 rasterNormal)
+{
+	// One minus the cosine of about 8 and 20 degrees.
+	static const float2 kDisagreement = float2(0.01f, 0.06f);
+	const float3 moved = SafeDirection(ReorientNormal(rasterNormal, m.normal, m.referenceNormal), rasterNormal);
+	if (!m.sharpNormal)
+		return moved;
+	// On flat texels the difference is the smooth curvature of the mesh, which only the raster normal holds.
+	const float slope = 1 - min(dot(m.referenceNormal, f.n), dot(m.normal, f.n));
+	const float mismatch = 1 - dot(rasterNormal, m.referenceNormal);
+	const float direct = smoothstep(kDisagreement.x, kDisagreement.y, slope) * smoothstep(kDisagreement.x, kDisagreement.y, mismatch);
+	return SafeDirection(lerp(moved, m.normal, direct), moved);
+}
+
 void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 rasterBase, float gloss, float3 lobe, float overlay, inout PhysicalSurface m)
 {
 	const float3 atlasBase = m.base;
 	const bool extended = overlay >= kIlluminationExtendedMask;
 	const bool marked = overlay >= kIlluminationDryMask && !extended;
 	if (marked || (m.flags & (kPhysicalSkin | kPhysicalHair | kPhysicalDecal | kPhysicalParallax | kPhysicalComplex)) || part.firstLayer != kHitNoResource) {
-		m.base = m.shifted ? rasterBase * m.reliefTint : rasterBase;
+		// The raster holds finer detail than the atlas, and scaling it would leave that detail at the original texel.
+		if (!(m.shifted && m.sharpBase && marked))
+			m.base = m.shifted ? rasterBase * m.reliefTint : rasterBase;
 	}
 	const float mapOpenness = dot(m.normal, f.n);
 	// Rotate from the original atlas normal toward the displaced one, preserving fine raster detail.
-	m.normal = m.shifted && any(f.t) ? SafeDirection(ReorientNormal(rasterNormal, m.normal, m.referenceNormal), rasterNormal) : rasterNormal;
+	m.normal = m.shifted && any(f.t) ? DisplacedNormal(f, m, rasterNormal) : rasterNormal;
 	if (!(m.flags & kPhysicalCoatNormal))
 		m.coatNormal = m.normal;
 	ApplyClimate(f, part.flags, m);
