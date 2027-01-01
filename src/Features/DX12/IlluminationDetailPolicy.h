@@ -50,10 +50,10 @@ namespace DX12Native
 		return pixels >= 1.f ? pixels * kUnseenScale : pixels;
 	}
 
-	/** @brief Keep a loaded copy that is one step too large, and any copy of a surface behind the camera, so turning does not reload it. */
-	[[nodiscard]] constexpr uint32_t SettleDetail(uint32_t wanted, uint32_t loaded, bool seen)
+	/** @brief Keep a larger loaded copy, since a texture that looks small now can also cover a close surface behind the camera. */
+	[[nodiscard]] constexpr uint32_t SettleDetail(uint32_t wanted, uint32_t loaded)
 	{
-		return loaded == wanted * 2 || (!seen && loaded > wanted) ? loaded : wanted;
+		return std::max(wanted, loaded);
 	}
 
 	/** @brief Split the detail tiles into one pool per texture size. */

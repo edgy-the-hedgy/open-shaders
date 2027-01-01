@@ -469,10 +469,8 @@ TEST_CASE("Sharp textures go to the surfaces that fill the screen", "[dx12][scen
 	CHECK(HoldDetail(100.f, 1024, 512) == 100.f);
 	CHECK(HoldDetail(300.f, 1024, 512) > HoldDetail(100.f, 1024, 1024));
 
-	CHECK(SettleDetail(256, 512, true) == 512);
-	CHECK(SettleDetail(256, 1024, true) == 256);
-	CHECK(SettleDetail(128, 1024, false) == 1024);
-	CHECK(SettleDetail(512, 256, false) == 512);
+	CHECK(SettleDetail(128, 1024) == 1024);
+	CHECK(SettleDetail(512, 256) == 512);
 
 	const float behind = RememberDetail(200000.f);
 	CHECK(behind < 1.f);

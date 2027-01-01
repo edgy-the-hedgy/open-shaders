@@ -24,7 +24,8 @@ namespace DX12Native
 		constexpr size_t kMaxRequestsPerFrame = 128;
 		constexpr size_t kUploadBytesPerFrame = kTileBytes * kMaxRequestsPerFrame;
 		constexpr size_t kAlphaPages = 3;
-		constexpr size_t kDetailBudget = 128 * VideoMemoryBudget::kMiB;
+		constexpr size_t kDetailBudget = 448 * VideoMemoryBudget::kMiB;
+		static_assert(kMaxTiles * kTileBytes + kDetailBudget <= sizeof(uint32_t) << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP);
 		constexpr uint32_t kDetailRefresh = 24, kDetailRequests = 16;
 		constexpr uint32_t kDetailHeadroomDivisor = 8;
 		constexpr uint32_t kLargestSide = DX12::IlluminationTexture::kMaxSide;
@@ -413,7 +414,7 @@ namespace DX12Native
 				const bool onScreen = seen.pixels > 0;
 				auto side = std::bit_ceil(seen.side ? seen.side : uint32_t(std::ceil(projected[i])));
 				if (loaded)
-					side = SettleDetail(side, loaded->requested, onScreen);
+					side = SettleDetail(side, loaded->requested);
 				if (side <= kHitTextureSide)
 					continue;
 				const float area = onScreen ? HoldDetail(seen.pixels, side, loaded ? loaded->requested : 0) * weight :
