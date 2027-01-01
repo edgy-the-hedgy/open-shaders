@@ -35,6 +35,7 @@ struct PhysicalSurface
 	// How far the raster normal bends away from the face without a normal map. Bump shadows must ignore it.
 	float smoothing;
 	float4 horizon;
+	float horizonBlur;
 	uint flags, map;
 };
 
@@ -117,6 +118,9 @@ float2 DisplaceSurface(SurfaceFrame f, HitPhysical data, bool landscape, inout P
 		const float4 heights = float4(HeightAt(f, data, sampleUV + offset.xy), HeightAt(f, data, sampleUV - offset.xy),
 			HeightAt(f, data, sampleUV + offset.yx), HeightAt(f, data, sampleUV - offset.yx));
 		surface.horizon = max(0, heights - surface.height) * (fade / kHorizonRadius);
+		const HitTexture map = Textures[data.heightTexture + (f.moving ? StaticTextures : 0)];
+		const float side = map.detailTile != kHitNoResource ? map.side : kHitTextureSide;
+		surface.horizonBlur = saturate(1 / (offset.x * side));
 	}
 	return sampleUV;
 }
@@ -352,6 +356,7 @@ bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uin
 		m.referenceBase += sampleLayer.referenceBase * tile.tint * weight;
 		m.referenceNormal += sampleLayer.referenceNormal * weight;
 		m.horizon += sampleLayer.horizon * contribution;
+		m.horizonBlur += sampleLayer.horizonBlur * contribution;
 		total += contribution;
 		m.climate += float2((tile.flags & kIlluminationIce) != 0, (tile.flags & kIlluminationSnow) != 0) * contribution;
 		m.base += sampleLayer.base * contribution;
@@ -372,6 +377,7 @@ bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uin
 	const float kMaxModulation = 3.0f;
 	m.reliefTint = min(kMaxModulation, (m.base * inverse + kMinModulation) / (m.referenceBase / max(painted, EPSILON_DIVISION) + kMinModulation));
 	m.horizon *= inverse;
+	m.horizonBlur *= inverse;
 	m.referenceNormal = SafeDirection(m.referenceNormal, f.n);
 	m.climate *= inverse;
 	m.base *= inverse;
@@ -468,8 +474,11 @@ float HeightVisibility(PhysicalSurface m, SurfaceFrame f, float3 light)
 	const float2 slope = float2(dot(f.t, light), dot(f.b, light));
 	const float4 weights = max(0, float4(slope.x, -slope.x, slope.y, -slope.y));
 	const float horizon = dot(weights, m.horizon);
-	const float kPenumbra = 0.1f;
-	return horizon > 0 ? smoothstep(horizon - kPenumbra, horizon + kPenumbra, dot(f.n, light)) : 1;
+	// Without the floor and the texel-wide blur, grazing light turns the dips of a fine weave black.
+	const float kElevationFloor = 0.3f;
+	const float kPenumbra = 0.35f;
+	const float elevation = lerp(kElevationFloor, 1, saturate(dot(f.n, light)));
+	return smoothstep(0, 1, (elevation * (1 + m.horizonBlur) - horizon) / (elevation * (kPenumbra + m.horizonBlur)));
 }
 
 float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3 light, float angularRadius, float micro, bool specular)
