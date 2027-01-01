@@ -987,8 +987,6 @@ void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool s
 		if (!settled || FilterStep != kFilterWidestSettledStep)
 			return;
 	}
-	if (FilterStep && Filter.historyFrames > 1 && Filter.historyWeight > 0)
-		StoreSignal(pixel, SignalCurrent, value, sun, blocked);
 	PublishVisibility(pixel, value, sun, blocked, abs(ReceiverDistance(pixel)));
 }
 
