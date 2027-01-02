@@ -732,9 +732,10 @@ namespace DX12Native
 
 	void IlluminationOutputs::BindForward() const
 	{
-		static_assert(FORWARD_RECEIVER_SLOT + 1 == FORWARD_ILLUMINATION_SLOT);
-		ID3D11ShaderResourceView* surfaces[]{ forwardGI ? receivers : nullptr, forwardGI ? diffuse : nullptr };
-		globals::d3d::context->PSSetShaderResources(FORWARD_RECEIVER_SLOT, UINT(std::size(surfaces)), surfaces);
+		ID3D11ShaderResourceView* surface = forwardGI ? receivers : nullptr;
+		ID3D11ShaderResourceView* light = forwardGI ? diffuse : nullptr;
+		globals::d3d::context->PSSetShaderResources(FORWARD_RECEIVER_SLOT, 1, &surface);
+		globals::d3d::context->PSSetShaderResources(FORWARD_ILLUMINATION_SLOT, 1, &light);
 		globals::d3d::context->PSSetShaderResources(FORWARD_OPACITY_SLOT, 1, &opacity);
 	}
 

@@ -214,6 +214,9 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 	if (opaque)
 		surface.w = RaytracedIllumination::kMissingSurface;
 	float4 specular = 0, motion = 0, waterMotion = 0, lighting = 0;
+	// An eye gets its receiver later, but only the raster knows how its head moves.
+	if (moving && layers >= kIlluminationRRInputLayers)
+		motion.xy = MotionTexture[pixel];
 	const bool traceWater = WaterEnabled && SharedData::lightLimitFixSettings.WaterReflectionStrength > 0;
 	if ((opaque || traceWater) && abs(mid.w) > EPSILON_DIVISION_FINE) {
 		const float3 incident = normalize(mid.xyz / mid.w - eye);

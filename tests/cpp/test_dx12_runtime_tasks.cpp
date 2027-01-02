@@ -28,6 +28,7 @@
 #include "Features/NativeLLF/NativeLightDeliveryPolicy.h"
 #include "Features/NativeLLF/NativeLightMetadataPolicy.h"
 #include "Features/NativeLLF/NativeLightSpatialPolicy.h"
+#include "Utils/EyeMaterial.h"
 #include "Utils/ParticleLightMath.h"
 
 #include <algorithm>
@@ -1924,6 +1925,26 @@ TEST_CASE("Illumination shares moving receivers and casters without admitting re
 	CHECK(DynamicGeometryMask({ true, false }, false) == kDynamicReceiver);
 	CHECK(DynamicGeometryMask({ false, true }, false) == kDynamicCaster);
 	CHECK(DynamicGeometryMask({ false, false, GeometryRejection::None, true }, false) == 0u);
+}
+
+TEST_CASE("Eyes are traced as solid cutouts that never own raster light", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	CHECK(Util::IsEyeMaterial(true, false, ""));
+	CHECK(Util::IsEyeMaterial(false, true, "MaleEyesHumanLightBlue"));
+	CHECK_FALSE(Util::IsEyeMaterial(false, true, "IronHelmet"));
+	CHECK_FALSE(Util::IsEyeMaterial(false, false, "MaleEyesHumanLightBlue"));
+
+	IlluminationCapture capture;
+	auto& part = capture.parts.emplace_back();
+	part.flags = TranslucentSurface(true) | kIlluminationActorPart;
+	part.alphaCutoff = TranslucentOpacity(1.f);
+	REQUIRE(capture.HasTranslucent());
+	part.MakeEye();
+	CHECK_FALSE(capture.HasTranslucent());
+	CHECK(capture.HasCutout());
+	CHECK(part.flags == (kIlluminationEyePart | kIlluminationActorPart));
+	CHECK(part.DirectOwner(true) == 0u);
 }
 
 TEST_CASE("Character placement and ray roles survive single and combined actor publication", "[dx12][runtime-task]")

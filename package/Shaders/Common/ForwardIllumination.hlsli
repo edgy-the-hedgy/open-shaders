@@ -1,10 +1,11 @@
 #ifndef FORWARD_ILLUMINATION_HLSLI
 #define FORWARD_ILLUMINATION_HLSLI
 
-#define FORWARD_RECEIVER_SLOT 28
 #define FORWARD_ILLUMINATION_SLOT 29
-// Native LLF replaces the raster shadow directory in RT Illumination.
+// Native LLF replaces the raster shadow directory and atlas in RT Illumination.
+// Terrain blending rebinds t27 and t28 for every object draw, which would blank a receiver bound there.
 #define FORWARD_OPACITY_SLOT 102
+#define FORWARD_RECEIVER_SLOT 104
 
 #ifndef __cplusplus
 #	include "Common/FrameBuffer.hlsli"
@@ -59,13 +60,17 @@ namespace ForwardIllumination
 	static const float kRingSpacing = 2.0f;
 	static const float kFalloff = 3.0f;
 
-	void AddTap(int2 pixel, float2 invExtent, float offset, float viewDepth, inout float3 light, inout float total)
+	// Game units between the traced and the drawn surface of one eye.
+	static const float kSameSurface = 0.5f;
+
+	/** @brief Adds one traced pixel and returns its distance in depth, or a negative value when it holds no light. */
+	float AddTap(int2 pixel, float2 invExtent, float offset, float viewDepth, inout float3 light, inout float total)
 	{
 		const float depth = Receivers.Load(int4(pixel, RaytracedIllumination::kRadiance, 0)).a +
 		                    Receivers.Load(int4(pixel, RaytracedIllumination::kWater, 0)).z;
 		const float4 bounce = Bounced.Load(int3(pixel, 0));
 		if (depth <= 0 || bounce.r < 0 || !any(Receivers.Load(int4(pixel, RaytracedIllumination::kSurface, 0)).xyz != 0))
-			return;
+			return -1;
 		const float2 clip = (float2(pixel) + 0.5f) * invExtent * float2(2, -2) + float2(-1, 1);
 		const float4 ray = mul(FrameBuffer::CameraProjInverse[0], float4(clip, 0.5f, 1));
 		const float z = depth * abs(normalize(ray.xyz).z);
@@ -74,9 +79,10 @@ namespace ForwardIllumination
 		const float weight = closeness * closeness;
 		light += bounce.rgb * weight;
 		total += weight;
+		return abs(z - viewDepth);
 	}
 
-	/** @brief Indirect light of the opaque surfaces nearest to a main-view pixel. Zero while no traced light is bound. */
+	/** @brief Indirect light traced at a main-view pixel, or that of the nearest opaque surfaces. Zero while no traced light is bound. */
 	float3 Gather(uint2 pixel, float viewDepth)
 	{
 		uint2 extent;
@@ -87,7 +93,9 @@ namespace ForwardIllumination
 		float3 light = 0;
 		float total = 0;
 		const float2 invExtent = rcp(float2(extent));
-		AddTap(int2(pixel), invExtent, 0, viewDepth, light, total);
+		const float separation = AddTap(int2(pixel), invExtent, 0, viewDepth, light, total);
+		[branch] if (separation >= 0 && separation < kSameSurface)
+			return light / max(total, EPSILON_WEIGHT_SUM);
 		[loop] for (uint i = 0; i < kRings * kRingTaps; ++i)
 		{
 			const float offset = kRingSpacing * (i / kRingTaps + 1);

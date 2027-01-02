@@ -173,6 +173,62 @@ void ReportView(uint2 pixel, uint instance, bool moving, SurfaceFrame frame)
 		InterlockedMax(VisibleInstances[view].side, uint(min(rcp(frame.span), 65536.0f)));
 }
 
+/** @brief Offset to a neighbor on the same instance, pointing along the axis. Zero when there is none. */
+float3 InstanceStep(uint2 pixel, int2 axis, uint instance, float3 position)
+{
+	[unroll] for (int side = 1; side >= -1; side -= 2) {
+		const int2 q = int2(pixel) + axis * side;
+		if (all(q >= 0) && all(q < int2(Size)) && PrimaryHit(uint2(q)).x == instance)
+			return (Eye + ViewRay(uint2(q)) * abs(asfloat(PrimaryDepth[q])) - position) * side;
+	}
+	return 0;
+}
+
+/** @brief Finds the surface of an eye, which no raster pass has drawn yet. */
+bool EyeSurface(uint2 pixel, uint3 record, float3 position, out float3 normal)
+{
+	normal = -ViewRay(pixel);
+	const uint index = record.x & ~kPrimaryMoving;
+	if (record.x == kHitNoResource || !(record.x & kPrimaryMoving) || index >= MovingCount)
+		return false;
+	const HitInstance instance = MovingDirectory.Load<HitInstance>(index * sizeof(HitInstance));
+	if (!instance.partCount || !(FindPart(MovingDirectory, instance, MovingCount, record.y).flags & kIlluminationEyePart))
+		return false;
+	const float3 across = InstanceStep(pixel, int2(1, 0), record.x, position);
+	const float3 down = InstanceStep(pixel, int2(0, 1), record.x, position);
+	const float3 face = SafeDirection(cross(SafeDirection(across, 0), SafeDirection(down, 0)), normal);
+	normal = dot(face, normal) < 0 ? -face : face;
+	return true;
+}
+
+/** @brief Gives an eye its own receiver for diffuse light. The socket behind it gets none through the composite. */
+void WriteEye(uint2 pixel, float3 position, float3 normal)
+{
+	static const float kNoReflection = -1.0f;
+	Receivers[uint3(pixel, RaytracedIllumination::kSurface)] = float4(normal, kNoReflection);
+	const uint3 w = uint3(pixel, RaytracedIllumination::kWater);
+	const float4 water = Receivers[w];
+	if (water.w == 0)
+		Receivers[w] = float4(0, RaytracedIllumination::kResolvedOpaque, water.zw);
+	if (PhysicalPlanes)
+		Receivers[uint3(pixel, RaytracedIllumination::kMaterialLighting)] = 0;
+	[branch] if ((Flags & kHitRecordDistances) || PhysicalPlanes) {
+		const uint3 m = uint3(pixel, RaytracedIllumination::kMotion);
+		float4 guide = MotionDepth(position);
+		float4 motion = Receivers[m];
+		if (any(abs(motion.xy) > 1) || !all(isfinite(motion.xy)))
+			motion.xy = guide.xy;
+		guide.w *= RoomShare(motion.xy, guide.xy, float2(Size));
+		motion.z = guide.z - f16tof32(f32tof16(guide.z));
+		if (water.w == 0) {
+			motion.w = 0;
+			Receivers[uint3(pixel, RaytracedIllumination::kWaterMotionDepth)] = 0;
+		}
+		Receivers[m] = motion;
+		Receivers[uint3(pixel, RaytracedIllumination::kSpecularDepthDelta)] = float4(0, guide.z, 0, guide.w);
+	}
+}
+
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -194,6 +250,11 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint3 record = uint3(kHitNoResource, 0, 0);
 	[branch] if (HasPrimaryHits && (radiance || HasNativeMaterials) && (!moving || HasNativeMaterials))
 		record = PrimaryHit(p);
+	float3 eyeNormal;
+	[branch] if (moving && EyeSurface(p, record, position, eyeNormal)) {
+		WriteEye(p, position, eyeNormal);
+		return;
+	}
 	[branch] if (raw.w < 0) {
 		if (radiance && !moving)
 			RememberWithoutSurface(p, record, position, distanceToEye);

@@ -5,6 +5,7 @@
 #include "Globals.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "Utils/EyeMaterial.h"
 #include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.vanilla_fresnel."
@@ -26,11 +27,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 namespace
 {
 	constexpr auto IsEyeDescriptor = static_cast<std::uint32_t>(State::ExtraShaderDescriptors::IsEye);
-
-	bool ContainsEye(std::string_view a_name)
-	{
-		return Util::IContains(a_name, "eye");
-	}
 
 	bool IsEyeTechnique(const RE::BSLightingShader* a_shader)
 	{
@@ -56,13 +52,8 @@ namespace
 		}
 
 		const auto feature = lightingProperty->material->GetFeature();
-		if (feature == RE::BSShaderMaterial::Feature::kEye) {
-			return true;
-		}
-
-		return feature == RE::BSShaderMaterial::Feature::kEnvironmentMap &&
-		       a_pass->geometry &&
-		       ContainsEye(a_pass->geometry->name.c_str());
+		return Util::IsEyeMaterial(feature == RE::BSShaderMaterial::Feature::kEye, feature == RE::BSShaderMaterial::Feature::kEnvironmentMap,
+			a_pass->geometry ? a_pass->geometry->name.c_str() : "");
 	}
 
 	void UpdateEyePermutation(const RE::BSLightingShader* a_shader, const RE::BSRenderPass* a_pass)

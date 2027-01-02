@@ -46,6 +46,8 @@ namespace DX12
 	MATERIAL_FLAG kIlluminationActorPart = 1u << 0;
 	MATERIAL_FLAG kIlluminationPhysicalPart = 1u << 1;
 	MATERIAL_FLAG kIlluminationExtendedPart = 1u << 2;
+	// Eyes are drawn after the composite, so their receiver comes from the traced mesh alone.
+	MATERIAL_FLAG kIlluminationEyePart = 1u << 3;
 	// A non-depth-writing actor part can block light, but cannot own a camera or bounce hit.
 	MATERIAL_FLAG kIlluminationCasterOnly = 1u << 31;
 	MATERIAL_FLAG kIlluminationOpacityScale = 255u;

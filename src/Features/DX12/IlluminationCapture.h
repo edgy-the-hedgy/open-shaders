@@ -78,6 +78,14 @@ namespace DX12
 		std::shared_ptr<const IlluminationPhysical> physical;
 		std::shared_ptr<const IlluminationLayers> layers;
 
+		/** @brief Turns a blended eye into a solid receiver whose see-through texels, such as lashes, are cut out. */
+		void MakeEye()
+		{
+			constexpr uint32_t kHalfOpacity = 128;
+			flags = (flags & ~(kIlluminationTranslucent | kIlluminationGlass)) | kIlluminationEyePart;
+			alphaCutoff = kHalfOpacity;
+		}
+
 		/** @brief Fabric and foliage may receive direct light through the reverse face. */
 		[[nodiscard]] bool ThinSheet() const
 		{

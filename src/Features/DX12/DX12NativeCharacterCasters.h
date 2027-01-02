@@ -32,6 +32,7 @@
 #include "Utils/ActorUtils.h"
 #include "Utils/ContentHash.h"
 #include "Utils/D3D.h"
+#include "Utils/EyeMaterial.h"
 #include "Utils/FileSystem.h"
 #include "Utils/Game.h"
 #include "Utils/Logging.h"
@@ -651,6 +652,16 @@ namespace DX12Native
 
 		using BindCache = std::unordered_map<uintptr_t, BindStreams>;
 
+		static bool IsEyePart(const RE::BSGeometry& geometry, const RE::BSShaderProperty& property)
+		{
+			using Feature = RE::BSShaderMaterial::Feature;
+			const auto* material = property.material;
+			if (!material || material->GetType() != RE::BSShaderMaterial::Type::kLighting)
+				return false;
+			const auto feature = material->GetFeature();
+			return Util::IsEyeMaterial(feature == Feature::kEye, feature == Feature::kEnvironmentMap, geometry.name.c_str());
+		}
+
 		bool CapturePart(RE::BSGeometry* geometry, Snapshot& out, bool mover = false, SkinPartInput* deferred = nullptr,
 			const BindCache* prior = nullptr, uint32_t actorID = 0, unsigned interval = 1u, uint64_t visible = UINT64_MAX)
 		{
@@ -660,6 +671,10 @@ namespace DX12Native
 			auto participation = ClassifyGeometryWithRuntime(*geometry, runtime, false, !mover, UINT32_MAX);
 			if (captureIllumination && participation.rejection != GeometryRejection::Blended)
 				participation = ExtendIlluminationCoverage(*geometry, participation, UINT32_MAX);
+			const bool eye = captureIllumination && !mover && participation.rejection == GeometryRejection::Blended &&
+			                 runtime.skinInstance && IsEyePart(*geometry, *runtime.shaderProperty);
+			if (eye)
+				participation = { true, true, GeometryRejection::None };
 			if (!participation || (!captureIllumination && !mover && (!participation.receiver || !participation.caster)))
 				return false;
 			const auto* property = runtime.shaderProperty.get();
@@ -743,6 +758,8 @@ namespace DX12Native
 				if (!captured.illumination) {
 					captured.illumination = std::make_unique<DX12::IlluminationSource>(DX12::CaptureIlluminationSource(property, desc, runtime.alphaProperty.get(), geometry));
 					captured.materialFrame = attemptedActorFrame;
+					if (eye)
+						captured.illumination->material.MakeEye();
 				}
 			}
 			const auto trianglesFor = [&](uint32_t i) -> std::span<const uint16_t> {
@@ -980,9 +997,9 @@ namespace DX12Native
 				surface = part.skin.illumination->Decode(stream.packedUVs, stream.attributeStride, true);
 			}
 			if (surface) {
-				const auto flags = DX12::kIlluminationActorPart | (part.casterOnly ? DX12::kIlluminationCasterOnly : 0u);
 				for (auto& material : surface->parts)
-					material.flags |= flags;
+					material.flags |= DX12::kIlluminationActorPart |
+					                  (part.casterOnly && !(material.flags & DX12::kIlluminationEyePart) ? DX12::kIlluminationCasterOnly : 0u);
 				if (!out.illumination)
 					out.illumination = std::make_shared<DX12::IlluminationCapture>();
 				out.illumination->Append(std::move(*surface), firstTriangle, firstVertex, uint32_t(out.vertices.size()) - firstVertex);
