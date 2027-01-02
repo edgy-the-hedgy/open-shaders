@@ -1,5 +1,6 @@
 #include "Common/IlluminationHit.hlsli"
 #include "Common/Math.hlsli"
+#include "Common/NativeTraversal.hlsli"
 #include "Common/OctahedralNormal.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/RaytracedIllumination.hlsli"
@@ -25,7 +26,7 @@ cbuffer Pass : register(b1)
 };
 
 RWByteAddressBuffer ReconstructionStats : register(u4);
-static const uint kGlowBit = 1u << 1, kTelemetryBit = 1u << 4;
+static const uint kGlowBit = 1u << 1, kRawCompanionBit = 1u << 2, kTelemetryBit = 1u << 4;
 uint PassIndex() { return PassFlags & 1u; }
 bool GlowEnabled() { return (PassFlags & kGlowBit) != 0; }
 
@@ -76,6 +77,17 @@ static const uint kFreshGI = 16u, kFreshAO = 17u, kFreshReflection = 18u, kRejec
 static const uint kHistoryCandidates = 22u;
 static const uint kOutsideHistory = 25u;
 static const uint kSurfaceRejection = 28u, kGlowConverted = 31u;
+
+void CountSkipped(uint slot, uint amount)
+{
+	[branch] if (PassFlags & kTelemetryBit) {
+		const uint count = WaveActiveSum(amount);
+		if (count && WaveIsFirstLane()) {
+			uint ignored;
+			ReconstructionStats.InterlockedAdd(slot * sizeof(uint), count, ignored);
+		}
+	}
+}
 
 void CountHistory(uint slot, uint signal, float age, float capacity, bool inBounds)
 {
@@ -377,10 +389,10 @@ namespace LightChange
 	}
 
 	/** @brief How fast something crosses a pixel, on top of the camera's own movement. */
-	float Passing(uint2 p, float2 previous)
+	float Passing(uint2 p, float2 previous, float depth)
 	{
 		static const float2 kPassing = float2(0.5f, 2.0f);  // Pixels a frame.
-		const float4 still = mul(PreviousViewProjection, float4(PixelRay(p) * DiffuseDepth(p), 1));
+		const float4 still = mul(PreviousViewProjection, float4(PixelRay(p) * depth, 1));
 		return still.w > 0 ? smoothstep(kPassing.x, kPassing.y, length((still.xy / still.w * float2(0.5f, -0.5f) + 0.5f) * Size - 0.5f - previous)) : 0;
 	}
 
@@ -391,9 +403,10 @@ namespace LightChange
 		static const float kNeighbourShare = 4.0f;  // Weight of the tiles around a tile of age one.
 		const int2 last = TileCount() - 1;
 		const int2 centre = min(tile * kChangeTile + kChangeTile / 2, Size - 1);
-		const float depth = DiffuseDepth(centre);
-		const float expected = depth + Receivers[uint3(centre, RaytracedIllumination::kSpecularDepthDelta)].a;
-		const float2 previous = float2(centre) + Receivers[uint3(centre, RaytracedIllumination::kMotion)].xy * Size;
+		const float4 reprojection = DiffuseReprojection(centre);
+		const float depth = reprojection.z;
+		const float expected = depth + reprojection.w;
+		const float2 previous = float2(centre) + reprojection.xy * Size;
 		if (depth <= 0 || expected <= 0 || !Inside(int2(round(previous))))
 			return (Tile)0;
 		const float2 at = (previous + 0.5f) / kChangeTile;
@@ -454,7 +467,8 @@ namespace LightChange
 	static const float kTileHistory = 64.0f;
 	static const float kCalmBlend = 0.02f;  // Forgetting rare bright rays sooner would make their absence look like a lamp going out.
 	const uint2 p = id.xy, tile = group.xy;
-	const float depth = DiffuseDepth(p);
+	const float4 reprojection = DiffuseReprojection(int2(p));
+	const float depth = reprojection.z;
 	const bool used = (Signals & kHitGI) != 0 && all(p < Size) && LightChange::Raw[p].r >= 0 && depth > 0;
 	const float3 light = used ? LightChange::Raw[p].rgb : 0;
 	const float brightness = dot(light, kLuminance);
@@ -493,13 +507,13 @@ namespace LightChange
 	// A sparse receiver without a current sample can still take history or light from its neighbours.
 	mine.change.w = depth <= 0 ? kEmptyTile : 0;
 	if (all(p < Size)) {
-		const float2 previous = float2(p) + Receivers[uint3(p, RaytracedIllumination::kMotion)].xy * Size;
+		const float2 previous = float2(p) + reprojection.xy * Size;
 		const int2 q = int2(round(previous));
 		const bool moving = RaytracedIllumination::MovingSurface(Receivers[uint3(p, RaytracedIllumination::kWater)]);
 		[branch] if ((History & kHitGI) && used && Inside(q))
 		{
 			const uint2 guide = LightChange::PreviousGuide[q];
-			const float expected = depth + Receivers[uint3(p, RaytracedIllumination::kSpecularDepthDelta)].a;
+			const float expected = depth + reprojection.w;
 			const float3 shading = Receivers[uint3(p, RaytracedIllumination::kSurface)].xyz;
 			if (DiffuseState(LightChange::PreviousState[q]).x >= min(HistoryCapacity(GI), kFreshAge) && expected > 0 && GuideMoves(guide) == moving && GuideDepth(guide) > 0 &&
 				abs(GuideDepth(guide) - expected) <= HistoryWindow(GI, moving, expected) + kHistoryFloor &&
@@ -507,7 +521,7 @@ namespace LightChange
 				mine.change.xyz = float3(brightness, dot(LightChange::PreviousDiffuse[q].rgb, kLuminance), brightness * brightness);
 		}
 		[branch] if (moving)
-			mine.change.w = LightChange::Passing(p, previous);
+			mine.change.w = LightChange::Passing(p, previous, depth);
 	}
 	if (brightness > limit)
 		mine.spread.rgb = light * ((1 - limit / brightness) / Facing(MainDirection(kept.flow), normal));
@@ -588,14 +602,24 @@ namespace Diffuse
 		GroupMemoryBarrierWithGroupSync();
 		if (!(Signals & kHitGI))
 			return;
+		int2 q = 0;
 		if (index < kNeighbourCount) {
-			const int2 q = clamp(int2(pixel / kChangeTile) + int2(index % 3, index / 3) - 1, 0, TileCount() - 1);
-			const int2 middle = min(q * int(kChangeTile) + int(kChangeTile / 2), int2(Size) - 1);
+			q = clamp(int2(pixel / kChangeTile) + int2(index % 3, index / 3) - 1, 0, TileCount() - 1);
 			const float4 tile = Spread[q];
 			GroupSpread[index] = tile;
-			GroupPosition[index] = PixelRay(middle) * DiffuseDepth(middle);
 			if (any(tile.rgb > 0))
 				InterlockedOr(HasSpread, 1u);
+		}
+		GroupMemoryBarrierWithGroupSync();
+		[branch] if (!HasSpread) {
+			if (index == 0)
+				CountSkipped(kSpreadPositionsSkipped, kNeighbourCount);
+			return;
+		}
+		// With any spread, even a black tile can contribute to the normalization.
+		if (index < kNeighbourCount) {
+			const int2 middle = min(q * int(kChangeTile) + int(kChangeTile / 2), int2(Size) - 1);
+			GroupPosition[index] = PixelRay(middle) * DiffuseDepth(middle);
 		}
 		GroupMemoryBarrierWithGroupSync();
 	}
@@ -650,6 +674,8 @@ namespace Diffuse
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)] void AccumulateDiffuse(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
 	const uint2 p = id.xy;
 	[branch] if (EmptyDiffuseTile(Diffuse::Flow, group.xy)) {
+		if (index == 0)
+			CountSkipped(kEmptyDiffuseGroups, 1u);
 		if (all(p < Size))
 			Diffuse::Guide[p] = 0;
 		return;
@@ -680,6 +706,7 @@ namespace Diffuse
 	float2 weights = 0;
 	[branch] if (any(reuse) && expected > 0 && InHistory(previous))
 	{
+		uint skippedStates = 0;
 		const int2 base = int2(floor(previous));
 		const float2 fraction = previous - base;
 		[unroll] for (uint i = 0; i < 4; ++i)
@@ -693,9 +720,13 @@ namespace Diffuse
 			if (there <= 0 || GuideMoves(guide) != moving)
 				continue;
 			const float delta = abs(there - PlaneDepth(normal, ray, float2(q) - previous - JitterDelta, expected));
-			const float2 valid = float2(delta <= window + kHistoryFloor) * float2(dot(GeometricNormal(guide.y), normal) >= agreement);
+			const float2 valid = float2(delta <= window + kHistoryFloor) * float2(dot(GeometricNormal(guide.y), normal) >= agreement) * float2(reuse);
+			[branch] if (!any(valid)) {
+				++skippedStates;
+				continue;
+			}
 			const float4 prior = DiffuseState(Diffuse::PreviousState[q]);
-			const float2 w = share.x * share.y * float2(prior.xy > 0) * valid * float2(reuse);
+			const float2 w = share.x * share.y * float2(prior.xy > 0) * valid;
 			if (!any(w))
 				continue;
 			old += w.xxxy * Diffuse::Previous[q];
@@ -721,9 +752,13 @@ namespace Diffuse
 				const float there = GuideDepth(guide);
 				if (there <= 0 || GuideMoves(guide) != moving)
 					continue;
-				const float2 valid = float2(abs(there - expected) <= 2 * window + kHistoryFloor) * float2(dot(ShadingNormal(guide.y), shading) >= agreement);
+				const float2 valid = float2(abs(there - expected) <= 2 * window + kHistoryFloor) * float2(dot(ShadingNormal(guide.y), shading) >= agreement) * missing;
+				[branch] if (!any(valid)) {
+					++skippedStates;
+					continue;
+				}
 				const float4 prior = DiffuseState(Diffuse::PreviousState[q]);
-				const float2 w = float2(prior.xy > 0) * valid * missing;
+				const float2 w = float2(prior.xy > 0) * valid;
 				if (!any(w))
 					continue;
 				old += w.xxxy * Diffuse::Previous[q];
@@ -731,6 +766,7 @@ namespace Diffuse
 				weights += w;
 			}
 		}
+		CountSkipped(kDiffuseHistoryStateSkips, skippedStates);
 		const float2 accepted = float2(weights > kMinimumWeight) / max(weights, kMinimumWeight);
 		old *= accepted.xxxy;
 		state *= accepted.xyxy;
@@ -749,7 +785,7 @@ namespace Diffuse
 	[branch] if (Signals & kHitGI)
 		change = Diffuse::GroupChange;
 	else if (moving)
-		change.y = LightChange::Passing(p, previous);
+		change.y = LightChange::Passing(p, previous, depth);
 	state.x = lerp(state.x, min(state.x, kChangedAge), change.x);
 	state.xy = lerp(state.xy, min(state.xy, kPassedAge), change.y);
 
@@ -783,7 +819,9 @@ namespace DiffuseBlur
 		{
 			const uint2 used = Signals & uint2(kHitGI, kHitAO);
 			if (any(used == 0)) {
-				const float4 raw = Raw[pixel];
+				float4 raw = 0;
+				[branch] if (PassFlags & kRawCompanionBit)
+					raw = Raw[pixel];
 				light = float4(used.x ? light.rgb : raw.rgb, used.y ? light.a : raw.a);
 			}
 			if (!GI.historyFrames || GI.historyWeight <= 0)
@@ -852,6 +890,7 @@ namespace DiffuseBlur
 		flow = LightFlow(DiffuseBlur::Flow, p);
 	const float facing = Facing(flow, shading);
 	float2 turn = RandomDirection(p, PassIndex());
+	uint rejected = 0;
 	[loop] for (uint i = 0; i < max(taps.x, taps.y); ++i)
 	{
 		const float2 area = (i + 0.5f) / max(float2(taps), 1.0f);
@@ -873,20 +912,26 @@ namespace DiffuseBlur
 			const int2 q = int2(p) + (channel == 0 ? giOffset : aoOffset);
 			if (!Inside(q) || all(q == int2(p)))
 				continue;
+			++rejected;
 			const uint2 other = DiffuseBlur::Guide[q];
 			const float there = GuideDepth(other);
 			if (there <= 0 || GuideMoves(other) != GuideMoves(guide))
 				continue;
 			const float3 otherShading = ShadingNormal(other.y);
 			const float alignment = saturate(dot(otherShading, shading));
-			const float turned = channel == 0 ? facing / Facing(flow, otherShading) : 1;
 			const float2 support = float2(channel == 0, coincident || channel == 1) * float2(alignment >= float2(GI.normalAgreement, AO.normalAgreement));
+			if (!any(support))
+				continue;
+			const float turned = channel == 0 ? facing / Facing(flow, otherShading) : 1;
 			const float2 surface = float2(PlaneWeight(q, there, position, normal, depth, GI), PlaneWeight(q, there, position, normal, depth, AO));
 			const float2 w = support * surface * pow(alignment, kNormalPower) * exp(-kTapFalloff * area) / float2(max(turned, 1), 1);
 			if (!any(w))
 				continue;
 			const float4 otherState = DiffuseState(DiffuseBlur::State[q]);
 			const float2 trust = w * otherState.xy;
+			[branch] if (!any(trust))
+				continue;
+			--rejected;
 			const float4 light = DiffuseBlur::Input[q];
 			if (trust.x > 0)
 				brightest = max(brightest, dot(light.rgb, kLuminance));
@@ -896,6 +941,7 @@ namespace DiffuseBlur
 			total += trust;
 		}
 	}
+	CountSkipped(kDiffuseRejectedTaps, rejected);
 	[branch] if (PassIndex() == 0 && total.x > state.x)
 	{
 		const float mine = dot(centre.rgb, kLuminance);
@@ -1255,8 +1301,11 @@ uint AccumulateReflector(uint2 p, float4 raw, float4 surfaceData)
 	if (occupied && WaveIsFirstLane())
 		InterlockedOr(Reflections::Occupied, occupied);
 	GroupMemoryBarrierWithGroupSync();
-	if (index == 0)
+	if (index == 0) {
+		if (!(Reflections::Occupied & kOccupiedTile))
+			CountSkipped(kEmptyReflectionGroups, 1u);
 		Reflections::Tiles[group.xy] = Reflections::Occupied;
+	}
 }
 
 namespace ReflectionBlur
@@ -1365,6 +1414,7 @@ namespace ReflectionBlur
 	const uint requested = kind == kWaterReflection ? min(kWaterTaps, budget) : budget;
 	const uint taps = compact ? min(requested, kCompactTaps) : requested;
 	float2 turn = compact ? 0 : RandomDirection(p, kLane + PassIndex());
+	uint rejected = 0;
 	[loop] for (uint i = 0; i < taps; ++i)
 	{
 		const float area = compact ? (i < kCompactTaps / 2 ? 0.5f : 1.0f) : (i + 0.5f) / taps;
@@ -1375,6 +1425,7 @@ namespace ReflectionBlur
 		const int2 q = int2(p) + offset;
 		if (all(offset == 0) || !Inside(q))
 			continue;
+		++rejected;
 		const uint2 other = ReflectionBlur::Guide[q];
 		if (ReflectorKind(other.y) != kind || GuideMoves(other) != GuideMoves(guide))
 			continue;
@@ -1391,11 +1442,13 @@ namespace ReflectionBlur
 		                exp(2 * (agreement - 1) / (angle * angle) - kTapFalloff * area - kHitSharpness * hitDistance) * gloss;
 		[branch] if (w == 0)
 			continue;
+		--rejected;
 		sum += w * ReflectionBlur::Input[q];
 		states += w * otherState;
 		square += w * otherState.x * otherState.x;
 		total += w;
 	}
+	CountSkipped(kReflectionRejectedTaps, rejected);
 	if (total <= 0) {
 		ReflectionBlur::Store(p, kind, centre, state, halo);
 		return;

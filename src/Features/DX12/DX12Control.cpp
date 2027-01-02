@@ -329,7 +329,7 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.character_casters", "Character shadow casting"), &direct.characterCasters,
 			T("menu.dx12.illumination.character_casters_tip", "Let the player and NPCs block lamp and sun rays. Turning this off while character hits are on also suppresses contact shadows from moving objects because they share one depth channel."));
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.character_tlas", "Defer standalone character TLAS"), &values.deferActorTLAS,
-			T("menu.dx12.illumination.character_tlas_tip", "Build separate ray tracing structures for the player and NPCs only when the shared moving scene cannot be used. Turn this off to restore eager builds without restarting."));
+			T("menu.dx12.illumination.character_tlas_tip", "Skip separate character structures when a shared scene is expected. A solo actor can build during skinning. Turn this off to restore eager builds without restarting."));
 		ImGui::BeginDisabled(!direct.enabled);
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_glow", "Glowing surfaces light the room"), &direct.glowLamps,
 			T("menu.dx12.illumination.direct_glow_tip", "Bright windows, embers, lava and other glowing meshes cast light and soft shadows. A glowing surface is skipped where the game already placed a lamp beside it."));
@@ -517,6 +517,11 @@ void DX12Control::DrawSettings()
 		ImGui::Text(T("menu.dx12.budget.pressure_stats", "Requested: %u | Applied pressure: %.2f"), budget.requestedStage, budget.appliedPressure);
 		if (ExecutesRaytracedIllumination()) {
 			auto values = GetIlluminationSettings();
+#ifdef TRACY_ENABLE
+			if (Util::CheckboxTip(T("menu.dx12.illumination.detailed_counters", "Detailed Tracy counters"), &values.detailedCounters,
+					T("menu.dx12.illumination.detailed_counters_tip", "Count ray launches, rejected samples and history events. Turn off to keep GPU timings without the extra shader work.")))
+				illumination.store(values, std::memory_order_relaxed);
+#endif
 			const char* views[]{ T("menu.dx12.illumination.material_view_off", "Rendered scene"),
 			T("menu.dx12.illumination.material_view_base", "Base color"),
 			T("menu.dx12.illumination.material_view_metallic", "Metallic"),
@@ -662,7 +667,7 @@ void DX12Control::RegisterUxActions()
 	FEATURE_QUERY("illumination", "Current Raytraced Illumination settings. direct.mode, giMode, aoMode and reflectionMode select 0 Off, 1 Performance or 2 Native reconstruction. direct.enabled and direct.shadows control direct light and shadow casting independently. direct.checkerboard alternates visibility. directBounce selects 0 Current, 1 Additional or 2 Hybrid. secondBounce and reflectionBounce control GI and reflection continuations. direct.windowLight lights interiors with the sky through window glass and replaces the lamps that imitate it, direct.windowStrength (0-4) scales it; both need direct.glowLamps. materialView selects the rendered scene (0) or a physical material diagnostic (1-10).",
 		[](const Feature*, const json&) -> json { return globals::features::dx12Control.GetIlluminationSettings(); });
 	if (ExecutesRaytracedIllumination()) {
-		FEATURE_COMMAND("reconstruction", "Update Raytraced Illumination settings for comparison. Supply a partial settings object using the same fields as the illumination query, including materialView (0-10). directSurvival, giSurvival and reflectionSurvival accept integer percentages 100, 50 or 25. Unspecified fields are preserved.",
+		FEATURE_COMMAND("reconstruction", "Update Raytraced Illumination settings for comparison. Supply a partial settings object using the same fields as the illumination query, including materialView (0-10). Set detailedCounters to false for Tracy timings without shader counters. directSurvival, giSurvival and reflectionSurvival accept integer percentages 100, 50 or 25. Unspecified fields are preserved.",
 			[](Feature*, const json& args) {
 				auto& control = globals::features::dx12Control;
 				if (!control.ExecutesRaytracedIllumination() || !args.is_object())

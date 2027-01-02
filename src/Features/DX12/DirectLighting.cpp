@@ -470,7 +470,6 @@ namespace DX12Native
 				slot.heap->SetName(L"DirectLighting::Descriptors");
 #ifdef TRACY_ENABLE
 				slot.timing.Prepare(backend);
-				slot.traversals.Prepare(device);
 #endif
 			}
 			current->PrepareFilter(device, reconstruct);
@@ -834,7 +833,7 @@ namespace DX12Native
 			constants.rays = BuildViewRays(camera.CameraProjInverse, camera.CameraViewInverse, receiver.width, receiver.height);
 			constants.rays.eye += camera.CameraPosAdjust;
 			uint32_t probes = 0;
-			slot.traversals.Select();
+			slot.traversals.Select(device, receiver.detailedCounters);
 			WriteViews(slot, PackLights(slot, constants, settings, inventory, probes));
 			BuildConstants(slot, constants, settings);
 			constants.canOwnDirect = canOwnDirect && receiver.materialHits;

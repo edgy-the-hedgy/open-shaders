@@ -337,6 +337,7 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 	}
 	// Reading this inside the loop gives some pixels another cluster's lamps where a wave spans two clusters.
 	const uint clusterStart = UseClusters && !coarse && count > extra ? NativePackedClusterStart(Clusters, cluster) : 0;
+	uint packedPair = 0;
 	[loop] for (uint i = 0; i < count; ++i)
 	{
 		uint index = i;
@@ -345,7 +346,7 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 		else if (coarse)
 			index = NextLamp(bins);
 		else if (UseClusters) {
-			index = NativePackedLightAt(Clusters, clusterStart, i - extra);
+			index = NextNativePackedLight(Clusters, clusterStart, i - extra, packedPair);
 			[branch] if (patched && index < LightCount)
 				if (ReplacedLamp(index)) continue;
 		}
@@ -432,21 +433,30 @@ uint ContactMask(ContactReceiver receiver, float3 direction, float reach, bool i
 	const uint requested = kStaticContact | (includeMovers && receiver.nearMover ? kMovingContact : 0u);
 	uint contacts = 0;
 	const float bias = kContactBias + receiver.distance * kContactBiasScale;
+	int2 previous = -1;
+	float signedSurface = 0;
 	[loop] for (uint i = 0; i < kContactSteps; ++i)
 	{
 		const float3 position = receiver.position + direction * (span * (i + receiver.noise) / kContactSteps);
 		const int2 pixel = ProjectReceiver(position);
-		const float signedSurface = ContactDistance(receiver.tile, pixel);
+		[branch] if (any(previous != pixel)) {
+			previous = pixel;
+			signedSurface = ContactDistance(receiver.tile, pixel);
+		}
 		const float surface = abs(signedSurface);
 		const uint kind = signedSurface < 0 ? kMovingContact : kStaticContact;
 		if (surface <= 0 || !(kind & requested) || (kind & contacts))
 			continue;
 		const float depth = length(position) - surface;
-		if (depth > bias && depth < bias + span * kContactThickness &&
-			dot(ViewDirection(pixel) * surface - receiver.position, receiver.normal) > bias) {
-			contacts |= kind;
-			if (contacts == requested || (stopOnStatic && kind == kStaticContact))
-				break;
+		if (depth > bias && depth < bias + span * kContactThickness) {
+			// Steps in the same pixel change depth, but a rejected surface stays behind the receiver.
+			if (dot(ViewDirection(pixel) * surface - receiver.position, receiver.normal) > bias) {
+				contacts |= kind;
+				if (contacts == requested || (stopOnStatic && kind == kStaticContact))
+					break;
+			} else {
+				signedSurface = 0;
+			}
 		}
 	}
 	return contacts;
@@ -461,11 +471,16 @@ bool MoverInContactRange(ReceiverTile tile, int2 pixel, float signedDistance)
 	if (signedDistance < 0)
 		return true;
 	const float reach = ContactLength / max(signedDistance * length(RayColumn.xyz), EPSILON_DIVISION);
+	if (reach < 1)
+		return false;
 	[loop] for (uint i = 0; i < kProbes; ++i)
 	{
 		float2 around;
 		sincos(Math::TAU * i / kProbes, around.y, around.x);
-		if (ContactDistance(tile, pixel + int2(around * reach * (i & 1 ? 1.0f : 0.5f))) < 0)
+		const int2 offset = int2(around * reach * (i & 1 ? 1.0f : 0.5f));
+		if (all(offset == 0))
+			continue;
+		if (ContactDistance(tile, pixel + offset) < 0)
 			return true;
 	}
 	return false;
@@ -490,6 +505,11 @@ struct LampRay
 	bool lit;
 };
 
+float LampEmitterRadius(HitLight light)
+{
+	return light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
+}
+
 LampRay AimAtLamp(HitLight light, float3 origin, ContactReceiver receiver, float2 xi, float choice)
 {
 	LampRay result = (LampRay)0;
@@ -502,7 +522,7 @@ LampRay AimAtLamp(HitLight light, float3 origin, ContactReceiver receiver, float
 		delta += offset;
 	}
 	const float distance = length(delta);
-	const float radius = min(light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y, 0.5f * distance);
+	const float radius = min(LampEmitterRadius(light), 0.5f * distance);
 	const bool panel = light.spot.w == kDirectGlowCone && any(light.spot.xyz != 0);
 	if (panel && dot(delta, light.spot.xyz) >= 0)
 		return result;
@@ -519,21 +539,47 @@ LampRay AimAtLamp(HitLight light, float3 origin, ContactReceiver receiver, float
 	return result;
 }
 
-float3 LampTransmittance(HitLight light, float3 origin, ContactReceiver receiver, float2 xi, float choice, bool useMoving)
+// At one receiver only a zero-radius lamp gives both estimators the same ray for different disk samples.
+struct CachedLamp
 {
+	uint index;
+	float clearance;
+	float3 visibility;
+};
+
+void RememberStaticLamp(inout CachedLamp cached, uint index, HitLight light, float clearance, float3 visibility)
+{
+	if (LampEmitterRadius(light) == 0) {
+		cached.index = index;
+		cached.clearance = clearance;
+		cached.visibility = visibility;
+	}
+}
+
+float3 LampTransmittance(uint index, float3 origin, ContactReceiver receiver, float2 xi, float choice, bool useMoving, inout CachedLamp cached)
+{
+	const HitLight light = Lights[index];
 	const LampRay aim = AimAtLamp(light, origin, receiver, xi, choice);
 	if (!aim.lit)
 		return 0;
+	[branch] if (!useMoving && index == cached.index && aim.clearance == cached.clearance) {
+		CountTraversal(kLampReuse);
+		return cached.visibility;
+	}
 	if (ContactMask(receiver, aim.ray.Direction, aim.ray.TMax - FixtureClearance(aim.clearance), false, true)) {
 		CountTraversal(kContactRejected);
 		return 0;
 	}
-	return LampRayTransmittance(Scene, MovingScene, useMoving, aim.ray, aim.clearance, light.reference, GlassScenes);
+	const float3 visibility = LampRayTransmittance(Scene, MovingScene, useMoving, aim.ray, aim.clearance, light.reference, GlassScenes);
+	if (!useMoving)
+		RememberStaticLamp(cached, index, light, aim.clearance, visibility);
+	return visibility;
 }
 
 /** @brief Share of a lamp's light that would reach a point if moving objects were not in the way. */
-float3 BlockedByMovers(HitLight light, float3 origin, ContactReceiver receiver, float2 xi, float choice)
+float3 BlockedByMovers(uint index, float3 origin, ContactReceiver receiver, float2 xi, float choice, uint preferred, inout CachedLamp cached)
 {
+	const HitLight light = Lights[index];
 	const LampRay aim = AimAtLamp(light, origin, receiver, xi, choice);
 	if (!aim.lit)
 		return 0;
@@ -557,11 +603,15 @@ float3 BlockedByMovers(HitLight light, float3 origin, ContactReceiver receiver, 
 		CountTraversal(kContactRejected);
 		return 0;
 	}
-	return StaticLampTransmittance(Scene, aim.ray, aim.clearance, light.reference, GlassScenes) * (1 - passing);
+	const float3 visibility = StaticLampTransmittance(Scene, aim.ray, aim.clearance, light.reference, GlassScenes);
+	if (cached.index != preferred)
+		RememberStaticLamp(cached, index, light, aim.clearance, visibility);
+	return visibility * (1 - passing);
 }
 
 /** @brief Share of all lamp light that moving objects block. */
-float3 BlockedLampLight(BlockableLamps lamps, float3 total, float3 origin, ContactReceiver receiver, float2 noise, inout uint random)
+float3 BlockedLampLight(BlockableLamps lamps, float3 total, float3 origin, ContactReceiver receiver, float2 noise,
+	inout uint random, uint preferred, inout CachedLamp cached)
 {
 	float weight = lamps.restWeight;
 	[unroll] for (uint i = 0; i < kBlockableLamps; ++i)
@@ -577,7 +627,7 @@ float3 BlockedLampLight(BlockableLamps lamps, float3 total, float3 origin, Conta
 		if (represented <= kNegligibleLampShare * weight)
 			continue;
 		const float2 xi = Random::R2Sequence(float((Stamp % kSequenceLength) * (kBlockableLamps + 1) + j), noise);
-		blocked += BlockedByMovers(Lights[lamp.index], origin, receiver, xi, Random::f1(random)) * lamp.contribution * (represented / lamp.weight);
+		blocked += BlockedByMovers(lamp.index, origin, receiver, xi, Random::f1(random), preferred, cached) * lamp.contribution * (represented / lamp.weight);
 	}
 	return select(total > EPSILON_DIVISION, blocked / max(total, EPSILON_DIVISION), 0.0f);
 }
@@ -594,8 +644,10 @@ float3 LampVisibility(float3 world, float3 origin, ContactReceiver receiver, boo
 	unshadowed = LightMagnitude(lamps.total);
 	if (!lamps.candidates || !any(lamps.total > 0))
 		return 1;
+	CachedLamp cached = (CachedLamp)0;
+	cached.index = kHitNoResource;
 	[branch] if (blockable.count)
-		blocked = BlockedLampLight(blockable, lamps.total, origin, receiver, noise, random);
+		blocked = BlockedLampLight(blockable, lamps.total, origin, receiver, noise, random, lamps.chosen[0].index, cached);
 	const uint rays = min(lamps.candidates, budget);
 	const bool exact = lamps.candidates <= budget;
 	// Summing what arrives keeps the hue of dim light. Subtracting what is blocked would leave a tint once clamped.
@@ -608,7 +660,7 @@ float3 LampVisibility(float3 world, float3 origin, ContactReceiver receiver, boo
 			continue;
 		}
 		const float2 xi = Random::R2Sequence(float((Stamp % kSequenceLength) * budget + i), noise);
-		arriving += LampTransmittance(Lights[lamp.index], origin, receiver, xi, Random::f1(random), useMoving) * lamp.contribution * (exact ? 1.0f : lamps.weight / (lamp.weight * budget));
+		arriving += LampTransmittance(lamp.index, origin, receiver, xi, Random::f1(random), useMoving, cached) * lamp.contribution * (exact ? 1.0f : lamps.weight / (lamp.weight * budget));
 	}
 	return select(lamps.total > EPSILON_DIVISION, min(arriving / max(lamps.total, EPSILON_DIVISION), kMaxLampEstimate), 1.0f);
 }
@@ -692,8 +744,8 @@ void StoreBlocked(uint2 pixel, uint layer, float4 blocked)
 {
 	// Plain rounding would stop a running average short of its target.
 	uint seed = Random::murmur3(uint3(pixel, Stamp * kDirectBlockedLayer + layer));
-	const uint4 bits = uint4(saturate(blocked) * kBlockedLevels + Random::f1(seed));
-	PackedWork[uint3(pixel, layer + kDirectBlockedLayer)] = bits.r | (bits.g << 8) | (bits.b << 16) | (min(bits.a, 255u) << 24);
+	const uint4 bits = min(uint4(saturate(blocked) * kBlockedLevels + Random::f1(seed)), uint(kBlockedLevels));
+	PackedWork[uint3(pixel, layer + kDirectBlockedLayer)] = bits.r | (bits.g << 8) | (bits.b << 16) | (bits.a << 24);
 }
 
 static const uint kProbeRays = kDirectProbeRays;
@@ -831,7 +883,7 @@ float4 ProbeFixture(inout HitLight light, uint lane)
 			light.colorClearance.w = kMaxBurial;
 			last = probe.reference == enclosure ? probe.distance : kNoExit;
 		} else {
-			const float radius = light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
+			const float radius = LampEmitterRadius(light);
 			ray.Origin = light.positionRadius.xyz + DirectionThroughDisk(outward, radius, xi.yx) - outward;
 			last = LastFixtureSurface(light, ray);
 		}
@@ -1101,12 +1153,61 @@ float TemporalWeight(float age, float limit)
 	return min(1 - rcp(limit), accumulated / max(1 - Filter.historyWeight + accumulated, EPSILON_DIVISION));
 }
 
-/** @brief Blends the new rays into the history, which may not stray far from the pixels around it. */
-void AccumulateLight(uint3 id, const int reach, const int spacing, const float response)
+static const uint kClampBorder = 2u;
+static const uint kClampSide = kShadowTileAxis + 2u * kClampBorder;
+static const uint kClampTexels = kClampSide * kClampSide;
+groupshared uint ClampOccupied;
+groupshared float ClampDistance[kClampTexels];
+groupshared float4 ClampValue[kClampTexels];
+groupshared float3 ClampSun[kClampTexels];
+groupshared float4 ClampBlocked[kClampTexels];
+
+void LoadClampTexel(int2 pixel, uint index)
 {
-	if (any(id.xy >= Size))
-		return;
-	float4 guide = Work[uint3(id.xy, GuideCurrent)];
+	const float distance = ReceiverDistance(pixel);
+	ClampDistance[index] = distance;
+	[branch] if (distance != 0) {
+		ClampValue[index] = Work[uint3(pixel, kDirectScratchLayer)];
+		ClampSun[index] = LoadSun(pixel, kDirectScratchLayer);
+		ClampBlocked[index] = LoadBlocked(pixel, kDirectScratchLayer);
+	}
+}
+
+uint LoadClampTile(uint2 pixel, uint lane, out float4 guide)
+{
+	if (!lane)
+		ClampOccupied = 0;
+	guide = 0;
+	if (all(pixel < Size))
+		guide = Work[uint3(pixel, GuideCurrent)];
+	GroupMemoryBarrierWithGroupSync();
+	const bool active = any(guide.zw != 0);
+	const bool occupied = WaveActiveAnyTrue(active);
+	if (occupied && WaveIsFirstLane())
+		InterlockedOr(ClampOccupied, 1u);
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint2 local = pixel % kShadowTileAxis + kClampBorder;
+	const uint centre = local.y * kClampSide + local.x;
+	[branch] if (!ClampOccupied) {
+		if (!lane)
+			CountTraversal(kEmptyDirectTile);
+	} else if (ReuseScreen) {
+		const int2 origin = int2(pixel) - int2(local);
+		[loop] for (uint i = lane; i < kClampTexels; i += kShadowTileAxis * kShadowTileAxis)
+			LoadClampTexel(origin + int2(i % kClampSide, i / kClampSide), i);
+	} else if (active) {
+		LoadClampTexel(int2(pixel), centre);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	return centre;
+}
+
+/** @brief Blends the new rays into the history, which may not stray far from the pixels around it. */
+void AccumulateLight(uint3 id, uint lane, const int reach, const int spacing, const float response)
+{
+	float4 guide;
+	const uint centre = LoadClampTile(id.xy, lane, guide);
 	const float confidence = guide.w;
 	const bool single = Filter.historyFrames == 1;
 	const uint target = single ? kDirectSecondScratch : SignalCurrent;
@@ -1115,16 +1216,16 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 			StoreSignal(id.xy, target, 1, 1, 0);
 		return;
 	}
-	const float4 current = Work[uint3(id.xy, kDirectScratchLayer)];
-	const float signedDistance = ReceiverDistance(id.xy);
+	const float4 current = ClampValue[centre];
+	const float signedDistance = ClampDistance[centre];
 	const float distance = abs(signedDistance);
 	float historyLength;
 	float3 historySun;
 	float4 historyBlocked;
 	float4 history = LoadHistory(ViewDirection(id.xy) * distance, OctahedralNormal::Decode(guide.xy), signedDistance, LampIntensity(id.xy, GuideCurrent), historyLength, historySun, historyBlocked);
 	float4 result = current;
-	float3 sun = LoadSun(id.xy, kDirectScratchLayer);
-	float4 blocked = LoadBlocked(id.xy, kDirectScratchLayer);
+	float3 sun = ClampSun[centre];
+	float4 blocked = ClampBlocked[centre];
 	if (single)
 		StoreSignal(id.xy, SignalCurrent, current, sun, blocked);
 	if (historyLength > 0) {
@@ -1135,23 +1236,23 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 		[unroll] for (int y = -reach; y <= reach; ++y)
 			[unroll] for (int x = -reach; x <= reach; ++x)
 		{
-			const int2 p = int2(id.xy) + int2(x, y) * spacing;
-			if (any(p < 0) || any(p >= int2(Size)))
-				continue;
-			const float neighbour = ReceiverDistance(p);
+			const uint tap = uint(int(centre) + (y * int(kClampSide) + x) * spacing);
+			const float neighbour = ClampDistance[tap];
 			if ((x || y) && (neighbour * guide.z <= 0 || abs(abs(neighbour) - distance) > Filter.depthTolerance * distance + kHistoryToleranceFloor))
 				continue;
-			const float4 value = Work[uint3(p, kDirectScratchLayer)];
-			const float3 colour = LoadSun(p, kDirectScratchLayer);
+			const float4 value = ClampValue[tap];
+			const float3 colour = ClampSun[tap];
 			sunLow = min(sunLow, colour);
 			sunHigh = max(sunHigh, colour);
-			const float4 shade = LoadBlocked(p, kDirectScratchLayer);
+			const float4 shade = ClampBlocked[tap];
 			blockedMean += shade;
 			blockedSquare += shade * shade;
 			mean += value;
 			square += value * value;
 			++count;
 		}
+		const uint diameter = uint(2 * reach + 1);
+		CountTraversal(kDirectTapRejected, diameter * diameter - uint(count));
 		mean /= count;
 		const float4 deviation = sqrt(max(square / count - mean * mean, 0));
 		const float4 clamped = clamp(history, mean - kClampDeviation * deviation, mean + kClampDeviation * deviation);
@@ -1175,14 +1276,13 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 	Work[uint3(id.xy, GuideCurrent)] = guide;
 }
 
-[numthreads(8, 8, 1)] void AccumulateDirectLighting(uint3 id : SV_DispatchThreadID) {
-	AccumulateLight(id, 2, 1, kClampResponse);
+[numthreads(kShadowTileAxis, kShadowTileAxis, 1)] void AccumulateDirectLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+	AccumulateLight(id, lane, int(kClampBorder), 1, kClampResponse);
 }
 
-	/** @brief Covers the same neighbourhood with 9 samples instead of 25. */
-	[numthreads(8, 8, 1)] void AccumulateDirectRecurrent(uint3 id : SV_DispatchThreadID)
-{
-	AccumulateLight(id, 1, 2, kSparseClampResponse);
+/** @brief Covers the same neighbourhood with 9 samples instead of 25. */
+[numthreads(kShadowTileAxis, kShadowTileAxis, 1)] void AccumulateDirectRecurrent(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+	AccumulateLight(id, lane, 1, int(kClampBorder), kSparseClampResponse);
 }
 
 void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool settled)

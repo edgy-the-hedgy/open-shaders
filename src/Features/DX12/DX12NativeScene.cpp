@@ -692,6 +692,7 @@ DX12Native::ShadowTraceControls DX12NativeScene::ShadowControls(bool overdrive) 
 		.materials = illuminationMode && frameIllumination.NeedsMaterials(),
 		.illumination = illuminationMode,
 		.stochastic = fallback && direct.stochastic,
+		.detailedCounters = illuminationMode && frameIllumination.detailedCounters,
 		.emitterRadius = fallback ? direct.lampSize : 0.f,
 		.dominantLight = fallback ? dominantLight : float4{},
 		.shadowTrace = { .quarter = fallback && direct.mode == DX12::ReconstructionMode::Performance },
@@ -837,7 +838,8 @@ void DX12NativeScene::PrepareNativeFrame()
 		if (!characterCasters)
 			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(globals::features::dx12Control.ExecutesRaytracedIllumination());
 		characterCasters->Prepare(*backend, frame, scope,
-			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval, moverGrid.get(), indirect && frameIllumination.deferActorTLAS);
+			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval, moverGrid.get(),
+			indirect ? frameIllumination.direct.CharacterMask() : DX12Native::kMovingGeometry, indirect && frameIllumination.deferActorTLAS);
 	}
 }
 

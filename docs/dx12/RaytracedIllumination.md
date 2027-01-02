@@ -197,9 +197,15 @@ The primary, direct and indirect passes bound moving receivers, solid casters an
 
 The direct pass skips intermediate filter storage for empty sky pixels and publishes neutral visibility at the end. Screen visibility shares full-precision depth between nearby pixels and reads the original texture for contacts outside the tile. The forward volume refreshes the same phases and schedules newly exposed cells separately. In Tracy, `DX12.Direct.VolumeLayers` counts dispatched group layers, including padding. `DX12.Direct.VolumeCells` counts cells scheduled for lighting.
 
+The temporal clamp shares a 12 by 12 neighborhood across 8 by 8 pixels. The two modes retain their 25 and 9 samples. A zero-radius lamp can reuse static visibility at the same receiver when the lamp row and chosen clearance match. Sampling still advances both random streams. Contact marching reuses repeated depth reads and evaluates each step at its own distance. All four moving-shadow channels clamp to the byte range after dithering.
+
+Clustered shading reads two consecutive light indices per packed word and preserves the order of supplemental and replaced lamps. Static glass caches its local box across placements and BLAS compaction. Moving glass with unknown deformation keeps the conservative fallback. While textures are loading, completed glow patches keep their shape order and only unresolved shapes need resampling.
+
 Native diffuse reconstruction shares motion and depth reads for each 8 by 8 group and loads only the four edges around it. Reflection filtering rejects samples with zero weight before loading light. Material gradients reuse triangle data with the original per-pixel barycentrics. The opacity lookup rebuilds after a cache clear, and only its configurable layer changes when opacity controls change.
 
 Native diffuse reconstruction skips tiles with no receivers. A black sample or a skipped checkerboard position still counts as a receiver when it has valid depth. Secondary shading reuses moving triangle data and normal maps while keeping the same texture footprints.
+
+Diffuse reconstruction computes the nine neighboring tile positions only when light spreads into the group. When just one of GI and AO is filtered, the other channel passes through from the raw signal if active and stays zero if disabled. Eye classification and physical shading share the moving instance and part lookup.
 
 Set `direct.checkerboard` for direct visibility and `directBounce` to 0 for Current path, 1 for Additional bounce or 2 for Hybrid. Use `secondBounce` for GI and `reflectionBounce` for reflections. Each of `directSurvival`, `giSurvival` and `reflectionSurvival` accepts 100, 50 or 25.
 
@@ -209,14 +215,21 @@ Compare the same camera and resolution in Dragonsreach and outdoors. Check movin
 
 Tracy reports the following per submission. On-demand builds collect counters while connected. The primary diagnostic overlay takes priority over primary counters because the two share a UAV slot.
 
+In a Tracy build, turn off **Dev → Detailed Tracy counters** or send `{"detailedCounters":false}` to `reconstruction` for timing comparisons. This keeps GPU timestamps and removes shader counting, including the full receiver classification on sparse frames. Turn it back on for ray and reconstruction counts. It defaults to on. Compare timings with the same setting, scene and camera. `CounterReadbackUs` measures CPU readback and plotting time in each pass. Compare both modes to assess additional GPU work.
+
 | Tracy prefix | Counters |
 | --- | --- |
 | `DX12.Primary` | `StaticTraces`, `MovingTraces`, `StaticShadowTraces`, `MovingShadowTraces`, `ReceiverBoundsSkips`, `CasterBoundsSkips` |
 | `DX12.Direct` and `DX12.Illumination` | `Traversals`, `Skipped`, `StaticShadowTraces`, `MovingShadowTraces`, `StaticGlassTraces`, `MovingGlassTraces`, `CasterBoundsSkips`, `StaticGlassSkips`, `MovingGlassSkips`, `ZeroTintSkips` |
 | `DX12.Direct` | `FixtureTraces`, `EnclosureSkips`, `ContactSkips` |
 | `DX12.Illumination` | `StaticHitsTraced`, `MovingHitsTraced`, `ReceiverBoundsSkips` |
+| `DX12.Direct` | `LampVisibilityReuses`, `RejectedTaps`, `EmptyGroups`, `GlowShapesScanned` |
+| `DX12.Illumination` | `DetailedCounters`, `DiffuseRejectedTaps`, `ReflectionRejectedTaps`, `EmptyDiffuseGroups`, `EmptyReflectionGroups`, `SpreadPositionsSkipped`, `DiffuseHistoryStateSkips`, `GlassBoundsInvalidated`, `GlassMeshesScanned` |
+| `DX12.Characters` | `StandaloneBuilds`, `StandaloneRefits`, `StandaloneDeferred`, `StandaloneLateSubmissions`, `ReusedActorGeometry`, `CombinedBuildsAvoided`, `ActorCaptureDisabled` |
 
 `Traversals` counts shader calls to `TraceRay` and `TraceRayInline`, including misses. One logical `SecondaryShadowQueries` request may launch several queries for different masks or intervals. `Skipped` sums early decisions at the instrumented gates. A gate can bypass several operations, so this value alone cannot predict frame time.
+
+Direct temporal tap rejections include screen edges. Diffuse and reflection blur rejections count in-bounds neighbors other than the center that were discarded before reading their light. Empty groups count 8 by 8 accumulation groups. Mesh scans and character scheduling are CPU events and remain available with detailed shader counters off.
 
 ### Settings and status
 
@@ -234,7 +247,9 @@ Baked cutouts retain their triangle silhouettes. Other cutouts use the same mate
 
 Vegetation reuses the mesh BLAS. A separate secondary TLAS is refitted with per-placement transforms sampled from the raster wind and collision inputs. The transform approximates bending between the root and tip. Individual blades and branches may differ from raster animation. Unavailable motion resources fall back to the original scene.
 
-**Defer standalone character TLAS** is enabled by default under **Direct light and shadows**. The combined scene uses the player and NPC geometry directly. A solo actor can need a separate command submission to prepare its own TLAS. Disable the option or send `{"deferActorTLAS":false}` to the `reconstruction` command to restore eager builds without restarting. The RT Shadows mode always builds eagerly.
+**Defer standalone character TLAS** is enabled by default under **Direct light and shadows**. The combined scene uses the player and NPC geometry directly. A predicted solo actor with both ray roles builds on the skinning list. A late change in placement or admission can still require another submission. Disable the option or send `{"deferActorTLAS":false}` to the `reconstruction` command to restore eager builds without restarting. The RT Shadows mode always builds eagerly.
+
+An unchanged actor can reuse the published geometry across frame slots after a fresh pose and material comparison. Pose age belongs to the publication so previous GPU readers keep immutable data. Disabling both character ray roles stops actor capture and skinning while rigid objects and glowing surfaces continue to update. Enabling either role requests a fresh capture.
 
 When a player pose is still being skinned, the renderer can defer early traversal until the first consumer. It never waits for the worker. A reused player pose follows the current transform of the same visual root, including its traversal bounds. Changing perspective or replacing the root invalidates that placement. A rejected capture can retain a previous pose only within the existing four-frame lifetime. Limb motion can still lag when skinning falls behind.
 

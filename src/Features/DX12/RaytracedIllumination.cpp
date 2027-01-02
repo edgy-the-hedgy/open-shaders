@@ -636,7 +636,7 @@ namespace DX12Native
 			list->SetComputeRootShaderResourceView(StaticScene, scene);
 			list->SetComputeRootShaderResourceView(MovingScene, slot.moving ? slot.moving->acceleration->GetGPUVirtualAddress() : scene);
 			slot.telemetry.Prepare(backend);
-			const bool telemetry = slot.telemetry.Start(list);
+			const bool telemetry = slot.telemetry.Start(list, settings.detailedCounters);
 			BindHitData(slot, constants, settings, plan);
 			list->SetComputeRootUnorderedAccessView(TraceCounters, slot.telemetry.counters->GetGPUVirtualAddress());
 			if (telemetry)
@@ -701,7 +701,7 @@ namespace DX12Native
 				IlluminationFilterInputs inputs{
 					targets.receivers->resource.get(), targets.diffuse->resource.get(), targets.specular->resource.get(),
 					targets.distances.get(), constants.frame, targets.scope,
-					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry, constants.sunMode
+					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry, constants.sunMode, plan.active
 				};
 				const auto finished = targets.recurrent.Record(backend, list, inputs, targets.outputs, slot.recurrent);
 				inputs.signals = plan.FallbackOutputs(finished);

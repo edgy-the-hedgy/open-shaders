@@ -198,14 +198,19 @@ float3 InstanceStep(uint2 pixel, int2 axis, uint instance, float3 position)
 }
 
 /** @brief Finds the surface of an eye, which no raster pass has drawn yet. */
-bool EyeSurface(uint2 pixel, uint3 record, float3 position, out float3 normal)
+bool EyeSurface(uint2 pixel, uint3 record, float3 position, out float3 normal, out HitInstance instance, out HitPart part)
 {
+	instance = (HitInstance)0;
+	part = (HitPart)0;
 	normal = -ViewRay(pixel);
 	const uint index = record.x & ~kPrimaryMoving;
 	if (record.x == kHitNoResource || !(record.x & kPrimaryMoving) || index >= MovingCount)
 		return false;
-	const HitInstance instance = MovingDirectory.Load<HitInstance>(index * sizeof(HitInstance));
-	if (!instance.partCount || !(FindPart(MovingDirectory, instance, MovingCount, record.y).flags & kIlluminationEyePart))
+	instance = MovingDirectory.Load<HitInstance>(index * sizeof(HitInstance));
+	if (!instance.partCount)
+		return false;
+	part = FindPart(MovingDirectory, instance, MovingCount, record.y);
+	if (!(part.flags & kIlluminationEyePart))
 		return false;
 	const float3 across = InstanceStep(pixel, int2(1, 0), record.x, position);
 	const float3 down = InstanceStep(pixel, int2(0, 1), record.x, position);
@@ -263,10 +268,14 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint3 record = uint3(kHitNoResource, 0, 0);
 	[branch] if (HasPrimaryHits && (radiance || HasNativeMaterials) && (!moving || HasNativeMaterials))
 		record = PrimaryHit(p);
-	float3 eyeNormal;
-	[branch] if (moving && EyeSurface(p, record, position, eyeNormal)) {
-		WriteEye(p, position, eyeNormal);
-		return;
+	HitInstance movingInstance = (HitInstance)0;
+	HitPart movingPart = (HitPart)0;
+	[branch] if (moving) {
+		float3 eyeNormal;
+		if (EyeSurface(p, record, position, eyeNormal, movingInstance, movingPart)) {
+			WriteEye(p, position, eyeNormal);
+			return;
+		}
 	}
 	[branch] if (raw.w < 0) {
 		if (radiance && !moving)
@@ -311,7 +320,8 @@ void main(uint3 id : SV_DispatchThreadID)
 		if (water.w != 0)
 			diffuse = Receivers[outgoing].rgb;
 		[branch] if (HasNativeMaterials)
-			authored = PrimaryMaterial(p, record, position, normal, moving, distanceToEye, diffuse, raw.z, lobe, sun.w, frame, material, reason);
+			authored = PrimaryMaterial(p, record, position, normal, moving, distanceToEye, diffuse, raw.z, lobe, sun.w,
+				movingInstance, movingPart, frame, material, reason);
 		[branch] if (authored) {
 			normal = material.normal;
 			energy = ResolveEnergy(material, frame.v);

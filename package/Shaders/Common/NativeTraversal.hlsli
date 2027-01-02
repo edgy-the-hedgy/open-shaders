@@ -15,20 +15,25 @@ namespace DX12Native
 	TRAVERSAL_INDEX kReceiverRejected = 8u, kCasterRejected = 9u;
 	TRAVERSAL_INDEX kStaticGlassRejected = 10u, kMovingGlassRejected = 11u;
 	TRAVERSAL_INDEX kContactRejected = 12u, kTintRejected = 13u;
-	TRAVERSAL_INDEX kTraversalCount = 14u, kIndirectTraversalBase = 33u;
+	TRAVERSAL_INDEX kLampReuse = 14u, kDirectTapRejected = 15u, kEmptyDirectTile = 16u;
+	TRAVERSAL_INDEX kTraversalCount = kEmptyDirectTile + 1u, kIndirectTraversalBase = 33u;
+	TRAVERSAL_INDEX kDiffuseRejectedTaps = kIndirectTraversalBase + kTraversalCount;
+	TRAVERSAL_INDEX kReflectionRejectedTaps = kDiffuseRejectedTaps + 1u;
+	TRAVERSAL_INDEX kEmptyDiffuseGroups = kDiffuseRejectedTaps + 2u, kEmptyReflectionGroups = kDiffuseRejectedTaps + 3u;
+	TRAVERSAL_INDEX kSpreadPositionsSkipped = kDiffuseRejectedTaps + 4u, kDiffuseHistoryStateSkips = kDiffuseRejectedTaps + 5u;
 #undef TRAVERSAL_INDEX
 #ifdef __cplusplus
 }
-#else
-void CountTraversal(uint index)
+#elif defined(TRAVERSAL_ENABLED)
+void CountTraversal(uint index, uint amount = 1u)
 {
 	[branch] if (TRAVERSAL_ENABLED) {
 		const uint address = (TRAVERSAL_BASE + index) * 4u;
 		const bool uniformIndex = WaveActiveAllEqual(index);
-		const uint count = WaveActiveCountBits(true);
-		if (!uniformIndex || WaveIsFirstLane()) {
+		const uint count = WaveActiveSum(amount);
+		if (uniformIndex ? WaveIsFirstLane() && count != 0u : amount != 0u) {
 			uint ignored;
-			TRAVERSAL_BUFFER.InterlockedAdd(address, uniformIndex ? count : 1u, ignored);
+			TRAVERSAL_BUFFER.InterlockedAdd(address, uniformIndex ? count : amount, ignored);
 		}
 	}
 }

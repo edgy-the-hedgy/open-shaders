@@ -754,8 +754,6 @@ namespace DX12Native
 			requested.d3d12Device->CreateShaderResourceView(nullptr, &nullGuide, guideHandle);
 			guideHandle.ptr += descriptorStep;
 		}
-		if (illumination)
-			replacement->traversals.Prepare(requested.d3d12Device.get());
 		constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 		constexpr auto cameraBytes = ((sizeof(Constants) + alignment - 1) / alignment) * alignment;
 		replacement->cameraUpload = UploadBuffer(requested.d3d12Device.get(), cameraBytes,
@@ -1313,6 +1311,7 @@ namespace DX12Native
 		}
 		params.useGuides = useGuides;
 		const auto& controls = params.controls;
+		slot->detailedCounters = controls.illumination && controls.detailedCounters;
 		const auto flags = (slot->receiverDepth ? kShareReceiver : 0u) |
 			                   (slot->materialHits && slot->receiverDepth ? kShareMaterial : 0u) |
 		                   (controls.shadowTrace.quarter ? kQuarterShadow : 0u) |
@@ -1330,7 +1329,7 @@ namespace DX12Native
 			slot->diagnosticStride, slot->diagnosticLight, slot->diagnosticGeometryMask, useGuides ? 1u : 0u,
 			controls.softness, controls.emitterRadius, controls.dominantLight,
 			slot->characters ? slot->characters->receivers.Pack() : CasterBounds::Packed{},
-			slot->traversals.Select(!slot->diagnosticStride) ? 1u : 0u
+			slot->traversals.Select(requested.d3d12Device.get(), slot->detailedCounters && !slot->diagnosticStride) ? 1u : 0u
 		};
 		Util::WriteNativeUpload(slot->cameraUpload.get(), &camera, sizeof(camera));
 
@@ -1697,7 +1696,7 @@ namespace DX12Native
 			}
 			const uint32_t source = controls.diagnosticGeometryMask & 0xffu;
 			slot->characters = (source == 0xff || source == 3u || (controls.diagnosticGeometryMask & 0x100u)) &&
-			                           controls.characters && controls.characters->Submitted(frame, scene->scope) ?
+			                           controls.characters && controls.characters->Submitted(scene->scope) ?
 			                       controls.characters :
 			                       nullptr;
 			slot->frame = frame;

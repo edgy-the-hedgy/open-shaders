@@ -23,6 +23,8 @@ namespace DX12Native
 	struct BottomLevel
 	{
 		std::shared_ptr<const DX12::Shape> shape;
+		// Only the acceleration builder populates this cache. All placements use the same BLAS vertices.
+		mutable std::shared_ptr<const CasterBounds> localGlassBounds;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		uint64_t offset = 0;
 	};

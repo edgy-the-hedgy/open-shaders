@@ -45,6 +45,7 @@ namespace DX12Native
 		ID3D12Resource* counters = nullptr;
 		bool telemetry = false;
 		uint32_t bounces = 0;
+		uint32_t activeSignals = kHitSignals;  // Includes raw channels that bypass reconstruction.
 
 		/** @brief The second moment of a surviving contribution grows with the inverse survival probability. */
 		IlluminationFilterConstants Filter(const DX12::NativeFilterSettings& tuning, uint32_t signal) const

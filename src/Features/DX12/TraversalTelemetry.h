@@ -2,6 +2,7 @@
 
 #include "../../../package/Shaders/Common/NativeTraversal.hlsli"
 #include "NativeResourceUpload.h"
+#include "Utils/PerfUtils.h"
 #include "Utils/TracyZones.h"
 
 #include <array>
@@ -48,6 +49,9 @@ namespace DX12Native
 			TracyPlot("DX12.Direct.StaticGlassSkips", int64_t(values[kStaticGlassRejected]));
 			TracyPlot("DX12.Direct.MovingGlassSkips", int64_t(values[kMovingGlassRejected]));
 			TracyPlot("DX12.Direct.ContactSkips", int64_t(values[kContactRejected]));
+			TracyPlot("DX12.Direct.LampVisibilityReuses", int64_t(values[kLampReuse]));
+			TracyPlot("DX12.Direct.RejectedTaps", int64_t(values[kDirectTapRejected]));
+			TracyPlot("DX12.Direct.EmptyGroups", int64_t(values[kEmptyDirectTile]));
 			TracyPlot("DX12.Direct.ZeroTintSkips", int64_t(values[kTintRejected]));
 		}
 	}
@@ -69,7 +73,7 @@ namespace DX12Native
 #endif
 		}
 
-		bool enabled = false;
+		bool enabled = false, unavailable = false;
 		winrt::com_ptr<ID3D12Resource> counters;
 #ifdef TRACY_ENABLE
 		winrt::com_ptr<ID3D12Resource> zero, readback;
@@ -77,9 +81,13 @@ namespace DX12Native
 #endif
 
 		/** @brief Snapshot the profiler state once so the shader and both copies agree. */
-		bool Select(bool available = true)
+		bool Select(ID3D12Device* device, bool available)
 		{
-			enabled = available && counters && Capturing();
+			enabled = available && !unavailable && Capturing();
+			if (enabled && !counters) {
+				Prepare(device);
+				enabled = bool(counters);
+			}
 			return enabled;
 		}
 
@@ -99,6 +107,8 @@ namespace DX12Native
 			} catch (...) {
 				zero = nullptr;
 				readback = nullptr;
+				unavailable = true;
+				logger::warn("DX12 traversal counters unavailable until this submission slot is recreated");
 			}
 #endif
 		}
@@ -144,6 +154,7 @@ namespace DX12Native
 		{
 			if (!pending)
 				return;
+			const auto started = Util::GetQpcTicks();
 			pending = false;
 			const D3D12_RANGE read{ 0, kBytes };
 			void* data = nullptr;
@@ -162,6 +173,11 @@ namespace DX12Native
 			}
 			const D3D12_RANGE none{};
 			readback->Unmap(0, &none);
+			const double elapsed = Util::QpcElapsedUs(started, Util::GetQpcTicks(), Util::GetQpcFrequency());
+			if (primary)
+				TracyPlot("DX12.Primary.CounterReadbackUs", elapsed);
+			else
+				TracyPlot("DX12.Direct.CounterReadbackUs", elapsed);
 		}
 #endif
 	};

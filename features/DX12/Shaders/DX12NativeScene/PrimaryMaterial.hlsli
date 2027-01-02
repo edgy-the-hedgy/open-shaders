@@ -151,7 +151,8 @@ float3 PreviewMaterial(uint mode, PhysicalSurface m, bool moving)
 }
 
 bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal, bool moving, float distanceToEye,
-	float3 rasterBase, float gloss, float3 lobe, float overlay, out SurfaceFrame f, out PhysicalSurface m, out float3 reason)
+	float3 rasterBase, float gloss, float3 lobe, float overlay, HitInstance instance, HitPart part,
+	out SurfaceFrame f, out PhysicalSurface m, out float3 reason)
 {
 	f = (SurfaceFrame)0;
 	m = (PhysicalSurface)0;
@@ -160,19 +161,12 @@ bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal
 	if (record.x == kHitNoResource || ((record.x & kPrimaryMoving) != 0) != moving ||
 		index >= (moving ? MovingCount : StaticCount))
 		return false;
-	const uint address = index * sizeof(HitInstance);
-	HitInstance instance;
-	if (moving)
-		instance = MovingDirectory.Load<HitInstance>(address);
-	else
-		instance = StaticDirectory.Load<HitInstance>(address);
+	if (!moving)
+		instance = StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance));
 	reason = overlay >= kIlluminationDryMask ? float3(1, 1, 0) : 0;
 	if (!(instance.materialKey & kHitHasResponse) || !instance.partCount)
 		return false;
-	HitPart part;
-	if (moving)
-		part = FindPart(MovingDirectory, instance, MovingCount, record.y);
-	else
+	if (!moving)
 		part = FindPart(StaticDirectory, instance, StaticCount, record.y);
 	if ((part.flags & (kIlluminationTranslucent | kIlluminationGlass)) ||
 		(part.physicalOffset == kHitNoResource && part.firstLayer == kHitNoResource && part.responseTexture == kHitNoResource))

@@ -74,9 +74,9 @@ namespace DX12Native
 	/** @brief Frame-local world-space actors and rigid movers. */
 	struct CharacterCasterFrame
 	{
-		uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
+		uint32_t scope = 0, parts = 0, vertices = 0, triangles = 0;
 		uint64_t allocationBytes = 0, readyValue = 0;
-		uint32_t allowedAge = 0, rigidInstances = 0, refits = 0;
+		uint32_t rigidInstances = 0, refits = 0;
 		uint32_t combinedInstances = 0;
 		struct PlayerPose
 		{
@@ -129,16 +129,16 @@ namespace DX12Native
 		[[nodiscard]] bool HasThinSheet() const { return hasThinSheet; }
 
 		/** @brief The combined scene only needs the skinned BLAS, even if its standalone TLAS is stale. */
-		bool PoseSubmitted(uint32_t expectedFrame, uint32_t expectedScope) const
+		bool PoseSubmitted(uint32_t expectedScope) const
 		{
-			return expectedFrame - frame <= allowedAge && scope == expectedScope && readyFence &&
+			return scope == expectedScope && readyFence &&
 			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX;
 		}
 
-		/** @brief Reports whether the published TLAS is valid for this frame and scope. */
-		bool Submitted(uint32_t expectedFrame, uint32_t expectedScope) const
+		/** @brief Checks resource validity after Get has validated the observation age. */
+		bool Submitted(uint32_t expectedScope) const
 		{
-			return acceleration && !standalonePending && PoseSubmitted(expectedFrame, expectedScope);
+			return acceleration && !standalonePending && PoseSubmitted(expectedScope);
 		}
 	};
 
@@ -161,6 +161,7 @@ namespace DX12Native
 		static constexpr uint32_t kMaxActors = 24, kMaxSkinnedMovers = 48, kMaxParts = 512, kMaxVertices = 524288,
 								  kMaxIndices = 1572864, kMaxBones = 16384, kMaxPartitions = 64;
 		static constexpr uint32_t kMaxRefits = 16;
+		static constexpr uint32_t kNpcGroup = 0u, kPlayerGroup = 1u;
 		struct Vertex
 		{
 			std::array<float, 3> position;
@@ -434,7 +435,8 @@ namespace DX12Native
 			size_t slot = 0;
 			uint32_t interval = 0, rejected = 0;
 			bool attempted = false, admitted = false, empty = false, samePose = false, deferStandalone = false;
-			std::shared_ptr<CharacterCasterFrame> result;
+			std::shared_ptr<CharacterCasterFrame> published, result;
+			bool refitStandalone = false;
 			std::string failure;
 		};
 
@@ -1201,6 +1203,39 @@ namespace DX12Native
 
 		const bool captureIllumination;
 
+		bool CurrentActor(uint32_t group, uint32_t frame, uint32_t scope) const
+		{
+			return actorFrames[group] && frame - observedActor[group] <= DX12::kMaximumCharacterPoseAge &&
+			       actorFrames[group]->PoseSubmitted(scope);
+		}
+
+		void ClearActors()
+		{
+			CancelActorWork();
+#ifdef TRACY_ENABLE
+			actorStats = {};
+#endif
+			actorFrames = {};
+			actorMaterials = {};
+			for (auto& streams : actorStreams)
+				streams.clear();
+			for (auto& cache : actorInfluences)
+				cache.Trim(0);
+			attemptedActorFrame = UINT32_MAX;
+			attemptedActorScope = rejectedParts = 0;
+		}
+
+		void SetActorMask(uint32_t requested)
+		{
+			if (actorMask == requested)
+				return;
+			actorMask = requested;
+			combined.reset();
+			++actorRevision;
+			if (!actorMask)
+				ClearActors();
+		}
+
 	public:
 		explicit NativeCharacterCasters(bool illumination = false) : captureIllumination(illumination) {}
 
@@ -1419,7 +1454,6 @@ namespace DX12Native
 		/** @brief Whether this frame has new actor poses still being skinned. */
 		[[nodiscard]] bool PendingMotion(uint32_t frame) const
 		{
-			constexpr uint32_t kNpcGroup = 0u, kPlayerGroup = 1u;
 			if (!pendingActors || pendingActors->frame != frame)
 				return false;
 			const auto ready = pendingActors->readyGroups.load(std::memory_order_acquire);
@@ -1429,7 +1463,7 @@ namespace DX12Native
 				return false;
 			const auto& input = pendingActors->inputs[kPlayerGroup];
 			const auto& previous = actorFrames[kPlayerGroup];
-			return input.admitted && (!previous || !previous->PoseSubmitted(frame, pendingActors->scope) ||
+			return input.admitted && (!CurrentActor(kPlayerGroup, frame, pendingActors->scope) ||
 			                          previous->playerPose.root != input.playerPose.root ||
 			                          previous->playerPose.world != input.playerPose.world);
 		}
@@ -1461,6 +1495,15 @@ namespace DX12Native
 					rejectedParts += input.rejected;
 					failure = std::move(input.failure);
 					if (input.result || (actorFrames[group] && ClearActorPose(captureIllumination, input.empty, input.rejected))) {
+#ifdef TRACY_ENABLE
+						if (input.result) {
+							actorStats.reused += input.result == input.published;
+							actorStats.deferred += !input.samePose && input.deferStandalone;
+							actorStats.refits += input.refitStandalone;
+							actorStats.builds += !input.samePose && !input.deferStandalone && !input.refitStandalone;
+						}
+#endif
+						observedActor[group] = work->frame;
 						actorFrames[group] = std::move(input.result);
 						++actorRevision;
 					}
@@ -1474,16 +1517,14 @@ namespace DX12Native
 		/** @brief Resets mover and actor observations. */
 		void Reset()
 		{
-			CancelActorWork();
+			ClearActors();
 			++moverRevision;
 			refreshedMoverFrame = UINT32_MAX;
 			incompleteSnapshot = false;
 			combined.reset();
 			actorMask = kMovingGeometry;
-			for (auto& actor : actorFrames)
-				actor.reset();
-			attemptedFrame = attemptedActorFrame = UINT32_MAX;
-			attemptedScope = attemptedActorScope = 0;
+			attemptedFrame = UINT32_MAX;
+			attemptedScope = 0;
 			moverFrame = UINT32_MAX;
 			moverScope = 0;
 			movers.clear();
@@ -1491,25 +1532,21 @@ namespace DX12Native
 			moverMeshes.clear();
 			moverReadbacks = {};
 			queuedReadbacks = {};
-			actorMaterials = {};
-			for (auto& streams : actorStreams)
-				streams.clear();
-			for (auto& cache : actorInfluences)
-				cache.Trim(0);
 		}
 		/** @brief Returns the published character caster frame for a frame and scope. */
 		std::shared_ptr<const CharacterCasterFrame> Get(uint32_t frame, uint32_t scope) const
 		{
 			if (incompleteSnapshot)
 				return nullptr;
-			if (combined && combined->Submitted(frame, scope))
+			const auto allowedAge = captureIllumination ? DX12::kMaximumCharacterPoseAge : 0u;
+			if (combined && frame - observedCombined <= allowedAge && combined->Submitted(scope))
 				return combined;
 			// Illumination publishes even a single actor only after checking its root and ray roles.
 			if (captureIllumination || actorMask != kMovingGeometry)
 				return nullptr;
-			for (const auto& actor : actorFrames)
-				if (actor && actor->Submitted(frame, scope))
-					return actor;
+			for (uint32_t group = 0; group < actorFrames.size(); ++group)
+				if (CurrentActor(group, frame, scope) && actorFrames[group]->acceleration && !actorFrames[group]->standalonePending)
+					return actorFrames[group];
 			return nullptr;
 		}
 		/** @brief Lists the glowing rigid objects of a frame with their current placement. */
@@ -1547,11 +1584,12 @@ namespace DX12Native
 					slot->rigidResources.clear();
 					slot->surfaces.clear();
 				}
+			if (!actorMask)
+				return;
 			std::array<bool, kMoverGroups> capture{};
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
-				const auto& actor = actorFrames[group];
-				capture[group] = !(actor && actor->PoseSubmitted(frame, scope) && frame - actor->frame < interval);
+				capture[group] = frame - observedActor[group] >= interval || !CurrentActor(group, frame, scope);
 			}
 			if (!capture[0] && !capture[1])
 				return;
@@ -1569,9 +1607,11 @@ namespace DX12Native
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
 				if (capture[group]) {
-					work->inputs[group].deferStandalone = captureIllumination && deferActorTLAS;
-					CaptureActorInput(backend, group, interval, work->inputs[group]);
-					admitted |= work->inputs[group].admitted;
+					auto& input = work->inputs[group];
+					if (captureIllumination && CurrentActor(group, frame, scope))
+						input.published = actorFrames[group];
+					CaptureActorInput(backend, group, interval, input);
+					admitted |= input.admitted;
 				}
 			}
 			pendingActors = work;
@@ -1580,6 +1620,12 @@ namespace DX12Native
 				work->done.store(true, std::memory_order_release);
 				HarvestActorWork(scope);
 				return;
+			}
+			// Solo actors can build on the skinning list because publication still handles late changes in placement or admission.
+			if (captureIllumination && deferActorTLAS && (!movers.empty() ||
+				NeedsCombinedActors(work->inputs[kNpcGroup].admitted, work->inputs[kPlayerGroup].admitted, actorMask, false))) {
+				for (auto& input : work->inputs)
+					input.deferStandalone = true;
 			}
 			try {
 				if (auto scheduler = DX12::GetTaskScheduler()) {
@@ -1606,10 +1652,11 @@ namespace DX12Native
 
 		/** @brief Captures rigid movers and prepares actor casters for a frame. */
 		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval,
-			const DX12::Grid* placed = nullptr, bool deferActorTLAS = false)
+			const DX12::Grid* placed, uint32_t requestedActorMask, bool deferActorTLAS)
 		{
 			if (!scope)
 				return;
+			SetActorMask(requestedActorMask);
 			RefreshKnownMovers(frame, scope);
 			PrepareActors(backend, frame, scope, npcInterval, playerInterval, deferActorTLAS);
 			if (captureIllumination && placed)
@@ -1622,11 +1669,7 @@ namespace DX12Native
 		{
 			if (!scope)
 				return;
-			if (actorMask != requestedActorMask) {
-				actorMask = requestedActorMask;
-				combined.reset();
-				++actorRevision;
-			}
+			SetActorMask(requestedActorMask);
 			RefreshKnownMovers(frame, scope);
 			HarvestActorWork(scope);
 			if (captureIllumination && !pipeline && Startup::Pending(backend.d3d12Device.get(), Startup::Stage::Skinning)) {
@@ -1645,9 +1688,21 @@ namespace DX12Native
 			attemptedMoverRevision = moverRevision;
 			attemptedActorRevision = actorRevision;
 			TracyPlot("DX12.Characters.PendingPreparation", int64_t(pendingActors != nullptr));
-			TracyPlot("DX12.Characters.NPCPoseAge", actorFrames[0] && actorFrames[0]->PoseSubmitted(frame, scope) ? int64_t(frame - actorFrames[0]->frame) : int64_t(-1));
-			TracyPlot("DX12.Characters.PlayerPoseAge", actorFrames[1] && actorFrames[1]->PoseSubmitted(frame, scope) ? int64_t(frame - actorFrames[1]->frame) : int64_t(-1));
+			TracyPlot("DX12.Characters.NPCPoseAge", CurrentActor(kNpcGroup, frame, scope) ? int64_t(frame - observedActor[kNpcGroup]) : int64_t(-1));
+			TracyPlot("DX12.Characters.PlayerPoseAge", CurrentActor(kPlayerGroup, frame, scope) ? int64_t(frame - observedActor[kPlayerGroup]) : int64_t(-1));
 			PublishMovers(backend, frame, scope, auditMovers);
+#ifdef TRACY_ENABLE
+			if (captureIllumination) {
+				TracyPlot("DX12.Characters.StandaloneBuilds", int64_t(actorStats.builds));
+				TracyPlot("DX12.Characters.StandaloneRefits", int64_t(actorStats.refits));
+				TracyPlot("DX12.Characters.StandaloneDeferred", int64_t(actorStats.deferred));
+				TracyPlot("DX12.Characters.StandaloneLateSubmissions", int64_t(actorStats.late));
+				TracyPlot("DX12.Characters.ReusedActorGeometry", int64_t(actorStats.reused));
+				TracyPlot("DX12.Characters.CombinedBuildsAvoided", int64_t(actorStats.combinedReused));
+				TracyPlot("DX12.Characters.ActorCaptureDisabled", int64_t(!actorMask));
+			}
+			actorStats = {};
+#endif
 			std::erase_if(moverMeshes, [&](const auto& entry) { return frame - entry.second->lastFrame > kMoverRetentionFrames; });
 		}
 
@@ -1860,7 +1915,7 @@ namespace DX12Native
 					if (!selected && (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue))))
 						selected = &slot;
 				}
-				if (!selected) {
+				if (!selected && !input.published) {
 					input.failure = "Character caster frame pool busy";
 					return;
 				}
@@ -1872,7 +1927,7 @@ namespace DX12Native
 					input.failure = "No admitted character parts";
 					return;
 				}
-				input.slot = size_t(selected - slots.data());
+				input.slot = selected ? size_t(selected - slots.data()) : slots.size();
 				input.admitted = true;
 			} catch (const std::exception& e) {
 				Util::StoreFailure(input.failure, e.what());
@@ -1892,7 +1947,7 @@ namespace DX12Native
 						cache.Trim(input.snapshot.parts);
 						input.rejected = input.snapshot.rejected;
 						if (!input.snapshot.vertices.empty() && !input.snapshot.indices.empty())
-							owner->RecordActor(work->backend, work->frame, work->scope, group, input);
+							owner->RecordActor(work->backend, work->scope, group, input);
 						else {
 							input.empty = true;
 							input.failure = "No admitted character parts";
@@ -1934,6 +1989,7 @@ namespace DX12Native
 
 		struct ActorAccelerationInputs
 		{
+			Util::ContentHash::Hash128 bind{}, palette{};
 			D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
 			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottomInput{}, topInput{};
 			uint32_t vertexCount = 0, indexCount = 0, boneCount = 0;
@@ -2011,7 +2067,7 @@ namespace DX12Native
 			}
 		}
 
-		bool PrepareActorFrameResources(ID3D12Device5* device, uint32_t frame, uint32_t scope, ActorInput& input,
+		bool PrepareActorFrameResources(ID3D12Device5* device, uint32_t scope, ActorInput& input,
 			const ActorAccelerationInputs& inputs, const ActorBuildSizing& sizing,
 			std::shared_ptr<CharacterCasterFrame>* selected, std::shared_ptr<CharacterCasterFrame>& next,
 			bool& reuse, bool& refit, bool& reusedUnsubmitted, uint32_t group)
@@ -2045,14 +2101,12 @@ namespace DX12Native
 			}
 
 			const auto limit = captureIllumination ? kMaxRefits - uint32_t((group + input.slot) % kMoverGroups) : kMaxRefits;
-			refit = reuse && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
-			        (*selected)->vertices == snapshot.vertices.size() && (*selected)->topologyIndices == snapshot.indices &&
-			        (*selected)->refits < limit;
+			const bool sameTopology = reuse && (*selected)->topologyIndices == snapshot.indices;
+			refit = sameTopology && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
+			        (*selected)->vertices == snapshot.vertices.size() && (*selected)->refits < limit;
 			reusedUnsubmitted = reuse;
 			next = reuse ? *selected : std::make_shared<CharacterCasterFrame>();
-			next->frame = frame;
 			next->scope = scope;
-			next->allowedAge = DX12::kMaximumCharacterPoseAge;
 			next->playerPose = input.playerPose;
 			next->parts = snapshot.parts;
 			next->vertices = uint32_t(snapshot.vertices.size());
@@ -2065,14 +2119,12 @@ namespace DX12Native
 			next->root = root;
 			next->pipeline = pipeline;
 			next->readyFence = completion;
-			const auto bind = captureIllumination ? Util::ContentHash::HashBytes(snapshot.vertices.data(), snapshot.vertices.size() * sizeof(Vertex)) : Util::ContentHash::Hash128{};
-			const auto palette = captureIllumination ? Util::ContentHash::HashBytes(snapshot.bones.data(), snapshot.bones.size() * sizeof(Bone)) : Util::ContentHash::Hash128{};
-			const bool writeBind = !captureIllumination || !reuse || next->bindIdentity != bind;
-			const bool writePalette = !captureIllumination || !reuse || next->paletteIdentity != palette;
+			const bool writeBind = !captureIllumination || !reuse || next->bindIdentity != inputs.bind;
+			const bool writePalette = !captureIllumination || !reuse || next->paletteIdentity != inputs.palette;
 			if (captureIllumination) {
 				TracyPlot("DX12.Characters.BindUploadBytes", int64_t(writeBind ? snapshot.vertices.size() * sizeof(Vertex) : 0));
-				next->bindIdentity = bind;
-				next->paletteIdentity = palette;
+				next->bindIdentity = inputs.bind;
+				next->paletteIdentity = inputs.palette;
 			}
 			if (!reuse) {
 				next->bind = Table(device, snapshot.vertices, L"NativeLLF::CharacterSkinBind");
@@ -2090,7 +2142,7 @@ namespace DX12Native
 					UpdateTable(next->bind.get(), snapshot.vertices);
 				if (writePalette)
 					UpdateTable(next->palette.get(), snapshot.bones);
-				if (next->topologyIndices != snapshot.indices)
+				if (!sameTopology)
 					UpdateTable(next->indices.get(), snapshot.indices);
 			}
 			D3D12_RAYTRACING_INSTANCE_DESC instance{};
@@ -2103,7 +2155,7 @@ namespace DX12Native
 			if (reuse) {
 				input.samePose = captureIllumination && (input.deferStandalone || !next->standalonePending) &&
 				                 !writeBind && !writePalette && cutout == next->hasCutout &&
-				                 next->topologyIndices == snapshot.indices && next->readyValue && next->readyValue != UINT64_MAX;
+				                 sameTopology && next->readyValue && next->readyValue != UINT64_MAX;
 				if (input.samePose)
 					return true;
 				if (cutout != next->hasCutout)
@@ -2122,7 +2174,7 @@ namespace DX12Native
 		}
 
 		void RecordActorCommands(const std::shared_ptr<CharacterCasterFrame>& next, ActorAccelerationInputs& inputs,
-			bool reuse, bool refit, bool deferStandalone)
+			bool reuse, bool refit, ActorInput& input)
 		{
 			auto* cmd = next->commands.get();
 			if (reuse) {
@@ -2152,9 +2204,11 @@ namespace DX12Native
 			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 			const std::array barriers{ CD3DX12_RESOURCE_BARRIER::UAV(next->bottom.get()), CD3DX12_RESOURCE_BARRIER::UAV(next->scratch.get()) };
 			cmd->ResourceBarrier(UINT(barriers.size()), barriers.data());
-			if (!deferStandalone)
-				RecordStandalone(cmd, *next, refit && !next->standalonePending);
-			next->standalonePending = deferStandalone;
+			if (!input.deferStandalone) {
+				input.refitStandalone = refit && !next->standalonePending;
+				RecordStandalone(cmd, *next, input.refitStandalone);
+			}
+			next->standalonePending = input.deferStandalone;
 			DX::ThrowIfFailed(cmd->Close());
 		}
 
@@ -2174,32 +2228,62 @@ namespace DX12Native
 			cmd->ResourceBarrier(1, &ready);
 		}
 
-		void RecordActor(const NativeActorBackend& backend, uint32_t frame, uint32_t scope, uint32_t group, ActorInput& input)
+		static bool MatchesPublishedActor(const ActorInput& input, const ActorAccelerationInputs& inputs,
+			const std::shared_ptr<const DX12::IlluminationCapture>& material)
+		{
+			const auto& actor = input.published;
+			return actor && (input.deferStandalone || !actor->standalonePending) &&
+			       actor->playerPose.root == input.playerPose.root && actor->playerPose.world == input.playerPose.world &&
+			       actor->vertices == inputs.vertexCount && actor->parts == input.snapshot.parts &&
+			       actor->paletteIdentity == inputs.palette && actor->bindIdentity == inputs.bind &&
+			       !actor->surfaces.empty() && actor->surfaces.front().illumination == material &&
+			       actor->topologyIndices == input.snapshot.indices;
+		}
+
+		void RecordActor(const NativeActorBackend& backend, uint32_t scope, uint32_t group, ActorInput& input)
 		{
 			ZoneScopedN("DX12::Characters::NativePrepare");
-			auto* selected = &actorSlots[group][input.slot];
+			auto& slots = actorSlots[group];
+			auto* selected = input.slot < slots.size() ? &slots[input.slot] : nullptr;
 			auto& snapshot = input.snapshot;
 			bool reusedUnsubmitted = false;
 			try {
+				ActorAccelerationInputs inputs{};
+				BuildActorAccelerationInputs(snapshot, inputs);
+				std::shared_ptr<const DX12::IlluminationCapture> material;
+				if (captureIllumination) {
+					inputs.bind = Util::ContentHash::HashBytes(snapshot.vertices.data(), snapshot.vertices.size() * sizeof(Vertex));
+					inputs.palette = Util::ContentHash::HashBytes(snapshot.bones.data(), snapshot.bones.size() * sizeof(Bone));
+					material = actorMaterials[group].lock();
+					if (!material || !snapshot.illumination || !material->SameMovingSurface(*snapshot.illumination))
+						material = snapshot.illumination;
+					if (MatchesPublishedActor(input, inputs, material)) {
+						input.samePose = true;
+						input.result = input.published;
+						TracyPlot("DX12.Characters.SamePose", int64_t(1));
+						TracyPlot("DX12.Characters.BindUploadBytes", int64_t(0));
+						TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
+						return;
+					}
+				}
+				if (!selected) {
+					input.failure = "Character caster frame pool busy";
+					return;
+				}
 				auto device = backend.d3d12Device.try_as<ID3D12Device5>();
 				if (!device)
 					throw std::runtime_error("DXR device unavailable");
-				ActorAccelerationInputs inputs{};
-				BuildActorAccelerationInputs(snapshot, inputs);
 				auto& sizing = actorSizing[group];
 				PrepareActorBuildSizing(device.get(), sizing, snapshot, inputs);
 				std::shared_ptr<CharacterCasterFrame> next;
 				bool reuse = false, refit = false;
-				if (!PrepareActorFrameResources(device.get(), frame, scope, input, inputs, sizing, selected, next, reuse, refit, reusedUnsubmitted, group))
+				if (!PrepareActorFrameResources(device.get(), scope, input, inputs, sizing, selected, next, reuse, refit, reusedUnsubmitted, group))
 					return;
 				if (captureIllumination) {
-					auto previous = actorMaterials[group].lock();
-					if (!previous || !snapshot.illumination || !previous->SameMovingSurface(*snapshot.illumination))
-						previous = std::move(snapshot.illumination);
-					actorMaterials[group] = previous;
-					next->hasThinSheet = previous && previous->HasThinSheet();
+					actorMaterials[group] = material;
+					next->hasThinSheet = material && material->HasThinSheet();
 					next->surfaces.clear();
-					next->surfaces.push_back({ next->positions, next->indices, inputs.vertexCount, std::move(previous), false, next->bounds });
+					next->surfaces.push_back({ next->positions, next->indices, inputs.vertexCount, std::move(material), false, next->bounds });
 				}
 				if (captureIllumination)
 					TracyPlot("DX12.Characters.SamePose", int64_t(input.samePose));
@@ -2208,7 +2292,7 @@ namespace DX12Native
 					input.failure.clear();
 					return;
 				}
-				RecordActorCommands(next, inputs, reuse, refit, input.deferStandalone);
+				RecordActorCommands(next, inputs, reuse, refit, input);
 				if (captureIllumination)
 					TracyPlot("DX12.Characters.ActorRefit", int64_t(refit));
 				next->readyValue = UINT64_MAX;
@@ -2276,6 +2360,10 @@ namespace DX12Native
 				DX::ThrowIfFailed(backend.commandQueue->Signal(completion.get(), value));
 				actor.readyValue = value;
 				actor.standalonePending = false;
+#ifdef TRACY_ENABLE
+				++actorStats.builds;
+				++actorStats.late;
+#endif
 				return true;
 			} catch (const std::exception& error) {
 				if (actor.readyValue != UINT64_MAX)
@@ -2288,19 +2376,27 @@ namespace DX12Native
 		void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool auditMovers)
 		{
 			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
-			const auto npc = actorMask && actorFrames[0] && actorFrames[0]->PoseSubmitted(frame, scope) ? actorFrames[0] : nullptr;
-			auto player = actorMask && actorFrames[1] && actorFrames[1]->PoseSubmitted(frame, scope) ? actorFrames[1] : nullptr;
+			const auto npc = actorMask && CurrentActor(kNpcGroup, frame, scope) ? actorFrames[kNpcGroup] : nullptr;
+			auto player = actorMask && CurrentActor(kPlayerGroup, frame, scope) ? actorFrames[kPlayerGroup] : nullptr;
 			auto playerTransform = kIdentityPose;
 			if (captureIllumination && player && !PlayerPlacement(player->playerPose, playerTransform)) {
 				player.reset();
 				playerTransform = kIdentityPose;
 			}
 			const bool moved = playerTransform != kIdentityPose;
+			const auto oldestAge = std::max(npc ? frame - observedActor[kNpcGroup] : 0u, player ? frame - observedActor[kPlayerGroup] : 0u);
+			observedCombined = captureIllumination ? frame - oldestAge : frame;
 			incompleteSnapshot = false;
 			bool combineActors = NeedsCombinedActors(bool(npc), bool(player), actorMask, moved);
 			if (!hasMovers && !combineActors) {
 				const auto& solo = npc ? npc : player;
-				if (!solo || !solo->standalonePending || SubmitStandalone(backend, *solo)) {
+				// A retained BLAS may still belong to an earlier combined publication with its original fence value.
+				const auto retained = [&] {
+					return std::ranges::any_of(moverSlots, [&](const auto& slot) {
+						return slot && (slot->actorSource == solo || slot->playerSource == solo);
+					});
+				};
+				if (!solo || !solo->standalonePending || (!retained() && SubmitStandalone(backend, *solo))) {
 					combined = captureIllumination ? solo : nullptr;
 					return;
 				}
@@ -2309,10 +2405,9 @@ namespace DX12Native
 					incompleteSnapshot = true;
 					return;
 				}
-				// If a second command list was unavailable, the ordinary combined path can publish a single BLAS.
 				combineActors = true;
 			}
-			if (captureIllumination && combined && !auditMovers && combined->Submitted(frame, scope) &&
+			if (captureIllumination && combined && !auditMovers && combined->Submitted(scope) &&
 			    combined->actorSource == npc && combined->playerSource == player &&
 			    combined->playerTransform == playerTransform && combined->rigidPoses.size() == movers.size()) {
 				const size_t offset = size_t(bool(npc)) + size_t(bool(player));
@@ -2330,6 +2425,9 @@ namespace DX12Native
 				}
 				if (unchanged) {
 					TracyPlot("DX12.Characters.ReusedMovers", int64_t(1));
+#ifdef TRACY_ENABLE
+					++actorStats.combinedReused;
+#endif
 					return;
 				}
 			}
@@ -2357,9 +2455,7 @@ namespace DX12Native
 				attempted = &*selected;
 				*attempted = next;
 				next->readyValue = 0;
-				next->frame = frame;
 				next->scope = scope;
-				next->allowedAge = captureIllumination ? DX12::kMaximumCharacterPoseAge : 0;
 				next->rigidPoses.clear();
 				next->actorSource = npc;
 				next->playerSource = player;
@@ -2417,8 +2513,6 @@ namespace DX12Native
 						next->surfaces.back().bounds = bounds;
 					}
 					next->IncludeInstance(bounds, instance.InstanceMask);
-					if (captureIllumination)
-						next->allowedAge = std::min(next->allowedAge, actor->allowedAge - (frame - actor->frame));
 				}
 				std::vector<std::pair<std::shared_ptr<RigidMesh>, winrt::com_ptr<ID3D12Resource>>> built;
 				for (const auto& mover : movers) {
@@ -2615,6 +2709,15 @@ namespace DX12Native
 		GraphicsBackend owner;
 		std::array<std::array<std::shared_ptr<CharacterCasterFrame>, 5>, kMoverGroups> actorSlots;
 		std::array<std::shared_ptr<CharacterCasterFrame>, kMoverGroups> actorFrames;
+		// In-flight readers retain the GPU slot, so an identical capture refreshes only the publisher's observation.
+		std::array<uint32_t, kMoverGroups> observedActor{};
+		uint32_t observedCombined = 0;
+#ifdef TRACY_ENABLE
+		struct ActorStats
+		{
+			uint32_t builds = 0, refits = 0, deferred = 0, late = 0, reused = 0, combinedReused = 0;
+		} actorStats;
+#endif
 		std::array<ActorBuildSizing, kMoverGroups> actorSizing{};
 		std::array<BindCache, kMoverGroups> actorStreams;
 		std::array<InfluenceCache, kMoverGroups> actorInfluences{};

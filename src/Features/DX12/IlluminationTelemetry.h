@@ -16,7 +16,7 @@ namespace DX12Native
 	/** @brief Fence-owned ray and reconstruction measurements, read only on submission retirement. */
 	struct IlluminationTelemetry
 	{
-		static constexpr UINT kCounterCount = kIndirectTraversalBase + kTraversalCount;
+		static constexpr UINT kCounterCount = kDiffuseHistoryStateSkips + 1u;
 		static constexpr UINT kCounterBytes = (kCounterCount + 1u) / 2u * sizeof(uint64_t);
 		winrt::com_ptr<ID3D12Resource> counters;
 #ifdef TRACY_ENABLE
@@ -24,7 +24,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> readback, zero;
 		winrt::com_ptr<ID3D12QueryHeap> queries;
 		uint64_t frequency = 0;
-		bool sampling = false;
+		bool sampling = false, detailed = false;
 #endif
 
 		void Prepare(const GraphicsBackend& backend)
@@ -56,21 +56,24 @@ namespace DX12Native
 #endif
 		}
 
-		bool Start([[maybe_unused]] ID3D12GraphicsCommandList* list)
+		bool Start([[maybe_unused]] ID3D12GraphicsCommandList* list, [[maybe_unused]] bool countRays)
 		{
 #ifdef TRACY_ENABLE
 			sampling = readback && TraversalTelemetry::Capturing();
-			if (sampling) {
+			detailed = sampling && countRays;
+			if (detailed) {
 				D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
 				list->ResourceBarrier(1, &barrier);
 				list->CopyBufferRegion(counters.get(), 0, zero.get(), 0, kCounterBytes);
 				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 				list->ResourceBarrier(1, &barrier);
-				list->EndQuery(queries.get(), D3D12_QUERY_TYPE_TIMESTAMP, Begin);
-				return true;
 			}
-#endif
+			if (sampling)
+				list->EndQuery(queries.get(), D3D12_QUERY_TYPE_TIMESTAMP, Begin);
+			return detailed;
+#else
 			return false;
+#endif
 		}
 
 		void AfterMaterials([[maybe_unused]] ID3D12GraphicsCommandList* list) const
@@ -96,6 +99,8 @@ namespace DX12Native
 				return;
 			list->EndQuery(queries.get(), D3D12_QUERY_TYPE_TIMESTAMP, ReconstructionDone);
 			list->ResolveQueryData(queries.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, Count, readback.get(), kCounterBytes);
+			if (!detailed)
+				return;
 			D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			list->ResourceBarrier(1, &barrier);
 			list->CopyBufferRegion(readback.get(), 0, counters.get(), 0, kCounterBytes);
@@ -107,11 +112,13 @@ namespace DX12Native
 		void Collect() const
 		{
 #ifdef TRACY_ENABLE
-			const D3D12_RANGE read{ 0, kCounterBytes + sizeof(uint64_t) * Count };
-			void* data = nullptr;
-			if (!sampling || FAILED(readback->Map(0, &read, &data)))
+			if (!sampling)
 				return;
-			const auto* counts = static_cast<const uint32_t*>(data);
+			const auto started = Util::GetQpcTicks();
+			const D3D12_RANGE read{ detailed ? 0u : kCounterBytes, kCounterBytes + sizeof(uint64_t) * Count };
+			void* data = nullptr;
+			if (FAILED(readback->Map(0, &read, &data)))
+				return;
 			const auto* ticks = reinterpret_cast<const uint64_t*>(static_cast<const std::byte*>(data) + kCounterBytes);
 			const double scale = 1000.0 / double(frequency);
 			if (ticks[Begin] <= ticks[MaterialsDone] && ticks[MaterialsDone] <= ticks[RaysDone] && ticks[RaysDone] <= ticks[ReconstructionDone]) {
@@ -119,7 +126,25 @@ namespace DX12Native
 				TracyPlot("DX12.Illumination.TraceGpuMs", double(ticks[RaysDone] - ticks[MaterialsDone]) * scale);
 				TracyPlot("DX12.Illumination.ReconstructionGpuMs", double(ticks[ReconstructionDone] - ticks[RaysDone]) * scale);
 			}
+			TracyPlot("DX12.Illumination.DetailedCounters", int64_t(detailed));
+			if (detailed)
+				PlotCounters(static_cast<const uint32_t*>(data));
+			const D3D12_RANGE noWrite{};
+			readback->Unmap(0, &noWrite);
+			TracyPlot("DX12.Illumination.CounterReadbackUs", Util::QpcElapsedUs(started, Util::GetQpcTicks(), Util::GetQpcFrequency()));
+#endif
+		}
+
+#ifdef TRACY_ENABLE
+		static void PlotCounters(const uint32_t* counts)
+		{
 			TracyPlot("DX12.Illumination.MissingSurface", int64_t(counts[0]));
+			TracyPlot("DX12.Illumination.DiffuseRejectedTaps", int64_t(counts[kDiffuseRejectedTaps]));
+			TracyPlot("DX12.Illumination.ReflectionRejectedTaps", int64_t(counts[kReflectionRejectedTaps]));
+			TracyPlot("DX12.Illumination.EmptyDiffuseGroups", int64_t(counts[kEmptyDiffuseGroups]));
+			TracyPlot("DX12.Illumination.EmptyReflectionGroups", int64_t(counts[kEmptyReflectionGroups]));
+			TracyPlot("DX12.Illumination.SpreadPositionsSkipped", int64_t(counts[kSpreadPositionsSkipped]));
+			TracyPlot("DX12.Illumination.DiffuseHistoryStateSkips", int64_t(counts[kDiffuseHistoryStateSkips]));
 			PlotTraversals(counts + kIndirectTraversalBase, true);
 			TracyPlot("DX12.Illumination.GIRays", int64_t(counts[1]));
 			TracyPlot("DX12.Illumination.AOOnlyRays", int64_t(counts[2]));
@@ -157,9 +182,7 @@ namespace DX12Native
 			TracyPlot("DX12.GI.RejectedInside", int64_t(counts[28]));
 			TracyPlot("DX12.AO.RejectedInside", int64_t(counts[29]));
 			TracyPlot("DX12.Reflections.RejectedInside", int64_t(counts[30]));
-			const D3D12_RANGE noWrite{};
-			readback->Unmap(0, &noWrite);
-#endif
 		}
+#endif
 	};
 }

@@ -353,8 +353,9 @@ namespace DX12Native
 			CD3DX12_GPU_DESCRIPTOR_HANDLE table(heap->GetGPUDescriptorHandleForHeapStart(), INT(index * steps[0].size() * kViews), descriptorSize);
 			const auto native = inputs.signals & ~constants.performance;
 			TracyPlot("DX12.Illumination.SecondBlur", int64_t(native));
-			constexpr uint32_t kGlow = 1u << 1, kTelemetry = 1u << 4;
+			constexpr uint32_t kGlow = 1u << 1, kRawCompanion = 1u << 2, kTelemetry = 1u << 4;
 			const uint32_t options = (inputs.settings->reflectionEdgeGlow ? kGlow : 0u) |
+			                         ((inputs.activeSignals & kDiffuseSignals & ~inputs.signals) ? kRawCompanion : 0u) |
 			                         (inputs.telemetry ? kTelemetry : 0u);
 			for (const auto& step : steps[index]) {
 				const auto views = table;
