@@ -18,6 +18,7 @@
 #include "IlluminationBins.h"
 #include "IlluminationCapture.h"
 #include "IlluminationDenoise.h"
+#include "IlluminationFeedback.h"
 #include "IlluminationGeometry.h"
 #include "IlluminationLights.h"
 #include "DX12NativeShadowTrace.h"
@@ -81,6 +82,7 @@ namespace DX12Native
 			MaterialPolicy,
 			MaterialCamera,
 			MaterialTargets,
+			VisibleInstances,
 			RootCount
 		};
 
@@ -96,8 +98,9 @@ namespace DX12Native
 			float giStrength, reflectionStrength, giDistance, reflectionDistance;
 			float maxRoughness;
 			uint32_t lightCount, checkerMask, quarterMask;
+			CasterBounds::Packed receivers, staticGlass, movingGlass;
 		};
-		static_assert(sizeof(TraceConstants) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(offsetof(TraceConstants, receivers) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 		static_assert(offsetof(TraceConstants, checkerMask) == 248);
 		constexpr UINT kGeometryStart = kInputCount + kOutputCount + 1;
 		constexpr UINT kMaterialStart = kGeometryStart + kHitGeometrySlots;
@@ -124,6 +127,7 @@ namespace DX12Native
 			uint32_t guideRetry = 0;
 			uint32_t retryDelay = 0;
 			bool resetHistory = false;
+			bool cacheReady = false;
 			bool requestedGuides = false;
 			bool physical = false;
 			bool requestedMaterials = false;
@@ -215,6 +219,7 @@ namespace DX12Native
 			HitUpload upload;
 			IlluminationBins bins;
 			IlluminationTelemetry telemetry;
+			IlluminationFeedback feedback;
 			std::shared_ptr<const CutoutSet> cutouts;
 			LampClearances clearances;
 			std::shared_ptr<void> recurrent, filter;
@@ -272,6 +277,7 @@ namespace DX12Native
 			materialRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 4);
 			materialRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12);
 			params[MaterialTargets].InitAsDescriptorTable(UINT(std::size(materialRanges)), materialRanges);
+			params[VisibleInstances].InitAsUnorderedAccessView(6);
 			const CD3DX12_ROOT_SIGNATURE_DESC signature(RootCount, params);
 			winrt::com_ptr<ID3DBlob> serialized, errors;
 			DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put()));
@@ -298,6 +304,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D11ComputeShader> prepare;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		SharedFence captured, traced;
+		winrt::com_ptr<ID3D11Query> captureMarker;
 		IlluminationAtlas atlas;
 		IlluminationPipeline rayPipeline;
 		winrt::com_ptr<ID3D12PipelineState> materialPipeline;
@@ -323,6 +330,9 @@ namespace DX12Native
 			}
 			rayPipeline = std::move(program.rays);
 			captured.Create(device, raster, "RaytracedIllumination::Captured");
+			constexpr D3D11_QUERY_DESC marker{ D3D11_QUERY_EVENT };
+			DX::ThrowIfFailed(raster->CreateQuery(&marker, captureMarker.put()));
+			Util::SetResourceName(captureMarker.get(), "RaytracedIllumination::CaptureMarker");
 			traced.Create(device, raster, "RaytracedIllumination::Traced");
 		}
 
@@ -332,6 +342,8 @@ namespace DX12Native
 				if (!slot.completion || slot.completion > completed)
 					continue;
 				slot.telemetry.Collect();
+				if (slot.scene)
+					atlas.Observe(slot.scene->illumination.get(), slot.upload, slot.feedback);
 				slot.scene.reset();
 				slot.primary.reset();
 				slot.moving.reset();
@@ -400,9 +412,10 @@ namespace DX12Native
 			const auto scope = scene.scope;
 			// Cache entries age out in twelve frames. Streaming one mesh must not invalidate the entire room.
 			current->resetHistory = current->scope != scope || globals::state->ShouldResetHistory();
-			if (current->resetHistory) {
+			if (!current->cacheReady || current->resetHistory) {
 				const UINT zero[4]{};
 				context->ClearUnorderedAccessViewUint(current->cache->uav, zero);
+				current->cacheReady = true;
 				current->scope = scope;
 			}
 			ID3D11ShaderResourceView* sources[]{ inputs.main, inputs.normalGloss, inputs.reflectance, inputs.receiverDepth,
@@ -447,6 +460,8 @@ namespace DX12Native
 			context->CSSetUnorderedAccessViews(0, UINT(std::size(outputs)), outputs, nullptr);
 			context->CSSetShader(nullptr, nullptr, 0);
 			inputs.visibility->BindCompute(context, frame);
+			// Without the event the fence can signal before the dispatch writes, so DX12 reads the previous frame.
+			context->End(captureMarker.get());
 			DX::ThrowIfFailed(context->Signal(captured.fence11.get(), captured.Next()));
 			context->Flush();
 		}
@@ -520,12 +535,16 @@ namespace DX12Native
 			auto* list = slot.list.get();
 			auto& upload = slot.upload;
 			const bool reflection = (plan.active & kHitReflection) != 0;
-			const bool shade = (settings.TraceGI() && settings.offscreenGI) || (reflection && settings.offscreenReflections);
+			const bool shade = settings.TraceDirectBounce() || (settings.TraceGI() && settings.offscreenGI) || (reflection && settings.offscreenReflections);
 			const bool native = materialPipeline && slot.targets->physical && slot.primary->materialHits;
 			const bool materials = native || shade;
 			const bool hitData = materials || (plan.active && slot.scene->inputs->illuminationCutouts);
 			const bool tracedLamps = globals::features::dx12Control.ReplacesShadowMaps();
 			const bool exterior = globals::game::tes && !globals::game::tes->interiorCell;
+			const uint32_t glass = tracedLamps && settings.TraceSecondaryShadows() && settings.direct.colouredShadows ?
+			                           (slot.scene->inputs->translucent ? kDirectStaticGlass : 0u) |
+			                               (slot.moving && slot.moving->HasTranslucent() ? kDirectMovingGlass : 0u) :
+			                           0u;
 			if (settings.TraceSecondaryShadows() && settings.direct.dominantLight)
 				constants.sunMode = exterior ? kSecondarySunExterior : kSecondarySunInterior;
 			constants.flags = plan.active | (settings.OcclusionFlags() & ~(kHitScreenAO | kHitRayAO)) | (reflection && settings.TraceWater() ? kHitWater : 0) |
@@ -534,15 +553,16 @@ namespace DX12Native
 			                  (settings.TraceSecondaryShadows() ? kHitShadows : 0) |
 			                  (slot.moving ? kHitMoving : 0) |
 			                  (tracedLamps ? kHitTracedLamps : 0) |
-			                  (tracedLamps && settings.TraceSecondaryShadows() && settings.direct.colouredShadows && (slot.scene->inputs->translucent || (slot.moving && slot.moving->HasTranslucent())) ? kHitTranslucent : 0) |
+			                  (glass ? kHitTranslucent : 0) |
 			                  (tracedLamps && settings.direct.glowLamps ? kHitGlowLamps : 0) |
 			                  (tracedLamps && constants.sunMode == kSecondarySunInterior && globals::features::interiorSun.SunNeedsWindow() ? kHitWindowSun : 0) |
 			                  (slot.targets->distances ? kHitRecordDistances : 0);
-			constants.checkerMask = plan.checker;
+			constants.sunMode |= settings.BounceFlags(exterior, tracedLamps) | (glass << kSecondaryGlassShift);
+			constants.checkerMask = plan.checker | (settings.direct.checkerboard ? kHitShadows : 0u);
 			constants.quarterMask = plan.quarter;
-			constants.giStrength = settings.TraceGI() ? settings.giStrength : 0.f;
+			constants.giStrength = settings.TraceGI() ? settings.giStrength : 1.f;
 			constants.reflectionStrength = settings.reflectionStrength;
-			constants.giDistance = settings.TraceGI() ? settings.giDistance : settings.aoRadius;
+			constants.giDistance = settings.TraceDiffuse() ? settings.giDistance : settings.aoRadius;
 			constants.reflectionDistance = settings.reflectionDistance;
 			constants.maxRoughness = settings.maxRoughness;
 			const auto geometry = hitData ? slot.scene->illumination : nullptr;
@@ -603,15 +623,20 @@ namespace DX12Native
 			TraceConstants constants{
 				frame.CameraViewProj, frame.CameraViewProjInverse, frame.CameraPosAdjust,
 				{ view.m[0][3], view.m[1][3], view.m[2][3] }, kSecondarySunOff,
-				slot.moving ? slot.moving->bounds.Pack() : CasterBounds::Packed{},
+				slot.moving ? slot.moving->casters.Pack() : CasterBounds::Packed{},
 				targets.width, targets.height, globals::state->frameCount + 1u, globals::game::graphicsState->GetFrameCount()
 			};
+			if (slot.moving) {
+				constants.receivers = slot.moving->receivers.Pack();
+				constants.movingGlass = slot.moving->glass.Pack();
+			}
+			constants.staticGlass = slot.scene->glassBounds.Pack();
 			const auto scene = slot.secondaryScene;
 			list->SetComputeRootSignature(root.get());
 			list->SetComputeRootShaderResourceView(StaticScene, scene);
 			list->SetComputeRootShaderResourceView(MovingScene, slot.moving ? slot.moving->acceleration->GetGPUVirtualAddress() : scene);
 			slot.telemetry.Prepare(backend);
-			const bool telemetry = slot.telemetry.Start(list);
+			const bool telemetry = slot.telemetry.Start(list, settings.detailedCounters);
 			BindHitData(slot, constants, settings, plan);
 			list->SetComputeRootUnorderedAccessView(TraceCounters, slot.telemetry.counters->GetGPUVirtualAddress());
 			if (telemetry)
@@ -642,8 +667,11 @@ namespace DX12Native
 					transition(targets.cache, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 				};
 				list->ResourceBarrier(UINT(std::size(resolve)), resolve);
+				slot.feedback.Prepare(backend.d3d12Device.get(), list, constants.staticCount, constants.movingCount);
+				list->SetComputeRootUnorderedAccessView(VisibleInstances, slot.feedback.views->GetGPUVirtualAddress());
 				list->SetPipelineState(materialPipeline.get());
 				list->Dispatch(targets.Groups(targets.width), targets.Groups(targets.height), 1);
+				slot.feedback.Finish(list);
 				barriers[0].Transition.StateBefore = barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 			}
 			list->ResourceBarrier(UINT(std::size(barriers)), barriers);
@@ -659,7 +687,7 @@ namespace DX12Native
 			}
 			barriers[0].Transition.StateBefore = barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
 			targets.outputs = { (plan.active & (kHitGI | kHitAO)) ? targets.diffuse->srv : nullptr,
-				(plan.active & kHitReflection) ? targets.specular->srv : nullptr, targets.receivers->srv, settings.TraceGI() };
+				(plan.active & kHitReflection) ? targets.specular->srv : nullptr, targets.receivers->srv, settings.TraceDiffuse() };
 			if (materialPipeline && targets.physical && targets.width >= kOpacitySide && targets.height >= kOpacitySide)
 				targets.outputs.opacity = targets.cache->srv;
 			if (targets.distances) {
@@ -673,7 +701,7 @@ namespace DX12Native
 				IlluminationFilterInputs inputs{
 					targets.receivers->resource.get(), targets.diffuse->resource.get(), targets.specular->resource.get(),
 					targets.distances.get(), constants.frame, targets.scope,
-					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry
+					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry, constants.sunMode, plan.active
 				};
 				const auto finished = targets.recurrent.Record(backend, list, inputs, targets.outputs, slot.recurrent);
 				inputs.signals = plan.FallbackOutputs(finished);
@@ -715,9 +743,10 @@ namespace DX12Native
 
 	void IlluminationOutputs::BindForward() const
 	{
-		static_assert(FORWARD_RECEIVER_SLOT + 1 == FORWARD_ILLUMINATION_SLOT);
-		ID3D11ShaderResourceView* surfaces[]{ forwardGI ? receivers : nullptr, forwardGI ? diffuse : nullptr };
-		globals::d3d::context->PSSetShaderResources(FORWARD_RECEIVER_SLOT, UINT(std::size(surfaces)), surfaces);
+		ID3D11ShaderResourceView* surface = forwardGI ? receivers : nullptr;
+		ID3D11ShaderResourceView* light = forwardGI ? diffuse : nullptr;
+		globals::d3d::context->PSSetShaderResources(FORWARD_RECEIVER_SLOT, 1, &surface);
+		globals::d3d::context->PSSetShaderResources(FORWARD_ILLUMINATION_SLOT, 1, &light);
 		globals::d3d::context->PSSetShaderResources(FORWARD_OPACITY_SLOT, 1, &opacity);
 	}
 

@@ -19,7 +19,7 @@ float3 AmbientCube(float3 n)
 struct PhysicalLamps
 {
 	LampBins bins;
-	uint count, cluster, extra;
+	uint count, clusterStart, extra, packedPair;
 	bool clustered, coarse, patched;
 };
 
@@ -42,7 +42,8 @@ PhysicalLamps GatherSurfaceLights(float3 world)
 			extra = ExtraLampCount();
 		count += extra;
 	}
-	PhysicalLamps result = { bins, count, cluster, extra, clustered, coarse, patched };
+	const uint start = clustered && count > extra ? NativePackedClusterStart(Clusters, cluster) : 0;
+	PhysicalLamps result = { bins, count, start, extra, 0u, clustered, coarse, patched };
 	return result;
 }
 
@@ -54,7 +55,7 @@ uint SurfaceLightIndex(inout PhysicalLamps lamps, uint i)
 		return NextLamp(lamps.bins);
 	if (!lamps.clustered)
 		return i;
-	const uint index = NativePackedLightIndex(Clusters, lamps.cluster, i - lamps.extra);
+	const uint index = NextNativePackedLight(Clusters, lamps.clusterStart, i - lamps.extra, lamps.packedPair);
 	[branch] if (lamps.patched && index < LightCount)
 		if (ReplacedLamp(index))
 			return kHitNoResource;

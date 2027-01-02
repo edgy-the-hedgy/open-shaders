@@ -34,6 +34,26 @@ namespace DX12
 			value = it->get<bool>();
 	}
 
+	/** @brief Dedicated rays add a diffuse sample. Hybrid samples emitter visibility at existing ray hits. */
+	enum class DirectBounceMode : uint32_t
+	{
+		Off,
+		Dedicated,
+		Hybrid
+	};
+
+	/** @brief Only complete, half and quarter sampling are valid survival probabilities. */
+	inline constexpr uint32_t kBounceRates[]{ 100u, 50u, 25u };
+
+	inline void ReadBounceRate(const nlohmann::json& input, const char* key, uint32_t& rate)
+	{
+		if (const auto it = input.find(key); it != input.end() && it->is_number_integer()) {
+			for (auto percent : kBounceRates)
+				if (*it == percent)
+					rate = percent;
+		}
+	}
+
 	/** @brief Sampling pattern on the shared illumination grid. */
 	struct IlluminationSampling
 	{
@@ -102,11 +122,13 @@ namespace DX12
 		static constexpr Util::Range kContactLength{ 1.0f, 24.0f };
 		static constexpr Util::Range kMicroShadows{ 0.0f, 1.0f };
 		static constexpr Util::Range kGlowStrength{ 0.0f, 4.0f };
+		static constexpr Util::Range kWindowStrength{ 0.0f, 4.0f };
 		static constexpr Util::Range kAuthoredFill{ 0.0f, 1.0f };
 
 		bool enabled = true;
 		bool allLampsCastShadows = true;
 		bool shadows = true;
+		bool checkerboard = false;
 		bool dominantLight = true;
 		bool stochastic = true;
 		static constexpr NativeFilterSettings kFilter{ .historyWeight = 0.75f, .normalAgreement = 0.5f, .depthTolerance = 0.02f, .historyFrames = 16 };
@@ -118,11 +140,13 @@ namespace DX12
 		bool contactShadows = true;
 		bool colouredShadows = true;
 		bool glowLamps = true;
+		bool windowLight = true;
 		float samples = 1.0f;
 		float lampSize = 2.0f;
 		float contactLength = 6.0f;
 		float microShadows = 1.0f;
 		float glowStrength = 1.0f;
+		float windowStrength = 1.4f;
 		float sunSoftness = 0.5f;
 		float fixtureClearance = 32.0f;
 		float authoredFill = 0.0f;
@@ -136,8 +160,8 @@ namespace DX12
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
-		DirectLightingSettings, enabled, allLampsCastShadows, shadows, dominantLight, stochastic, mode, filter, samples, lampSize, sunSoftness, fixtureClearance,
-		sizeByReach, characterReceivers, characterCasters, contactShadows, colouredShadows, glowLamps, contactLength, microShadows, glowStrength, authoredFill)
+		DirectLightingSettings, enabled, allLampsCastShadows, shadows, checkerboard, dominantLight, stochastic, mode, filter, samples, lampSize, sunSoftness, fixtureClearance,
+		sizeByReach, characterReceivers, characterCasters, contactShadows, colouredShadows, glowLamps, windowLight, contactLength, microShadows, glowStrength, windowStrength, authoredFill)
 
 	/** @brief Loads valid overrides individually, falling back to defaults for missing or malformed values. */
 	inline void from_json(const nlohmann::json& input, DirectLightingSettings& values)
@@ -156,6 +180,7 @@ namespace DX12
 		toggle("enabled", values.enabled);
 		toggle("allLampsCastShadows", values.allLampsCastShadows);
 		toggle("shadows", values.shadows);
+		toggle("checkerboard", values.checkerboard);
 		toggle("dominantLight", values.dominantLight);
 		toggle("stochastic", values.stochastic);
 		bool smooth = true;
@@ -170,7 +195,9 @@ namespace DX12
 		toggle("contactShadows", values.contactShadows);
 		toggle("colouredShadows", values.colouredShadows);
 		toggle("glowLamps", values.glowLamps);
+		toggle("windowLight", values.windowLight);
 		slider("glowStrength", values.glowStrength, values.kGlowStrength);
+		slider("windowStrength", values.windowStrength, values.kWindowStrength);
 		slider("contactLength", values.contactLength, values.kContactLength);
 		slider("microShadows", values.microShadows, values.kMicroShadows);
 		slider("samples", values.samples, values.kSamples);
@@ -198,10 +225,15 @@ namespace DX12
 
 		static constexpr uint32_t kLastMaterialView = DX12Native::kViewPrimaryMatch;
 		uint32_t materialView = 0;
+		bool detailedCounters = true;
 		bool enableGI = true;
 		bool enableReflections = true;
 		bool waterReflections = true;
 		bool offscreenGI = true;
+		bool secondBounce = true;
+		bool reflectionBounce = false;
+		DirectBounceMode directBounce = DirectBounceMode::Off;
+		uint32_t giSurvival = kBounceRates[0], reflectionSurvival = kBounceRates[0], directSurvival = kBounceRates[0];
 		bool offscreenReflections = true;
 		bool secondaryShadows = true;
 		bool glossyReflectionsOnly = true;
@@ -233,8 +265,43 @@ namespace DX12
 		bool NeedsPrimaryDepth() const { return NeedsMaterials() || (occlusion != AmbientOcclusion::Off && aoStrength > 0) || materialView; }
 		bool TraceSecondaryShadows() const { return secondaryShadows && direct.shadows; }
 		bool TraceGI() const { return enableGI && giStrength > 0; }
+		bool TraceDirectBounce() const { return direct.enabled && direct.shadows && directBounce == DirectBounceMode::Dedicated; }
+		bool TraceDiffuse() const { return TraceGI() || TraceDirectBounce(); }
+		ReconstructionMode DiffuseMode() const { return TraceGI() ? giMode : direct.mode; }
+		const NativeFilterSettings& DiffuseFilter() const { return TraceGI() ? giNative : direct.filter; }
+
+		/** @brief A dedicated bounce without GI can use the regular sparse grid and hole resolve. */
+		IlluminationSampling DiffuseTrace() const
+		{
+			if (TraceGI())
+				return giTrace;
+			const bool half = directSurvival == kBounceRates[1];
+			const bool quarter = directSurvival == kBounceRates[2];
+			return { direct.checkerboard != half, quarter || (direct.checkerboard && half) };
+		}
+		/** @brief Interiors have no ambient light here, so their light needs the second ray to get past its first surface. */
+		bool TraceSecondBounce() const { return TraceGI() && offscreenGI && secondBounce; }
 		bool TraceWater() const { return enableReflections && waterReflections && waterReflectionStrength > 0; }
 		bool TraceAO() const { return occlusion == AmbientOcclusion::RayTraced && aoStrength > 0; }
+
+		/** @brief Encode only active paths. Preserve the existing indoor GI policy. */
+		uint32_t BounceFlags(bool exterior, bool tracedLamps) const
+		{
+			using namespace DX12Native;
+			const auto pack = [](uint32_t rate, uint32_t shift) {
+				for (uint32_t i = 0; i < std::size(kBounceRates); ++i)
+					if (rate == kBounceRates[i])
+						return (i + 1u) << shift;
+				return 1u << shift;
+			};
+			const bool mirror = enableReflections && (reflectionStrength > 0 || TraceWater()) && offscreenReflections;
+			const bool hybrid = direct.enabled && directBounce == DirectBounceMode::Hybrid && TraceSecondaryShadows() && ((TraceGI() && offscreenGI) || mirror);
+			const bool dedicated = TraceDirectBounce();
+			return (!exterior && tracedLamps && TraceSecondBounce() ? pack(giSurvival, kBounceGIShift) : 0u) |
+			       (mirror && reflectionBounce ? pack(reflectionSurvival, kBounceReflectionShift) : 0u) |
+			       (dedicated ? kDirectBounce | (TraceGI() ? 0u : kDirectOnly) : 0u) |
+			       (dedicated || hybrid ? pack(directSurvival, kBounceDirectShift) : 0u);
+		}
 
 		/** @brief Round to hundredths without changing the default when it passes through JSON. */
 		void QuantizeWaterStrength()
@@ -270,11 +337,22 @@ namespace DX12
 			lighting.mode = old.direct.mode;
 			lighting.filter = old.direct.filter;
 			lighting.samples = old.direct.samples;
+			lighting.checkerboard = old.direct.checkerboard;
 			uint32_t mask = lighting != old.direct ? kHitGI | kHitReflection : 0u;
 			if (direct.characterReceivers != old.direct.characterReceivers)
 				mask |= kHitAO;
+			if (directBounce != old.directBounce || directSurvival != old.directSurvival) {
+				if (directBounce == DirectBounceMode::Hybrid || old.directBounce == DirectBounceMode::Hybrid)
+					mask |= kHitGI | kHitReflection;
+				else if (TraceDirectBounce() || old.TraceDirectBounce())
+					mask |= kHitGI;
+			}
+			if (TraceDirectBounce() && (direct.checkerboard != old.direct.checkerboard ||
+				(!TraceGI() && (direct.mode != old.direct.mode || direct.filter != old.direct.filter))))
+				mask |= kHitGI;
 			if (TraceGI() != old.TraceGI() || giMode != old.giMode || giTrace != old.giTrace || giNative != old.giNative || giStrength != old.giStrength ||
-				giDistance != old.giDistance || offscreenGI != old.offscreenGI || secondaryShadows != old.secondaryShadows)
+				giDistance != old.giDistance || offscreenGI != old.offscreenGI || secondBounce != old.secondBounce || giSurvival != old.giSurvival ||
+				secondaryShadows != old.secondaryShadows)
 				mask |= kHitGI;
 			if (occlusion != old.occlusion || aoMode != old.aoMode || aoTrace != old.aoTrace || aoNative != old.aoNative ||
 				aoRadius != old.aoRadius || aoStrength != old.aoStrength)
@@ -283,7 +361,8 @@ namespace DX12
 				glossyReflectionsOnly != old.glossyReflectionsOnly || reflectionEdgeGlow != old.reflectionEdgeGlow ||
 				reflectionNative != old.reflectionNative || reflectionStrength != old.reflectionStrength ||
 				reflectionDistance != old.reflectionDistance ||
-				offscreenReflections != old.offscreenReflections || secondaryShadows != old.secondaryShadows ||
+				offscreenReflections != old.offscreenReflections || reflectionBounce != old.reflectionBounce || reflectionSurvival != old.reflectionSurvival ||
+				secondaryShadows != old.secondaryShadows ||
 				maxRoughness != old.maxRoughness || reflectionGlossiness != old.reflectionGlossiness ||
 				waterReflections != old.waterReflections || waterReflectionStrength != old.waterReflectionStrength)
 				mask |= kHitReflection;
@@ -304,8 +383,9 @@ namespace DX12
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
-		IlluminationSettings, materialView, enableGI, enableReflections, waterReflections, offscreenGI, offscreenReflections,
-		secondaryShadows, glossyReflectionsOnly, reflectionEdgeGlow, giStrength, reflectionStrength, giDistance, reflectionDistance,
+		IlluminationSettings, materialView, detailedCounters, enableGI, enableReflections, waterReflections, offscreenGI, secondBounce, offscreenReflections,
+		secondaryShadows, reflectionBounce, directBounce, giSurvival, reflectionSurvival, directSurvival, glossyReflectionsOnly, reflectionEdgeGlow,
+		giStrength, reflectionStrength, giDistance, reflectionDistance,
 		maxRoughness, giTrace, reflectionTrace, giMode, aoMode, reflectionMode,
 		occlusion, aoRadius, aoStrength, waterReflectionStrength, reflectionGlossiness, aoTrace, giNative, reflectionNative, aoNative, direct)
 
@@ -368,12 +448,21 @@ namespace DX12
 		slider("waterReflectionStrength", values.waterReflectionStrength, values.kRoughness);
 		slider("reflectionGlossiness", values.reflectionGlossiness, values.kRoughness);
 		values.QuantizeWaterStrength();
+		ReadTraceToggle(input, "detailedCounters", values.detailedCounters);
 		ReadTraceToggle(input, "enableGI", values.enableGI);
 		ReadTraceToggle(input, "enableReflections", values.enableReflections);
 		ReadTraceToggle(input, "glossyReflectionsOnly", values.glossyReflectionsOnly);
 		ReadTraceToggle(input, "reflectionEdgeGlow", values.reflectionEdgeGlow);
 		ReadTraceToggle(input, "waterReflections", values.waterReflections);
 		ReadTraceToggle(input, "offscreenGI", values.offscreenGI);
+		ReadTraceToggle(input, "secondBounce", values.secondBounce);
+		ReadTraceToggle(input, "reflectionBounce", values.reflectionBounce);
+		if (const auto mode = input.find("directBounce"); mode != input.end() && mode->is_number_integer() &&
+			*mode >= 0 && *mode <= uint32_t(DirectBounceMode::Hybrid))
+			values.directBounce = mode->get<DirectBounceMode>();
+		ReadBounceRate(input, "giSurvival", values.giSurvival);
+		ReadBounceRate(input, "reflectionSurvival", values.reflectionSurvival);
+		ReadBounceRate(input, "directSurvival", values.directSurvival);
 		ReadTraceToggle(input, "offscreenReflections", values.offscreenReflections);
 		ReadTraceToggle(input, "secondaryShadows", values.secondaryShadows);
 		slider("giStrength", values.giStrength, values.kStrength);
@@ -405,8 +494,8 @@ namespace DX12
 				if (options.checkerboard)
 					checker |= signal;
 			};
-			if (settings.TraceGI())
-				add(kHitGI, settings.giTrace, settings.giMode);
+			if (settings.TraceDiffuse())
+				add(kHitGI, settings.DiffuseTrace(), settings.DiffuseMode());
 			if (settings.TraceAO())
 				add(kHitAO, settings.aoTrace, settings.aoMode);
 			if (settings.enableReflections && (settings.reflectionStrength > 0 || settings.TraceWater()))

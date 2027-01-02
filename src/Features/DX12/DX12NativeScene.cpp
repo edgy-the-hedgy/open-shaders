@@ -692,6 +692,7 @@ DX12Native::ShadowTraceControls DX12NativeScene::ShadowControls(bool overdrive) 
 		.materials = illuminationMode && frameIllumination.NeedsMaterials(),
 		.illumination = illuminationMode,
 		.stochastic = fallback && direct.stochastic,
+		.detailedCounters = illuminationMode && frameIllumination.detailedCounters,
 		.emitterRadius = fallback ? direct.lampSize : 0.f,
 		.dominantLight = fallback ? dominantLight : float4{},
 		.shadowTrace = { .quarter = fallback && direct.mode == DX12::ReconstructionMode::Performance },
@@ -932,9 +933,9 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	const bool illuminationMode = globals::features::dx12Control.ExecutesRaytracedIllumination();
 	if (illuminationMode && (rejectedCameraFrame == frame || !observation || !viewportWidth || !viewportHeight))
 		return;
-	// A speculative traversal would lock the old pose before this frame's moving player can be published.
+	// A speculative traversal would lock the old pose before this frame's moving actors can be published.
 	if (illuminationMode && !finalConsumer && frameIllumination.direct.characterReceivers &&
-		characterCasters && !runtime->shadows.HasOffer(frame) && characterCasters->PendingPlayerMotion(frame))
+		characterCasters && !runtime->shadows.HasOffer(frame) && characterCasters->PendingMotion(frame))
 		return;
 	if (finalConsumer && characterCasters)
 		characterCasters->HarvestActorWork(shadowLightScope.load(std::memory_order_acquire));
@@ -1411,7 +1412,8 @@ json DX12NativeScene::GetStatus() const
 		{ "shadowMapDrawsSkipped", replacement.Skipped() }, { "shadowMapDrawsExecuted", replacement.Drawn() },
 		{ "lastShadowMapDrawFrame", replacement.LastDrawnFrame() } };
 	if (const auto lamps = glowingSurfaces.Get())
-		status["directLighting"].update({ { "glowingSurfaces", lamps->size() }, { "movingGlowingSurfaces", std::ranges::count(*lamps, true, &DX12Native::GlowEmitter::moving) } });
+		status["directLighting"].update({ { "glowingSurfaces", lamps->size() }, { "movingGlowingSurfaces", std::ranges::count(*lamps, true, &DX12Native::GlowEmitter::moving) },
+			{ "skyWindows", std::ranges::count_if(*lamps, [](const auto& lamp) { return lamp.window && lamp.region != 0; }) } });
 	status["trace"] = { { "lastOutcome", magic_enum::enum_name(runtime->shadows.LastOutcome()) }, { "lights", runtime->shadows.LastLightCount() },
 		{ "producedVisibilitySlices", runtime->shadows.LastLightCount() },
 		{ "preset", "Raw" } };

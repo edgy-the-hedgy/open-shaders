@@ -46,6 +46,7 @@ namespace DX12Native
 	DIRECT_UINT kDirectScreenSlices = 2u;
 	DIRECT_FLOAT kDirectTintTag = 1.0f;
 	DIRECT_UINT kDeferredFixture = 0xffffffffu;
+	DIRECT_UINT kDirectProbeRays = 64u;
 	DIRECT_FLOAT kDirectProbeReach = 1024.0f;
 
 	DIRECT_UINT kDirectScratchLayer = 0u;
@@ -73,7 +74,8 @@ namespace DX12Native
 	DIRECT_UINT kDirectLampLayer = kDirectBlockedLayer * 2u;
 	DIRECT_UINT kDirectPackedLayers = kDirectLampLayer + 2u;
 	DIRECT_UINT kDirectMaxSamples = 4u;
-	DIRECT_UINT kDirectVolumeGroups = 12u;
+	DIRECT_UINT kDirectVolumeGroupSide = 4u;
+	DIRECT_UINT kDirectVolumeGroups = kDirectVolumeSide / (2u * kDirectVolumeGroupSide);
 	DIRECT_UINT kDirectVolumePhases = 8u;
 #undef DIRECT_UINT
 #undef DIRECT_FLOAT

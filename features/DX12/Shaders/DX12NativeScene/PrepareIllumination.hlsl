@@ -70,6 +70,21 @@ void CaptureLighting(uint column)
 		RadianceCache[uint3(column, kIlluminationCacheSide, channel)] = asuint(value[channel]);
 }
 
+void CaptureOpacity()
+{
+	const uint4 controls = uint4(SharedData::extendedTranslucencySettings.MaterialModel,
+		asuint(SharedData::extendedTranslucencySettings.Reduction),
+		asuint(SharedData::extendedTranslucencySettings.Softness),
+		asuint(SharedData::extendedTranslucencySettings.Strength));
+	bool changed = false;
+	[unroll] for (uint i = 0; i < kOpacityFields; ++i) {
+		RadianceCache[RaytracedIllumination::OpacityControl(kOpacityRequested + i)] = controls[i];
+		changed = changed || controls[i] != RadianceCache[RaytracedIllumination::OpacityControl(kOpacityCommitted + i)];
+	}
+	const uint ready = RadianceCache[RaytracedIllumination::OpacityControl(kOpacityReady)];
+	RadianceCache[RaytracedIllumination::OpacityControl(kOpacityDirtyLayers)] = ready ? uint(changed) : kIlluminationCacheLayers;
+}
+
 void RememberRadiance(float3 world, float3 radiance, float3 normal)
 {
 	const uint key = RaytracedIllumination::CacheKey(world);
@@ -79,20 +94,9 @@ void RememberRadiance(float3 world, float3 radiance, float3 normal)
 	InterlockedExchange(RadianceCache[uint3(cell, 0)], stamp, previous);
 	if (previous == stamp)
 		return;
-	static const float kCacheAgreement = 0.125f;
-	static const float kCacheFloor = 0.0625f;
-	bool stable = false;
-	[branch] if (previous != 0 && previous + 1u == stamp && RadianceCache[uint3(cell, 1)] == key) {
-		const uint rg = RadianceCache[uint3(cell, 2)];
-		const uint b = RadianceCache[uint3(cell, 3)];
-		const float3 prior = float3(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b));
-		stable = all(abs(prior - radiance) <= kCacheAgreement * max(kCacheFloor, radiance)) &&
-		         RaytracedIllumination::PackCacheNormal(normal) == (b & ~(RaytracedIllumination::kStableRadiance | 0xffffu));
-	}
 	RadianceCache[uint3(cell, 1)] = key;
 	RadianceCache[uint3(cell, 2)] = f32tof16(radiance.x) | (f32tof16(radiance.y) << 16);
-	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal) |
-		(stable ? RaytracedIllumination::kStableRadiance : 0u);
+	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal);
 }
 
 void IntersectWaterTile(float3 eye, float3 direction, float height, inout float nearest)
@@ -193,10 +197,7 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 		RadianceCache[uint3(0, kIlluminationCacheSide, 3)] = SharedData::lightLimitFixSettings.ReflectionControls;
 		RadianceCache[uint3(1, kIlluminationCacheSide, 3)] = controls.x >> kMaterialViewShift;
 		RadianceCache[uint3(2, kIlluminationCacheSide, 3)] = asuint(DirectLighting::IsActive() ? DirectLighting::MicroShadowStrength() : 0.0f);
-		RadianceCache[uint3(4, kIlluminationCacheSide, 3)] = SharedData::extendedTranslucencySettings.MaterialModel;
-		RadianceCache[uint3(5, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Reduction);
-		RadianceCache[uint3(6, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Softness);
-		RadianceCache[uint3(7, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Strength);
+		CaptureOpacity();
 		RadianceCache[uint3(3, kIlluminationCacheSide, 3)] =
 			(SharedData::extendedMaterialSettings.EnableParallax ? kMaterialParallax : 0u) |
 			(SharedData::extendedMaterialSettings.EnableComplexMaterial ? kMaterialComplex : 0u) |
@@ -225,6 +226,9 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 	if (opaque)
 		surface.w = RaytracedIllumination::kMissingSurface;
 	float4 specular = 0, motion = 0, waterMotion = 0, lighting = 0;
+	// An eye gets its receiver later, but only the raster knows how its head moves.
+	if (moving && layers >= kIlluminationRRInputLayers)
+		motion.xy = MotionTexture[pixel];
 	const bool traceWater = WaterEnabled && SharedData::lightLimitFixSettings.WaterReflectionStrength > 0;
 	if ((opaque || traceWater) && abs(mid.w) > EPSILON_DIVISION_FINE) {
 		const float3 incident = normalize(mid.xyz / mid.w - eye);
@@ -295,7 +299,7 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 				outgoing = float4(clamp(radiance, 0, kMaxBounceRadiance), distanceToEye);
 				const uint reflectionControls = SharedData::lightLimitFixSettings.ReflectionControls;
 				const float3 reflectance = (controls.x & kHitReflection) ? ReflectanceTexture[pixel] : 0;
-				const float gloss = any(reflectance > 0) ? RaytracedIllumination::ReflectionGloss(encoded.z, reflectionControls) : 0;
+				const float gloss = any(reflectance > 0) ? RaytracedIllumination::ReflectionGloss(encoded.z, OpaqueMasks[pixel].x > 0, reflectionControls) : 0;
 				const float weight = RaytracedIllumination::OpaqueReflectionWeight(reflectance, gloss, reflectionControls);
 				// A negative value skips the reflection ray while retaining the roughness guide for diffuse GI.
 				surface = float4(normalize(normal), weight > 0 && 1 - gloss <= asfloat(controls.y) ? gloss : -1.0f - gloss);

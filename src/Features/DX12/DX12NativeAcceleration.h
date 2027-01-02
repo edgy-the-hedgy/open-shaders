@@ -2,6 +2,7 @@
 
 #include "DX12NativeSceneInputs.h"
 #include "GraphicsBackend.h"
+#include "NativeCasterBounds.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
@@ -22,6 +23,8 @@ namespace DX12Native
 	struct BottomLevel
 	{
 		std::shared_ptr<const DX12::Shape> shape;
+		// Only the acceleration builder populates this cache. All placements use the same BLAS vertices.
+		mutable std::shared_ptr<const CasterBounds> localGlassBounds;
 		winrt::com_ptr<ID3D12Resource> acceleration;
 		uint64_t offset = 0;
 	};
@@ -39,6 +42,7 @@ namespace DX12Native
 		uint64_t blasBytes = 0, tlasBytes = 0;
 		uint64_t alphaBlasBytes = 0;
 		uint32_t alphaInstances = 0, alphaUniqueBlas = 0;
+		TraversalBounds glassBounds;
 		uint64_t geometryRevision = 0;
 		uint32_t scope = 0;
 

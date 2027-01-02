@@ -372,6 +372,7 @@ namespace DX12Native
 		for (size_t i = 0; i < a_build.compacted.size(); ++i) {
 			if (!IsLive(a_build.compacted[i]))
 				continue;
+			a_build.bottomLevels[i]->localGlassBounds = a_build.compacted[i]->localGlassBounds;
 			bottoms[a_build.compacted[i]->shape->mesh] = a_build.bottomLevels[i];
 			topStale = true;
 		}
@@ -401,6 +402,7 @@ namespace DX12Native
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
+		[[maybe_unused]] int64_t scannedGlass = 0;
 		std::shared_ptr<VegetationInstances> vegetation;
 		if (target->movingVegetation) {
 			vegetation = std::make_shared<VegetationInstances>();
@@ -417,15 +419,31 @@ namespace DX12Native
 			const bool prepared = geometryIndex < target->preparedInstanceCount;
 			desc.InstanceID = geometryIndex++;
 			desc.InstanceMask = StaticGeometryMask(prepared, input->primaryReceiver, input->shadowCaster, bool(input->illumination),
-				input->illumination && input->illumination->HasTranslucent());
+				input->illumination && input->illumination->HasTranslucent(), input->illumination && input->illumination->CutoutCastsShadow());
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			if (!input->alphaBaked && input->illumination && input->illumination->HasCutout())
 				desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
+			if ((desc.InstanceMask & kTranslucentCaster) && top->glassBounds.box.reliable) {
+				const auto& bottom = *found->second;
+				// Deformation can move vertices outside the rest-pose box.
+				CasterBounds placementBounds;
+				if (!input->illumination->motion) {
+					if (!bottom.localGlassBounds) {
+						auto local = std::make_shared<CasterBounds>();
+						for (const auto& p : bottom.shape->positions)
+							local->IncludePoint({ p.x, p.y, p.z });
+						bottom.localGlassBounds = std::move(local);
+						++scannedGlass;
+					}
+					placementBounds = CasterBounds::Transform(*bottom.localGlassBounds, input->transform);
+				}
+				top->glassBounds.Include(placementBounds);
+			}
 			const size_t first = instances.size();
 			instances.push_back(desc);
 			// Static hit records are indexed by InstanceID so all placements use one material and one BLAS.
-			if (desc.InstanceMask == kIlluminationReceiver) {
+			if (desc.InstanceMask & kIlluminationReceiver) {
 				for (const auto& placement : input->illumination->extraPlacements) {
 					std::memcpy(desc.Transform, placement.data(), sizeof(desc.Transform));
 					instances.push_back(desc);
@@ -447,6 +465,8 @@ namespace DX12Native
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
 
+		TracyPlot("DX12.Illumination.GlassBoundsInvalidated", int64_t(top->glassBounds.present && !top->glassBounds.box.Valid()));
+		TracyPlot("DX12.Illumination.GlassMeshesScanned", scannedGlass);
 		top->vegetation = std::move(vegetation);
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
 		a_build.sourceUpload = BuildBuffer(bytes, D3D12_HEAP_TYPE_UPLOAD,

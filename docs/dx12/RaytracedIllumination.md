@@ -28,7 +28,7 @@ Native parallax draws skip D3D11 height pyramid generation. Fully blocked lamp l
 
 With **Direct lighting** and **Cast shadows** enabled, the direct pass publishes the current hit's material class and actor membership alongside visibility. These tags always come from the current primitive, even when the filter reuses shadow history. No extra ray or raster depth comparison is needed.
 
-On compatible dry, opaque physical or extended materials, including eligible armor, the pixel shader skips the raster sun BRDF and the strict and clustered lamp loops. It still writes color, ambient light, emission, normals, gloss, reflectance, material masks and motion. DX12 evaluates direct lighting at the primary hit. If a texture is unavailable during material resolution, DX12 uses the G-buffer base, normal and gloss to supply the missing direct term. A water reflection plane keeps its motion guide while the solid behind it receives light.
+On compatible dry, opaque physical or extended materials, including eligible armor, the pixel shader skips the raster sun BRDF and the strict and clustered lamp loops. It still writes color, ambient light, emission, normals, gloss, reflectance, material masks and motion. DX12 evaluates direct lighting at the primary hit. A surface whose glow color follows the weather, such as window glass, keeps the glow the pixel shader drew. If a texture is unavailable during material resolution, DX12 uses the G-buffer base, normal and gloss to supply the missing direct term. A water reflection plane keeps its motion guide while the solid behind it receives light.
 
 The handoff requires a current primary record, a matching light inventory, ready material and composite shaders and compatible targets in the same scene. The Tracy plot `DX12.Illumination.DirectHandoffReady` reports frame eligibility. Individual draws also need depth writes and a matching material class. First-person geometry, forward layers, alpha tests, decals, skin, hair, foliage, terrain and wet or coated surfaces retain raster lighting. Warm-up, unavailable material targets and the unshadowed comparison also keep raster direct light. If the entire DX12 submission fails after a draw skipped direct light, that frame may show only the remaining raster terms.
 
@@ -59,7 +59,7 @@ Use the **Denoiser** selector separately under **Direct light and shadows**, **G
 
 | Choice | Direct light and shadows | GI, ray-traced AO and reflections |
 | --- | --- | --- |
-| Off | Publish this frame's visibility without temporal or spatial filtering | Keep the raw channel. The compositor can still fill missing positions on sparse grids |
+| Off | Publish current visibility, filling only skipped checkerboard positions | Keep the raw channel. The compositor can still fill missing positions on sparse grids |
 | Performance | Estimate bounds from 9 positions, then filter at steps 1, 2 and 4 | One recurrent blur with up to 12 taps on fresh pixels and 4 on settled pixels |
 | Native reconstruction | Estimate bounds from 25 positions, then filter at steps 1, 2, 4 and 8 | Two recurrent blurs with up to 24 taps per pass on fresh pixels and 8 on settled pixels |
 
@@ -82,14 +82,14 @@ Older presets keep their indirect sampling patterns and custom filter values wit
 
 ### Sampling
 
-The shared camera pass traces at the internal render resolution before upscaling. Direct visibility uses that grid. GI, ray-traced AO and reflections each have independent sampling switches.
+The shared camera pass traces every pixel at the internal render resolution before upscaling. Direct visibility, GI, ray-traced AO and reflections each have independent sampling switches. Direct checkerboarding alternates lamp and sun visibility while keeping depth and material identity at every pixel. A second pass fills skipped pixels from compatible neighbours and traces again at isolated edges. The forward lighting volume keeps its own update rate.
 
 | Signal | Default settings | Quarter trace | Checkerboard |
 | --- | --- | --- | --- |
 | Direct light and shadows | On, dominant light and stochastic sampling enabled, one lamp ray per pixel | Full resolution | Off |
-| Diffuse GI | On, strength 1.50, distance 8192, offscreen GI on | On | Off |
+| Diffuse GI | On, strength 1.50, distance 8192, ray-lit GI hits on | On | Off |
 | Ray-traced AO | Radius 64, strength 1.00 | On | On |
-| Reflections | On, strength 1.50, distance 8192, maximum roughness 0.50, offscreen reflections on | Off | On |
+| Reflections | On, strength 1.50, distance 8192, maximum roughness 0.50, ray-lit reflection hits on | Off | On |
 
 Secondary hits trace shadows by default. Distances and radii use game units.
 
@@ -100,7 +100,21 @@ Secondary hits trace shadows by default. Distances and radii use game units.
 | On            | Off          | One rotating position in each 2×2 block         |
 | On            | On           | One rotating position in alternating 2×2 blocks |
 
-With both switches on for one signal, it takes eight frames to visit all positions. Partial blocks at odd edges use the last valid row or column. A scheduled position can still skip work on a camera miss or a nonreflective material. Ray-traced AO shares the diffuse ray wherever the masks overlap.
+Quarter trace alone visits all four positions in four frames. With both switches on for one signal, it takes eight frames to visit all positions. Partial blocks at odd edges use the last valid row or column. A scheduled position can still skip work on a camera miss or a nonreflective material. Ray-traced AO shares the first diffuse hit wherever the masks overlap.
+
+### Second bounces
+
+Each signal has a **Second bounce survival** selector. The default is 100%. At 50% or 25%, a surviving GI or reflection continuation carries twice or four times the weight. Lower rates can increase noise, especially near bright lamps. GI retains its indoor second bounce with traced lamps and ray-lit GI hits. Reflections can continue independently from smooth ray-lit surfaces, including those seen in water. This is off by default.
+
+Under **Light at ray hits**, choose **Direct light bounce** with direct lighting and shadow casting enabled.
+
+| Mode | Work and contribution |
+| --- | --- |
+| Current path (default) | Keep the existing visibility pass and secondary shadow setting. No dedicated bounce. |
+| Additional bounce | Sample a second surface from the camera hit. With GI on, average the extra diffuse estimate with the first wherever both grids schedule a sample and it survives. With GI off, sample only lamp and sun light using the GI distance, unit strength and the direct filter. Survival thins that grid before reconstruction. |
+| Hybrid | Reuse the first ray-lit GI and reflection hits. With **Trace shadows at secondary hits** on, sample the lamp and sun term at the chosen survival rate. Keep ambient and emission on skipped samples and weight the surviving light. At 100% this preserves existing secondary lighting. |
+
+Native reconstruction uses each signal's grid to find samples and adjusts its clipping for pixels with a bounce contribution. AO keeps the first hit distance. Update the plugin and compiled shaders together because the hit distance encoding and direct filter constants changed.
 
 ### Water and opaque reflections
 
@@ -151,7 +165,7 @@ With shadows enabled, disabling direct lighting or encountering a direct pass fa
 
 The pass samples lamps in proportion to their unshadowed contribution and stores the share of lamp light (RGB) and sunlight (A) that arrives. Materials evaluate their own BRDF and multiply by it. Fog, particles, water, grass and the first-person view read the same ratio from three camera-centered 96³ grids with 8, 24 and 80 unit cells. Shadows on them are therefore coarser away from the camera.
 
-The screen filter keeps moving occluders separate from static visibility. Moving receivers use up to six samples and the blocked component uses up to eight. The screen denoiser controls do not disable the separate volume update used by forward materials. **Trace dominant light** includes the sun. **Stochastic emitter sampling** samples across lamp and sun disks. **Trace shadows at secondary hits** controls additional visibility tests for offscreen GI and reflections while **Cast shadows** is on.
+The screen filter keeps moving occluders separate from static visibility. Moving receivers use up to six samples and the blocked component uses up to eight. The screen denoiser controls do not disable the separate volume update used by forward materials. **Trace dominant light** includes the sun. **Stochastic emitter sampling** samples across lamp and sun disks. **Trace shadows at secondary hits** controls additional visibility tests at the surfaces that GI and reflection rays hit while **Cast shadows** is on.
 
 | Control                                   | Default | Notes                                                                                            |
 | ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
@@ -177,17 +191,58 @@ In interiors, sunlight enters a room only through the windows Interior Sun knows
 
 ## DevBench
 
+Each uncached fixture gets 64 parallel directions. An enclosing object determines clearance directly, saving the second set of 64 rays. Other fixtures still use both sets with the original sampling offsets. Cached and deferred rows share copy groups of 64 threads.
+
+The primary, direct and indirect passes bound moving receivers, solid casters and glass separately. Static glass has its own bounds. Empty roles skip the query and unreliable bounds leave tracing enabled. Interior sun contacts can resolve solid occlusion while the shader still evaluates window openings and coloured transmission.
+
+The direct pass skips intermediate filter storage for empty sky pixels and publishes neutral visibility at the end. Screen visibility shares full-precision depth between nearby pixels and reads the original texture for contacts outside the tile. The forward volume refreshes the same phases and schedules newly exposed cells separately. In Tracy, `DX12.Direct.VolumeLayers` counts dispatched group layers, including padding. `DX12.Direct.VolumeCells` counts cells scheduled for lighting.
+
+The temporal clamp shares a 12 by 12 neighborhood across 8 by 8 pixels. The two modes retain their 25 and 9 samples. A zero-radius lamp can reuse static visibility at the same receiver when the lamp row and chosen clearance match. Sampling still advances both random streams. Contact marching reuses repeated depth reads and evaluates each step at its own distance. All four moving-shadow channels clamp to the byte range after dithering.
+
+Clustered shading reads two consecutive light indices per packed word and preserves the order of supplemental and replaced lamps. Static glass caches its local box across placements and BLAS compaction. Moving glass with unknown deformation keeps the conservative fallback. While textures are loading, completed glow patches keep their shape order and only unresolved shapes need resampling.
+
+Native diffuse reconstruction shares motion and depth reads for each 8 by 8 group and loads only the four edges around it. Reflection filtering rejects samples with zero weight before loading light. Material gradients reuse triangle data with the original per-pixel barycentrics. The opacity lookup rebuilds after a cache clear, and only its configurable layer changes when opacity controls change.
+
+Native diffuse reconstruction skips tiles with no receivers. A black sample or a skipped checkerboard position still counts as a receiver when it has valid depth. Secondary shading reuses moving triangle data and normal maps while keeping the same texture footprints.
+
+Diffuse reconstruction computes the nine neighboring tile positions only when light spreads into the group. When just one of GI and AO is filtered, the other channel passes through from the raw signal if active and stays zero if disabled. Eye classification and physical shading share the moving instance and part lookup.
+
+Set `direct.checkerboard` for direct visibility and `directBounce` to 0 for Current path, 1 for Additional bounce or 2 for Hybrid. Use `secondBounce` for GI and `reflectionBounce` for reflections. Each of `directSurvival`, `giSurvival` and `reflectionSurvival` accepts 100, 50 or 25.
+
+Compare the same camera and resolution in Dragonsreach and outdoors. Check moving silhouettes, glass and water while switching densities. In Tracy, compare `DX12.Direct.VisibilityGpuMs` and `DX12.Direct.ReconstructionGpuMs` together. Under `DX12.Illumination`, compare `TraceGpuMs` and `ReconstructionGpuMs` alongside `DirectBounceRays`, `GISecondRays`, `ReflectionSecondRays`, `SecondaryShadowQueries` and `SharedAORays`. Hybrid contributes to secondary shadow queries.
+
+### Traversal counters
+
+Tracy reports the following per submission. On-demand builds collect counters while connected. The primary diagnostic overlay takes priority over primary counters because the two share a UAV slot.
+
+In a Tracy build, turn off **Dev → Detailed Tracy counters** or send `{"detailedCounters":false}` to `reconstruction` for timing comparisons. This keeps GPU timestamps and removes shader counting, including the full receiver classification on sparse frames. Turn it back on for ray and reconstruction counts. It defaults to on. Compare timings with the same setting, scene and camera. `CounterReadbackUs` measures CPU readback and plotting time in each pass. Compare both modes to assess additional GPU work.
+
+| Tracy prefix | Counters |
+| --- | --- |
+| `DX12.Primary` | `StaticTraces`, `MovingTraces`, `StaticShadowTraces`, `MovingShadowTraces`, `ReceiverBoundsSkips`, `CasterBoundsSkips` |
+| `DX12.Direct` and `DX12.Illumination` | `Traversals`, `Skipped`, `StaticShadowTraces`, `MovingShadowTraces`, `StaticGlassTraces`, `MovingGlassTraces`, `CasterBoundsSkips`, `StaticGlassSkips`, `MovingGlassSkips`, `ZeroTintSkips` |
+| `DX12.Direct` | `FixtureTraces`, `EnclosureSkips`, `ContactSkips` |
+| `DX12.Illumination` | `StaticHitsTraced`, `MovingHitsTraced`, `ReceiverBoundsSkips` |
+| `DX12.Direct` | `LampVisibilityReuses`, `RejectedTaps`, `EmptyGroups`, `GlowShapesScanned` |
+| `DX12.Illumination` | `DetailedCounters`, `DiffuseRejectedTaps`, `ReflectionRejectedTaps`, `EmptyDiffuseGroups`, `EmptyReflectionGroups`, `SpreadPositionsSkipped`, `DiffuseHistoryStateSkips`, `GlassBoundsInvalidated`, `GlassMeshesScanned` |
+
+`Traversals` counts shader calls to `TraceRay` and `TraceRayInline`, including misses. One logical `SecondaryShadowQueries` request may launch several queries for different masks or intervals. `Skipped` sums early decisions at the instrumented gates. A gate can bypass several operations, so this value alone cannot predict frame time.
+
+Direct temporal tap rejections include screen edges. Diffuse and reflection blur rejections count in-bounds neighbors other than the center that were discarded before reading their light. Empty groups count 8 by 8 accumulation groups. Mesh scans and pose age remain available with detailed shader counters off.
+
+### Settings and status
+
 The DX12 `illumination` query returns settings. The `reconstruction` command accepts a partial object with the same fields. For example, `{"direct":{"enabled":true,"shadows":false},"giMode":1}` enables the unshadowed comparison and Performance GI. The selectors `direct.mode`, `giMode`, `aoMode` and `reflectionMode` accept 0 for Off, 1 for Performance and 2 for Native reconstruction. The matching filter objects are `direct.filter`, `giNative`, `aoNative` and `reflectionNative`.
 
 The `status` query reports `directLighting.replacesShadowMaps`, `directLighting.failed`, `shadowMapDrawsSkipped` and `shadowMapDrawsExecuted`. The last indirect submission reports both filtered modes together in `reconstruction.native` and requested signals routed to a fallback in `reconstruction.fallback`. The bits are GI 1, reflections 2 and AO 256. Off contributes no bits.
 
 ## Scene coverage and limits
 
-When a reflected object has a geometry hit but no triangle shading data, the renderer uses its average material, emission and ambient lighting. Current-frame reuse checks the distance and plane of the visible surface. Only static receivers populate the persistent cache. Entries expire after 12 frames and require a matching one-unit cell and a compatible normal. Changes to static geometry or its alpha coverage invalidate the cache. Reconstruction history survives them and rejects mismatched depth and normals per pixel. Offscreen GI samples coarse tiles and fades to averages with distance. Reflections can mix resident detail with the coarse tile. Both paths use the same authored material and emission data. Fine details can disappear. Unsupported or unloaded geometry cannot contribute.
+When a reflected object has a geometry hit but no triangle shading data, the renderer uses its average material, emission and ambient lighting. GI and reflection hits are lit from their own material, lamps and sun. Light from the screen or the cache stands in when a hit cannot be lit, or when **Light GI hits with rays** or **Light reflection hits with rays** is off. Current-frame reuse checks the distance and plane of the visible surface. Only static receivers populate the persistent cache. Entries expire after 12 frames and require a matching one-unit cell and a compatible normal. Changes to static geometry or its alpha coverage invalidate the cache. Reconstruction history survives them and rejects mismatched depth and normals per pixel. GI hits sample coarse tiles and fade to averages with distance. Reflections can mix resident detail with the coarse tile. Both paths use the same authored material and emission data. Fine details can disappear. Unsupported or unloaded geometry cannot contribute.
 
 Camera, shadow, GI, AO and reflection rays include the same admitted solids. Terrain, streamed object and tree LOD, grass, actors and movable objects can all block light. Local shadow rays test the segment up to the sampled emitter. Interior and exterior observation can stage missing vertex or index streams from GPU buffers. Readback and publication are asynchronous, so new geometry can take several frames to appear. On a cold start the renderer prioritizes solid blockers ahead of supplemental cutouts and animated vegetation. If memory runs short it can publish the original shadow set first.
 
-Baked cutouts retain their triangle silhouettes. Other cutouts use the same material threshold and 32 by 32 alpha tile in every DXR pass. Opaque parts in a mixed actor mesh remain solid while textures load. Cutouts with missing UVs, unavailable triangle pages or unresolved textures are skipped. Static light guides wait for the alpha lookup to finish and rebuild when static geometry or alpha tiles change. Tracy reports outstanding texture requests in `DX12.Illumination.PendingCutouts`.
+Baked cutouts retain their triangle silhouettes. Other cutouts use the same material threshold and 32 by 32 alpha tile in every DXR pass. Opaque parts in a mixed actor mesh remain solid while textures load. Eyes are traced as cutouts and receive their own GI, although the game draws them after the deferred pass. In direct light, a cutout that casts shadows blocks lamps and the sun where its texture is solid, and lets them through its holes. Cutouts with missing UVs, unavailable triangle pages or unresolved textures are skipped. Static light guides wait for the alpha lookup to finish and rebuild when static geometry or alpha tiles change. Tracy reports outstanding texture requests in `DX12.Illumination.PendingCutouts`.
 
 Vegetation reuses the mesh BLAS. A separate secondary TLAS is refitted with per-placement transforms sampled from the raster wind and collision inputs. The transform approximates bending between the root and tip. Individual blades and branches may differ from raster animation. Unavailable motion resources fall back to the original scene.
 

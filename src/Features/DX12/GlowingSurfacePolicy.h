@@ -32,6 +32,16 @@ namespace DX12Native
 		float3 intensity{};
 		/** @brief Belongs to an object that can move, whose mesh is traced apart from the room. */
 		bool moving = false;
+		/** @brief Shines by itself. Window glass that only shows the sky does not. */
+		bool glows = true;
+		/** @brief Shines with the color of the sky while it has a region. */
+		bool window = false;
+		/** @brief Named as a window, so it may borrow the sky of another one. */
+		bool listed = false;
+		/** @brief Form ID of the sky region that colors the object, or zero without one. */
+		uint32_t region = 0;
+		/** @brief Form ID of the object that holds the window, or zero for any other surface. */
+		uint32_t reference = 0;
 	};
 
 	/** @brief Transforms a point by a row-major 3x4 matrix. */
@@ -143,18 +153,9 @@ namespace DX12Native
 		return float3::DistanceSquared(emitter.position, lamp) < reach * reach;
 	}
 
-	/** @brief Picks the strongest patches at a position, preserving input order. */
-	inline std::vector<uint32_t> SelectGlowEmitters(std::span<const GlowEmitter> emitters, std::span<const float3> lamps,
-		const float3& viewer, float strength, size_t limit = kMaxGlowLamps)
+	/** @brief Keeps the candidates with the highest scores and returns their indices in order. */
+	inline std::vector<uint32_t> StrongestGlow(std::vector<std::pair<float, uint32_t>> candidates, size_t limit)
 	{
-		constexpr float kShortestReach = 48.0f, kNearViewer = 256.0f;
-		std::vector<std::pair<float, uint32_t>> candidates;
-		for (uint32_t i = 0; i < emitters.size(); ++i) {
-			const float fade = GlowFade(emitters[i], strength);
-			if (GlowReach(fade) < kShortestReach || std::ranges::any_of(lamps, [&](const auto& lamp) { return LampReplacesGlow(emitters[i], lamp); }))
-				continue;
-			candidates.emplace_back(fade / std::max(float3::DistanceSquared(emitters[i].position, viewer), kNearViewer * kNearViewer), i);
-		}
 		if (candidates.size() > limit) {
 			std::ranges::nth_element(candidates, candidates.begin() + limit, std::greater{});
 			candidates.resize(limit);
@@ -165,5 +166,25 @@ namespace DX12Native
 			result.push_back(index);
 		std::ranges::sort(result);
 		return result;
+	}
+
+	/** @brief Distance below which a patch is too weak to act as a lamp. */
+	inline constexpr float kShortestGlowReach = 48.0f;
+
+	/** @brief Picks the strongest patches at a position, preserving input order. Windows are left out when they take the light of the sky. */
+	inline std::vector<uint32_t> SelectGlowEmitters(std::span<const GlowEmitter> emitters, std::span<const float3> lamps,
+		const float3& viewer, float strength, bool skyWindows = false, size_t limit = kMaxGlowLamps)
+	{
+		constexpr float kNearViewer = 256.0f;
+		std::vector<std::pair<float, uint32_t>> candidates;
+		for (uint32_t i = 0; i < emitters.size(); ++i) {
+			if (!emitters[i].glows || (skyWindows && emitters[i].region))
+				continue;
+			const float fade = GlowFade(emitters[i], strength);
+			if (GlowReach(fade) < kShortestGlowReach || std::ranges::any_of(lamps, [&](const auto& lamp) { return LampReplacesGlow(emitters[i], lamp); }))
+				continue;
+			candidates.emplace_back(fade / std::max(float3::DistanceSquared(emitters[i].position, viewer), kNearViewer * kNearViewer), i);
+		}
+		return StrongestGlow(std::move(candidates), limit);
 	}
 }

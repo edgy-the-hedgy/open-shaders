@@ -8,7 +8,12 @@ StructuredBuffer<HitLight> Lights : register(t8);
 Texture2D<uint> Clusters : register(t9);
 #include "PhysicalLighting.hlsli"
 
-bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPart part, SurfaceFrame f, out float2 deltaUV, out float3 deltaPosition)
+float2 PrimaryBarycentrics(uint3 record)
+{
+	return float2(record.z & kPrimaryBaryMax, record.z >> 16) / kPrimaryBaryMax;
+}
+
+bool Differential(uint2 p, uint2 axis, uint3 record, uint3 packedUV, SurfaceFrame f, out float2 deltaUV, out float3 deltaPosition)
 {
 	deltaUV = 0;
 	deltaPosition = 0;
@@ -19,10 +24,7 @@ bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPa
 		const uint3 neighbor = PrimaryHit(uint2(q));
 		if (any(neighbor.xy != record.xy))
 			continue;
-		const float2 bary = float2(neighbor.z & kPrimaryBaryMax, neighbor.z >> 16) / kPrimaryBaryMax;
-		float2 uv;
-		if (!SurfaceUV(f.moving, instance, part, neighbor.y, bary, uv))
-			continue;
+		const float2 uv = InterpolateUV(packedUV, PrimaryBarycentrics(neighbor));
 		deltaUV = (uv - f.uv) * signAxis;
 		deltaPosition = (ViewRay(uint2(q)) * abs(asfloat(PrimaryDepth[q])) + f.distanceToEye * f.v) * signAxis;
 		return all(isfinite(deltaPosition)) && all(isfinite(deltaUV));
@@ -30,16 +32,16 @@ bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPa
 	return false;
 }
 
-void BuildFrame(uint2 p, uint3 record, HitInstance instance, HitPart part, inout SurfaceFrame f)
+void BuildFrame(uint2 p, uint3 record, uint3 packedUV, inout SurfaceFrame f)
 {
 	float2 u, v;
 	float3 x, y;
-	const bool horizontal = Differential(p, uint2(1, 0), record, instance, part, f, u, x);
-	const bool vertical = Differential(p, uint2(0, 1), record, instance, part, f, v, y);
+	const bool horizontal = Differential(p, uint2(1, 0), record, packedUV, f, u, x);
+	const bool vertical = Differential(p, uint2(0, 1), record, packedUV, f, v, y);
 	[branch] if (!horizontal || !vertical) {
 		float2 diagonalUV;
 		float3 diagonalPosition;
-		if (horizontal == vertical || !Differential(p, uint2(1, 1), record, instance, part, f, diagonalUV, diagonalPosition))
+		if (horizontal == vertical || !Differential(p, uint2(1, 1), record, packedUV, f, diagonalUV, diagonalPosition))
 			return;
 		if (!horizontal) {
 			u = diagonalUV - v;
@@ -65,16 +67,44 @@ void BuildFrame(uint2 p, uint3 record, HitInstance instance, HitPart part, inout
 	f.footprint = kHitSecondaryFootprint * saturate(f.span * kHitTextureSide);
 }
 
+/** @brief Rejects a traced surface that the raster did not draw, such as the tinted back of a fringe or its baked cutout edge. */
+float RasterAgreement(float3 rasterBase, float3 expectedBase)
+{
+	static const float2 kTolerance = float2(1.25f, 1.6f);
+	static const float kDarkFloor = 0.02f;
+	const float drawn = RaytracedIllumination::PeakChannel(rasterBase) + kDarkFloor;
+	const float traced = RaytracedIllumination::PeakChannel(expectedBase) + kDarkFloor;
+	return 1 - smoothstep(kTolerance.x, kTolerance.y, max(drawn / traced, traced / drawn));
+}
+
+/** @brief Moves the raster normal to the displaced texel without leaving the relief of the original texel behind. */
+float3 DisplacedNormal(SurfaceFrame f, PhysicalSurface m, float3 rasterNormal, float agreement)
+{
+	// One minus the cosine of about 8 and 20 degrees.
+	static const float2 kDisagreement = float2(0.01f, 0.06f);
+	const float3 moved = SafeDirection(ReorientNormal(rasterNormal, m.normal, m.referenceNormal), rasterNormal);
+	if (!m.sharpNormal)
+		return moved;
+	// On flat texels the difference is the smooth curvature of the mesh, which only the raster normal holds.
+	const float slope = 1 - min(dot(m.referenceNormal, f.n), dot(m.normal, f.n));
+	const float mismatch = 1 - dot(rasterNormal, m.referenceNormal);
+	const float direct = smoothstep(kDisagreement.x, kDisagreement.y, slope) * smoothstep(kDisagreement.x, kDisagreement.y, mismatch);
+	return SafeDirection(lerp(moved, m.normal, direct * agreement), moved);
+}
+
 void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 rasterBase, float gloss, float3 lobe, float overlay, inout PhysicalSurface m)
 {
 	const float3 atlasBase = m.base;
 	const bool extended = overlay >= kIlluminationExtendedMask;
 	const bool marked = overlay >= kIlluminationDryMask && !extended;
+	const float agreement = m.shifted && marked ? RasterAgreement(rasterBase, m.expectedBase) : 1;
 	if (marked || (m.flags & (kPhysicalSkin | kPhysicalHair | kPhysicalDecal | kPhysicalParallax | kPhysicalComplex)) || part.firstLayer != kHitNoResource) {
-		m.base = m.shifted ? rasterBase * m.reliefTint : rasterBase;
+		// The raster holds finer detail than the atlas, and scaling it would leave that detail at the original texel.
+		m.base = lerp(m.shifted ? rasterBase * m.reliefTint : rasterBase, atlasBase, m.shifted && m.sharpBase && marked ? agreement : 0);
 	}
+	const float mapOpenness = dot(m.normal, f.n);
 	// Rotate from the original atlas normal toward the displaced one, preserving fine raster detail.
-	m.normal = m.shifted && any(f.t) ? SafeDirection(ReorientNormal(rasterNormal, m.normal, m.referenceNormal), rasterNormal) : rasterNormal;
+	m.normal = m.shifted && any(f.t) ? DisplacedNormal(f, m, rasterNormal, agreement) : rasterNormal;
 	if (!(m.flags & kPhysicalCoatNormal))
 		m.coatNormal = m.normal;
 	ApplyClimate(f, part.flags, m);
@@ -98,6 +128,7 @@ void ComposeReceiver(SurfaceFrame f, HitPart part, float3 rasterNormal, float3 r
 		m.normal = rasterNormal;
 	}
 	m.rmaos.r = max(m.rmaos.r, kMinimumRoughness);
+	m.smoothing = max(0, mapOpenness - dot(m.normal, f.n));
 	m.base = saturate(m.base);
 }
 
@@ -120,7 +151,8 @@ float3 PreviewMaterial(uint mode, PhysicalSurface m, bool moving)
 }
 
 bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal, bool moving, float distanceToEye,
-	float3 rasterBase, float gloss, float3 lobe, float overlay, out SurfaceFrame f, out PhysicalSurface m, out float3 reason)
+	float3 rasterBase, float gloss, float3 lobe, float overlay, HitInstance instance, HitPart part,
+	out SurfaceFrame f, out PhysicalSurface m, out float3 reason)
 {
 	f = (SurfaceFrame)0;
 	m = (PhysicalSurface)0;
@@ -129,19 +161,12 @@ bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal
 	if (record.x == kHitNoResource || ((record.x & kPrimaryMoving) != 0) != moving ||
 		index >= (moving ? MovingCount : StaticCount))
 		return false;
-	const uint address = index * sizeof(HitInstance);
-	HitInstance instance;
-	if (moving)
-		instance = MovingDirectory.Load<HitInstance>(address);
-	else
-		instance = StaticDirectory.Load<HitInstance>(address);
+	if (!moving)
+		instance = StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance));
 	reason = overlay >= kIlluminationDryMask ? float3(1, 1, 0) : 0;
 	if (!(instance.materialKey & kHitHasResponse) || !instance.partCount)
 		return false;
-	HitPart part;
-	if (moving)
-		part = FindPart(MovingDirectory, instance, MovingCount, record.y);
-	else
+	if (!moving)
 		part = FindPart(StaticDirectory, instance, StaticCount, record.y);
 	if ((part.flags & (kIlluminationTranslucent | kIlluminationGlass)) ||
 		(part.physicalOffset == kHitNoResource && part.firstLayer == kHitNoResource && part.responseTexture == kHitNoResource))
@@ -152,12 +177,14 @@ bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal
 	f.world = position + CameraAdjust.xyz;
 	f.v = -ViewRay(p);
 	f.distanceToEye = distanceToEye;
-	const float2 bary = float2(record.z & kPrimaryBaryMax, record.z >> 16) / kPrimaryBaryMax;
-	f.mapped = SurfaceUV(moving, instance, part, record.y, bary, f.uv);
+	const float2 bary = PrimaryBarycentrics(record);
+	uint3 packedUV, indices;
+	f.mapped = LoadTriangleUV(moving, instance, part, record.y, packedUV, indices);
+	f.uv = f.mapped ? InterpolateUV(packedUV, bary) : 0;
 	f.span = rcp(float(kHitTextureSide));
 	[branch] if (f.mapped && (part.physicalOffset != kHitNoResource || part.firstLayer != kHitNoResource))
-		BuildFrame(p, record, instance, part, f);
-	if (!ReadPhysicalSurface(f, instance, part, record.y, bary, m)) {
+		BuildFrame(p, record, packedUV, f);
+	if (!ReadPhysicalSurface(f, instance, part, record.y, bary, indices, m)) {
 		if (part.responseTexture != kHitNoResource) {
 			const HitTexture map = Textures[part.responseTexture + (moving ? StaticTextures : 0)];
 			reason = map.mip == kHitMissingTexture ? float3(1, 0, 0) : float3(0.5f, 0, 1);

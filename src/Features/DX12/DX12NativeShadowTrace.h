@@ -7,6 +7,7 @@
 #include "IlluminationMotion.h"
 #include "IlluminationPipeline.h"
 #include "IlluminationSettings.h"
+#include "TraversalTelemetry.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
@@ -41,6 +42,7 @@ namespace DX12Native
 		bool shareReceiver = false;
 		bool materials = false;
 		bool illumination = false, stochastic = false;
+		bool detailedCounters = true;
 		float emitterRadius = 0.0f;
 		float4 dominantLight{};
 		DX12::IlluminationSampling shadowTrace;
@@ -90,6 +92,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> unusedMaterialUAV;
 		uint32_t materialRetryUses = 0;
 		bool materialsRequested = false;
+		bool detailedCounters = false;
 		std::shared_ptr<const CharacterCasterFrame> characters;
 		globals::FrameBuffer camera{};
 		std::shared_ptr<const void> clusterOwner;
@@ -105,6 +108,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 		uint64_t readyValue = 0, allocationBytes = 0;
+		TraversalTelemetry traversals;
 #ifdef TRACY_ENABLE
 		winrt::com_ptr<ID3D12QueryHeap> timestamps;
 		winrt::com_ptr<ID3D12Resource> timestampReadback;

@@ -57,8 +57,34 @@ HIT_CONST kPrimaryBaryMax = 65535u;
 	HIT_CONST kSecondarySunOff = 0u;
 	HIT_CONST kSecondarySunInterior = 1u;
 	HIT_CONST kSecondarySunExterior = 2u;
+	HIT_CONST kSecondarySunMask = 3u;
+	HIT_CONST kBounceGIShift = 2u, kBounceReflectionShift = 4u, kBounceDirectShift = 6u;
+	HIT_CONST kBounceMask = 3u;
+	HIT_CONST kSecondaryGlassShift = 8u;
+	HIT_CONST kDirectBounce = 1u << 10u;
+	HIT_CONST kDirectOnly = 1u << 11u;
 	HIT_CONST kHitAmbientAxes = 6;
 	HIT_CONST kHitLightVectors = kHitAmbientAxes + 2;
+
+	/** @brief Two bits per signal in the sun word encode disabled, full, half or quarter survival. */
+#ifdef __cplusplus
+	inline constexpr
+#endif
+	HIT_UINT BounceCode(HIT_UINT bits, HIT_UINT signal)
+	{
+		const HIT_UINT shift = signal == kHitGI ? kBounceGIShift : (signal == kHitReflection ? kBounceReflectionShift : kBounceDirectShift);
+		return (bits >> shift) & kBounceMask;
+	}
+
+	/** @brief Inverse probability for a surviving contribution. */
+#ifdef __cplusplus
+	inline constexpr
+#endif
+	HIT_UINT BounceDivisor(HIT_UINT bits, HIT_UINT signal)
+	{
+		const HIT_UINT code = BounceCode(bits, signal);
+		return 1u << (code ? code - 1u : 0u);
+	}
 
 #ifdef __cplusplus
 	inline constexpr
@@ -107,6 +133,12 @@ HIT_CONST kPrimaryBaryMax = 65535u;
 		// W of the colour is the widest caster clearance. MeasureLamps adds four tighter ones, two in each field.
 		float4 positionRadius, colorClearance, spot, attenuation;
 		HIT_UINT reference, clearances0, clearances1, reserved;
+	};
+
+	// What primary rays saw of one instance: sampled pixels and the texels per UV unit of the closest one.
+	struct HitView
+	{
+		HIT_UINT pixels, side;
 	};
 
 #ifdef __cplusplus

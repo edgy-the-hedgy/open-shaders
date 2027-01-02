@@ -26,6 +26,9 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Catch2)
 
+# Match the test executables so Catch2 builds its std::string_view formatter.
+target_compile_features(Catch2 PRIVATE cxx_std_23)
+
 # MSVC 14.50+ (VS 2026) ICE workaround copied from tests/shaders.
 if(MSVC AND MSVC_VERSION GREATER_EQUAL 1950)
     if(TARGET Catch2)

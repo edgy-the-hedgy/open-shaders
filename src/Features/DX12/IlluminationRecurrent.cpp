@@ -48,13 +48,6 @@ namespace DX12Native
 		};
 		static_assert(KernelCount == Shaders::kRecurrent.size() && KernelCount == Startup::kRecurrentKernels);
 
-		struct FilterConstants
-		{
-			DX12::NativeFilterSettings settings;
-			uint32_t padding[2]{};
-		};
-		static_assert(sizeof(FilterConstants) == 32);
-
 		struct Constants
 		{
 			uint32_t width, height, frame, history;
@@ -62,7 +55,7 @@ namespace DX12Native
 			uint32_t signals, performance;
 			float4 corner, column, row;
 			Matrix previousViewProjection;
-			FilterConstants gi, ao, reflection;
+			IlluminationFilterConstants gi, ao, reflection;
 		};
 		constexpr UINT kWords = sizeof(Constants) / sizeof(uint32_t);
 		static_assert(kWords == 60);
@@ -73,7 +66,7 @@ namespace DX12Native
 		uint32_t SinglePassMask(const DX12::IlluminationSettings& settings)
 		{
 			using Mode = DX12::ReconstructionMode;
-			return (settings.giMode == Mode::Performance || settings.giNative.spatialStrength <= 0.f ? kHitGI : 0u) |
+			return (settings.DiffuseMode() == Mode::Performance || settings.DiffuseFilter().spatialStrength <= 0.f ? kHitGI : 0u) |
 			       (settings.aoMode == Mode::Performance || settings.aoNative.spatialStrength <= 0.f ? kHitAO : 0u) |
 			       (settings.reflectionMode == Mode::Performance || settings.reflectionNative.spatialStrength <= 0.f ? kHitReflection : 0u);
 		}
@@ -330,7 +323,7 @@ namespace DX12Native
 				if (!filter.historyFrames || filter.historyWeight <= 0.f)
 					history &= ~signal;
 			};
-			checkHistory(settings.giNative, kHitGI);
+			checkHistory(settings.DiffuseFilter(), kHitGI);
 			checkHistory(settings.aoNative, kHitAO);
 			checkHistory(settings.reflectionNative, kHitReflection);
 			TracyPlot("DX12.Illumination.HistoryReused", int64_t(history));
@@ -338,7 +331,7 @@ namespace DX12Native
 			const Constants constants{ width, height, inputs.frame, history,
 				jitterX - x, jitterY - y, inputs.signals, SinglePassMask(settings) & inputs.signals, rays.corner, rays.column, rays.row,
 				Matrix(TranslateInput(camera.CameraPreviousViewProjUnjittered, offset)),
-				{ settings.giNative }, { settings.aoNative, { uint32_t(settings.aoRadius + 0.5f), 0u } }, { settings.reflectionNative } };
+				inputs.Filter(settings.DiffuseFilter(), kHitGI), inputs.Filter(settings.aoNative, kHitAO), inputs.Filter(settings.reflectionNative, kHitReflection) };
 			valid = true;
 			lastFrame = inputs.frame;
 			lastScope = inputs.scope;
@@ -360,10 +353,9 @@ namespace DX12Native
 			CD3DX12_GPU_DESCRIPTOR_HANDLE table(heap->GetGPUDescriptorHandleForHeapStart(), INT(index * steps[0].size() * kViews), descriptorSize);
 			const auto native = inputs.signals & ~constants.performance;
 			TracyPlot("DX12.Illumination.SecondBlur", int64_t(native));
-			constexpr uint32_t kGlow = 1u << 1, kQuarter = 1u << 2, kChecker = 1u << 3, kTelemetry = 1u << 4;
+			constexpr uint32_t kGlow = 1u << 1, kRawCompanion = 1u << 2, kTelemetry = 1u << 4;
 			const uint32_t options = (inputs.settings->reflectionEdgeGlow ? kGlow : 0u) |
-			                         ((inputs.quarter & kHitReflection) ? kQuarter : 0u) |
-			                         ((inputs.checker & kHitReflection) ? kChecker : 0u) |
+			                         ((inputs.activeSignals & kDiffuseSignals & ~inputs.signals) ? kRawCompanion : 0u) |
 			                         (inputs.telemetry ? kTelemetry : 0u);
 			for (const auto& step : steps[index]) {
 				const auto views = table;

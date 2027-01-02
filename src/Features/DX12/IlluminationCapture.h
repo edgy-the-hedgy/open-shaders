@@ -65,7 +65,12 @@ namespace DX12
 		bool hasUV = false;
 		// Baked meshes already encode the silhouette in their triangles. Translucent parts store their opacity here.
 		uint32_t alphaCutoff = 0;
+		bool castsShadow = false;
 		uint32_t responseScales = kIlluminationUnitScales;
+		// Glass that can show the sky, the object that holds it and its glow under a white sky.
+		bool window = false;
+		uint32_t skyReference = 0;
+		float3 skyGlow{};
 
 		/** @brief Reports a surface bright enough to light its surroundings. */
 		[[nodiscard]] bool Glows() const
@@ -76,6 +81,14 @@ namespace DX12
 
 		std::shared_ptr<const IlluminationPhysical> physical;
 		std::shared_ptr<const IlluminationLayers> layers;
+
+		/** @brief Turns a blended eye into a solid receiver whose see-through texels, such as lashes, are cut out. */
+		void MakeEye()
+		{
+			constexpr uint32_t kHalfOpacity = 128;
+			flags = (flags & ~(kIlluminationTranslucent | kIlluminationGlass)) | kIlluminationEyePart;
+			alphaCutoff = kHalfOpacity;
+		}
 
 		/** @brief Fabric and foliage may receive direct light through the reverse face. */
 		[[nodiscard]] bool ThinSheet() const
@@ -100,6 +113,16 @@ namespace DX12
 			return responseAvailable || authored ? kIlluminationPhysicalPart : 0u;
 		}
 
+		/** @brief Texture addressing and vertex fading, which the alpha test reads without the physical record. */
+		[[nodiscard]] uint32_t AddressFlags() const
+		{
+			using namespace DX12Native;
+			const auto features = physical ? physical->params.flags : 0u;
+			constexpr uint32_t kFades = kPhysicalVertexColor | kPhysicalVertexAlpha;
+			return (features & (kPhysicalClampU | kPhysicalClampV)) |
+			       (alphaCutoff && (features & kFades) == kFades ? kPhysicalVertexAlpha : 0u);
+		}
+
 		[[nodiscard]] size_t ExtraBytes() const;
 		bool operator==(const IlluminationPart& other) const;
 	};
@@ -117,6 +140,7 @@ namespace DX12
 	{
 		return firstTriangle == other.firstTriangle && flags == other.flags && hasUV == other.hasUV &&
 		       alphaCutoff == other.alphaCutoff && responseScales == other.responseScales && tint == other.tint &&
+		       window == other.window && skyReference == other.skyReference && skyGlow == other.skyGlow &&
 		       emission == other.emission && path == other.path && glowPath == other.glowPath && responsePath == other.responsePath &&
 		       (physical == other.physical || (physical && other.physical && *physical == *other.physical)) &&
 		       (layers == other.layers || (layers && other.layers && *layers == *other.layers));
@@ -171,6 +195,14 @@ namespace DX12
 		{
 			return std::ranges::any_of(parts, [](const auto& part) {
 				return (part.flags & kIlluminationCasterOnly) || (part.alphaCutoff && !(part.flags & kIlluminationTranslucent));
+			});
+		}
+
+		/** @brief Reports a cutout that blocks direct light where its texture is solid. */
+		[[nodiscard]] bool CutoutCastsShadow() const
+		{
+			return std::ranges::any_of(parts, [](const auto& part) {
+				return part.castsShadow && part.alphaCutoff && !(part.flags & kIlluminationTranslucent);
 			});
 		}
 

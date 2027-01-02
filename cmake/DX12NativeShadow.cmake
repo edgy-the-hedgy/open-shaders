@@ -151,6 +151,10 @@ if(NATIVE_SHADOW_DXC)
             set(_source_name "DirectLighting")
             set(_entry -E ${_name})
             set(_contracts
+                "${_native_common_dir}/NativeReceiverGrid.hlsli"
+                "${_native_common_dir}/NativeShadowRT.hlsli"
+                "${_native_common_dir}/NativeShadowSignal.hlsli"
+                "${_native_common_dir}/NativeShadowVisibilityABI.hlsli"
                 "${_native_common_dir}/DirectLightingABI.hlsli"
                 "${_native_common_dir}/IlluminationReceiver.hlsli"
                 "${_native_common_dir}/IlluminationHit.hlsli"
@@ -175,6 +179,9 @@ if(NATIVE_SHADOW_DXC)
             )
         elseif(_name STREQUAL "BuildLightClusters")
             set(_contracts "${_native_common_dir}/NativeClusterLayout.hlsli")
+        endif()
+        if(_source_name MATCHES "^(ShadowRT|IlluminationPipeline|DirectLighting|IlluminationRecurrent)$")
+            list(APPEND _contracts "${_native_common_dir}/NativeTraversal.hlsli")
         endif()
         if("${_native_common_dir}/IlluminationHit.hlsli" IN_LIST _contracts)
             list(APPEND _contracts "${_native_common_dir}/IlluminationPhysical.hlsli")

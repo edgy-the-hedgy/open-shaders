@@ -247,10 +247,23 @@ void DX12Control::DrawIlluminationSettings()
 		return true;
 	};
 
+	const auto survival = [](uint32_t& rate) {
+		const char* choices[]{ "100%", "50%", "25%" };
+		static_assert(IM_ARRAYSIZE(choices) == std::size(DX12::kBounceRates));
+		int selected = 0;
+		for (int i = 0; i < IM_ARRAYSIZE(choices); ++i)
+			if (rate == DX12::kBounceRates[i])
+				selected = i;
+		const bool edited = ImGui::Combo(T("menu.dx12.illumination.survival", "Second bounce survival"), &selected, choices, IM_ARRAYSIZE(choices));
+		Util::HoverTip(T("menu.dx12.illumination.survival_tip", "Keep this share of eligible continuations. Lower rates trace fewer rays and give each survivor more weight, which can increase noise."));
+		rate = DX12::kBounceRates[selected];
+		return edited;
+	};
+
 	const auto sampling = [](auto& signal) {
 		bool edited = false;
 		edited |= Util::CheckboxTip(T("menu.dx12.illumination.quarter", "Quarter trace"), &signal.quarter,
-			T("menu.dx12.illumination.quarter_tip", "Trace one sample per 2 by 2 block, then upsample. Checkerboard can halve the remaining samples."));
+			T("menu.dx12.illumination.quarter_tip", "Trace one pixel per 2 by 2 block each frame. All four pixels are visited in four frames, or eight with Checkerboard."));
 		edited |= Util::CheckboxTip(T("menu.dx12.illumination.checker", "Checkerboard"), &signal.checkerboard,
 			T("menu.dx12.illumination.checker_tip", "Trace alternating pixels on the selected trace grid. The pattern swaps each frame."));
 		return edited;
@@ -320,6 +333,11 @@ void DX12Control::DrawIlluminationSettings()
 			T("menu.dx12.illumination.direct_glow_tip", "Bright windows, embers, lava and other glowing meshes cast light and soft shadows. A glowing surface is skipped where the game already placed a lamp beside it."));
 		ImGui::BeginDisabled(!direct.glowLamps);
 		changed |= slider(T("menu.dx12.illumination.direct_glow_strength", "Glowing surface strength"), direct.glowStrength, direct.kGlowStrength, "%.2f");
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_window", "Windows shine with the sky"), &direct.windowLight,
+			T("menu.dx12.illumination.direct_window_tip", "Window glass lights the room over its whole area in the color the game gives it for the time of day, dimmed in rain and snow. Lamps that only imitate this light are left out. Windows the game does not link to the sky keep their own glow."));
+		ImGui::BeginDisabled(!direct.windowLight);
+		changed |= slider(T("menu.dx12.illumination.direct_window_strength", "Window light strength"), direct.windowStrength, direct.kWindowStrength, "%.2f");
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::BeginDisabled(!values.TraceGI());
 		changed |= slider(T("menu.dx12.illumination.direct_fill", "Game ambient light"), direct.authoredFill, direct.kAuthoredFill, "%.2f");
@@ -330,6 +348,10 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= ImGui::Checkbox(T("menu.dx12.illumination.sun", "Trace dominant light"), &direct.dominantLight);
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.stochastic", "Stochastic emitter sampling"), &direct.stochastic,
 			T("menu.dx12.illumination.stochastic_tip", "Sample the area of each light each frame. Local and directional shadows share one reconstruction pass."));
+		ImGui::BeginDisabled(!direct.enabled);
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.checker", "Checkerboard"), &direct.checkerboard,
+			T("menu.dx12.illumination.direct_checker_tip", "Alternate lamp and sun visibility between pixels. Camera hits and material identification stay at full resolution."));
+		ImGui::EndDisabled();
 		changed |= reconstruction(direct.mode, direct.filter, direct.kFilter);
 		ImGui::BeginDisabled(!direct.enabled);
 		changed |= slider(T("menu.dx12.illumination.direct_samples", "Lamp rays per pixel"), direct.samples, direct.kSamples, "%.0f");
@@ -353,10 +375,25 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_all_lamps", "All lamps cast shadows"), &direct.allLampsCastShadows,
 			T("menu.dx12.illumination.direct_all_lamps_tip", "When off, only lamps set to cast shadows by the game or a mod do. Other lamps can then shine through walls."));
 		ImGui::EndDisabled();
-		ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Offscreen lighting"));
-		ImGui::BeginDisabled(!(values.enableGI && values.offscreenGI) && !(values.enableReflections && values.offscreenReflections));
+		ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Light at ray hits"));
+		const char* paths[]{
+			T("menu.dx12.illumination.direct_current", "Current path"),
+			T("menu.dx12.illumination.direct_dedicated", "Additional bounce"),
+			T("menu.dx12.illumination.direct_hybrid", "Hybrid")
+		};
+		ImGui::BeginDisabled(!direct.enabled);
+		int path = int(values.directBounce);
+		changed |= ImGui::Combo(T("menu.dx12.illumination.direct_bounce", "Direct light bounce"), &path, paths, IM_ARRAYSIZE(paths));
+		values.directBounce = DX12::DirectBounceMode(path);
+		Util::HoverTip(T("menu.dx12.illumination.direct_bounce_tip", "Current keeps the original visibility pass. Additional traces bounced light even without GI. Hybrid samples lamp and sun visibility at existing GI and reflection hits."));
+		ImGui::EndDisabled();
+		const bool litHits = (values.TraceGI() && values.offscreenGI) || (values.enableReflections && values.offscreenReflections);
+		ImGui::BeginDisabled(!litHits && !values.TraceDirectBounce());
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.secondary_shadows", "Trace shadows at secondary hits"), &values.secondaryShadows,
-			T("menu.dx12.illumination.secondary_shadows_tip", "Trace additional visibility rays to reduce light leaking through walls in offscreen GI and reflections."));
+			T("menu.dx12.illumination.secondary_shadows_tip", "Trace additional visibility rays from the surfaces that GI and reflection rays hit, to reduce light leaking through walls."));
+		ImGui::BeginDisabled(!values.TraceDirectBounce() && (values.directBounce != DX12::DirectBounceMode::Hybrid || !direct.enabled || !values.secondaryShadows));
+		changed |= survival(values.directSurvival);
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		if (direct.enabled && !direct.shadows && ReplacesShadowMaps())
@@ -372,8 +409,15 @@ void DX12Control::DrawIlluminationSettings()
 		ImGui::BeginDisabled(!values.enableGI);
 		changed |= slider(T("menu.dx12.illumination.gi_strength", "GI strength"), values.giStrength, values.kStrength, "%.2f");
 		changed |= slider(T("menu.dx12.illumination.gi_distance", "GI distance (game units)"), values.giDistance, values.kDistance, "%.0f");
-		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Offscreen GI"), &values.offscreenGI,
-			T("menu.dx12.illumination.offscreen_gi_tip", "Shade offscreen surfaces with reduced texture detail, fading to average material values at distance."));
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Light GI hits with rays"), &values.offscreenGI,
+			T("menu.dx12.illumination.offscreen_gi_tip", "Light every surface a GI ray hits from its own material and the lamps around it. When off, GI only reuses light already on the screen or recently seen."));
+		ImGui::BeginDisabled(!values.offscreenGI);
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.second_bounce", "Second light bounce"), &values.secondBounce,
+			T("menu.dx12.illumination.second_bounce_tip", "Indoors, let light bounce off a second surface before it reaches what you see. Brightens places that only get light from other lit surfaces. Needs direct lighting and ray-lit GI hits."));
+		ImGui::BeginDisabled(!values.secondBounce);
+		changed |= survival(values.giSurvival);
+		ImGui::EndDisabled();
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::BeginDisabled(!values.TraceGI());
 		changed |= indirect("GI", values.giTrace, values.giMode, values.giNative, values.kDiffuseNative);
@@ -410,8 +454,15 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= slider(T("menu.dx12.illumination.reflection_distance", "Reflection distance (game units)"), values.reflectionDistance, values.kDistance, "%.0f");
 		changed |= slider(T("menu.dx12.illumination.max_roughness", "Maximum surface roughness"), values.maxRoughness, values.kRoughness, "%.2f");
 		Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
-		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
-			T("menu.dx12.illumination.offscreen_reflections_tip", "Sample offscreen materials, including normals, emission and physical highlights, at reduced detail."));
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Light reflection hits with rays"), &values.offscreenReflections,
+			T("menu.dx12.illumination.offscreen_reflections_tip", "Light every surface a reflection ray hits from its own material, including normals, glow and highlights. When off, reflections only reuse light already on the screen or recently seen."));
+		ImGui::BeginDisabled(!values.offscreenReflections);
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.second_bounce", "Second light bounce"), &values.reflectionBounce,
+			T("menu.dx12.illumination.reflection_bounce_tip", "Trace a second ray from the reflected surface to pick up bounced light. Applies to opaque and water reflections, even with diffuse GI off."));
+		ImGui::BeginDisabled(!values.reflectionBounce);
+		changed |= survival(values.reflectionSurvival);
+		ImGui::EndDisabled();
+		ImGui::EndDisabled();
 		changed |= indirect("Reflections", values.reflectionTrace, values.reflectionMode, values.reflectionNative, values.kReflectionNative,
 			DX12::NativeFilterSettings::kReflectionFrames);
 		ImGui::BeginDisabled(values.reflectionMode == DX12::ReconstructionMode::Off);
@@ -464,6 +515,11 @@ void DX12Control::DrawSettings()
 		ImGui::Text(T("menu.dx12.budget.pressure_stats", "Requested: %u | Applied pressure: %.2f"), budget.requestedStage, budget.appliedPressure);
 		if (ExecutesRaytracedIllumination()) {
 			auto values = GetIlluminationSettings();
+#ifdef TRACY_ENABLE
+			if (Util::CheckboxTip(T("menu.dx12.illumination.detailed_counters", "Detailed Tracy counters"), &values.detailedCounters,
+					T("menu.dx12.illumination.detailed_counters_tip", "Count ray launches, rejected samples and history events. Turn off to keep GPU timings without the extra shader work.")))
+				illumination.store(values, std::memory_order_relaxed);
+#endif
 			const char* views[]{ T("menu.dx12.illumination.material_view_off", "Rendered scene"),
 			T("menu.dx12.illumination.material_view_base", "Base color"),
 			T("menu.dx12.illumination.material_view_metallic", "Metallic"),
@@ -606,10 +662,10 @@ void DX12Control::RegisterUxActions()
 		return;
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid, published TLAS counts and last indirect reconstruction masks (GI 1, reflections 2, AO 256). Params: none.",
 		[](const Feature*, const json&) -> json { return globals::features::dx12NativeScene().GetStatus(); });
-	FEATURE_QUERY("illumination", "Current Raytraced Illumination settings. direct.mode, giMode, aoMode and reflectionMode select 0 Off, 1 Performance or 2 Native reconstruction. direct.enabled and direct.shadows control direct light and shadow casting independently. materialView selects the rendered scene (0) or a physical material diagnostic (1-10).",
+	FEATURE_QUERY("illumination", "Current Raytraced Illumination settings. direct.mode, giMode, aoMode and reflectionMode select 0 Off, 1 Performance or 2 Native reconstruction. direct.enabled and direct.shadows control direct light and shadow casting independently. direct.checkerboard alternates visibility. directBounce selects 0 Current, 1 Additional or 2 Hybrid. secondBounce and reflectionBounce control GI and reflection continuations. direct.windowLight lights interiors with the sky through window glass and replaces the lamps that imitate it, direct.windowStrength (0-4) scales it; both need direct.glowLamps. materialView selects the rendered scene (0) or a physical material diagnostic (1-10).",
 		[](const Feature*, const json&) -> json { return globals::features::dx12Control.GetIlluminationSettings(); });
 	if (ExecutesRaytracedIllumination()) {
-		FEATURE_COMMAND("reconstruction", "Update Raytraced Illumination settings for comparison. Supply a partial settings object using the same fields as the illumination query, including materialView (0-10). Unspecified fields are preserved.",
+		FEATURE_COMMAND("reconstruction", "Update Raytraced Illumination settings for comparison. Supply a partial settings object using the same fields as the illumination query, including materialView (0-10). Set detailedCounters to false for Tracy timings without shader counters. directSurvival, giSurvival and reflectionSurvival accept integer percentages 100, 50 or 25. Unspecified fields are preserved.",
 			[](Feature*, const json& args) {
 				auto& control = globals::features::dx12Control;
 				if (!control.ExecutesRaytracedIllumination() || !args.is_object())

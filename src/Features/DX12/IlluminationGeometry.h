@@ -26,7 +26,7 @@ namespace DX12Native
 		struct Range
 		{
 			DirectX::BoundingBox bounds;
-			uint32_t first = 0, count = 0;
+			uint32_t first = 0, count = 0, instance = 0;
 		};
 		std::vector<Range> ranges;
 		std::vector<uint32_t> textures;

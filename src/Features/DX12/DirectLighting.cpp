@@ -20,6 +20,7 @@
 #include "NativePipelineStartup.h"
 #include "NativeResourceUpload.h"
 #include "NativeShaders.h"
+#include "ShadowSlotPolicy.h"
 #include "State.h"
 #include "Utils/D3D.h"
 #include "VideoMemoryBudget.h"
@@ -35,8 +36,8 @@ namespace DX12Native
 	namespace
 	{
 		constexpr UINT kCommandSlots = 4;
-		constexpr UINT kGroupSize = 8;
-		constexpr UINT kInputViews = 2, kOutputViews = 4, kViews = kInputViews + kOutputViews;
+		constexpr UINT kGroupSize = kShadowTileAxis;
+		constexpr UINT kInputViews = 2, kOutputViews = 4, kViews = kInputViews + kOutputViews + 1;
 		constexpr uint32_t kFilterToScreen = UINT32_MAX;
 		constexpr std::array kFilterSteps{ 1u, 2u, 4u, 8u };
 		constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -79,6 +80,7 @@ namespace DX12Native
 		struct FilterPass
 		{
 			uint32_t source, target, step;
+			uint32_t traceFlags = 0, tracePlane = 0, traceFrame = 0;
 		};
 
 		struct Constants
@@ -100,8 +102,10 @@ namespace DX12Native
 			uint32_t windowSun, exterior, reuseScreen;
 			DX12::NativeFilterSettings filter;
 			std::array<uint32_t, 2> reserved;
-			uint32_t publishRaw, warmVolume, volumeCount, exposedVolume;
+			uint32_t publishRaw, warmVolume, volumeLayers, exposedVolume;
 			uint32_t changedOccluders, suppressMovingContacts, hasThinSheets, canOwnDirect;
+			CasterBounds::Packed staticGlass, movingGlass;
+			uint32_t countTraversals, padding[3];
 		};
 		static_assert(sizeof(Constants) % 16 == 0);
 
@@ -194,7 +198,7 @@ namespace DX12Native
 
 			void Add(const DX12::RuntimeShape& item)
 			{
-				if (!item.shape || !item.shape->shadowCaster)
+				if (!item.shape || !(item.shape->shadowCaster || (item.shape->illumination && item.shape->illumination->CutoutCastsShadow())))
 					return;
 				if (!item.bounds.Valid()) {
 					all = true;
@@ -324,6 +328,7 @@ namespace DX12Native
 #ifdef TRACY_ENABLE
 			DirectTiming timing;
 #endif
+			TraversalTelemetry traversals;
 			uint64_t completion = 0;
 		};
 
@@ -345,10 +350,11 @@ namespace DX12Native
 
 	Startup::Program Startup::BuildDirect(ID3D12Device* device, bool)
 	{
-		CD3DX12_DESCRIPTOR_RANGE ranges[3]{};
+		CD3DX12_DESCRIPTOR_RANGE ranges[4]{};
 		ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kInputViews, 2);
 		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kOutputViews, 0);
-		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kHitGeometrySlots, 0, 1);
+		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, kOutputViews + 1);
+		ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kHitGeometrySlots, 0, 1);
 		CD3DX12_ROOT_PARAMETER params[RootCount]{};
 		params[StaticScene].InitAsShaderResourceView(0);
 		params[MovingScene].InitAsShaderResourceView(1);
@@ -420,6 +426,7 @@ namespace DX12Native
 #ifdef TRACY_ENABLE
 				if (slot.completion)
 					slot.timing.Retire();
+				slot.traversals.Collect(false);
 #endif
 				slot.completion = 0;
 				slot.receiver.reset();
@@ -472,7 +479,7 @@ namespace DX12Native
 			return available;
 		}
 
-		void MatchFixtures(const ShadowMaskFrame& receiver, std::vector<HitLight>& lights)
+		uint32_t MatchFixtures(const ShadowMaskFrame& receiver, std::vector<HitLight>& lights)
 		{
 			const auto& scene = *receiver.scene;
 			const auto& grid = scene.inputs->residency;
@@ -496,6 +503,7 @@ namespace DX12Native
 				const uint32_t i = (first + offset) % count;
 				auto& lamp = lights[i];
 				lamp.reserved = 0;
+				lamp.clearances1 = 0;
 				const float limit = lamp.colorClearance.w;
 				if (!scene.illumination || !(limit > 0 && limit < kDirectCarriedLamp) || lamp.reference == kHitAnyFixture)
 					continue;
@@ -508,7 +516,9 @@ namespace DX12Native
 					lamp.reserved = found->index + 1u;
 					++hits;
 				} else if (probes < kFixtureProbeBudget) {
-					++probes;
+					// Before measurement, clearances0 holds the compact probe list and clearances1 excludes its rows from copying.
+					lights[probes++].clearances0 = i;
+					lamp.clearances1 = 1u;
 					firstProbe = i + 1;
 				} else {
 					lamp.reserved = kDeferredFixture;
@@ -523,10 +533,11 @@ namespace DX12Native
 			TracyPlot("DX12.Direct.FixtureDeferred", int64_t(deferred));
 			fixturesChanged = deferred || hits != fixtures.size() || fixtures.size() != previousFixtures.size();
 			previousFixtures.swap(fixtures);
+			return probes;
 		}
 
 		ID3D12Resource* PackLights(Submission& slot, Constants& constants, const DX12::DirectLightingSettings& settings,
-			const std::shared_ptr<const NativeLLF::Frame>& inventory)
+			const std::shared_ptr<const NativeLLF::Frame>& inventory, uint32_t& probes)
 		{
 			ClusterResource cluster;
 			auto& lights = packedLights;
@@ -561,7 +572,7 @@ namespace DX12Native
 			}
 			TracyPlot("DX12.Direct.Lights", int64_t(constants.lightCount));
 			TracyPlot("DX12.Direct.ClusterMode", int64_t(constants.clusters));
-			MatchFixtures(*slot.receiver, lights);
+			probes = MatchFixtures(*slot.receiver, lights);
 			const auto bytes = lights.size() * sizeof(HitLight);
 			auto* data = HitUpload::Reserve(slot.lights, backend.d3d12Device.get(), bytes, L"DirectLighting::Lights");
 			if (bytes)
@@ -595,6 +606,7 @@ namespace DX12Native
 			bindOutput(slot.targets->screen->resource.get(), kFormat);
 			bindOutput(slot.targets->volume->resource.get(), kFormat);
 			bindOutput(slot.packed.get(), DXGI_FORMAT_R32_UINT);
+			slot.traversals.Bind(device, handle.Offset(1, step));
 		}
 
 		void ScheduleVolume(History& next, Constants& constants) const
@@ -624,11 +636,15 @@ namespace DX12Native
 			                     a.allLampsCastShadows != b.allLampsCastShadows || a.fixtureClearance != b.fixtureClearance ||
 			                     a.glowLamps != b.glowLamps || a.colouredShadows != b.colouredShadows ||
 			                     a.lampSize != b.lampSize || a.sizeByReach != b.sizeByReach || a.stochastic != b.stochastic ||
-			                     a.sunSoftness != b.sunSoftness || a.glowStrength != b.glowStrength;
+			                     a.sunSoftness != b.sunSoftness || a.glowStrength != b.glowStrength ||
+			                     a.windowLight != b.windowLight || a.windowStrength != b.windowStrength;
 			constexpr uint32_t kOuterCascades = kDirectVolumeCascades - 1;
 			constexpr uint32_t kPriorityFrames = kOuterCascades * kDirectVolumePhases;
 			constexpr int kCells = kDirectVolumeSide * kDirectVolumeSide * kDirectVolumeSide;
 			constexpr int kPhaseCells = kCells / kDirectVolumePhases;
+			constexpr uint32_t kPhaseSide = kDirectVolumeSide / 2u;
+			constexpr uint32_t kLayerCells = kPhaseSide * kPhaseSide * kDirectVolumeGroupSide;
+			static_assert(kPhaseCells == kLayerCells * kDirectVolumeGroups);
 			constexpr int kScrollBudget = kPhaseCells / 2;
 			if (!valid || changed)
 				next.priorityFrames = kPriorityFrames;
@@ -641,9 +657,10 @@ namespace DX12Native
 				const uint32_t interval = 1u << c;
 				const bool refresh = urgent ? (c == 0 || c == 1 + next.volumeStep % kOuterCascades) :
 				                              (next.volumeStep + 1u) % interval == interval / 2u;
+				// Each cascade starts at this group layer. Skipped cascades share the next start.
+				constants.origin[c][3] = int32_t(constants.volumeLayers);
 				if (valid && !refresh && next.origin[c] == previous.origin[c])
 					continue;
-				constants.origin[constants.volumeCount++][3] = int32_t(c);
 				const int phase = refresh ? int(next.phases[c]++ % kDirectVolumePhases) : -1;
 				constants.previousOrigin[c][3] = phase;
 				int overlap = 1, refreshed = 1;
@@ -654,7 +671,11 @@ namespace DX12Native
 					if (refresh)
 						refreshed *= (count + ((begin & 1) == ((phase >> axis) & 1))) / 2;
 				}
-				const int entering = kCells - overlap - (refresh ? kPhaseCells - refreshed : 0);
+				if (refresh || !valid)
+					constants.volumeLayers += kDirectVolumeGroups;
+				const uint32_t exposed = uint32_t(kCells - overlap);
+				constants.volumeLayers += (exposed + kLayerCells - 1u) / kLayerCells;
+				const int entering = int(exposed) - (refresh ? kPhaseCells - refreshed : 0);
 				if (valid && entering <= remaining) {
 					constants.exposedVolume |= 1u << c;
 					remaining -= entering;
@@ -671,6 +692,7 @@ namespace DX12Native
 					updates += kPhaseCells;
 			}
 			TracyPlot("DX12.Direct.VolumeCells", int64_t(updates));
+			TracyPlot("DX12.Direct.VolumeLayers", int64_t(constants.volumeLayers));
 			TracyPlot("DX12.Direct.ScrollCells", int64_t(kScrollBudget - remaining));
 			TracyPlot("DX12.Direct.VolumeCold", int64_t(!valid));
 		}
@@ -679,7 +701,10 @@ namespace DX12Native
 		{
 			const auto& receiver = *slot.receiver;
 			const auto& camera = receiver.camera;
-			constants.bounds = slot.moving ? slot.moving->bounds.Pack() : CasterBounds::Packed{};
+			constants.bounds = slot.moving ? slot.moving->casters.Pack() : CasterBounds::Packed{};
+			constants.staticGlass = receiver.scene->glassBounds.Pack();
+			constants.movingGlass = slot.moving ? slot.moving->glass.Pack() : CasterBounds::Packed{};
+			constants.countTraversals = slot.traversals.enabled;
 			constants.width = receiver.width;
 			constants.height = receiver.height;
 			constants.stamp = globals::state->frameCount + 1u;
@@ -769,7 +794,7 @@ namespace DX12Native
 			list->SetComputeRootShaderResourceView(Materials, slot.hits.materials->GetGPUVirtualAddress());
 		}
 
-		void MeasureLamps(Submission& slot, uint32_t count)
+		void MeasureLamps(Submission& slot, uint32_t count, uint32_t probes)
 		{
 			auto* list = slot.list.get();
 			list->SetComputeRootShaderResourceView(Lamps, slot.lights->GetGPUVirtualAddress());
@@ -788,7 +813,9 @@ namespace DX12Native
 			list->ResourceBarrier(1, &barrier);
 			list->SetComputeRootUnorderedAccessView(MeasuredLamps, measured->GetGPUVirtualAddress());
 			list->SetPipelineState(program.direct[Measure].get());
-			list->Dispatch(count, 1, 1);
+			list->SetComputeRoot32BitConstant(Filter, probes, 0);
+			const uint32_t copies = count == probes ? 0u : (count + kDirectProbeRays - 1u) / kDirectProbeRays;
+			list->Dispatch(probes + copies, 1, 1);
 			barrier = CD3DX12_RESOURCE_BARRIER::Transition(measured.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 			list->ResourceBarrier(1, &barrier);
 			list->SetComputeRootShaderResourceView(Lamps, measured->GetGPUVirtualAddress());
@@ -805,7 +832,9 @@ namespace DX12Native
 			const auto& camera = receiver.camera;
 			constants.rays = BuildViewRays(camera.CameraProjInverse, camera.CameraViewInverse, receiver.width, receiver.height);
 			constants.rays.eye += camera.CameraPosAdjust;
-			WriteViews(slot, PackLights(slot, constants, settings, inventory));
+			uint32_t probes = 0;
+			slot.traversals.Select(device, receiver.detailedCounters);
+			WriteViews(slot, PackLights(slot, constants, settings, inventory, probes));
 			BuildConstants(slot, constants, settings);
 			constants.canOwnDirect = canOwnDirect && receiver.materialHits;
 			ID3D12DescriptorHeap* heaps[]{ slot.heap.get() };
@@ -822,9 +851,10 @@ namespace DX12Native
 			list->SetComputeRootShaderResourceView(CoarseLights, constants.clusters >= kCoarseClusters ?
 				slot.bins->Address() : slot.lights->GetGPUVirtualAddress());
 #ifdef TRACY_ENABLE
+			slot.traversals.Begin(list);
 			slot.timing.Mark(list, DirectTiming::Begin);
 #endif
-			MeasureLamps(slot, constants.lightCount);
+			MeasureLamps(slot, constants.lightCount, probes);
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::LampsReady);
 #endif
@@ -836,7 +866,7 @@ namespace DX12Native
 			};
 			list->ResourceBarrier(UINT(std::size(outputs)), outputs);
 			list->SetPipelineState(program.direct[World].get());
-			list->Dispatch(kDirectVolumeGroups, kDirectVolumeGroups, kDirectVolumeGroups * constants.volumeCount);
+			list->Dispatch(kDirectVolumeGroups, kDirectVolumeGroups, constants.volumeLayers);
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::VolumeReady);
 #endif
@@ -844,21 +874,31 @@ namespace DX12Native
 				CD3DX12_RESOURCE_BARRIER::UAV(targets.work.get()),
 				CD3DX12_RESOURCE_BARRIER::UAV(targets.packed.get())
 			};
-			const auto screen = [&](Kernel kernel) {
+			const auto screen = [&](Kernel kernel, UINT columns) {
 				if (slot.work)
 					list->ResourceBarrier(UINT(std::size(written)), written);
 				list->SetPipelineState(program.direct[kernel].get());
-				list->Dispatch(Groups(targets.width), Groups(targets.height), 1);
+				list->Dispatch(Groups(columns), Groups(targets.height), 1);
 			};
 			const auto filter = [&](FilterPass pass) {
 				list->SetComputeRoot32BitConstants(Filter, sizeof(pass) / sizeof(uint32_t), &pass, 0);
-				screen(Denoise);
+				screen(Denoise, targets.width);
 			};
 			if (constants.hasThinSheets || constants.canOwnDirect) {
 				const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(receiver.materialHits.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 				list->ResourceBarrier(1, &ready);
 			}
-			screen(Trace);
+			const ShadowTraceLayout layout(targets.width, targets.height, false, settings.checkerboard);
+			TracyPlot("DX12.Direct.Checkerboard", int64_t(settings.checkerboard));
+			for (uint32_t plane = 0; plane < layout.planes; ++plane) {
+				if (plane && !slot.work) {
+					const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(targets.screen->resource.get());
+					list->ResourceBarrier(1, &ready);
+				}
+				const FilterPass pass{ 0, 0, 0, settings.checkerboard ? kCheckerShadow : 0u, plane, receiver.frame };
+				list->SetComputeRoot32BitConstants(Filter, sizeof(pass) / sizeof(uint32_t), &pass, 0);
+				screen(Trace, layout.columns);
+			}
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::VisibilityReady);
 #endif
@@ -866,7 +906,7 @@ namespace DX12Native
 			const bool performance = settings.mode == DX12::ReconstructionMode::Performance;
 			uint32_t source = kDirectScratchLayer;
 			if (reconstruct && settings.filter.historyFrames && settings.filter.historyWeight > 0.f) {
-				screen(performance ? AccumulateSparse : Accumulate);
+				screen(performance ? AccumulateSparse : Accumulate, targets.width);
 				source = settings.filter.historyFrames == 1 ? kDirectSecondScratch : constants.signalCurrent;
 			}
 			if (reconstruct && settings.filter.spatialStrength > 0.f) {
@@ -889,6 +929,7 @@ namespace DX12Native
 			list->ResourceBarrier(UINT(std::size(outputs)), outputs);
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::ScreenReady);
+			slot.traversals.Finish(list);
 #endif
 			DX::ThrowIfFailed(list->Close());
 		}
@@ -904,6 +945,9 @@ namespace DX12Native
 			WaitForProducer(queue, captured.fence12.get(), captured.value);
 			ID3D12CommandList* lists[]{ slot.list.get() };
 			queue->ExecuteCommandLists(1, lists);
+#ifdef TRACY_ENABLE
+			slot.traversals.Submitted();
+#endif
 			lastSubmission = slot.completion = kUntrackedFenceValue;
 			DX::ThrowIfFailed(queue->Signal(traced.fence12.get(), traced.Next()));
 			lastSubmission = slot.completion = traced.value;

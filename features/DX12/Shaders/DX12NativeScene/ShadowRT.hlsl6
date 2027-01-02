@@ -1,5 +1,6 @@
 #if defined(RTI_PIPELINE)
 #	define RTI_MATERIAL_HITS 1
+void CountVisibility(uint mask, bool shadow);
 #	include "IlluminationVisibility.hlsli"
 #	include "Common/Math.hlsli"
 #	include "Common/Random.hlsli"
@@ -50,8 +51,35 @@ cbuffer ShadowInputs : register(b0)
 #if defined(RTI_PIPELINE)
 	float EmitterRadius;
 	float4 DominantLight;
+	float4 ReceiverMin, ReceiverMax;
+	uint EnableTraversalStats;
 #endif
 };
+#if defined(RTI_PIPELINE)
+#	define TRAVERSAL_ENABLED EnableTraversalStats
+#	define TRAVERSAL_BUFFER DiagnosticSamples
+#	define TRAVERSAL_BASE 0u
+#	include "Common/NativeTraversal.hlsli"
+
+void CountVisibility(uint mask, bool shadow)
+{
+	const bool moving = (mask & kMovingGeometry) != 0;
+	CountTraversal(shadow ? (moving ? kMovingShadowLaunch : kStaticShadowLaunch) : (moving ? kMovingHitLaunch : kStaticHitLaunch));
+}
+#endif
+
+bool MayTraceCharacter(RayDesc ray, bool caster)
+{
+#if defined(RTI_PIPELINE)
+	const bool trace = NativeRayMayIntersectBounds(ray, caster ? DynamicBoundsMin : ReceiverMin, caster ? DynamicBoundsMax : ReceiverMax);
+	if (!trace)
+		CountTraversal(caster ? kCasterRejected : kReceiverRejected);
+	return trace;
+#else
+	return NativeRayMayIntersectBounds(ray, DynamicBoundsMin, DynamicBoundsMax);
+#endif
+}
+
 static const uint LightStride = 4u;
 uint GeometryFilter() { return StaticGeometryMask & 0xffu; }
 bool ReceiverOnlyIsolation() { return (StaticGeometryMask & 0x100u) != 0u; }
@@ -185,7 +213,7 @@ bool TraceReceiver(uint2 packed, out float3 world, out float3 relativePosition, 
 	if (DynamicReceiverEnabled()) {
 		if (hit >= 0.0f)
 			ray.TMax = min(ray.TMax, hit);
-		if (NativeRayMayIntersectBounds(ray, DynamicBoundsMin, DynamicBoundsMax)) {
+		if (MayTraceCharacter(ray, false)) {
 			uint2 movingSurface;
 			uint3 movingMaterial;
 			const float moving = ClosestReceiverDistance(CharacterScene, ray, kDynamicReceiver, movingSurface, movingMaterial);
@@ -518,7 +546,7 @@ bool AdaptiveEmitterOccluded(uint lane, uint lightIndex, float3 receiver, uint2 
 
 	ray.TMax = min(distance - kNativeRayMinDistance, kNativeRayMaxDistance);
 	return dynamicEligible && DynamicCasterEnabled() && ray.TMax > ray.TMin &&
-	       NativeRayMayIntersectBounds(ray, DynamicBoundsMin, DynamicBoundsMax) &&
+	       MayTraceCharacter(ray, true) &&
 	       IntersectsNativeScene(CharacterScene, ray, true);
 }
 
@@ -611,7 +639,7 @@ float DominantVisibility(float3 world, uint seed)
 	const RayDesc ray = StaticReceiverRay(world, direction, kNativeRayMaxDistance, 0.0f);
 	if (StaticOccluded(ray))
 		return 0.0f;
-	return DynamicCasterEnabled() && NativeRayMayIntersectBounds(ray, DynamicBoundsMin, DynamicBoundsMax) &&
+	return DynamicCasterEnabled() && MayTraceCharacter(ray, true) &&
 	               IntersectsNativeScene(CharacterScene, ray, true) ?
 	           0.0f :
 	           1.0f;

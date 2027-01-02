@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IlluminationDetailPolicy.h"
 #include "IlluminationGeometry.h"
 #include "IlluminationTextures.h"
 #include "Utils/ContentHash.h"
@@ -15,6 +16,7 @@ namespace globals
 namespace DX12Native
 {
 	struct CharacterSurface;
+	struct IlluminationFeedback;
 
 	/** @brief Immutable alpha samples shared by the visibility, guide and indirect queues. */
 	struct CutoutSet
@@ -48,15 +50,19 @@ namespace DX12Native
 			};
 			std::deque<std::shared_ptr<Page>> pages;
 			std::shared_ptr<Page> current;
-			std::deque<uint32_t> pending;
+			/** @brief Moving cutouts have no baked triangles, so they stream a sharper mask after the first tile. */
+			bool sharp = false;
+			std::deque<uint32_t> pending, sharpening;
+			/** @brief One offset per path, then each mask as its side followed by packed alpha. */
 			std::vector<uint32_t> words;
 			std::unordered_map<std::string, uint32_t> offsets;
 			winrt::com_ptr<ID3D12Resource> buffer;
 
 			void Reset(const std::vector<std::string>& paths);
+			bool Append(const DX12::IlluminationTexture& texture, const std::string& path, uint32_t id, size_t pathCount);
 			void Update(ID3D12Device* device, DX12::IlluminationTextures& textures, const std::vector<std::string>& paths);
 		};
-		Table stationary, moving;
+		Table stationary, moving{ .sharp = true };
 		std::vector<std::string> paths;
 		std::shared_ptr<const CutoutSet> published;
 	};
@@ -112,13 +118,17 @@ namespace DX12Native
 		ID3D12Resource* Update(ID3D12Device* device, ID3D12GraphicsCommandList* list, HitUpload& slot, uint32_t scope,
 			const std::shared_ptr<const IlluminationGeometry>& geometry, DX12::IlluminationTextures& textures,
 			const globals::FrameBuffer* camera = nullptr, uint32_t height = 0);
+		/** @brief Remember which textures a retired submission showed, for the next choice of sharp copies. */
+		void Observe(const IlluminationGeometry* geometry, const HitUpload& slot, IlluminationFeedback& feedback);
 
 	private:
 		struct Detail
 		{
-			uint32_t tile, requested;
+			uint32_t tile, requested, target = kHitNoResource;
 			uint32_t side = 0, mip = 0;
 			bool resolved = false;
+			float pixels = 0;
+			uint32_t rank = 0;
 		};
 		struct Copy
 		{
@@ -136,6 +146,7 @@ namespace DX12Native
 		std::vector<HitTexture> records, combined;
 		std::unordered_map<std::string, Detail> details;
 		std::deque<std::string> requested;
+		std::unordered_map<std::string, DetailView> views;
 		uint32_t detailCapacity = 0, untilPlan = 0;
 		std::deque<uint32_t> pending;
 		std::unordered_map<std::string, HitTexture> resident;

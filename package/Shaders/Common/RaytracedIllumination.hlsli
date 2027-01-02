@@ -49,8 +49,19 @@ RTI_CONST kWaterTileCount = kWaterTileAxis * kWaterTileAxis;
 #ifdef __cplusplus
 }
 #else
+static const uint kOpacityFields = 4u;
+static const uint kOpacityRequested = 4u;
+static const uint kOpacityCommitted = kOpacityRequested + kOpacityFields;
+static const uint kOpacityReady = kOpacityCommitted + kOpacityFields;
+static const uint kOpacityDirtyLayers = kOpacityReady + 1u;
+
 namespace RaytracedIllumination
 {
+	uint3 OpacityControl(uint column)
+	{
+		return uint3(column, kIlluminationCacheSide, kIlluminationCacheLayers - 1u);
+	}
+
 	uint2 OpacityTexel(uint2 p)
 	{
 		const uint index = p.y * kOpacitySide + p.x;
@@ -81,8 +92,21 @@ bool HasOpaqueResponse(float4 plane)
 	static const float kMaxDistance = 60000.0f;
 	static const float kCacheCell = 1.0f;
 	static const uint kNormalMask = 31u;
-	static const uint kStableRadiance = 1u << 31u;
 	static const float kMissingSurface = -3.0f;
+
+	// A separate light sample can hit after the shared GI and AO ray missed.
+	static const float kBounceAfterMiss = -kMaxDistance;
+
+	/** @brief The sign marks a contribution from a continuation, leaving zero for a miss or an unsampled ray. */
+	bool HasBounce(float packed)
+	{
+		return packed < 0;
+	}
+
+	float HitDistance(float packed)
+	{
+		return packed == 0 || packed == kBounceAfterMiss ? -1.0f : abs(packed);
+	}
 
 	// ReceiverDepth stores signed radial distance, with negative values for movers.
 	float PrimaryDistance(uint bits)
@@ -137,8 +161,11 @@ bool HasOpaqueResponse(float4 plane)
 		return specular * (saturate(gloss) * maximum / max(maximum, peak));
 	}
 
-	float ReflectionGloss(float authored, uint controls)
+	// Polishing skin with the gloss control would make faces look wet.
+	float ReflectionGloss(float authored, bool skin, uint controls)
 	{
+		if (skin)
+			return authored;
 		const float amount = f16tof32(controls);
 		const float bias = 2.0f * amount - 1.0f;
 		return lerp(authored, bias > 0 ? 1.0f : 0.0f, abs(bias));

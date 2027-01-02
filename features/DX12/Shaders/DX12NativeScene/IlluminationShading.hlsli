@@ -27,7 +27,17 @@ struct BounceHit
 	bool moving;
 };
 
+/** @brief Zero throughput terminates the path, including hits without a usable material. */
+struct BouncePath
+{
+	float3 world, normal, throughput;
+	float roughness;
+	bool sampledLight;
+};
+
 #include "PhysicalLighting.hlsli"
+
+static const float kMaxTracedLampBounce = 8.0f;
 
 /** @brief Limits a radiance by its strongest channel, which keeps its hue. */
 float3 LimitRadiance(float3 radiance, float limit)
@@ -38,26 +48,28 @@ float3 LimitRadiance(float3 radiance, float limit)
 
 bool Visible(float3 world, float3 direction, float distance)
 {
-	return !NativeEmitterOccludedBounded(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, distance, 0, MovingMin, MovingMax);
+	return !NativeEmitterOccluded(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, distance, 0);
 }
 
 uint GlassScenes()
 {
-	return (Flags & kHitTranslucent) ? kDirectStaticGlass | kDirectMovingGlass : 0;
+	return (SunMode >> kSecondaryGlassShift) & (kDirectStaticGlass | kDirectMovingGlass);
 }
 
 float3 SunArrival(float3 world, float3 direction)
 {
-	if (SunMode == kSecondarySunOff)
+	const uint mode = SunMode & kSecondarySunMask;
+	if (mode == kSecondarySunOff)
 		return 1;
 	CountTrace(kShadowQueries, 1);
 	if (!(Flags & kHitTracedLamps))
 		return Visible(world, direction, kNativeRayMaxDistance);
 	// Outdoor bounces use the same cutout and glass rules as the primary directional light.
-	if (SunMode == kSecondarySunExterior)
-		return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, SunRay(world, direction), 0, 0, MovingMin, MovingMax, GlassScenes());
-	bool moverBlocks;
-	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, MovingMin, MovingMax, (Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, moverBlocks);
+	if (mode == kSecondarySunExterior)
+		return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, SunRay(world, direction), 0, 0, GlassScenes());
+	bool moverBlocks, testedMovers;
+	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction,
+		(Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, false, moverBlocks, testedMovers);
 	return moverBlocks ? 0.0f : sun;
 }
 
@@ -73,7 +85,7 @@ float3 LampArrival(float3 world, float3 direction, float distance, float clearan
 	ray.Direction = direction;
 	ray.TMin = kNativeRayMinDistance;
 	ray.TMax = min(distance, kNativeRayMaxDistance) - kNativeRayMinDistance;
-	return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, ray, clearance, reference, MovingMin, MovingMax, GlassScenes());
+	return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, ray, clearance, reference, GlassScenes());
 }
 
 float3 VisibilityOrigin(float3 front, SurfaceFrame f, bool sheet, float3 direction)
@@ -81,16 +93,27 @@ float3 VisibilityOrigin(float3 front, SurfaceFrame f, bool sheet, float3 directi
 	return sheet && dot(f.n, direction) < 0 ? f.world - f.n * kNativeRayMinDistance : front;
 }
 
-float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame f, PhysicalSurface m, bool physical, bool reflection)
+float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame f, PhysicalSurface m, bool physical, bool reflection,
+	uint directWeight, out float3 throughput, out float3 ambient)
 {
-	const SurfaceEnergy energy = ResolveEnergy(m, f.v);
+	SurfaceEnergy energy = (SurfaceEnergy)0;
+	[branch] if (physical)
+		energy = ResolveEnergy(m, f.v);
 	const bool sheet = physical && ThinSheet(m);
-	float3 value = physical ? MaterialAmbient(m, energy, f.v, reflection ? 1 : 0) : m.base * AmbientCube(n);
-	const float3 sun = LightingVector(kHitAmbientAxes);
+	throughput = reflection ? (physical ? energy.reflected : m.rmaos.aaa) : (physical ? energy.ambient : m.base);
+	ambient = 0;
+	[branch] if (reflection || !(SunMode & kDirectOnly))
+		ambient = physical ? MaterialAmbient(m, energy, f.v, reflection ? 1 : 0) : m.base * AmbientCube(n);
+	[branch] if (!directWeight)
+		return ambient;
+	float3 value = ambient;
 	const float3 directional = LightingVector(kHitAmbientAxes + 1);
-	const float3 sunResponse = physical ? PhysicalDirect(m, energy, f, sun, 0, 1, reflection) : m.base * saturate(dot(n, sun));
-	[branch] if (any(sunResponse > 0) && any(directional > 0))
-		value += sunResponse * directional * SunArrival(VisibilityOrigin(world, f, sheet, sun), sun);
+	[branch] if (any(directional > 0)) {
+		const float3 sun = LightingVector(kHitAmbientAxes);
+		const float3 sunResponse = physical ? PhysicalDirect(m, energy, f, sun, 0, 1, reflection) : m.base * saturate(dot(n, sun));
+		[branch] if (any(sunResponse > 0))
+			value += sunResponse * directional * SunArrival(VisibilityOrigin(world, f, sheet, sun), sun);
+	}
 
 	PhysicalLamps lamps = GatherSurfaceLights(world);
 	const uint count = lamps.count;
@@ -114,6 +137,8 @@ float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame 
 		const float distance = sqrt(d2);
 		const float3 l = delta / distance;
 		const float falloff = NativeLightFalloff(light.positionRadius, light.spot, light.attenuation, d2, distance, l);
+		if (falloff == 0)
+			continue;
 		const float3 response = physical ? PhysicalDirect(m, energy, f, l, LampAngle(light, distance), 1, reflection) : m.base * saturate(dot(n, l));
 		const float3 contribution = light.colorClearance.rgb * falloff * response;
 		const float score = max(contribution.r, max(contribution.g, contribution.b));
@@ -134,45 +159,38 @@ float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame 
 	return value;
 }
 
-/** @brief Reports a surface whose glow already reaches the scene as a lamp. */
-bool GlowsAsLamp(BounceHit hit)
+float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice, uint directWeight,
+	out BouncePath next, out bool glowLamp)
 {
-	if (!(Flags & kHitGlowLamps) || hit.instance >= (hit.moving ? MovingCount : StaticCount))
-		return false;
-	const uint address = hit.instance * sizeof(HitInstance);
-	if (hit.moving) {
-		const HitInstance mover = MovingDirectory.Load<HitInstance>(address);
-		return (FindPart(MovingDirectory, mover, MovingCount, hit.primitive).flags & kIlluminationGlowing) != 0;
-	}
-	const HitInstance instance = StaticDirectory.Load<HitInstance>(address);
-	return (FindPart(StaticDirectory, instance, StaticCount, hit.primitive).flags & kIlluminationGlowing) != 0;
-}
-
-float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice)
-{
+	next = (BouncePath)0;
+	glowLamp = false;
 	if (hit.instance >= (hit.moving ? MovingCount : StaticCount))
 		return 0;
 	const uint address = hit.instance * sizeof(HitInstance);
 	HitInstance instance;
 	HitPart part;
 	float3 normal = 0;
-	uint3 packedUV = 0;
+	float4 movingTangent = 0;
+	uint3 packedUV = 0, indices = 0;
 	if (hit.moving) {
 		instance = MovingDirectory.Load<HitInstance>(address);
 		part = FindPart(MovingDirectory, instance, MovingCount, hit.primitive);
+		if (instance.offset == kHitNoResource)
+			part.hasUV = 0;
 		if (instance.geometry != kHitNoResource) {
-			const uint3 indices = Geometry[NonUniformResourceIndex(instance.geometry + 1)].Load3(12 * hit.primitive);
+			indices = MovingIndices(instance, hit.primitive);
 			float3 p[3];
 			[unroll] for (uint i = 0; i < 3; ++i)
 			{
 				p[i] = asfloat(Geometry[NonUniformResourceIndex(instance.geometry)].Load3(12 * indices[i]));
-				if (instance.offset != kHitNoResource)
+				if (part.hasUV)
 					packedUV[i] = MovingDirectory.Load(instance.offset + 4 * indices[i]);
 			}
-			normal = cross(p[1] - p[0], p[2] - p[0]);
+			const float3 edge1 = p[1] - p[0], edge2 = p[2] - p[0];
+			normal = cross(edge1, edge2);
+			if ((instance.materialKey & kHitHasResponse) && part.hasUV)
+				movingTangent = MovingTangent(edge1, edge2, packedUV);
 		}
-		if (instance.offset == kHitNoResource)
-			part.hasUV = 0;
 	} else {
 		instance = StaticDirectory.Load<HitInstance>(address);
 		part = FindPart(StaticDirectory, instance, StaticCount, hit.primitive);
@@ -182,6 +200,7 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 			packedUV = record.yzw;
 		}
 	}
+	glowLamp = !reflection && (Flags & kHitGlowLamps) && (part.flags & kIlluminationGlowing);
 	normal = mul(normal, hit.worldToObject);
 	const bool hasNormal = dot(normal, normal) > EPSILON_LENGTH_SQ_DEGENERATE && all(isfinite(normal));
 	if (!hasNormal && !reflection)
@@ -203,12 +222,13 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 	f.span = max(rcp(float(kHitTextureSide)), f.footprint) / kHitTextureSide;
 	PhysicalSurface m = (PhysicalSurface)0;
 	bool physical = false;
-	[branch] if ((instance.materialKey & kHitHasResponse) && f.mapped) {
-		const float4 tangent = LocalTangent(hit.moving, instance, hit.primitive);
+	const bool material = part.physicalOffset != kHitNoResource || part.responseTexture != kHitNoResource || part.firstLayer != kHitNoResource;
+	[branch] if ((instance.materialKey & kHitHasResponse) && f.mapped && material) {
+		const float4 tangent = hit.moving ? movingTangent : StaticTangent(instance, hit.primitive);
 		const float3 t = mul(tangent.xyz, hit.worldToObject);
 		f.t = SafeDirection(t - dot(t, f.n) * f.n, 0);
 		f.b = cross(f.n, f.t) * tangent.w;
-		physical = ReadPhysicalSurface(f, instance, part, hit.primitive, hit.barycentrics, m);
+		physical = ReadPhysicalSurface(f, instance, part, hit.primitive, hit.barycentrics, indices, m);
 	}
 	if (!physical) {
 		const SurfaceResponse evaluated = EvaluateSurface(part, hit.moving, f.mapped, f.uv, f.footprint, !reflection);
@@ -217,7 +237,7 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 		m.normal = f.n;
 		m.rmaos = float4(1, 0, 1, kNeutralF0);
 	}
-	if (!reflection && (Flags & kHitGlowLamps) && (part.flags & kIlluminationGlowing))
+	if (glowLamp)
 		m.emission = 0;
 	[branch] if (!hasNormal) {
 		float3 ambient = 0;
@@ -227,7 +247,23 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 		return all(isfinite(fallback)) ? float4(LimitRadiance(fallback, kMaxHitRadiance), 1) : 0;
 	}
 	ApplyClimate(f, part.flags, m);
-	const float3 value = m.emission + ShadeBounceLights(world + f.n * kNativeRayMinDistance, m.normal, lampChoice, f, m, physical, reflection);
-	return all(isfinite(value)) ? float4(LimitRadiance(value, kMaxHitRadiance), 1) : 0;
+	float3 throughput, ambient;
+	const float3 lighting = ShadeBounceLights(world + f.n * kNativeRayMinDistance, m.normal, lampChoice, f, m, physical, reflection, directWeight, throughput, ambient);
+	const float3 value = !reflection && (SunMode & kDirectOnly) ? lighting : m.emission + lighting;
+	if (!all(isfinite(value)))
+		return 0;
+	next.world = world;
+	next.normal = f.n;
+	next.roughness = m.rmaos.r;
+	next.throughput = all(isfinite(throughput)) && (!reflection || next.roughness <= MaxRoughness) ? saturate(throughput) : 0;
+	const float limit = !reflection && (Flags & kHitTracedLamps) ? kMaxTracedLampBounce : kMaxHitRadiance;
+	float3 radiance = LimitRadiance(value, limit);
+	[branch] if (directWeight > 1u) {
+		// Applying roulette before the lamp clamp would dim sparse samples. Emission and ambient always survive.
+		const float3 direct = max(0, radiance - LimitRadiance(m.emission + ambient, limit));
+		next.sampledLight = any(direct > 0);
+		radiance += direct * (directWeight - 1u);
+	}
+	return float4(radiance, 1);
 }
 #endif

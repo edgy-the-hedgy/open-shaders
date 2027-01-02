@@ -1,5 +1,9 @@
 #pragma once
 
+#include "IlluminationSettings.h"
+
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <d3d12.h>
@@ -11,11 +15,6 @@ namespace globals
 	struct FrameBuffer;
 }
 
-namespace DX12
-{
-	struct IlluminationSettings;
-}
-
 namespace DX12Native
 {
 	namespace Shaders
@@ -23,12 +22,21 @@ namespace DX12Native
 		struct Bytecode;
 	}
 
+	/** @brief Mirrors IlluminationReceiver::FilterSettings for both reconstruction paths. */
+	struct IlluminationFilterConstants
+	{
+		DX12::NativeFilterSettings settings;
+		float sampleScale;
+		int32_t traceStep;
+	};
+	static_assert(sizeof(IlluminationFilterConstants) == 32);
+
 	/** @brief Sampling and reconstruction parameters for a shared receiver grid. */
 	struct IlluminationFilterInputs
 	{
 		ID3D12Resource* receivers;           // Six layers, NON_PIXEL_SHADER_RESOURCE.
 		ID3D12Resource *diffuse, *specular;  // UAV, with receiver class and coverage in alpha.
-		ID3D12Resource* distances;           // UAV with signed GI/reflection ray lengths in xy, a miss is -1, and the folded GI ray direction in zw.
+		ID3D12Resource* distances;           // Zero for a miss or hole, negative lengths for bounce contributions, folded GI direction in zw.
 		uint32_t frame, scope, signals, checker;
 		uint32_t resetSignals;
 		uint32_t quarter;
@@ -36,6 +44,18 @@ namespace DX12Native
 		const globals::FrameBuffer* camera = nullptr;
 		ID3D12Resource* counters = nullptr;
 		bool telemetry = false;
+		uint32_t bounces = 0;
+		uint32_t activeSignals = kHitSignals;  // Includes raw channels that bypass reconstruction.
+
+		/** @brief The second moment of a surviving contribution grows with the inverse survival probability. */
+		IlluminationFilterConstants Filter(const DX12::NativeFilterSettings& tuning, uint32_t signal) const
+		{
+			const int32_t stride = (quarter & signal) ? int32_t(kIlluminationScale) : 1;
+			const uint32_t visibility = (bounces & kDirectBounce) ? 1u : BounceDivisor(bounces, kHitShadows);
+			const float scale = signal == kHitAO ? std::round(settings->aoRadius) :
+			                                       std::sqrt(float(std::max(BounceDivisor(bounces, signal), visibility)));
+			return { tuning, scale, (checker & signal) ? -stride : stride };
+		}
 
 		/** @brief World projection jitter in NDC from the receiver's immutable camera. */
 		std::pair<float, float> Jitter() const;
