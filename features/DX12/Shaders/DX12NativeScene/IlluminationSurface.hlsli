@@ -83,34 +83,6 @@ HitPart LoadLayer(bool moving, HitPart part, uint layer)
 	return StaticDirectory.Load<HitPart>(address);
 }
 
-float4 SurfaceVertex(bool moving, HitInstance instance, uint primitive, float2 barycentrics, out float4 extra)
-{
-	extra = 0;
-	const uint flags = instance.attributeFlags;
-	if (instance.geometry == kHitNoResource || !(flags & (kHitHasColor | kHitHasWeights)))
-		return float4(1, 1, 1, 1);
-	const uint base = instance.attributes + primitive * HitAttributeStride(flags) + ((flags & kHitHasTangent) ? 4u : 0u);
-	const float3 bary = float3(1 - barycentrics.x - barycentrics.y, barycentrics);
-	uint3 indices = 0;
-	if (moving)
-		indices = Geometry[NonUniformResourceIndex(instance.geometry + 1)].Load3(12 * primitive);
-	float4 result = 0;
-	[unroll] for (uint i = 0; i < 3; ++i)
-	{
-		uint2 data = 0;
-		if (moving) {
-			data = MovingDirectory.Load2(instance.attributes + 8 * indices[i]);
-		} else if (flags & kHitHasWeights) {
-			data = Geometry[NonUniformResourceIndex(instance.geometry)].Load2(base + 8 * i);
-		} else {
-			data.x = Geometry[NonUniformResourceIndex(instance.geometry)].Load(base + 4 * i);
-		}
-		result += float4((data.x >> uint4(0, 8, 16, 24)) & 255) * (bary[i] / 255.0f);
-		extra += float4((data.y >> uint4(0, 8, 16, 24)) & 255) * (bary[i] / 255.0f);
-	}
-	return result;
-}
-
 float4 LocalTangent(bool moving, HitInstance instance, uint primitive)
 {
 	if (instance.geometry == kHitNoResource)

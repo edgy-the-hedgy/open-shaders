@@ -2084,6 +2084,21 @@ TEST_CASE("Characters are captured from the nearest one on", "[dx12][runtime-tas
 	CHECK(none.empty());
 }
 
+TEST_CASE("Only cutouts with faded vertices scale their alpha test", "[dx12][runtime-task]")
+{
+	using namespace DX12Native;
+	DX12::IlluminationPart part;
+	CHECK(part.AddressFlags() == 0);
+	auto physical = std::make_shared<DX12::IlluminationPhysical>();
+	physical->params.flags = kPhysicalClampU | kPhysicalVertexColor | kPhysicalVertexAlpha;
+	part.physical = physical;
+	CHECK(part.AddressFlags() == kPhysicalClampU);
+	part.alphaCutoff = 10;
+	CHECK(part.AddressFlags() == (kPhysicalClampU | kPhysicalVertexAlpha));
+	physical->params.flags = kPhysicalClampV | kPhysicalVertexAlpha;
+	CHECK(part.AddressFlags() == kPhysicalClampV);
+}
+
 TEST_CASE("Illumination alpha tiles preserve the four cutoff bytes per word", "[dx12][runtime-task]")
 {
 	DX12::IlluminationTexture tile;

@@ -180,9 +180,7 @@ namespace DX12Native
 			HitPart part{ source.firstTriangle, texture, source.flags | (window ? DX12::kIlluminationWindow : 0u) |
 					(lamp && source.Glows() ? DX12::kIlluminationGlowing : 0u), uint32_t(source.hasUV || layer),
 				source.tint, source.alphaCutoff, source.emission, glow, mask, response, source.responseScales,
-				kHitNoResource, kHitNoResource, 0 };
-			if (source.physical)
-				part.addressFlags = source.physical->params.flags & (kPhysicalClampU | kPhysicalClampV);
+				kHitNoResource, kHitNoResource, source.AddressFlags() };
 			if (!layer && !window)
 				part.flags |= source.DirectOwner(response != kHitNoResource);
 			if (authored) {

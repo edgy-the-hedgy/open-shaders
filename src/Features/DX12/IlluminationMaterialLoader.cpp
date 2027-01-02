@@ -660,7 +660,8 @@ namespace DX12
 			flags |= kPhysicalClampU;
 		if (!(lighting.textureClampMode & kWrapV))
 			flags |= kPhysicalClampV;
-		if (!flags && !projection && !part.Glows())
+		const bool fades = part.alphaCutoff && property.flags.all(Flag::kVertexColors, Flag::kVertexAlpha);
+		if (!flags && !projection && !part.Glows() && !fades)
 			return;
 
 		auto physical = std::make_shared<IlluminationPhysical>();

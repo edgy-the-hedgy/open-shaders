@@ -109,6 +109,16 @@ namespace DX12
 			return responseAvailable || authored ? kIlluminationPhysicalPart : 0u;
 		}
 
+		/** @brief Texture addressing and vertex fading, which the alpha test reads without the physical record. */
+		[[nodiscard]] uint32_t AddressFlags() const
+		{
+			using namespace DX12Native;
+			const auto features = physical ? physical->params.flags : 0u;
+			constexpr uint32_t kFades = kPhysicalVertexColor | kPhysicalVertexAlpha;
+			return (features & (kPhysicalClampU | kPhysicalClampV)) |
+			       (alphaCutoff && (features & kFades) == kFades ? kPhysicalVertexAlpha : 0u);
+		}
+
 		[[nodiscard]] size_t ExtraBytes() const;
 		bool operator==(const IlluminationPart& other) const;
 	};
