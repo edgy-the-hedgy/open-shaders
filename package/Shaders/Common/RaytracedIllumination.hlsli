@@ -81,7 +81,6 @@ bool HasOpaqueResponse(float4 plane)
 	static const float kMaxDistance = 60000.0f;
 	static const float kCacheCell = 1.0f;
 	static const uint kNormalMask = 31u;
-	static const uint kStableRadiance = 1u << 31u;
 	static const float kMissingSurface = -3.0f;
 
 	// ReceiverDepth stores signed radial distance, with negative values for movers.
@@ -137,8 +136,11 @@ bool HasOpaqueResponse(float4 plane)
 		return specular * (saturate(gloss) * maximum / max(maximum, peak));
 	}
 
-	float ReflectionGloss(float authored, uint controls)
+	// Polishing skin with the gloss control would make faces look wet.
+	float ReflectionGloss(float authored, bool skin, uint controls)
 	{
+		if (skin)
+			return authored;
 		const float amount = f16tof32(controls);
 		const float bias = 2.0f * amount - 1.0f;
 		return lerp(authored, bias > 0 ? 1.0f : 0.0f, abs(bias));

@@ -2,6 +2,7 @@
 #include "DX12NativeCharacterCasters.h"
 #include "IlluminationCapture.h"
 #include "IlluminationCrop.h"
+#include "IlluminationFeedback.h"
 #include "NativeResourceUpload.h"
 #include "Utils/TracyZones.h"
 #include "VideoMemoryBudget.h"
@@ -19,11 +20,15 @@ namespace DX12Native
 	{
 		constexpr size_t kTileBytes = sizeof(DX12::IlluminationTexture::pixels);
 		constexpr uint32_t kMaxTiles = 8192, kMaxPaneTiles = 1024;
-		constexpr size_t kAlphaWords = kHitTextureSide * kHitTextureSide / sizeof(uint32_t);
+		constexpr uint32_t kSharpCutoutSide = 512;
+		constexpr size_t kSharpCutoutsPerFrame = 2;
+		constexpr size_t AlphaWords(uint32_t side) { return size_t(side) * side / sizeof(uint32_t); }
+		constexpr size_t kMaxAlphaWords = kMaxTiles * (1 + AlphaWords(kHitTextureSide));
 		constexpr size_t kMaxRequestsPerFrame = 128;
 		constexpr size_t kUploadBytesPerFrame = kTileBytes * kMaxRequestsPerFrame;
 		constexpr size_t kAlphaPages = 3;
-		constexpr size_t kDetailBudget = 128 * VideoMemoryBudget::kMiB;
+		constexpr size_t kDetailBudget = 448 * VideoMemoryBudget::kMiB;
+		static_assert(kMaxTiles * kTileBytes + kDetailBudget <= sizeof(uint32_t) << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP);
 		constexpr uint32_t kDetailRefresh = 24, kDetailRequests = 16;
 		constexpr uint32_t kDetailHeadroomDivisor = 8;
 		constexpr uint32_t kLargestSide = DX12::IlluminationTexture::kMaxSide;
@@ -93,6 +98,7 @@ namespace DX12Native
 	{
 		Table next;
 		next.pages = std::move(pages);
+		next.sharp = sharp;
 		for (const auto& page : next.pages)
 			page->uploaded = 0;
 		for (uint32_t i = 0; i < paths.size(); ++i) {
@@ -113,8 +119,10 @@ namespace DX12Native
 				const auto first = words.begin() + found->second;
 				const auto offset = uint32_t(next.words.size());
 				next.words[i] = uint32_t(offset * sizeof(uint32_t));
-				next.words.insert(next.words.end(), first, first + kAlphaWords);
+				next.words.insert(next.words.end(), first, first + 1 + AlphaWords(*first));
 				next.offsets.emplace(path, offset);
+				if (sharp && *first == kHitTextureSide)
+					next.sharpening.push_back(i);
 			} else {
 				next.offsets.emplace(path, kHitNoResource);
 			}
@@ -122,9 +130,24 @@ namespace DX12Native
 		*this = std::move(next);
 	}
 
+	bool CutoutCache::Table::Append(const DX12::IlluminationTexture& texture, const std::string& path, uint32_t id, size_t pathCount)
+	{
+		const auto count = AlphaWords(texture.side);
+		if (words.size() - pathCount + 1 + count > kMaxAlphaWords)
+			return false;
+		const auto offset = words.size();
+		words.reserve(offset + 1 + count);
+		words.push_back(texture.side);
+		for (size_t i = 0; i < count; ++i)
+			words.push_back(texture.AlphaWord(i));
+		words[id] = uint32_t(offset * sizeof(uint32_t));
+		offsets.insert_or_assign(path, uint32_t(offset));
+		return true;
+	}
+
 	void CutoutCache::Table::Update(ID3D12Device* device, DX12::IlluminationTextures& textures, const std::vector<std::string>& paths)
 	{
-		if (words.empty() || (pending.empty() && buffer))
+		if (words.empty() || (pending.empty() && sharpening.empty() && buffer))
 			return;
 		const auto before = words.size();
 		const auto attempts = std::min(pending.size(), kMaxRequestsPerFrame);
@@ -140,14 +163,17 @@ namespace DX12Native
 				offsets.emplace(paths[id], kHitNoResource);
 				continue;
 			}
-			if ((words.size() - paths.size()) / kAlphaWords >= kMaxTiles)
-				continue;
-			const auto offset = words.size();
-			words.resize(offset + kAlphaWords);
-			words[id] = uint32_t(offset * sizeof(uint32_t));
-			offsets.emplace(paths[id], uint32_t(offset));
-			for (size_t j = 0; j < kAlphaWords; ++j)
-				words[offset + j] = texture->AlphaWord(j);
+			if (Append(*texture, paths[id], id, paths.size()) && sharp)
+				sharpening.push_back(id);
+		}
+		for (size_t i = std::min(sharpening.size(), kSharpCutoutsPerFrame); i; --i) {
+			const auto id = sharpening.front();
+			sharpening.pop_front();
+			const auto texture = textures.Request(paths[id], kSharpCutoutSide);
+			if (!texture)
+				sharpening.push_back(id);
+			else if (texture->valid && !texture->detail.empty())
+				Append(*texture, paths[id], id, paths.size());
 		}
 		if (before == words.size() && buffer)
 			return;
@@ -356,16 +382,34 @@ namespace DX12Native
 		return buffer;
 	}
 
+	void IlluminationAtlas::Observe(const IlluminationGeometry* geometry, const HitUpload& slot, IlluminationFeedback& feedback)
+	{
+		constexpr uint32_t kObservedFrames = 8;
+		if (!detailCapacity || untilPlan >= kObservedFrames)
+			return;
+		feedback.Collect([&](std::span<const HitView> instances) {
+			const auto mark = [&](const HitCoverage& coverage, const std::vector<std::string>& paths, size_t first, size_t count) {
+				for (const auto& range : coverage.ranges) {
+					if (range.instance >= count)
+						continue;
+					const auto& instance = instances[first + range.instance];
+					for (uint32_t i = 0; instance.pixels && i < range.count; ++i) {
+						auto& view = views[paths[coverage.textures[range.first + i]]];
+						view.pixels += float(instance.pixels);
+						view.side = std::max(view.side, std::min(instance.side, kLargestSide));
+					}
+				}
+			};
+			if (geometry)
+				mark(geometry->coverage, geometry->paths, 0, feedback.staticCount);
+			mark(slot.movingCoverage, slot.movingPaths, feedback.staticCount, instances.size() - feedback.staticCount);
+		});
+	}
+
 	void IlluminationAtlas::Plan(const IlluminationGeometry* geometry, const HitUpload& slot, const globals::FrameBuffer& camera, uint32_t height)
 	{
 		ZoneScopedN("DX12::Illumination::PlanMips");
-		struct Candidate
-		{
-			const std::string* path;
-			float score;
-			uint32_t side;
-		};
-		std::vector<Candidate> candidates;
+		std::vector<DetailCandidate> candidates;
 		const auto gather = [&](const HitCoverage& coverage, const std::vector<std::string>& paths, float priority) {
 			std::vector<float> projected(paths.size());
 			for (const auto& range : coverage.ranges) {
@@ -378,79 +422,78 @@ namespace DX12Native
 				}
 			}
 			for (size_t i = 0; i < projected.size(); ++i) {
-				if (!projected[i])
-					continue;
 				const auto& path = paths[i];
+				const auto held = details.find(path);
+				if (!projected[i] && held == details.end())
+					continue;
 				const auto base = resident.find(path);
 				if (base != resident.end() && base->second.averageAlpha < 0)
 					continue;
 				constexpr float kResponsePriority = 1.25f, kNormalPriority = 1.125f;
 				const float weight = path.ends_with(DX12::IlluminationCrop::kResponseSuffix) ? kResponsePriority :
 				                     path.ends_with(DX12::IlluminationCrop::kNormalSuffix) ? kNormalPriority : 1.f;
-				const auto side = std::bit_ceil(uint32_t(std::ceil(projected[i])));
-				candidates.push_back({ &path, projected[i] * priority * weight, side });
+				const auto view = views.find(path);
+				const auto seen = view == views.end() ? DetailView{} : view->second;
+				const auto* loaded = held == details.end() ? nullptr : &held->second;
+				const bool onScreen = seen.pixels > 0;
+				auto side = std::bit_ceil(seen.side ? seen.side : uint32_t(std::ceil(projected[i])));
+				if (loaded)
+					side = SettleDetail(side, loaded->requested);
+				if (side <= kHitTextureSide)
+					continue;
+				const float area = onScreen ? HoldDetail(seen.pixels, side, loaded ? loaded->requested : 0) * weight :
+				                   loaded   ? RememberDetail(loaded->pixels) : 0.f;
+				candidates.push_back({ &path, projected[i] * priority * weight, side, area });
 			}
 		};
 		constexpr float kMovingPriority = 1.5f;
 		if (geometry)
 			gather(geometry->coverage, geometry->paths, 1.f);
 		gather(slot.movingCoverage, slot.movingPaths, kMovingPriority);
-		std::ranges::sort(candidates, [](const auto& a, const auto& b) {
-			return a.score > b.score || (a.score == b.score && *a.path < *b.path);
-		});
+		RankDetail(candidates);
+		views.clear();
 
 		// Geometric partitions preserve a pool for small background textures even when the camera is inside a large mesh.
-		struct Pool
-		{
-			uint32_t start = 0, stride = 0, available = 0, cursor = 0;
-			std::vector<uint8_t> taken;
-		};
-		constexpr size_t kPools = std::bit_width(kLargestSide / kHitTextureSide) - 1;
-		std::array<Pool, kPools> pools{};
-		uint32_t remaining = detailCapacity;
-		for (size_t i = 0; i < kPools; ++i) {
-			auto& pool = pools[i];
-			pool.start = capacity + detailCapacity - remaining;
-			pool.stride = DetailTiles(kLargestSide >> i);
-			pool.available = (i + 1 == kPools ? remaining : remaining / 2) / pool.stride;
-			pool.taken.resize(pool.available);
-			remaining -= pool.available * pool.stride;
-		}
+		DetailPools pools(capacity, detailCapacity, kLargestSide, kHitTextureSide);
 		decltype(details) next;
 		requested.clear();
 		for (const auto& candidate : candidates) {
 			const auto& path = *candidate.path;
 			if (next.contains(path))
 				continue;
-			auto side = candidate.side;
-			while (side > kHitTextureSide) {
-				auto& pool = pools[std::countr_zero(kLargestSide / side)];
-				if (!pool.available) {
-					side /= 2;
-					continue;
-				}
-				--pool.available;
-				auto& record = next.emplace(path, Detail{ kHitNoResource, side }).first->second;
-				const auto prior = details.find(path);
-				if (prior != details.end() && prior->second.requested == side) {
-					record = prior->second;
-					pool.taken[(record.tile - pool.start) / pool.stride] = 1;
-				}
-				if (!record.resolved)
-					requested.push_back(path);
-				break;
+			const auto prior = details.find(path);
+			const bool known = prior != details.end();
+			const auto side = pools.Admit(candidate.side);
+			if (!side)
+				continue;
+			auto& record = next.emplace(path, known ? prior->second : Detail{ kHitNoResource, side }).first->second;
+			record.pixels = candidate.pixels;
+			record.rank = uint32_t(next.size());
+			if (record.requested == side && record.target != kHitNoResource) {
+				pools.Claim(record.target);
+			} else {
+				record.requested = side;
+				record.target = kHitNoResource;
+				record.resolved = false;
 			}
+			if (!record.resolved)
+				requested.push_back(path);
 		}
 		bool changed = next.size() != details.size();
+		// The previous copy stays on screen until its replacement has loaded.
+		const auto replaced = [](const Detail& record) { return record.side && record.tile != record.target; };
+		for (const auto& [path, record] : next)
+			if (replaced(record))
+				pools.Avoid(record.tile, record.rank);
 		for (auto& [path, record] : next) {
-			if (record.tile != kHitNoResource)
+			if (record.target != kHitNoResource)
 				continue;
-			auto& pool = pools[std::countr_zero(kLargestSide / record.requested)];
-			while (pool.taken[pool.cursor])
-				++pool.cursor;
-			record.tile = pool.start + pool.cursor++ * pool.stride;
+			record.target = pools.Allocate(record.requested);
 			changed = true;
 		}
+		for (auto& [path, record] : next)
+			if (replaced(record) && !pools.Kept(record.tile))
+				record.side = 0;
 		details = std::move(next);
 		if (changed)
 			++revision;
@@ -679,6 +722,7 @@ namespace DX12Native
 			if (!texture->valid || !bytes)
 				continue;
 			detailBytes += bytes;
+			item.tile = item.target;
 			item.side = texture->side;
 			item.mip = texture->mip;
 			uploads.push_back({ item.tile, std::move(texture) });

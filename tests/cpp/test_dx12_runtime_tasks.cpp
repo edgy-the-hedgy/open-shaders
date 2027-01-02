@@ -28,6 +28,7 @@
 #include "Features/NativeLLF/NativeLightDeliveryPolicy.h"
 #include "Features/NativeLLF/NativeLightMetadataPolicy.h"
 #include "Features/NativeLLF/NativeLightSpatialPolicy.h"
+#include "Utils/EyeMaterial.h"
 #include "Utils/ParticleLightMath.h"
 
 #include <algorithm>
@@ -611,6 +612,15 @@ TEST_CASE("Native reconstruction changes reset only the affected indirect signal
 	CHECK(edited.HistoryResetMask(original) == kHitAO);
 	edited.reflectionNative.historyFrames = 5;
 	CHECK(edited.HistoryResetMask(original) == (kHitAO | kHitReflection));
+	edited = original;
+	edited.secondBounce = false;
+	CHECK(edited.HistoryResetMask(original) == kHitGI);
+	CHECK(original.TraceSecondBounce());
+	CHECK_FALSE(edited.TraceSecondBounce());
+	CHECK(nlohmann::json(edited).get<IlluminationSettings>() == edited);
+	edited.secondBounce = true;
+	edited.offscreenGI = false;
+	CHECK_FALSE(edited.TraceSecondBounce());
 	edited = original;
 	edited.reflectionEdgeGlow = false;
 	CHECK(edited.HistoryResetMask(original) == kHitReflection);
@@ -1917,6 +1927,26 @@ TEST_CASE("Illumination shares moving receivers and casters without admitting re
 	CHECK(DynamicGeometryMask({ false, false, GeometryRejection::None, true }, false) == 0u);
 }
 
+TEST_CASE("Eyes are traced as solid cutouts that never own raster light", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	CHECK(Util::IsEyeMaterial(true, false, ""));
+	CHECK(Util::IsEyeMaterial(false, true, "MaleEyesHumanLightBlue"));
+	CHECK_FALSE(Util::IsEyeMaterial(false, true, "IronHelmet"));
+	CHECK_FALSE(Util::IsEyeMaterial(false, false, "MaleEyesHumanLightBlue"));
+
+	IlluminationCapture capture;
+	auto& part = capture.parts.emplace_back();
+	part.flags = TranslucentSurface(true) | kIlluminationActorPart;
+	part.alphaCutoff = TranslucentOpacity(1.f);
+	REQUIRE(capture.HasTranslucent());
+	part.MakeEye();
+	CHECK_FALSE(capture.HasTranslucent());
+	CHECK(capture.HasCutout());
+	CHECK(part.flags == (kIlluminationEyePart | kIlluminationActorPart));
+	CHECK(part.DirectOwner(true) == 0u);
+}
+
 TEST_CASE("Character placement and ray roles survive single and combined actor publication", "[dx12][runtime-task]")
 {
 	using namespace DX12Native;
@@ -2054,6 +2084,21 @@ TEST_CASE("Characters are captured from the nearest one on", "[dx12][runtime-tas
 	CHECK(none.empty());
 }
 
+TEST_CASE("Only cutouts with faded vertices scale their alpha test", "[dx12][runtime-task]")
+{
+	using namespace DX12Native;
+	DX12::IlluminationPart part;
+	CHECK(part.AddressFlags() == 0);
+	auto physical = std::make_shared<DX12::IlluminationPhysical>();
+	physical->params.flags = kPhysicalClampU | kPhysicalVertexColor | kPhysicalVertexAlpha;
+	part.physical = physical;
+	CHECK(part.AddressFlags() == kPhysicalClampU);
+	part.alphaCutoff = 10;
+	CHECK(part.AddressFlags() == (kPhysicalClampU | kPhysicalVertexAlpha));
+	physical->params.flags = kPhysicalClampV | kPhysicalVertexAlpha;
+	CHECK(part.AddressFlags() == kPhysicalClampV);
+}
+
 TEST_CASE("Illumination alpha tiles preserve the four cutoff bytes per word", "[dx12][runtime-task]")
 {
 	DX12::IlluminationTexture tile;
@@ -2062,6 +2107,10 @@ TEST_CASE("Illumination alpha tiles preserve the four cutoff bytes per word", "[
 	CHECK(tile.AlphaWord(0) == 0xff807f00u);
 	CHECK(tile.AlphaWord(1) == 0x000000f0u);
 	CHECK(tile.AlphaWord(tile.pixels.size() / sizeof(uint32_t) - 1) == 0x12000000u);
+	tile.detail.assign(size_t(tile.kSide) * tile.kSide * 4, 0x55ffffffu);
+	tile.detail.back() = 0xaa000000u;
+	CHECK(tile.AlphaWord(0) == 0x55555555u);
+	CHECK(tile.AlphaWord(tile.detail.size() / sizeof(uint32_t) - 1) == 0xaa555555u);
 }
 
 TEST_CASE("Native geometry source and ray purpose masks are disjoint", "[dx12][runtime-task]")
@@ -2072,6 +2121,8 @@ TEST_CASE("Native geometry source and ray purpose masks are disjoint", "[dx12][r
 	CHECK(kMovingGeometry == (kDynamicReceiver | kDynamicCaster));
 	CHECK((kIlluminationGeometry & kMovingGeometry) == 0u);
 	CHECK((kIlluminationReceiver & kAllCasters) == 0u);
+	CHECK((kStaticCutoutCaster & (kAllCasters | kIlluminationGeometry | kTranslucentCaster)) == 0u);
+	CHECK(kSampledStaticCasters == (kStaticCasters | kStaticCutoutCaster));
 	CHECK((kPreparedReceiver & kRuntimeReceiver) == 0u);
 	CHECK((kPreparedCaster & kRuntimeCaster) == 0u);
 	CHECK((kDynamicReceiver & (kStaticReceivers | kAllCasters)) == 0u);

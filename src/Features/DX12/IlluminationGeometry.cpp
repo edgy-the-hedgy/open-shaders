@@ -129,6 +129,7 @@ namespace DX12Native
 		HitInstance instance{ geometry, offset, uint32_t(parts.size()), 0 };
 		auto& range = coverage.ranges.emplace_back();
 		range.first = uint32_t(coverage.textures.size());
+		range.instance = uint32_t(instances.size());
 		bool hasResponse = false, hasThinSheet = false;
 		const auto textureRow = [&](const std::string& path, bool visible) {
 			if (path.empty())
@@ -179,9 +180,7 @@ namespace DX12Native
 			HitPart part{ source.firstTriangle, texture, source.flags | (window ? DX12::kIlluminationWindow : 0u) |
 					(lamp && source.Glows() ? DX12::kIlluminationGlowing : 0u), uint32_t(source.hasUV || layer),
 				source.tint, source.alphaCutoff, source.emission, glow, mask, response, source.responseScales,
-				kHitNoResource, kHitNoResource, 0 };
-			if (source.physical)
-				part.addressFlags = source.physical->params.flags & (kPhysicalClampU | kPhysicalClampV);
+				kHitNoResource, kHitNoResource, source.AddressFlags() };
 			if (!layer && !window)
 				part.flags |= source.DirectOwner(response != kHitNoResource);
 			if (authored) {

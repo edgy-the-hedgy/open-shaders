@@ -57,12 +57,20 @@ bool NativeClusterWorldIndex(Texture2D<uint> words, float3 world, out uint clust
 static const uint kPackedClusterBase = 9u;
 static const uint kPackedClusterStride = 10u;
 
+uint NativePackedClusterStart(Texture2D<uint> words, uint cluster)
+{
+	return words.Load(int3(kPackedClusterBase, 0, 0)) + cluster * words.Load(int3(kPackedClusterStride, 0, 0));
+}
+
+uint NativePackedLightAt(Texture2D<uint> words, uint start, uint ordinal)
+{
+	const uint pair = words.Load(int3(NativeClusterTexel(start + (ordinal >> 1u)), 0));
+	return (pair >> ((ordinal & 1u) * 16u)) & 0xffffu;
+}
+
 uint NativePackedLightIndex(Texture2D<uint> words, uint cluster, uint ordinal)
 {
-	const uint base = words.Load(int3(kPackedClusterBase, 0, 0));
-	const uint stride = words.Load(int3(kPackedClusterStride, 0, 0));
-	const uint pair = words.Load(int3(NativeClusterTexel(base + cluster * stride + (ordinal >> 1u)), 0));
-	return (pair >> ((ordinal & 1u) * 16u)) & 0xffffu;
+	return NativePackedLightAt(words, NativePackedClusterStart(words, cluster), ordinal);
 }
 
 uint NativeClusterLightIndex(Texture2D<uint> words, uint cluster, uint ordinal)

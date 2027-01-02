@@ -38,6 +38,7 @@ StructuredBuffer<HitTexture> Textures : register(t7);
 Texture2D<uint> PrimaryDepth : register(t12);
 RWTexture2DArray<float4> Receivers : register(u4);
 RWTexture2DArray<uint> RadianceCache : register(u5);
+RWStructuredBuffer<HitView> VisibleInstances : register(u6);
 
 #define RTI_SURFACE_MATERIALS 1
 #include "IlluminationSurface.hlsli"
@@ -51,20 +52,9 @@ void RememberRadiance(float3 world, float3 radiance, float3 normal, uint instanc
 	InterlockedExchange(RadianceCache[uint3(cell, 0)], stamp, previous);
 	if (previous == stamp)
 		return;
-	static const float kCacheAgreement = 0.125f;
-	static const float kCacheFloor = 0.0625f;
-	bool stable = false;
-	[branch] if (previous != 0 && previous + 1u == stamp && RadianceCache[uint3(cell, 1)] == key) {
-		const uint rg = RadianceCache[uint3(cell, 2)];
-		const uint b = RadianceCache[uint3(cell, 3)];
-		const float3 prior = float3(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b));
-		stable = all(abs(prior - radiance) <= kCacheAgreement * max(kCacheFloor, radiance)) &&
-		         RaytracedIllumination::PackCacheNormal(normal) == (b & ~(RaytracedIllumination::kStableRadiance | 0xffffu));
-	}
 	RadianceCache[uint3(cell, 1)] = key;
 	RadianceCache[uint3(cell, 2)] = f32tof16(radiance.x) | (f32tof16(radiance.y) << 16);
-	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal) |
-		(stable ? RaytracedIllumination::kStableRadiance : 0u);
+	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal);
 }
 
 float4 MotionDepth(float3 position)
@@ -170,6 +160,75 @@ void ResolveOpacity(uint2 p)
 	}
 }
 
+// Report a sparse grid of pixels, so the CPU can load sharp textures for what fills the screen.
+void ReportView(uint2 pixel, uint instance, bool moving, SurfaceFrame frame)
+{
+	static const uint kFeedbackStep = 4;
+	const uint index = instance & ~kPrimaryMoving;
+	if (any(pixel % kFeedbackStep) || instance == kHitNoResource || index >= (moving ? MovingCount : StaticCount))
+		return;
+	const uint view = index + (moving ? StaticCount : 0);
+	InterlockedAdd(VisibleInstances[view].pixels, 1);
+	if (any(frame.t) && frame.span > 0)
+		InterlockedMax(VisibleInstances[view].side, uint(min(rcp(frame.span), 65536.0f)));
+}
+
+/** @brief Offset to a neighbor on the same instance, pointing along the axis. Zero when there is none. */
+float3 InstanceStep(uint2 pixel, int2 axis, uint instance, float3 position)
+{
+	[unroll] for (int side = 1; side >= -1; side -= 2) {
+		const int2 q = int2(pixel) + axis * side;
+		if (all(q >= 0) && all(q < int2(Size)) && PrimaryHit(uint2(q)).x == instance)
+			return (Eye + ViewRay(uint2(q)) * abs(asfloat(PrimaryDepth[q])) - position) * side;
+	}
+	return 0;
+}
+
+/** @brief Finds the surface of an eye, which no raster pass has drawn yet. */
+bool EyeSurface(uint2 pixel, uint3 record, float3 position, out float3 normal)
+{
+	normal = -ViewRay(pixel);
+	const uint index = record.x & ~kPrimaryMoving;
+	if (record.x == kHitNoResource || !(record.x & kPrimaryMoving) || index >= MovingCount)
+		return false;
+	const HitInstance instance = MovingDirectory.Load<HitInstance>(index * sizeof(HitInstance));
+	if (!instance.partCount || !(FindPart(MovingDirectory, instance, MovingCount, record.y).flags & kIlluminationEyePart))
+		return false;
+	const float3 across = InstanceStep(pixel, int2(1, 0), record.x, position);
+	const float3 down = InstanceStep(pixel, int2(0, 1), record.x, position);
+	const float3 face = SafeDirection(cross(SafeDirection(across, 0), SafeDirection(down, 0)), normal);
+	normal = dot(face, normal) < 0 ? -face : face;
+	return true;
+}
+
+/** @brief Gives an eye its own receiver for diffuse light. The socket behind it gets none through the composite. */
+void WriteEye(uint2 pixel, float3 position, float3 normal)
+{
+	static const float kNoReflection = -1.0f;
+	Receivers[uint3(pixel, RaytracedIllumination::kSurface)] = float4(normal, kNoReflection);
+	const uint3 w = uint3(pixel, RaytracedIllumination::kWater);
+	const float4 water = Receivers[w];
+	if (water.w == 0)
+		Receivers[w] = float4(0, RaytracedIllumination::kResolvedOpaque, water.zw);
+	if (PhysicalPlanes)
+		Receivers[uint3(pixel, RaytracedIllumination::kMaterialLighting)] = 0;
+	[branch] if ((Flags & kHitRecordDistances) || PhysicalPlanes) {
+		const uint3 m = uint3(pixel, RaytracedIllumination::kMotion);
+		float4 guide = MotionDepth(position);
+		float4 motion = Receivers[m];
+		if (any(abs(motion.xy) > 1) || !all(isfinite(motion.xy)))
+			motion.xy = guide.xy;
+		guide.w *= RoomShare(motion.xy, guide.xy, float2(Size));
+		motion.z = guide.z - f16tof32(f32tof16(guide.z));
+		if (water.w == 0) {
+			motion.w = 0;
+			Receivers[uint3(pixel, RaytracedIllumination::kWaterMotionDepth)] = 0;
+		}
+		Receivers[m] = motion;
+		Receivers[uint3(pixel, RaytracedIllumination::kSpecularDepthDelta)] = float4(0, guide.z, 0, guide.w);
+	}
+}
+
 [numthreads(kIlluminationGroup, kIlluminationGroup, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -191,6 +250,11 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint3 record = uint3(kHitNoResource, 0, 0);
 	[branch] if (HasPrimaryHits && (radiance || HasNativeMaterials) && (!moving || HasNativeMaterials))
 		record = PrimaryHit(p);
+	float3 eyeNormal;
+	[branch] if (moving && EyeSurface(p, record, position, eyeNormal)) {
+		WriteEye(p, position, eyeNormal);
+		return;
+	}
 	[branch] if (raw.w < 0) {
 		if (radiance && !moving)
 			RememberWithoutSurface(p, record, position, distanceToEye);
@@ -243,11 +307,12 @@ void main(uint3 id : SV_DispatchThreadID)
 			diffuse = energy.ambient;
 		}
 	}
+	ReportView(p, record.x, moving, frame);
 	const float peak = RaytracedIllumination::PeakChannel(lobe);
 	float gloss = 0, weight = 0;
 	[branch] if ((Flags & kHitReflection) && peak > 0) {
 		const uint controls = RadianceCache[uint3(0, kIlluminationCacheSide, 3)];
-		gloss = RaytracedIllumination::ReflectionGloss(authoredGloss, controls);
+		gloss = RaytracedIllumination::ReflectionGloss(authoredGloss, sun.w < 0, controls);
 		if (1 - gloss <= MaxRoughness)
 			weight = RaytracedIllumination::OpaqueReflectionWeight(lobe, gloss, controls);
 	}
@@ -261,6 +326,7 @@ void main(uint3 id : SV_DispatchThreadID)
 		// Atlas residency can change after the opaque draw. Rebuild only the skipped direct
 		// term from the G-buffer in that case, preserving raster ambient and emission.
 		const bool fallback = handedOff && !authored;
+		const bool liveGlow = authored && (material.flags & kPhysicalLiveGlow) != 0;
 		[branch] if (fallback) {
 			frame = (SurfaceFrame)0;
 			frame.primary = true;
@@ -277,11 +343,11 @@ void main(uint3 id : SV_DispatchThreadID)
 			energy = ResolveEnergy(material, frame.v);
 		}
 		// Skin keeps its raster scattering pass. Its material still guides secondary rays.
-		if ((authored || fallback) && HasDirectInventory && visibility.w < 0 && sun.w >= 0 && !(material.flags & kPhysicalSkin)) {
+		if ((handedOff || (authored && !liveGlow)) && HasDirectInventory && visibility.w < 0 && sun.w >= 0 && !(material.flags & kPhysicalSkin)) {
 			const float3 ambient = MaterialAmbient(material, energy, frame.v, water.w == 0 ? 1 - weight : 1);
 			const float3 direct = PrimaryLighting(frame, material, energy, visibility.rgb, sun.rgb);
 			const float4 prior = Receivers[outgoing];
-			const float3 base = fallback && water.w == 0 ? prior.rgb : ambient + material.emission;
+			const float3 base = (fallback || liveGlow) && water.w == 0 ? prior.rgb * (liveGlow ? material.glowRelief : 1) : ambient + material.emission;
 			const float3 value = direct + base;
 			if (all(isfinite(value))) {
 				Receivers[outgoing] = float4(clamp(value, 0, 65504.0f), prior.a);

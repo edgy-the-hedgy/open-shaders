@@ -28,9 +28,9 @@ namespace DX12
 		/** @brief Pack four RGBA8 alpha values in the byte order consumed by DXR any-hit. */
 		[[nodiscard]] uint32_t AlphaWord(size_t word) const
 		{
-			const auto i = word * sizeof(uint32_t);
-			return (pixels[i] >> 24u) | ((pixels[i + 1] >> 24u) << 8u) |
-			       ((pixels[i + 2] >> 24u) << 16u) | (pixels[i + 3] & 0xff000000u);
+			const auto* texels = (detail.empty() ? pixels.data() : detail.data()) + word * sizeof(uint32_t);
+			return (texels[0] >> 24u) | ((texels[1] >> 24u) << 8u) |
+			       ((texels[2] >> 24u) << 16u) | (texels[3] & 0xff000000u);
 		}
 	};
 

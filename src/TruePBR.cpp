@@ -2247,6 +2247,8 @@ struct LightingShaderSetupMaterial
 		}
 
 		func(shader, material);
+		if constexpr (illumination)
+			DX12::BindIlluminationGlow(material);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };

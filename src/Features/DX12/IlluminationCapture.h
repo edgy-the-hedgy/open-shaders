@@ -65,6 +65,7 @@ namespace DX12
 		bool hasUV = false;
 		// Baked meshes already encode the silhouette in their triangles. Translucent parts store their opacity here.
 		uint32_t alphaCutoff = 0;
+		bool castsShadow = false;
 		uint32_t responseScales = kIlluminationUnitScales;
 
 		/** @brief Reports a surface bright enough to light its surroundings. */
@@ -76,6 +77,14 @@ namespace DX12
 
 		std::shared_ptr<const IlluminationPhysical> physical;
 		std::shared_ptr<const IlluminationLayers> layers;
+
+		/** @brief Turns a blended eye into a solid receiver whose see-through texels, such as lashes, are cut out. */
+		void MakeEye()
+		{
+			constexpr uint32_t kHalfOpacity = 128;
+			flags = (flags & ~(kIlluminationTranslucent | kIlluminationGlass)) | kIlluminationEyePart;
+			alphaCutoff = kHalfOpacity;
+		}
 
 		/** @brief Fabric and foliage may receive direct light through the reverse face. */
 		[[nodiscard]] bool ThinSheet() const
@@ -98,6 +107,16 @@ namespace DX12
 			const bool authored = (features & (kPhysicalMarked | kPhysicalProjected)) &&
 			                      (features & (kPhysicalCoat | kPhysicalFuzz | kPhysicalGlint | kPhysicalProjected));
 			return responseAvailable || authored ? kIlluminationPhysicalPart : 0u;
+		}
+
+		/** @brief Texture addressing and vertex fading, which the alpha test reads without the physical record. */
+		[[nodiscard]] uint32_t AddressFlags() const
+		{
+			using namespace DX12Native;
+			const auto features = physical ? physical->params.flags : 0u;
+			constexpr uint32_t kFades = kPhysicalVertexColor | kPhysicalVertexAlpha;
+			return (features & (kPhysicalClampU | kPhysicalClampV)) |
+			       (alphaCutoff && (features & kFades) == kFades ? kPhysicalVertexAlpha : 0u);
 		}
 
 		[[nodiscard]] size_t ExtraBytes() const;
@@ -171,6 +190,14 @@ namespace DX12
 		{
 			return std::ranges::any_of(parts, [](const auto& part) {
 				return (part.flags & kIlluminationCasterOnly) || (part.alphaCutoff && !(part.flags & kIlluminationTranslucent));
+			});
+		}
+
+		/** @brief Reports a cutout that blocks direct light where its texture is solid. */
+		[[nodiscard]] bool CutoutCastsShadow() const
+		{
+			return std::ranges::any_of(parts, [](const auto& part) {
+				return part.castsShadow && part.alphaCutoff && !(part.flags & kIlluminationTranslucent);
 			});
 		}
 

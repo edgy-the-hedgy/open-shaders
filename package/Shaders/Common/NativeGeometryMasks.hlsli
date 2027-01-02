@@ -16,8 +16,11 @@ namespace DX12Native
 	NATIVE_MASK_CONST kDynamicCaster = 0x20u;
 	NATIVE_MASK_CONST kIlluminationReceiver = 0x40u;
 	NATIVE_MASK_CONST kTranslucentCaster = 0x80u;
+	// The static scene holds no moving geometry, so its cutouts reuse that bit. Rays that cannot sample alpha must not include it.
+	NATIVE_MASK_CONST kStaticCutoutCaster = kDynamicReceiver;
 	NATIVE_MASK_CONST kStaticReceivers = kPreparedReceiver | kRuntimeReceiver;
 	NATIVE_MASK_CONST kStaticCasters = kPreparedCaster | kRuntimeCaster;
+	NATIVE_MASK_CONST kSampledStaticCasters = kStaticCasters | kStaticCutoutCaster;
 	NATIVE_MASK_CONST kIlluminationGeometry = kStaticReceivers | kStaticCasters | kIlluminationReceiver;
 	NATIVE_MASK_CONST kMovingGeometry = kDynamicReceiver | kDynamicCaster;
 	NATIVE_MASK_CONST kAllCasters = kStaticCasters | kDynamicCaster;

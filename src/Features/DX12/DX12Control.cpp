@@ -353,10 +353,10 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_all_lamps", "All lamps cast shadows"), &direct.allLampsCastShadows,
 			T("menu.dx12.illumination.direct_all_lamps_tip", "When off, only lamps set to cast shadows by the game or a mod do. Other lamps can then shine through walls."));
 		ImGui::EndDisabled();
-		ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Offscreen lighting"));
+		ImGui::SeparatorText(T("menu.dx12.illumination.shared", "Light at ray hits"));
 		ImGui::BeginDisabled(!(values.enableGI && values.offscreenGI) && !(values.enableReflections && values.offscreenReflections));
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.secondary_shadows", "Trace shadows at secondary hits"), &values.secondaryShadows,
-			T("menu.dx12.illumination.secondary_shadows_tip", "Trace additional visibility rays to reduce light leaking through walls in offscreen GI and reflections."));
+			T("menu.dx12.illumination.secondary_shadows_tip", "Trace additional visibility rays from the surfaces that GI and reflection rays hit, to reduce light leaking through walls."));
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		if (direct.enabled && !direct.shadows && ReplacesShadowMaps())
@@ -372,8 +372,12 @@ void DX12Control::DrawIlluminationSettings()
 		ImGui::BeginDisabled(!values.enableGI);
 		changed |= slider(T("menu.dx12.illumination.gi_strength", "GI strength"), values.giStrength, values.kStrength, "%.2f");
 		changed |= slider(T("menu.dx12.illumination.gi_distance", "GI distance (game units)"), values.giDistance, values.kDistance, "%.0f");
-		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Offscreen GI"), &values.offscreenGI,
-			T("menu.dx12.illumination.offscreen_gi_tip", "Shade offscreen surfaces with reduced texture detail, fading to average material values at distance."));
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_gi", "Light GI hits with rays"), &values.offscreenGI,
+			T("menu.dx12.illumination.offscreen_gi_tip", "Light every surface a GI ray hits from its own material and the lamps around it. When off, GI only reuses light already on the screen or recently seen."));
+		ImGui::BeginDisabled(!values.offscreenGI);
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.second_bounce", "Second light bounce"), &values.secondBounce,
+			T("menu.dx12.illumination.second_bounce_tip", "Indoors, let light bounce off a second surface before it reaches what you see. Brightens places that only get light from other lit surfaces. Needs direct lighting and ray-lit GI hits."));
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::BeginDisabled(!values.TraceGI());
 		changed |= indirect("GI", values.giTrace, values.giMode, values.giNative, values.kDiffuseNative);
@@ -410,8 +414,8 @@ void DX12Control::DrawIlluminationSettings()
 		changed |= slider(T("menu.dx12.illumination.reflection_distance", "Reflection distance (game units)"), values.reflectionDistance, values.kDistance, "%.0f");
 		changed |= slider(T("menu.dx12.illumination.max_roughness", "Maximum surface roughness"), values.maxRoughness, values.kRoughness, "%.2f");
 		Util::HoverTip(T("menu.dx12.illumination.max_roughness_tip", "Lower this to trace reflections only on smoother opaque surfaces."));
-		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Offscreen reflections"), &values.offscreenReflections,
-			T("menu.dx12.illumination.offscreen_reflections_tip", "Sample offscreen materials, including normals, emission and physical highlights, at reduced detail."));
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.offscreen_reflections", "Light reflection hits with rays"), &values.offscreenReflections,
+			T("menu.dx12.illumination.offscreen_reflections_tip", "Light every surface a reflection ray hits from its own material, including normals, glow and highlights. When off, reflections only reuse light already on the screen or recently seen."));
 		changed |= indirect("Reflections", values.reflectionTrace, values.reflectionMode, values.reflectionNative, values.kReflectionNative,
 			DX12::NativeFilterSettings::kReflectionFrames);
 		ImGui::BeginDisabled(values.reflectionMode == DX12::ReconstructionMode::Off);

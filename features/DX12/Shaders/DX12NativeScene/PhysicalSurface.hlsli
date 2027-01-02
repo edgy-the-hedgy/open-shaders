@@ -21,7 +21,9 @@ struct SurfaceFrame
 struct PhysicalSurface
 {
 	float3 base, normal, emission;
-	float3 reliefTint, referenceNormal, referenceBase;
+	float3 reliefTint, referenceNormal, referenceBase, expectedBase;
+	float glowRelief;
+	bool sharpBase, sharpNormal;
 	float2 climate;
 	bool shifted, layered;
 	float4 rmaos;
@@ -30,7 +32,10 @@ struct PhysicalSurface
 	float front, back, backRoughness, thickness;
 	float subsurfaceBalance;
 	float height, glint, glintRoughness;
+	// How far the raster normal bends away from the face without a normal map. Bump shadows must ignore it.
+	float smoothing;
 	float4 horizon;
+	float horizonBlur;
 	uint flags, map;
 };
 
@@ -113,6 +118,9 @@ float2 DisplaceSurface(SurfaceFrame f, HitPhysical data, bool landscape, inout P
 		const float4 heights = float4(HeightAt(f, data, sampleUV + offset.xy), HeightAt(f, data, sampleUV - offset.xy),
 			HeightAt(f, data, sampleUV + offset.yx), HeightAt(f, data, sampleUV - offset.yx));
 		surface.horizon = max(0, heights - surface.height) * (fade / kHorizonRadius);
+		const HitTexture map = Textures[data.heightTexture + (f.moving ? StaticTextures : 0)];
+		const float side = map.detailTile != kHitNoResource ? map.side : kHitTextureSide;
+		surface.horizonBlur = saturate(1 / (offset.x * side));
 	}
 	return sampleUV;
 }
@@ -152,6 +160,25 @@ float3 EmissiveSample(SurfaceFrame f, HitPart part, float2 uv, float4 vertex, ui
 			emission *= PhysicalTint(saturate(vertex.rgb));
 	}
 	return emission;
+}
+
+/** @brief Reports a loaded map that resolves about as much detail as the screen shows. */
+bool SharpMap(SurfaceFrame f, uint textureIndex)
+{
+	static const float kMinTexelsPerPixel = 0.25f;
+	const HitTexture map = Textures[textureIndex + (f.moving ? StaticTextures : 0)];
+	return map.detailTile != kHitNoResource && (map.mip == 0 || f.span * map.side >= kMinTexelsPerPixel);
+}
+
+/** @brief Scales the raster glow for a texel that the relief shifted into view. */
+float GlowRelief(SurfaceFrame f, HitPart part, float2 uv)
+{
+	// Half of one 8-bit sRGB step above black, so the dark bars of a window still divide safely.
+	static const float kGlowModulation = 0.002f;
+	static const float kMaxGlowRelief = 3.0f;
+	const float shifted = RaytracedIllumination::PeakChannel(MapAt(f, part.glowTexture, part.addressFlags, uv, 0).rgb);
+	const float original = RaytracedIllumination::PeakChannel(MapAt(f, part.glowTexture, part.addressFlags, f.uv, 0).rgb);
+	return min(kMaxGlowRelief, (shifted + kGlowModulation) / (original + kGlowModulation));
 }
 
 void ReadFeatures(SurfaceFrame f, HitPhysical data, float2 uv, float3 vertexTint, inout PhysicalSurface m)
@@ -277,12 +304,18 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 		const float kMinModulation = 0.02f;
 		const float kMaxModulation = 3.0f;
 		m.referenceBase = BaseSample(f, part, f.uv);
+		m.expectedBase = saturate(m.referenceBase * part.tint * vertexTint);
+		m.sharpBase = SharpMap(f, part.textureIndex);
 		m.reliefTint = min(kMaxModulation, (base + kMinModulation) / (m.referenceBase + kMinModulation));
 	}
 	m.emission = EmissiveSample(f, part, uv, vertex, m.flags);
+	m.glowRelief = 1;
+	[branch] if (m.shifted && (m.flags & kPhysicalLiveGlow) && part.glowTexture != kHitNoResource)
+		m.glowRelief = GlowRelief(f, part, uv);
 	[branch] if (f.mapped && any(f.t) && data.normalTexture != kHitNoResource && !(m.flags & kPhysicalModelNormal)) {
 		const float3 raw = MapAt(f, data.normalTexture, part.addressFlags, uv, float4(0.5f, 0.5f, 1, 1)).xyz;
 		m.normal = TangentNormal(f, raw);
+		m.sharpNormal = SharpMap(f, data.normalTexture);
 		m.referenceNormal = m.shifted ? TangentNormal(f, MapAt(f, data.normalTexture, part.addressFlags, f.uv, float4(0.5f, 0.5f, 1, 1)).xyz) : m.normal;
 	} else {
 		m.referenceNormal = m.normal;
@@ -324,6 +357,7 @@ bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uin
 		m.referenceBase += sampleLayer.referenceBase * tile.tint * weight;
 		m.referenceNormal += sampleLayer.referenceNormal * weight;
 		m.horizon += sampleLayer.horizon * contribution;
+		m.horizonBlur += sampleLayer.horizonBlur * contribution;
 		total += contribution;
 		m.climate += float2((tile.flags & kIlluminationIce) != 0, (tile.flags & kIlluminationSnow) != 0) * contribution;
 		m.base += sampleLayer.base * contribution;
@@ -344,6 +378,7 @@ bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uin
 	const float kMaxModulation = 3.0f;
 	m.reliefTint = min(kMaxModulation, (m.base * inverse + kMinModulation) / (m.referenceBase / max(painted, EPSILON_DIVISION) + kMinModulation));
 	m.horizon *= inverse;
+	m.horizonBlur *= inverse;
 	m.referenceNormal = SafeDirection(m.referenceNormal, f.n);
 	m.climate *= inverse;
 	m.base *= inverse;
@@ -440,8 +475,11 @@ float HeightVisibility(PhysicalSurface m, SurfaceFrame f, float3 light)
 	const float2 slope = float2(dot(f.t, light), dot(f.b, light));
 	const float4 weights = max(0, float4(slope.x, -slope.x, slope.y, -slope.y));
 	const float horizon = dot(weights, m.horizon);
-	const float kPenumbra = 0.1f;
-	return horizon > 0 ? smoothstep(horizon - kPenumbra, horizon + kPenumbra, dot(f.n, light)) : 1;
+	// Without the floor and the texel-wide blur, grazing light turns the dips of a fine weave black.
+	const float kElevationFloor = 0.3f;
+	const float kPenumbra = 0.35f;
+	const float elevation = lerp(kElevationFloor, 1, saturate(dot(f.n, light)));
+	return smoothstep(0, 1, (elevation * (1 + m.horizonBlur) - horizon) / (elevation * (kPenumbra + m.horizonBlur)));
 }
 
 float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3 light, float angularRadius, float micro, bool specular)
@@ -472,9 +510,9 @@ float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3
 		}
 		return back;
 	}
-	const float openness = saturate(dot(m.normal, f.n));
+	const float openness = saturate(dot(m.normal, f.n) + m.smoothing);
 	const float bump = saturate(dot(f.n, light) + 2 * openness * openness - 1);
-	const float relief = any(m.horizon > 0) ? HeightVisibility(m, f, light) : lerp(1, bump, micro);
+	const float relief = lerp(1, bump, micro) * HeightVisibility(m, f, light);
 	const float visibility = relief * lerp(1, ApproximateDirectOcculusion(m.rmaos.b, nl), micro);
 	float3 value = e.diffuse * nl + transmission;
 	[branch] if (specular) {

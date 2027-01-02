@@ -194,7 +194,7 @@ namespace DX12Native
 
 			void Add(const DX12::RuntimeShape& item)
 			{
-				if (!item.shape || !item.shape->shadowCaster)
+				if (!item.shape || !(item.shape->shadowCaster || (item.shape->illumination && item.shape->illumination->CutoutCastsShadow())))
 					return;
 				if (!item.bounds.Valid()) {
 					all = true;

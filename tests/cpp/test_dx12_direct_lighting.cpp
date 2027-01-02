@@ -668,6 +668,35 @@ TEST_CASE("Window masks keep narrow bars sharp and average them for coarse reade
 	CHECK(tile.mask.empty());
 }
 
+TEST_CASE("Window masks without mips average the texels they shrink", "[dx12][scene-prep]")
+{
+	using namespace DirectX;
+	using DX12::IlluminationTexture;
+	constexpr size_t side = IlluminationTexture::kMaskSide, scale = 4;
+	ScratchImage image;
+	REQUIRE(SUCCEEDED(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, side * scale, side * scale, 1, 1)));
+	const auto* first = image.GetImage(0, 0, 0);
+	REQUIRE(first);
+	for (size_t y = 0; y < first->height; ++y)
+		for (size_t x = 0; x < first->width; ++x) {
+			const uint32_t texel = x < y ? 0xff000000 : 0;
+			std::memcpy(first->pixels + y * first->rowPitch + x * sizeof(texel), &texel, sizeof(texel));
+		}
+	Blob dds;
+	REQUIRE(SUCCEEDED(SaveToDDSMemory(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DDS_FLAGS_NONE, dds)));
+	const auto key = DX12::IlluminationMaskKey("window_mask.dds");
+	DX12::IlluminationCrop crop;
+	std::string_view path = key;
+	REQUIRE(crop.Parse(path));
+	IlluminationTexture tile;
+	REQUIRE(DX12::ReadIlluminationMip(dds.GetBufferSize(), ReadDDS(dds), tile, crop));
+	constexpr float closed = float(scale * (scale - 1) / 2) / float(scale * scale);
+	for (const size_t i : { size_t{ 0 }, side / 2, side - 1 })
+		CHECK(tile.mask[i * side + i] == Approx((1.0f - closed) * UINT8_MAX).margin(1));
+	CHECK(tile.mask[1] == UINT8_MAX);
+	CHECK(tile.mask[side] == 0);
+}
+
 TEST_CASE("Actor capture honors live body partition visibility and keeps missing tables compatible", "[dx12][character]")
 {
 	struct Partition
@@ -703,6 +732,8 @@ TEST_CASE("Opaque direct lighting requires a compatible part and an intact draw 
 	CHECK(armor.DirectOwner(false) == kIlluminationExtendedPart);
 	surface->params.flags = kPhysicalMarked | kPhysicalCoat;
 	CHECK(armor.DirectOwner(false) == kIlluminationPhysicalPart);
+	surface->params.flags |= kPhysicalLiveGlow;
+	CHECK(armor.DirectOwner(false) == kIlluminationPhysicalPart);
 	surface->params.flags |= kPhysicalSkin;
 	CHECK(armor.DirectOwner(true) == 0u);
 
@@ -730,6 +761,26 @@ TEST_CASE("Caster-only actor shells force per-part visibility without requesting
 	actor.parts.front().alphaCutoff = 128;
 	CHECK(actor.HasCutout());
 	CHECK(actor.NeedsHitUVs(false));
+}
+
+TEST_CASE("Cutouts block sampled light rays only when they cast shadows", "[dx12][scene-prep][direct]")
+{
+	const auto cutout = WithIlluminationCoverage({ false, false, GeometryRejection::UnbakedAlpha }, false, true);
+	REQUIRE(cutout.illuminationOnly);
+	DX12::IlluminationCapture capture;
+	capture.parts.push_back({ .alphaCutoff = 128, .castsShadow = true });
+	const auto mask = [&] {
+		return StaticGeometryMask(true, cutout.receiver, cutout.caster, true, capture.HasTranslucent(), capture.CutoutCastsShadow());
+	};
+	CHECK((mask() & kSampledStaticCasters) != 0);
+	CHECK((mask() & kIlluminationReceiver) != 0);
+	CHECK((mask() & (kAllCasters | kStaticReceivers)) == 0);
+	capture.parts.front().castsShadow = false;
+	CHECK(mask() == kIlluminationReceiver);
+	capture.parts.front() = { .alphaCutoff = 0, .castsShadow = true };
+	CHECK(mask() == kIlluminationReceiver);
+	capture.parts.front() = { .flags = DX12::TranslucentSurface(true), .alphaCutoff = 128, .castsShadow = true };
+	CHECK(mask() == kTranslucentCaster);
 }
 
 TEST_CASE("Blended glass tints light without blocking shadow, camera or bounce rays", "[dx12][scene-prep][direct]")

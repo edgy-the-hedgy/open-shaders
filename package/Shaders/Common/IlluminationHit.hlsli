@@ -57,6 +57,9 @@ HIT_CONST kPrimaryBaryMax = 65535u;
 	HIT_CONST kSecondarySunOff = 0u;
 	HIT_CONST kSecondarySunInterior = 1u;
 	HIT_CONST kSecondarySunExterior = 2u;
+	// The flag word is full, so this bit shares the sun mode.
+	HIT_CONST kSecondaryBounce = 4u;
+	HIT_CONST kSecondarySunMask = kSecondaryBounce - 1u;
 	HIT_CONST kHitAmbientAxes = 6;
 	HIT_CONST kHitLightVectors = kHitAmbientAxes + 2;
 
@@ -107,6 +110,12 @@ HIT_CONST kPrimaryBaryMax = 65535u;
 		// W of the colour is the widest caster clearance. MeasureLamps adds four tighter ones, two in each field.
 		float4 positionRadius, colorClearance, spot, attenuation;
 		HIT_UINT reference, clearances0, clearances1, reserved;
+	};
+
+	// What primary rays saw of one instance: sampled pixels and the texels per UV unit of the closest one.
+	struct HitView
+	{
+		HIT_UINT pixels, side;
 	};
 
 #ifdef __cplusplus

@@ -70,7 +70,7 @@ namespace DX12
 		auto& flags = state->permutationData.ExtraFeatureDescriptor;
 		flags &= ~(kIlluminationIce | kIlluminationSnow | kIlluminationProjectedSnow | kIlluminationShoreWave | kIlluminationCurvedShore |
 				   kIlluminationFire | kIlluminationCandle | kIlluminationPhysicalDraw | kIlluminationPhysicalLayerMask |
-				   kIlluminationActorDraw | kIlluminationOpaqueDraw);
+				   kIlluminationActorDraw | kIlluminationOpaqueDraw | kIlluminationGlowMapDraw);
 		if (!pass || !pass->shader || !pass->geometry || !pass->shaderProperty)
 			return;
 		const auto type = pass->shader->shaderType.get();
@@ -84,7 +84,7 @@ namespace DX12
 			if (property->flags.any(Flag::kMultiTextureLandscape))
 				flags |= IlluminationTerrainMask(pass->geometry);
 			else if (IsIlluminationPhysicalDraw(pass->geometry))
-				flags |= kIlluminationPhysicalDraw;
+				flags |= kIlluminationPhysicalDraw | (BindsIlluminationGlow(property->material) ? kIlluminationGlowMapDraw : 0u);
 			else if (IsIlluminationWorldDraw(*state) && IsIlluminationExtendedDraw(pass->geometry))
 				flags |= kIlluminationExtendedDraw;
 		}

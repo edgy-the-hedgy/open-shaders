@@ -35,6 +35,8 @@ namespace DX12Native
 	// Unmarked meshes use slot 3 red or slot 5 alpha as height. Only the shader can validate a complex mask.
 	PHYSICAL_CONST kPhysicalParallax = 1u << 21u;
 	PHYSICAL_CONST kPhysicalComplex = 1u << 22u;
+	// The glow color follows the weather and time of day, so only the raster draw holds its current value.
+	PHYSICAL_CONST kPhysicalLiveGlow = 1u << 23u;
 
 	// Each pair stores two half floats, first in the low word. Coat and subsurface share the layer colour.
 	struct HitPhysicalParams

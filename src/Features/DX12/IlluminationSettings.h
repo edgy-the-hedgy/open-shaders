@@ -202,6 +202,7 @@ namespace DX12
 		bool enableReflections = true;
 		bool waterReflections = true;
 		bool offscreenGI = true;
+		bool secondBounce = true;
 		bool offscreenReflections = true;
 		bool secondaryShadows = true;
 		bool glossyReflectionsOnly = true;
@@ -233,6 +234,8 @@ namespace DX12
 		bool NeedsPrimaryDepth() const { return NeedsMaterials() || (occlusion != AmbientOcclusion::Off && aoStrength > 0) || materialView; }
 		bool TraceSecondaryShadows() const { return secondaryShadows && direct.shadows; }
 		bool TraceGI() const { return enableGI && giStrength > 0; }
+		/** @brief Interiors have no ambient light here, so their light needs the second ray to get past its first surface. */
+		bool TraceSecondBounce() const { return TraceGI() && offscreenGI && secondBounce; }
 		bool TraceWater() const { return enableReflections && waterReflections && waterReflectionStrength > 0; }
 		bool TraceAO() const { return occlusion == AmbientOcclusion::RayTraced && aoStrength > 0; }
 
@@ -274,7 +277,7 @@ namespace DX12
 			if (direct.characterReceivers != old.direct.characterReceivers)
 				mask |= kHitAO;
 			if (TraceGI() != old.TraceGI() || giMode != old.giMode || giTrace != old.giTrace || giNative != old.giNative || giStrength != old.giStrength ||
-				giDistance != old.giDistance || offscreenGI != old.offscreenGI || secondaryShadows != old.secondaryShadows)
+				giDistance != old.giDistance || offscreenGI != old.offscreenGI || secondBounce != old.secondBounce || secondaryShadows != old.secondaryShadows)
 				mask |= kHitGI;
 			if (occlusion != old.occlusion || aoMode != old.aoMode || aoTrace != old.aoTrace || aoNative != old.aoNative ||
 				aoRadius != old.aoRadius || aoStrength != old.aoStrength)
@@ -304,7 +307,7 @@ namespace DX12
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
-		IlluminationSettings, materialView, enableGI, enableReflections, waterReflections, offscreenGI, offscreenReflections,
+		IlluminationSettings, materialView, enableGI, enableReflections, waterReflections, offscreenGI, secondBounce, offscreenReflections,
 		secondaryShadows, glossyReflectionsOnly, reflectionEdgeGlow, giStrength, reflectionStrength, giDistance, reflectionDistance,
 		maxRoughness, giTrace, reflectionTrace, giMode, aoMode, reflectionMode,
 		occlusion, aoRadius, aoStrength, waterReflectionStrength, reflectionGlossiness, aoTrace, giNative, reflectionNative, aoNative, direct)
@@ -374,6 +377,7 @@ namespace DX12
 		ReadTraceToggle(input, "reflectionEdgeGlow", values.reflectionEdgeGlow);
 		ReadTraceToggle(input, "waterReflections", values.waterReflections);
 		ReadTraceToggle(input, "offscreenGI", values.offscreenGI);
+		ReadTraceToggle(input, "secondBounce", values.secondBounce);
 		ReadTraceToggle(input, "offscreenReflections", values.offscreenReflections);
 		ReadTraceToggle(input, "secondaryShadows", values.secondaryShadows);
 		slider("giStrength", values.giStrength, values.kStrength);
