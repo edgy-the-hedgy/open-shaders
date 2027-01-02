@@ -25,10 +25,9 @@ cbuffer Pass : register(b1)
 };
 
 RWByteAddressBuffer ReconstructionStats : register(u4);
-static const uint kGlowBit = 1u << 1, kQuarterBit = 1u << 2, kCheckerBit = 1u << 3, kTelemetryBit = 1u << 4;
+static const uint kGlowBit = 1u << 1, kTelemetryBit = 1u << 4;
 uint PassIndex() { return PassFlags & 1u; }
 bool GlowEnabled() { return (PassFlags & kGlowBit) != 0; }
-int ReflectionStepSize() { return ((PassFlags & kQuarterBit) ? int(kIlluminationScale) : 1) * ((PassFlags & kCheckerBit) ? -1 : 1); }
 
 static const uint kDiffuseSignals = kHitGI | kHitAO;
 static const float3 kLuminance = float3(0.2126f, 0.7152f, 0.0722f);
@@ -131,6 +130,21 @@ bool Inside(int2 pixel)
 	return all(pixel >= 0) && all(pixel < int2(Size));
 }
 
+/** @brief Spend the first taps of uncovered pixels on the current trace grid, then resume the normal spiral. */
+int2 RecoveryOffset(uint2 pixel, int traceStep, uint lane, uint tap, int2 spiral)
+{
+	const bool checker = traceStep < 0;
+	const bool quarter = abs(traceStep) == int(kIlluminationScale);
+	const uint stride = quarter ? kIlluminationScale : 1u;
+	const uint2 shift = quarter ? QuarterOffset(Frame, checker, lane) : 0;
+	const uint2 cell = (pixel / stride) * stride;
+	const uint2 selected = min(cell + shift, Size - 1u);
+	if (TraceSample(selected.x, selected.y, Size.x, Size.y, Frame, quarter, checker, lane))
+		return tap == 0 ? int2(selected) - int2(pixel) : spiral;
+	const int2 adjacent = int2(cell) + int(stride) * kRecovery[tap + 1u];
+	return Inside(adjacent) ? min(adjacent + int2(shift), int2(Size) - 1) - int2(pixel) : spiral;
+}
+
 /** @brief Depth an earlier pixel should have on the same plane, allowing for its offset from the exact position. */
 float PlaneDepth(float3 normal, float3 ray, float2 offset, float depth)
 {
@@ -172,6 +186,11 @@ static const float kChangeBlend = 0.35f;
 static const float kRareLight = 16.0f;  // A ray this many times brighter than its tile is spread over the tile, because a dark pixel would show it as a dot.
 static const float kDarkestTile = 1e-4f;
 static const float kTilePlane = 0.02f;  // Distance from a surface, as a share of the depth, at which a tile no longer belongs to it.
+
+float RareLightLimit(float brightness, float packedDistance)
+{
+	return kRareLight * brightness * (RaytracedIllumination::HasBounce(packedDistance) ? GI.sampleScale : 1);
+}
 
 static const float kAgeSteps = 8.0f;
 static const uint kByteMask = 255u;
@@ -433,10 +452,13 @@ namespace LightChange
 	mine.count = float(used);
 	mine.spread.a = brightness;
 	float3 normal = 0;
+	float packedDistance = 0;
 	[branch] if (brightness > 0)
 	{
 		normal = normalize(Receivers[uint3(p, RaytracedIllumination::kSurface)].xyz);
-		const float3 direction = OctahedralNormal::Decode(LightChange::Distances[p].zw);
+		const float4 distances = LightChange::Distances[p];
+		packedDistance = distances.x;
+		const float3 direction = OctahedralNormal::Decode(distances.zw);
 		// Rays gather around the normal, so rare slanted ones count for more.
 		mine.flow = float4(direction, 1) * (brightness / max(dot(normal, direction), kLeastCosine));
 	}
@@ -456,7 +478,7 @@ namespace LightChange
 		GroupMemoryBarrierWithGroupSync();
 	}
 	const LightChange::Tile kept = LightChange::Kept;
-	const float limit = kRareLight * kept.spread.a;
+	const float limit = RareLightLimit(kept.spread.a, packedDistance);
 
 	if (all(p < Size)) {
 		const float2 previous = float2(p) + Receivers[uint3(p, RaytracedIllumination::kMotion)].xy * Size;
@@ -566,9 +588,9 @@ namespace Diffuse
 	}
 
 	/** @brief Moves the part of a rare bright ray that would show as a dot into the average of the tiles around it. */
-	float3 SpreadRareLight(uint2 pixel, float3 light, float3 position, float3 normal, float3 shading, float depth)
+	float3 SpreadRareLight(uint2 pixel, float3 light, float3 position, float3 normal, float3 shading, float depth, float packedDistance)
 	{
-		const float limit = kRareLight * GroupSpread[kNeighbourCount / 2].a, brightness = dot(light, kLuminance);
+		const float limit = RareLightLimit(GroupSpread[kNeighbourCount / 2].a, packedDistance), brightness = dot(light, kLuminance);
 		if (limit <= 0)
 			return light;
 		if (brightness > limit)
@@ -705,12 +727,13 @@ namespace Diffuse
 	state.xy = lerp(state.xy, min(state.xy, kPassedAge), change.y);
 
 	float4 raw = Diffuse::Raw[p];
+	const float packedDistance = Diffuse::Distances[p].x;
 	[branch] if ((Signals & kHitGI) && raw.r >= 0)
-		raw.rgb = Diffuse::SpreadRareLight(p, raw.rgb, ray * depth, normal, shading, depth);
+		raw.rgb = Diffuse::SpreadRareLight(p, raw.rgb, ray * depth, normal, shading, depth, packedDistance);
 	const float2 sampled = float2(raw.ra >= 0) * float2((Signals & uint2(kHitGI, kHitAO)) != 0);
 	const float2 blend = sampled * float2(SampleWeight(GI, state.x), SampleWeight(AO, state.y));
-	const float distance = Diffuse::Distances[p].x;
-	const float2 reach = float2(kDiffuseReach, max(float(AO.padding.x), 1.0f));
+	const float distance = RaytracedIllumination::HitDistance(packedDistance);
+	const float2 reach = float2(kDiffuseReach, max(AO.sampleScale, 1.0f));
 	const float2 inverseHit = rcp(clamp(distance > 0 ? float2(distance, distance) : reach, 1.0f, reach));
 	const float2 limits = clamp(float2(GI.historyFrames, AO.historyFrames), 1.0f, kMaxHistory);
 	Diffuse::Output[p] = lerp(old, max(raw, 0), blend.xxxy) * kRoundingGain;
@@ -770,7 +793,7 @@ namespace DiffuseBlur
 	const float2 scales = float2(SpatialScale(GI), SpatialScale(AO)) * float2((active & uint2(kHitGI, kHitAO)) != 0);
 	const float2 capacity = float2(HistoryCapacity(GI), HistoryCapacity(AO));
 	const float2 settled = saturate(state.xy / min(capacity, kSettledRadiusAge));
-	const float aoRange = max(float(AO.padding.x), 1.0f);
+	const float aoRange = max(AO.sampleScale, 1.0f);
 	const float2 inverseRange = max(float2(state.z, max(state.w, 1 / aoRange)), EPSILON_DOT_CLAMP);
 	const float2 hitRadius = lerp(kFreshHitShare, kSettledHitShare, settled) / inverseRange / max(depth * length(RayColumn.xyz), EPSILON_DIVISION);
 	float2 radius = min(lerp(kLargestRadius, kSmallestRadius, sqrt(settled)), max(hitRadius, kSmallestRadius)) * scales;
@@ -804,7 +827,13 @@ namespace DiffuseBlur
 		turn = Turn(turn, kGoldenTurn);
 		const float2 direction = turn - axis * (dot(turn, axis) * flatten);
 		const float2 reach = sqrt(area) * radius;
-		const int2 giOffset = int2(round(direction * reach.x)), aoOffset = int2(round(direction * reach.y));
+		int2 giOffset = int2(round(direction * reach.x)), aoOffset = int2(round(direction * reach.y));
+		[branch] if (PassIndex() == 0 && i < kCrossEnd - 1u) {
+			if (GI.traceStep != 1 && state.x <= 0 && taps.x)
+				giOffset = RecoveryOffset(p, GI.traceStep, kDiffuseLane, i, giOffset);
+			if (AO.traceStep != 1 && state.y <= 0 && taps.y)
+				aoOffset = RecoveryOffset(p, AO.traceStep, kDiffuseLane, i, aoOffset);
+		}
 		const bool coincident = all(giOffset == aoOffset) && i < min(taps.x, taps.y);
 		const uint first = i < taps.x ? 0u : 1u;
 		const uint last = coincident || i >= taps.y ? 0u : 1u;
@@ -1032,7 +1061,7 @@ namespace Reflections
 	}
 
 	/** @brief Limit isolated hits before they enter the feedback loop, even if the spatial footprint is subpixel. */
-	bool ProtectSample(uint2 pixel, Reflector r, float limitHistory, inout float4 raw, inout Record prior)
+	bool ProtectSample(uint2 pixel, Reflector r, float limitHistory, float noiseScale, inout float4 raw, inout Record prior)
 	{
 		static const float kGlowFloor = 0.25f, kDielectricFloor = 0.5f, kMetalFloor = 2.0f, kRoughFloor = 0.05f;
 		static const float kGlowContrast = 4.0f, kNativeContrast = 6.0f, kGlow = 0.125f;
@@ -1043,7 +1072,7 @@ namespace Reflections
 		const float floorValue = GlowEnabled() ? kGlowFloor : lerp(lerp(kDielectricFloor, kMetalFloor, saturate(reflectance)), kRoughFloor, lobe);
 		const float contrast = GlowEnabled() ? kGlowContrast : kNativeContrast;
 		const float previous = prior.valid ? RaytracedIllumination::PeakChannel(prior.light.rgb) : 0;
-		const bool checkPeak = (lobe > 0 || r.moving || GlowEnabled()) && peak > max(floorValue, contrast * previous);
+		const bool checkPeak = (lobe > 0 || r.moving || GlowEnabled()) && peak > noiseScale * max(floorValue, contrast * previous);
 		if (!checkPeak && !(prior.valid && limitHistory > 0))
 			return false;
 		bool converted = false;
@@ -1053,7 +1082,7 @@ namespace Reflections
 		float4 lowest = 65504, highest = 0;
 		[unroll] for (uint i = 0; i < 4; ++i)
 		{
-			const int2 q = int2(pixel) + abs(ReflectionStepSize()) * (ReflectionStepSize() < 0 ? kDiagonal[i] : kCross[i]);
+			const int2 q = int2(pixel) + abs(Reflection.traceStep) * (Reflection.traceStep < 0 ? kDiagonal[i] : kCross[i]);
 			if (!Inside(q))
 				continue;
 			const float4 value = Raw[q];
@@ -1069,7 +1098,7 @@ namespace Reflections
 			highest = max(highest, value);
 		}
 		if (checkPeak) {
-			const float limit = max(floorValue, contrast * max(previous, RaytracedIllumination::PeakChannel(highest.rgb)));
+			const float limit = noiseScale * max(floorValue, contrast * max(previous, RaytracedIllumination::PeakChannel(highest.rgb)));
 			const float excess = max(0, peak - limit);
 			const float glow = GlowEnabled() ? kGlow * excess / (kGlow + excess) : 0;
 			raw.rgb *= 1 - (excess - glow) / peak;
@@ -1099,7 +1128,8 @@ uint AccumulateReflector(uint2 p, float4 raw, float4 surfaceData)
 		return 0u;
 	}
 	const bool sampled = raw.a >= 0 && raw.a != RaytracedIllumination::kWaterHole;
-	const float distance = Reflections::Distances[p].y;
+	const float packedDistance = Reflections::Distances[p].y;
+	const float distance = RaytracedIllumination::HitDistance(packedDistance);
 	const float hit = distance > 0 ? min(distance, kReflectionReach) : kReflectionReach;
 	const float3 ray = PixelRay(p), position = ray * r.depth;
 	const float2 surfacePosition = float2(p) + r.motion * Size;
@@ -1146,7 +1176,7 @@ uint AccumulateReflector(uint2 p, float4 raw, float4 surfaceData)
 	}
 	bool converted = false;
 	[branch] if (r.kind == kOpaqueReflection && sampled)
-		converted = Reflections::ProtectSample(p, r, limitHistory, raw, old);
+		converted = Reflections::ProtectSample(p, r, limitHistory, RaytracedIllumination::HasBounce(packedDistance) ? Reflection.sampleScale : 1, raw, old);
 	[branch] if (PassFlags & kTelemetryBit) {
 		const uint count = WaveActiveCountBits(converted);
 		if (count && WaveIsFirstLane()) {
@@ -1308,7 +1338,9 @@ namespace ReflectionBlur
 	{
 		const float area = compact ? (i < kCompactTaps / 2 ? 0.5f : 1.0f) : (i + 0.5f) / taps;
 		turn = Turn(turn, kGoldenTurn);
-		const int2 offset = compact ? kRing[i % kCompactTaps] : int2(round(turn * (sqrt(area) * radius)));
+		int2 offset = compact ? kRing[i % kCompactTaps] : int2(round(turn * (sqrt(area) * radius)));
+		[branch] if (PassIndex() == 0 && i < kCrossEnd - 1u && Reflection.traceStep != 1 && state.z <= 0)
+			offset = RecoveryOffset(p, Reflection.traceStep, kReflectionLane, i, offset);
 		const int2 q = int2(p) + offset;
 		if (all(offset == 0) || !Inside(q))
 			continue;
@@ -1316,7 +1348,7 @@ namespace ReflectionBlur
 		if (ReflectorKind(other.y) != kind || GuideMoves(other) != GuideMoves(guide))
 			continue;
 		const float3 otherState = ReflectionState(ReflectionBlur::State[q]);
-		const float hitDistance = abs(otherState.y - state.y) / max((kHitScale * depth + max(otherState.y, state.y)) * (kHitSoftening + lobe), EPSILON_DIVISION);
+		const float hitDistance = state.z > 0 ? abs(otherState.y - state.y) / max((kHitScale * depth + max(otherState.y, state.y)) * (kHitSoftening + lobe), EPSILON_DIVISION) : 0;
 		const float agreement = dot(ReflectorNormal(other.y), normal);
 		if (agreement < Reflection.normalAgreement)
 			continue;

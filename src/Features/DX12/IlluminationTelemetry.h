@@ -15,7 +15,8 @@ namespace DX12Native
 	/** @brief Fence-owned ray and reconstruction measurements, read only on submission retirement. */
 	struct IlluminationTelemetry
 	{
-		static constexpr UINT kCounterBytes = 32 * sizeof(uint32_t);
+		static constexpr UINT kCounterCount = 33;
+		static constexpr UINT kCounterBytes = (kCounterCount + 1u) / 2u * sizeof(uint64_t);
 		winrt::com_ptr<ID3D12Resource> counters;
 #ifdef TRACY_ENABLE
 		enum Point : UINT { Begin, MaterialsDone, RaysDone, ReconstructionDone, Count };
@@ -129,6 +130,9 @@ namespace DX12Native
 			TracyPlot("DX12.Illumination.OpaqueReceivers", int64_t(counts[11]));
 			TracyPlot("DX12.Illumination.CacheFallback", int64_t(counts[12]));
 			TracyPlot("DX12.Illumination.SecondaryShadowQueries", int64_t(counts[13]));
+			TracyPlot("DX12.Illumination.GISecondRays", int64_t(counts[14]));
+			TracyPlot("DX12.Illumination.ReflectionSecondRays", int64_t(counts[15]));
+			TracyPlot("DX12.Illumination.DirectBounceRays", int64_t(counts[32]));
 			TracyPlot("DX12.Reflections.GlowConverted", int64_t(counts[31]));
 			TracyPlot("DX12.Illumination.FreshGI", int64_t(counts[16]));
 			TracyPlot("DX12.Illumination.FreshAO", int64_t(counts[17]));

@@ -130,15 +130,17 @@ struct Highlight
 	float peak;
 	float support;
 	uint count;
+	bool bounced;
 };
 
-void TrackHighlight(inout Highlight best, float3 color, float weight)
+void TrackHighlight(inout Highlight best, float3 color, float weight, bool bounced)
 {
 	const float peak = RaytracedIllumination::PeakChannel(color);
 	best.support = max(best.support, min(best.peak, peak));
 	if (peak > best.peak) {
 		best.peak = peak;
 		best.weighted = color * weight;
+		best.bounced = bounced;
 	}
 	++best.count;
 }
@@ -155,7 +157,8 @@ float3 SoftenHighlight(Highlight best, float3 history, float3 sum, float reflect
 	// One ray stands for a whole rough lobe, so a lone bright hit in a dark room is noise at any fixed brightness.
 	const float floorValue = EdgeGlow ? kGlowFloor : lerp(lerp(kDielectricFloor, kMetalFloor, saturate(reflectance)), kRoughFloor, lobe);
 	const float contrast = EdgeGlow ? kGlowContrast : kNativeContrast;
-	const float limit = max(floorValue, contrast * max(best.support, RaytracedIllumination::PeakChannel(history)));
+	const float noiseScale = best.bounced ? Reflection.sampleScale : 1;
+	const float limit = noiseScale * max(floorValue, contrast * max(best.support, RaytracedIllumination::PeakChannel(history)));
 	const float excess = max(0, best.peak - limit);
 	const float glow = EdgeGlow ? kGlow * excess / (kGlow + excess) : 0;
 	return max(0, sum - best.weighted * ((excess - glow) / max(floorValue, best.peak)));
@@ -169,6 +172,9 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 	const bool reflection = signal == kHitReflection;
 	const bool gi = (signal & kHitGI) != 0;
 	const bool ao = (signal & kHitAO) != 0;
+	const bool reflectedBounce = reflection && RaytracedIllumination::HasBounce(hit);
+	if (reflection)
+		hit = RaytracedIllumination::HitDistance(hit);
 	const bool sampled = !Hole(signal, center);
 	const bool rough = reflection && !r.water && RaytracedIllumination::ReflectionFilter(1 - r.gloss) > 0;
 	const bool protect = rough || (reflection && !r.water && EdgeGlow && RaytracedIllumination::PeakChannel(center.rgb) > kGlowFloor);
@@ -243,7 +249,7 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 	float4 upper = max(0, sum);
 	Highlight best = (Highlight)0;
 	[branch] if (protect && sampled)
-		TrackHighlight(best, center.rgb, 1);
+		TrackHighlight(best, center.rgb, 1, reflectedBounce);
 	static const int2 kCross[] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 	static const int2 kDiagonal[] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
 	static const int2 kCorners[] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
@@ -283,14 +289,16 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 			(reflection && (s.gloss < 0 || abs(r.gloss - s.gloss) > kGlossTolerance)))
 			continue;
 		// Different secondary hits can disprove an isolated peak without blending across a reflected edge.
-		const float agreement = miss || (reflection && sampled && !SameHit(hit, Distances[tap].y)) ? otherHit : 1;
+		const float packed = reflection ? Distances[tap].y : 0;
+		const float neighbourHit = RaytracedIllumination::HitDistance(packed);
+		const float agreement = miss || (reflection && sampled && !SameHit(hit, neighbourHit)) ? otherHit : 1;
 		if (supportOnly || agreement == 0) {
 			if (protect)
-				TrackHighlight(best, value.rgb, 0);
+				TrackHighlight(best, value.rgb, 0, RaytracedIllumination::HasBounce(packed));
 			continue;
 		}
 		if (reflection && !sampled && weight == 0)
-			hit = Distances[tap].y;
+			hit = neighbourHit;
 		const float depthEdge = abs(r.depth - s.depth) / IlluminationReceiver::Window(abs(r.depth), settings.depthTolerance);
 		const float normalEdge = (1 - alignment) / max(EPSILON_DIVISION, 1 - settings.normalAgreement);
 		const float edge = 1 - settings.edgeStrength * saturate(max(depthEdge, normalEdge));
@@ -298,7 +306,7 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 		if (!w)
 			continue;
 		[branch] if (protect)
-			TrackHighlight(best, value.rgb, w);
+			TrackHighlight(best, value.rgb, w, RaytracedIllumination::HasBounce(packed));
 		sum += w * value;
 		weight += w;
 		lower = min(lower, value);
@@ -324,6 +332,11 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 		const float4 margin = (upper - lower) * kMarginFactor + kMarginFloor;
 		if (oldAge) {
 			const float historyWeight = IlluminationReceiver::HistoryBlend(settings, oldAge) * (sampled ? lobe : 1) * oldAgreement;
+			[branch] if (sampled && settings.sampleScale > 1 && (reflection || gi)) {
+				const bool bounced = reflection ? reflectedBounce : RaytracedIllumination::HasBounce(Distances[p].x);
+				if (bounced)
+					lower.rgb = min(lower.rgb, spatial.rgb / settings.sampleScale);
+			}
 			const float3 clipped = LimitColor(old.rgb, spatial.rgb, lower.rgb - margin.rgb, upper.rgb + margin.rgb);
 			result.rgb = lerp(spatial.rgb, clipped, historyWeight);
 		}
@@ -334,8 +347,8 @@ float4 Filter(uint2 p, Receiver r, uint signal, float4 center, inout float hit, 
 		result.a = r.water ? RaytracedIllumination::kWaterHit : (rough ? saturate(spatial.a) : 1);
 	else
 		result.a = saturate(result.a);
-	age = min(oldAge + 1u, settings.historyFrames);
-	aoAge = ao ? min(oldAO + 1u, AO.historyFrames) : 0;
+	age = min(oldAge + uint(sampled || !oldAge), settings.historyFrames);
+	aoAge = ao ? min(oldAO + uint(sampled || !oldAO), AO.historyFrames) : 0;
 	return result;
 }
 

@@ -13,6 +13,7 @@
 #include "Features/DX12/HeapPageCursor.h"
 #include "Features/DX12/HeldGeometryPolicy.h"
 #include "Features/DX12/IlluminationCapture.h"
+#include "Features/DX12/IlluminationFilter.h"
 #include "Features/DX12/IlluminationFireLighting.h"
 #include "Features/DX12/IlluminationFirePolicy.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
@@ -578,6 +579,12 @@ TEST_CASE("Illumination presets retain sampling, modes and recurrent controls", 
 	using namespace DX12;
 	IlluminationSettings settings;
 	settings.direct.stochastic = false;
+	settings.direct.checkerboard = true;
+	settings.directBounce = DirectBounceMode::Hybrid;
+	settings.directSurvival = 25;
+	settings.giSurvival = 50;
+	settings.reflectionBounce = true;
+	settings.reflectionSurvival = 25;
 	settings.direct.dominantLight = false;
 	settings.direct.lampSize = 13;
 	settings.direct.sunSoftness = 1.25f;
@@ -597,6 +604,130 @@ TEST_CASE("Illumination presets retain sampling, modes and recurrent controls", 
 	settings.reflectionNative = { 1.5f, 0.75f, 0.95f, 0.05f, 14, 0.9f };
 	const nlohmann::json saved = settings;
 	CHECK(nlohmann::json::parse(saved.dump()).get<IlluminationSettings>() == settings);
+}
+
+TEST_CASE("Direct bounce modes preserve the original path and reject invalid rates", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	using namespace DX12Native;
+	const auto invalid = nlohmann::json::parse(R"({
+		"directBounce":3, "giSurvival":0, "reflectionSurvival":0.25, "directSurvival":-1,
+		"reflectionBounce":"true", "direct":{"checkerboard":1}
+	})");
+	const auto original = invalid.get<IlluminationSettings>();
+	CHECK(original == IlluminationSettings{});
+	CHECK(original.directBounce == DirectBounceMode::Off);
+	CHECK_FALSE(original.direct.checkerboard);
+	CHECK_FALSE(original.reflectionBounce);
+	CHECK(BounceCode(original.BounceFlags(false, true), kHitGI) == 1u);
+	CHECK(BounceCode(original.BounceFlags(true, true), kHitGI) == 0u);
+	CHECK(BounceCode(original.BounceFlags(false, false), kHitGI) == 0u);
+	CHECK(BounceCode(original.BounceFlags(false, true), kHitShadows) == 0u);
+	auto settings = original;
+	settings.direct.checkerboard = true;
+	CHECK(settings.HistoryResetMask(original) == 0u);
+	settings.giSurvival = 25;
+	CHECK(settings.HistoryResetMask(original) == kHitGI);
+	settings = original;
+	settings.reflectionBounce = true;
+	settings.reflectionSurvival = 50;
+	CHECK(settings.HistoryResetMask(original) == kHitReflection);
+	settings.enableGI = false;
+	settings.reflectionStrength = 0;
+	CHECK(BounceDivisor(settings.BounceFlags(true, false), kHitReflection) == 2u);
+	settings.waterReflections = false;
+	CHECK(BounceCode(settings.BounceFlags(false, true), kHitReflection) == 0u);
+}
+
+TEST_CASE("Standalone direct survival schedules each receiver once per cycle without GI", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	using namespace DX12Native;
+	IlluminationSettings settings;
+	settings.enableGI = settings.enableReflections = false;
+	settings.occlusion = AmbientOcclusion::Off;
+	settings.giMode = ReconstructionMode::Off;
+	settings.directBounce = DirectBounceMode::Hybrid;
+	CHECK(IlluminationPlan(settings).active == 0u);
+	CHECK(settings.BounceFlags(false, true) == 0u);
+	settings.directBounce = DirectBounceMode::Dedicated;
+	IlluminationFilterInputs inputs{};
+	inputs.settings = &settings;
+	for (bool checker : { false, true }) {
+		settings.direct.checkerboard = checker;
+		for (auto rate : kBounceRates) {
+			settings.directSurvival = rate;
+			const IlluminationPlan plan(settings);
+			CHECK(plan.active == kHitGI);
+			CHECK(plan.reconstruct == kHitGI);
+			CHECK(settings.DiffuseFilter() == settings.direct.filter);
+			inputs.bounces = settings.BounceFlags(false, true);
+			CHECK((inputs.bounces & kDirectOnly) != 0u);
+			CHECK(BounceCode(inputs.bounces, kHitGI) == 0u);
+			CHECK(BounceDivisor(inputs.bounces, kHitShadows) * rate == 100u);
+			inputs.quarter = plan.quarter;
+			inputs.checker = plan.checker;
+			const auto filter = inputs.Filter(settings.DiffuseFilter(), kHitGI);
+			CHECK(filter.sampleScale == 1.f);
+			CHECK(filter.traceStep == (plan.quarter ? 2 : 1) * (plan.checker ? -1 : 1));
+			const auto period = (checker ? 2u : 1u) * 100u / rate;
+			constexpr unsigned side = 8;
+			std::array<unsigned, side * side> visits{};
+			for (unsigned frame = 0; frame < period; ++frame)
+				for (unsigned y = 0; y < side; ++y)
+					for (unsigned x = 0; x < side; ++x)
+						visits[y * side + x] += TraceSample(x, y, side, side, frame, plan.quarter != 0, plan.checker != 0, kDiffuseLane);
+			CHECK(std::ranges::count(visits, 1u) == visits.size());
+		}
+	}
+	settings.direct.shadows = false;
+	CHECK(IlluminationPlan(settings).active == 0u);
+	settings.direct.shadows = true;
+	settings.direct.enabled = false;
+	CHECK(IlluminationPlan(settings).active == 0u);
+}
+
+TEST_CASE("Independent continuations preserve the sun mode, first-hit grids and AO", "[dx12][runtime-task]")
+{
+	using namespace DX12;
+	using namespace DX12Native;
+	IlluminationSettings settings;
+	const IlluminationPlan original(settings);
+	settings.directBounce = DirectBounceMode::Hybrid;
+	settings.reflectionBounce = true;
+	IlluminationFilterInputs inputs{};
+	inputs.settings = &settings;
+	inputs.quarter = original.quarter;
+	inputs.checker = original.checker;
+	for (auto direct : kBounceRates)
+		for (auto gi : kBounceRates)
+			for (auto mirror : kBounceRates) {
+				settings.directSurvival = direct;
+				settings.giSurvival = gi;
+				settings.reflectionSurvival = mirror;
+				const auto bits = settings.BounceFlags(false, true) | kSecondarySunInterior | (kDirectMovingGlass << kSecondaryGlassShift);
+				CHECK((bits & kSecondarySunMask) == kSecondarySunInterior);
+				CHECK((bits & (kDirectOnly | kDirectBounce)) == 0u);
+				CHECK(BounceDivisor(bits, kHitGI) * gi == 100u);
+				CHECK(BounceDivisor(bits, kHitReflection) * mirror == 100u);
+				CHECK(BounceDivisor(bits, kHitShadows) * direct == 100u);
+				inputs.bounces = bits;
+				CHECK(inputs.Filter(settings.giNative, kHitGI).sampleScale == std::sqrt(100.f / std::min(gi, direct)));
+				CHECK(inputs.Filter(settings.reflectionNative, kHitReflection).sampleScale == std::sqrt(100.f / std::min(mirror, direct)));
+				CHECK(inputs.Filter(settings.aoNative, kHitAO).sampleScale == settings.aoRadius);
+				CHECK(IlluminationPlan(settings).checker == original.checker);
+				CHECK(IlluminationPlan(settings).quarter == original.quarter);
+			}
+	auto edited = settings;
+	edited.directSurvival = 50;
+	CHECK(edited.HistoryResetMask(settings) == (kHitGI | kHitReflection));
+	edited.secondaryShadows = false;
+	CHECK(BounceCode(edited.BounceFlags(false, true), kHitShadows) == 0u);
+	edited.directBounce = DirectBounceMode::Dedicated;
+	CHECK((edited.BounceFlags(false, true) & kDirectBounce) != 0u);
+	CHECK((edited.BounceFlags(false, true) & kDirectOnly) == 0u);
+	CHECK(IlluminationPlan(edited).quarter == original.quarter);
+	CHECK(IlluminationPlan(edited).checker == original.checker);
 }
 
 TEST_CASE("Native reconstruction changes reset only the affected indirect signals", "[dx12][runtime-task]")

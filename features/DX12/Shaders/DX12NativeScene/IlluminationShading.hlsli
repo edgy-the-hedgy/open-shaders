@@ -27,13 +27,17 @@ struct BounceHit
 	bool moving;
 };
 
-/** @brief Where diffuse light goes on from a hit. The albedo is zero when the path ends there. */
+/** @brief Zero throughput terminates the path, including hits without a usable material. */
 struct BouncePath
 {
-	float3 world, normal, albedo;
+	float3 world, normal, throughput;
+	float roughness;
+	bool sampledLight;
 };
 
 #include "PhysicalLighting.hlsli"
+
+static const float kMaxTracedLampBounce = 8.0f;
 
 /** @brief Limits a radiance by its strongest channel, which keeps its hue. */
 float3 LimitRadiance(float3 radiance, float limit)
@@ -49,7 +53,7 @@ bool Visible(float3 world, float3 direction, float distance)
 
 uint GlassScenes()
 {
-	return (Flags & kHitTranslucent) ? kDirectStaticGlass | kDirectMovingGlass : 0;
+	return (SunMode >> kSecondaryGlassShift) & (kDirectStaticGlass | kDirectMovingGlass);
 }
 
 float3 SunArrival(float3 world, float3 direction)
@@ -63,8 +67,9 @@ float3 SunArrival(float3 world, float3 direction)
 	// Outdoor bounces use the same cutout and glass rules as the primary directional light.
 	if (mode == kSecondarySunExterior)
 		return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, SunRay(world, direction), 0, 0, MovingMin, MovingMax, GlassScenes());
-	bool moverBlocks;
-	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, MovingMin, MovingMax, (Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, moverBlocks);
+	bool moverBlocks, testedMovers;
+	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, MovingMin, MovingMax,
+		(Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, moverBlocks, testedMovers);
 	return moverBlocks ? 0.0f : sun;
 }
 
@@ -88,12 +93,18 @@ float3 VisibilityOrigin(float3 front, SurfaceFrame f, bool sheet, float3 directi
 	return sheet && dot(f.n, direction) < 0 ? f.world - f.n * kNativeRayMinDistance : front;
 }
 
-float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame f, PhysicalSurface m, bool physical, bool reflection, out float3 albedo)
+float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame f, PhysicalSurface m, bool physical, bool reflection,
+	uint directWeight, out float3 throughput, out float3 ambient)
 {
 	const SurfaceEnergy energy = ResolveEnergy(m, f.v);
 	const bool sheet = physical && ThinSheet(m);
-	albedo = physical ? energy.ambient : m.base;
-	float3 value = physical ? MaterialAmbient(m, energy, f.v, reflection ? 1 : 0) : m.base * AmbientCube(n);
+	throughput = reflection ? (physical ? energy.reflected : m.rmaos.aaa) : (physical ? energy.ambient : m.base);
+	ambient = 0;
+	[branch] if (reflection || !(SunMode & kDirectOnly))
+		ambient = physical ? MaterialAmbient(m, energy, f.v, reflection ? 1 : 0) : m.base * AmbientCube(n);
+	[branch] if (!directWeight)
+		return ambient;
+	float3 value = ambient;
 	const float3 sun = LightingVector(kHitAmbientAxes);
 	const float3 directional = LightingVector(kHitAmbientAxes + 1);
 	const float3 sunResponse = physical ? PhysicalDirect(m, energy, f, sun, 0, 1, reflection) : m.base * saturate(dot(n, sun));
@@ -156,7 +167,7 @@ bool GlowsAsLamp(BounceHit hit)
 	return (FindPart(StaticDirectory, instance, StaticCount, hit.primitive).flags & kIlluminationGlowing) != 0;
 }
 
-float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice, out BouncePath next)
+float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice, uint directWeight, out BouncePath next)
 {
 	next = (BouncePath)0;
 	if (hit.instance >= (hit.moving ? MovingCount : StaticCount))
@@ -236,13 +247,23 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 		return all(isfinite(fallback)) ? float4(LimitRadiance(fallback, kMaxHitRadiance), 1) : 0;
 	}
 	ApplyClimate(f, part.flags, m);
-	float3 albedo;
-	const float3 value = m.emission + ShadeBounceLights(world + f.n * kNativeRayMinDistance, m.normal, lampChoice, f, m, physical, reflection, albedo);
+	float3 throughput, ambient;
+	const float3 lighting = ShadeBounceLights(world + f.n * kNativeRayMinDistance, m.normal, lampChoice, f, m, physical, reflection, directWeight, throughput, ambient);
+	const float3 value = !reflection && (SunMode & kDirectOnly) ? lighting : m.emission + lighting;
 	if (!all(isfinite(value)))
 		return 0;
 	next.world = world;
 	next.normal = f.n;
-	next.albedo = all(isfinite(albedo)) ? saturate(albedo) : 0;
-	return float4(LimitRadiance(value, kMaxHitRadiance), 1);
+	next.roughness = m.rmaos.r;
+	next.throughput = all(isfinite(throughput)) && (!reflection || next.roughness <= MaxRoughness) ? saturate(throughput) : 0;
+	const float limit = !reflection && (Flags & kHitTracedLamps) ? kMaxTracedLampBounce : kMaxHitRadiance;
+	float3 radiance = LimitRadiance(value, limit);
+	[branch] if (directWeight > 1u) {
+		// Applying roulette before the lamp clamp would dim sparse samples. Emission and ambient always survive.
+		const float3 direct = max(0, radiance - LimitRadiance(m.emission + ambient, limit));
+		next.sampledLight = any(direct > 0);
+		radiance += direct * (directWeight - 1u);
+	}
+	return float4(radiance, 1);
 }
 #endif

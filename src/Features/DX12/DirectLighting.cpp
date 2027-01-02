@@ -20,6 +20,7 @@
 #include "NativePipelineStartup.h"
 #include "NativeResourceUpload.h"
 #include "NativeShaders.h"
+#include "ShadowSlotPolicy.h"
 #include "State.h"
 #include "Utils/D3D.h"
 #include "VideoMemoryBudget.h"
@@ -79,6 +80,7 @@ namespace DX12Native
 		struct FilterPass
 		{
 			uint32_t source, target, step;
+			uint32_t traceFlags = 0, tracePlane = 0, traceFrame = 0;
 		};
 
 		struct Constants
@@ -845,21 +847,31 @@ namespace DX12Native
 				CD3DX12_RESOURCE_BARRIER::UAV(targets.work.get()),
 				CD3DX12_RESOURCE_BARRIER::UAV(targets.packed.get())
 			};
-			const auto screen = [&](Kernel kernel) {
+			const auto screen = [&](Kernel kernel, UINT columns) {
 				if (slot.work)
 					list->ResourceBarrier(UINT(std::size(written)), written);
 				list->SetPipelineState(program.direct[kernel].get());
-				list->Dispatch(Groups(targets.width), Groups(targets.height), 1);
+				list->Dispatch(Groups(columns), Groups(targets.height), 1);
 			};
 			const auto filter = [&](FilterPass pass) {
 				list->SetComputeRoot32BitConstants(Filter, sizeof(pass) / sizeof(uint32_t), &pass, 0);
-				screen(Denoise);
+				screen(Denoise, targets.width);
 			};
 			if (constants.hasThinSheets || constants.canOwnDirect) {
 				const auto ready = CD3DX12_RESOURCE_BARRIER::Transition(receiver.materialHits.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 				list->ResourceBarrier(1, &ready);
 			}
-			screen(Trace);
+			const ShadowTraceLayout layout(targets.width, targets.height, false, settings.checkerboard);
+			TracyPlot("DX12.Direct.Checkerboard", int64_t(settings.checkerboard));
+			for (uint32_t plane = 0; plane < layout.planes; ++plane) {
+				if (plane && !slot.work) {
+					const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(targets.screen->resource.get());
+					list->ResourceBarrier(1, &ready);
+				}
+				const FilterPass pass{ 0, 0, 0, settings.checkerboard ? kCheckerShadow : 0u, plane, receiver.frame };
+				list->SetComputeRoot32BitConstants(Filter, sizeof(pass) / sizeof(uint32_t), &pass, 0);
+				screen(Trace, layout.columns);
+			}
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::VisibilityReady);
 #endif
@@ -867,7 +879,7 @@ namespace DX12Native
 			const bool performance = settings.mode == DX12::ReconstructionMode::Performance;
 			uint32_t source = kDirectScratchLayer;
 			if (reconstruct && settings.filter.historyFrames && settings.filter.historyWeight > 0.f) {
-				screen(performance ? AccumulateSparse : Accumulate);
+				screen(performance ? AccumulateSparse : Accumulate, targets.width);
 				source = settings.filter.historyFrames == 1 ? kDirectSecondScratch : constants.signalCurrent;
 			}
 			if (reconstruct && settings.filter.spatialStrength > 0.f) {

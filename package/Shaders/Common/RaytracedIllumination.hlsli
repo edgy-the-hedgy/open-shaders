@@ -83,6 +83,20 @@ bool HasOpaqueResponse(float4 plane)
 	static const uint kNormalMask = 31u;
 	static const float kMissingSurface = -3.0f;
 
+	// A separate light sample can hit after the shared GI and AO ray missed.
+	static const float kBounceAfterMiss = -kMaxDistance;
+
+	/** @brief The sign marks a contribution from a continuation, leaving zero for a miss or an unsampled ray. */
+	bool HasBounce(float packed)
+	{
+		return packed < 0;
+	}
+
+	float HitDistance(float packed)
+	{
+		return packed == 0 || packed == kBounceAfterMiss ? -1.0f : abs(packed);
+	}
+
 	// ReceiverDepth stores signed radial distance, with negative values for movers.
 	float PrimaryDistance(uint bits)
 	{

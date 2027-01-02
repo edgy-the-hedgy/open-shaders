@@ -1,6 +1,6 @@
 #ifndef NATIVE_SHADOW_RT_HLSLI
 #define NATIVE_SHADOW_RT_HLSLI
-#if defined(__cplusplus) || defined(RTI_PIPELINE)
+#if defined(__cplusplus) || defined(RTI_PIPELINE) || defined(RTI_DIRECT)
 #	include "Common/NativeReceiverGrid.hlsli"
 #endif
 #include "Common/NativeShadowVisibilityABI.hlsli"
@@ -16,7 +16,7 @@ namespace DX12Native
 	NATIVE_POLICY_CONST float kNativeNearExclusionRadius = 16.0f;
 	NATIVE_POLICY_CONST float kRayTracedFade = 0.5f;
 	NATIVE_POLICY_CONST float kNativeSurfaceShadowReach = 1.2f;
-#if defined(__cplusplus) || defined(RTI_PIPELINE)
+#if defined(__cplusplus) || defined(RTI_PIPELINE) || defined(RTI_DIRECT)
 	NATIVE_POLICY_CONST uint kShareReceiver = 1u;
 	NATIVE_POLICY_CONST uint kShareMaterial = 1u << 4;
 	NATIVE_POLICY_CONST uint kQuarterShadow = 1u << 1;

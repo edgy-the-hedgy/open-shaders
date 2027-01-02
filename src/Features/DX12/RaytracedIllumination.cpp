@@ -532,12 +532,16 @@ namespace DX12Native
 			auto* list = slot.list.get();
 			auto& upload = slot.upload;
 			const bool reflection = (plan.active & kHitReflection) != 0;
-			const bool shade = (settings.TraceGI() && settings.offscreenGI) || (reflection && settings.offscreenReflections);
+			const bool shade = settings.TraceDirectBounce() || (settings.TraceGI() && settings.offscreenGI) || (reflection && settings.offscreenReflections);
 			const bool native = materialPipeline && slot.targets->physical && slot.primary->materialHits;
 			const bool materials = native || shade;
 			const bool hitData = materials || (plan.active && slot.scene->inputs->illuminationCutouts);
 			const bool tracedLamps = globals::features::dx12Control.ReplacesShadowMaps();
 			const bool exterior = globals::game::tes && !globals::game::tes->interiorCell;
+			const uint32_t glass = tracedLamps && settings.TraceSecondaryShadows() && settings.direct.colouredShadows ?
+			                           (slot.scene->inputs->translucent ? kDirectStaticGlass : 0u) |
+			                               (slot.moving && slot.moving->HasTranslucent() ? kDirectMovingGlass : 0u) :
+			                           0u;
 			if (settings.TraceSecondaryShadows() && settings.direct.dominantLight)
 				constants.sunMode = exterior ? kSecondarySunExterior : kSecondarySunInterior;
 			constants.flags = plan.active | (settings.OcclusionFlags() & ~(kHitScreenAO | kHitRayAO)) | (reflection && settings.TraceWater() ? kHitWater : 0) |
@@ -546,17 +550,16 @@ namespace DX12Native
 			                  (settings.TraceSecondaryShadows() ? kHitShadows : 0) |
 			                  (slot.moving ? kHitMoving : 0) |
 			                  (tracedLamps ? kHitTracedLamps : 0) |
-			                  (tracedLamps && settings.TraceSecondaryShadows() && settings.direct.colouredShadows && (slot.scene->inputs->translucent || (slot.moving && slot.moving->HasTranslucent())) ? kHitTranslucent : 0) |
+			                  (glass ? kHitTranslucent : 0) |
 			                  (tracedLamps && settings.direct.glowLamps ? kHitGlowLamps : 0) |
 			                  (tracedLamps && constants.sunMode == kSecondarySunInterior && globals::features::interiorSun.SunNeedsWindow() ? kHitWindowSun : 0) |
 			                  (slot.targets->distances ? kHitRecordDistances : 0);
-			if (!exterior && tracedLamps && settings.TraceSecondBounce())
-				constants.sunMode |= kSecondaryBounce;
-			constants.checkerMask = plan.checker;
+			constants.sunMode |= settings.BounceFlags(exterior, tracedLamps) | (glass << kSecondaryGlassShift);
+			constants.checkerMask = plan.checker | (settings.direct.checkerboard ? kHitShadows : 0u);
 			constants.quarterMask = plan.quarter;
-			constants.giStrength = settings.TraceGI() ? settings.giStrength : 0.f;
+			constants.giStrength = settings.TraceGI() ? settings.giStrength : 1.f;
 			constants.reflectionStrength = settings.reflectionStrength;
-			constants.giDistance = settings.TraceGI() ? settings.giDistance : settings.aoRadius;
+			constants.giDistance = settings.TraceDiffuse() ? settings.giDistance : settings.aoRadius;
 			constants.reflectionDistance = settings.reflectionDistance;
 			constants.maxRoughness = settings.maxRoughness;
 			const auto geometry = hitData ? slot.scene->illumination : nullptr;
@@ -676,7 +679,7 @@ namespace DX12Native
 			}
 			barriers[0].Transition.StateBefore = barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
 			targets.outputs = { (plan.active & (kHitGI | kHitAO)) ? targets.diffuse->srv : nullptr,
-				(plan.active & kHitReflection) ? targets.specular->srv : nullptr, targets.receivers->srv, settings.TraceGI() };
+				(plan.active & kHitReflection) ? targets.specular->srv : nullptr, targets.receivers->srv, settings.TraceDiffuse() };
 			if (materialPipeline && targets.physical && targets.width >= kOpacitySide && targets.height >= kOpacitySide)
 				targets.outputs.opacity = targets.cache->srv;
 			if (targets.distances) {
@@ -690,7 +693,7 @@ namespace DX12Native
 				IlluminationFilterInputs inputs{
 					targets.receivers->resource.get(), targets.diffuse->resource.get(), targets.specular->resource.get(),
 					targets.distances.get(), constants.frame, targets.scope,
-					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry
+					plan.reconstruct, plan.checker, reset, plan.quarter, &settings, &frame, slot.telemetry.counters.get(), telemetry, constants.sunMode
 				};
 				const auto finished = targets.recurrent.Record(backend, list, inputs, targets.outputs, slot.recurrent);
 				inputs.signals = plan.FallbackOutputs(finished);

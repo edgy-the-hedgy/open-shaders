@@ -59,7 +59,7 @@ Use the **Denoiser** selector separately under **Direct light and shadows**, **G
 
 | Choice | Direct light and shadows | GI, ray-traced AO and reflections |
 | --- | --- | --- |
-| Off | Publish this frame's visibility without temporal or spatial filtering | Keep the raw channel. The compositor can still fill missing positions on sparse grids |
+| Off | Publish current visibility, filling only skipped checkerboard positions | Keep the raw channel. The compositor can still fill missing positions on sparse grids |
 | Performance | Estimate bounds from 9 positions, then filter at steps 1, 2 and 4 | One recurrent blur with up to 12 taps on fresh pixels and 4 on settled pixels |
 | Native reconstruction | Estimate bounds from 25 positions, then filter at steps 1, 2, 4 and 8 | Two recurrent blurs with up to 24 taps per pass on fresh pixels and 8 on settled pixels |
 
@@ -82,7 +82,7 @@ Older presets keep their indirect sampling patterns and custom filter values wit
 
 ### Sampling
 
-The shared camera pass traces at the internal render resolution before upscaling. Direct visibility uses that grid. GI, ray-traced AO and reflections each have independent sampling switches.
+The shared camera pass traces every pixel at the internal render resolution before upscaling. Direct visibility, GI, ray-traced AO and reflections each have independent sampling switches. Direct checkerboarding alternates lamp and sun visibility while keeping depth and material identity at every pixel. A second pass fills skipped pixels from compatible neighbours and traces again at isolated edges. The forward lighting volume keeps its own update rate.
 
 | Signal | Default settings | Quarter trace | Checkerboard |
 | --- | --- | --- | --- |
@@ -100,7 +100,21 @@ Secondary hits trace shadows by default. Distances and radii use game units.
 | On            | Off          | One rotating position in each 2×2 block         |
 | On            | On           | One rotating position in alternating 2×2 blocks |
 
-With both switches on for one signal, it takes eight frames to visit all positions. Partial blocks at odd edges use the last valid row or column. A scheduled position can still skip work on a camera miss or a nonreflective material. Ray-traced AO shares the diffuse ray wherever the masks overlap.
+Quarter trace alone visits all four positions in four frames. With both switches on for one signal, it takes eight frames to visit all positions. Partial blocks at odd edges use the last valid row or column. A scheduled position can still skip work on a camera miss or a nonreflective material. Ray-traced AO shares the first diffuse hit wherever the masks overlap.
+
+### Second bounces
+
+Each signal has a **Second bounce survival** selector. The default is 100%. At 50% or 25%, a surviving GI or reflection continuation carries twice or four times the weight. Lower rates can increase noise, especially near bright lamps. GI retains its indoor second bounce with traced lamps and ray-lit GI hits. Reflections can continue independently from smooth ray-lit surfaces, including those seen in water. This is off by default.
+
+Under **Light at ray hits**, choose **Direct light bounce** with direct lighting and shadow casting enabled.
+
+| Mode | Work and contribution |
+| --- | --- |
+| Current path (default) | Keep the existing visibility pass and secondary shadow setting. No dedicated bounce. |
+| Additional bounce | Sample a second surface from the camera hit. With GI on, average the extra diffuse estimate with the first wherever both grids schedule a sample and it survives. With GI off, sample only lamp and sun light using the GI distance, unit strength and the direct filter. Survival thins that grid before reconstruction. |
+| Hybrid | Reuse the first ray-lit GI and reflection hits. With **Trace shadows at secondary hits** on, sample the lamp and sun term at the chosen survival rate. Keep ambient and emission on skipped samples and weight the surviving light. At 100% this preserves existing secondary lighting. |
+
+Native reconstruction uses each signal's grid to find samples and adjusts its clipping for pixels with a bounce contribution. AO keeps the first hit distance. Update the plugin and compiled shaders together because the hit distance encoding and direct filter constants changed.
 
 ### Water and opaque reflections
 
@@ -176,6 +190,10 @@ In interiors, sunlight enters a room only through the windows Interior Sun knows
 4. Reconstruction operates at render resolution. A failed recurrent setup can use the compact filter, and missing guides can fall back to the spatial resolve. GI multiplies the receiving material, AO attenuates ambient light and forward water reads the specular result for its plane.
 
 ## DevBench
+
+Set `direct.checkerboard` for direct visibility and `directBounce` to 0 for Current path, 1 for Additional bounce or 2 for Hybrid. Use `secondBounce` for GI and `reflectionBounce` for reflections. Each of `directSurvival`, `giSurvival` and `reflectionSurvival` accepts 100, 50 or 25.
+
+Compare the same camera and resolution in Dragonsreach and outdoors. Check moving silhouettes, glass and water while switching densities. In Tracy, compare `DX12.Direct.VisibilityGpuMs` and `DX12.Direct.ReconstructionGpuMs` together. Under `DX12.Illumination`, compare `TraceGpuMs` and `ReconstructionGpuMs` alongside `DirectBounceRays`, `GISecondRays`, `ReflectionSecondRays`, `SecondaryShadowQueries` and `SharedAORays`. Hybrid contributes to secondary shadow queries.
 
 The DX12 `illumination` query returns settings. The `reconstruction` command accepts a partial object with the same fields. For example, `{"direct":{"enabled":true,"shadows":false},"giMode":1}` enables the unshadowed comparison and Performance GI. The selectors `direct.mode`, `giMode`, `aoMode` and `reflectionMode` accept 0 for Off, 1 for Performance and 2 for Native reconstruction. The matching filter objects are `direct.filter`, `giNative`, `aoNative` and `reflectionNative`.
 

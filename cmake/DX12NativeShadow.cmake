@@ -151,6 +151,10 @@ if(NATIVE_SHADOW_DXC)
             set(_source_name "DirectLighting")
             set(_entry -E ${_name})
             set(_contracts
+                "${_native_common_dir}/NativeReceiverGrid.hlsli"
+                "${_native_common_dir}/NativeShadowRT.hlsli"
+                "${_native_common_dir}/NativeShadowSignal.hlsli"
+                "${_native_common_dir}/NativeShadowVisibilityABI.hlsli"
                 "${_native_common_dir}/DirectLightingABI.hlsli"
                 "${_native_common_dir}/IlluminationReceiver.hlsli"
                 "${_native_common_dir}/IlluminationHit.hlsli"
