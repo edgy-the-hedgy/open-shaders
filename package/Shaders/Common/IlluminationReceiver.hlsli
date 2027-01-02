@@ -17,7 +17,8 @@ namespace IlluminationReceiver
 		float depthTolerance;
 		uint historyFrames;
 		float edgeStrength;
-		uint2 padding;
+		float sampleScale;  // Bounce noise scale for radiance, trace radius for occlusion.
+		int traceStep;      // Negative strides denote a checkerboard.
 	};
 
 	float HistoryBlend(FilterSettings settings, uint age)

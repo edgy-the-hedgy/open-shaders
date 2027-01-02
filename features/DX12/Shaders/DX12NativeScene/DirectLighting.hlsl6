@@ -1,9 +1,12 @@
+#define RTI_DIRECT 1
 #include "Common/DirectLightingABI.hlsli"
 #include "Common/IlluminationHit.hlsli"
 #include "Common/IlluminationReceiver.hlsli"
 #include "Common/IlluminationSampling.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/NativeClusterLayout.hlsli"
+#include "Common/NativeShadowRT.hlsli"
+#include "Common/NativeShadowSignal.hlsli"
 #include "Common/IlluminationBins.hlsli"
 #include "Common/OctahedralNormal.hlsli"
 #include "Common/Random.hlsli"
@@ -56,6 +59,7 @@ cbuffer DirectInputs : register(b0)
 cbuffer FilterInputs : register(b1)
 {
 	uint FilterSource, FilterTarget, FilterStep;
+	uint TraceFlags, TracePlane, TraceFrame;
 };
 
 #include "IlluminationTransmission.hlsli"
@@ -92,6 +96,8 @@ static const float kMaxBlockedHistory = 8.0f;
 static const float kBlockedClampErrors = 3.0f;
 static const float kBlockedFilterNoise = 0.6f;
 static const uint kContactSteps = 8u;
+static const uint kStaticContact = 1u, kMovingContact = 2u;
+static const float kCheckerConfidence = 1.0f / kCheckerPhases;
 static const float kContactThickness = 0.5f;  // Assumed depth of a screen-space blocker as a share of the search length.
 static const float kContactBias = 0.06f, kContactBiasScale = 0.0008f;
 static const uint kSequenceLength = 1024u;
@@ -143,11 +149,16 @@ bool ThinPart(ByteAddressBuffer directory, uint count, uint index, uint primitiv
 	return (material.params.flags & (kPhysicalThin | kPhysicalFoliage)) != 0;
 }
 
+uint2 DirectPrimaryRecord(uint2 pixel)
+{
+	return PrimaryRecords.Load2((pixel.x + pixel.y * Size.x) * kPrimaryRecordBytes);
+}
+
 bool ThinReceiver(uint2 pixel, bool moving)
 {
 	[branch] if (!HasThinSheets || !(moving ? MovingCount : StaticCount))
 		return false;
-	const uint2 record = PrimaryRecords.Load2((pixel.x + pixel.y * Size.x) * kPrimaryRecordBytes);
+	const uint2 record = DirectPrimaryRecord(pixel);
 	const uint index = record.x & ~kPrimaryMoving;
 	if (record.x == kHitNoResource || ((record.x & kPrimaryMoving) != 0) != moving ||
 		index >= (moving ? MovingCount : StaticCount))
@@ -367,12 +378,14 @@ int2 ProjectReceiver(float3 position)
 	return int2(floor(clamp(pixel, -1.0f, float2(Size))));
 }
 
-/** @brief Finds a visible surface just in front of the receiver, either on moving objects or on the room. */
-bool ContactOccluded(ContactReceiver receiver, float3 direction, float reach, bool movers)
+/** @brief Classify static and moving contacts along the same projected ray. */
+uint ContactMask(ContactReceiver receiver, float3 direction, float reach, bool includeMovers, bool stopOnStatic)
 {
 	const float span = min(ContactLength, reach);
-	if (!receiver.enabled || (movers && !receiver.nearMover) || span <= 0 || dot(receiver.normal, direction) <= 0)
-		return false;
+	if (!receiver.enabled || span <= 0 || dot(receiver.normal, direction) <= 0)
+		return 0;
+	const uint requested = kStaticContact | (includeMovers && receiver.nearMover ? kMovingContact : 0u);
+	uint contacts = 0;
 	const float bias = kContactBias + receiver.distance * kContactBiasScale;
 	[loop] for (uint i = 0; i < kContactSteps; ++i)
 	{
@@ -380,14 +393,18 @@ bool ContactOccluded(ContactReceiver receiver, float3 direction, float reach, bo
 		const int2 pixel = ProjectReceiver(position);
 		const float signedSurface = ReceiverDistance(pixel);
 		const float surface = abs(signedSurface);
-		if (surface <= 0 || (signedSurface < 0) != movers)
+		const uint kind = signedSurface < 0 ? kMovingContact : kStaticContact;
+		if (surface <= 0 || !(kind & requested) || (kind & contacts))
 			continue;
 		const float depth = length(position) - surface;
 		if (depth > bias && depth < bias + span * kContactThickness &&
-			dot(ViewDirection(pixel) * surface - receiver.position, receiver.normal) > bias)
-			return true;
+			dot(ViewDirection(pixel) * surface - receiver.position, receiver.normal) > bias) {
+			contacts |= kind;
+			if (contacts == requested || (stopOnStatic && kind == kStaticContact))
+				break;
+		}
 	}
-	return false;
+	return contacts;
 }
 
 /** @brief Reports whether a moving object is visible within contact range, so that most pixels skip the march for each lamp. */
@@ -460,7 +477,7 @@ LampRay AimAtLamp(HitLight light, float3 origin, ContactReceiver receiver, float
 float3 LampTransmittance(HitLight light, float3 origin, ContactReceiver receiver, float2 xi, float choice, bool useMoving)
 {
 	const LampRay aim = AimAtLamp(light, origin, receiver, xi, choice);
-	if (!aim.lit || ContactOccluded(receiver, aim.ray.Direction, aim.ray.TMax - FixtureClearance(aim.clearance), false))
+	if (!aim.lit || ContactMask(receiver, aim.ray.Direction, aim.ray.TMax - FixtureClearance(aim.clearance), false, true))
 		return 0;
 	return LampRayTransmittance(Scene, MovingScene, useMoving, aim.ray, aim.clearance, light.reference, MovingMin, MovingMax, GlassScenes);
 }
@@ -472,10 +489,16 @@ float3 BlockedByMovers(HitLight light, float3 origin, ContactReceiver receiver, 
 	if (!aim.lit)
 		return 0;
 	const float contactReach = aim.ray.TMax - FixtureClearance(aim.clearance);
+	uint contacts = 0;
+	[branch] if (receiver.nearMover) {
+		contacts = ContactMask(receiver, aim.ray.Direction, contactReach, true, true);
+		if (contacts & kStaticContact)
+			return 0;
+	}
 	float3 passing = 0;
-	if (!ContactOccluded(receiver, aim.ray.Direction, contactReach, true))
+	if (!(contacts & kMovingContact))
 		passing = MovingLampTransmittance(MovingScene, aim.ray, aim.clearance, light.reference, MovingMin, MovingMax, GlassScenes);
-	if (all(passing >= 1) || ContactOccluded(receiver, aim.ray.Direction, contactReach, false))
+	if (all(passing >= 1) || (!receiver.nearMover && ContactMask(receiver, aim.ray.Direction, contactReach, false, true)))
 		return 0;
 	return StaticLampTransmittance(Scene, aim.ray, aim.clearance, light.reference, GlassScenes) * (1 - passing);
 }
@@ -537,27 +560,30 @@ float3 SunVisibility(float3 origin, ContactReceiver receiver, bool useMoving, fl
 	if (receiver.sheetOffset > 0 && dot(receiver.normal, direction) < 0)
 		origin -= receiver.sheetOffset * receiver.normal;
 	float3 sun = 0;
-	if (!ContactOccluded(receiver, direction, kNativeRayMaxDistance, false)) {
+	const uint contacts = ContactMask(receiver, direction, kNativeRayMaxDistance, useMoving, false);
+	bool testedMovers = false;
+	if (!(contacts & kStaticContact)) {
 		if (Exterior) {
 			const RayDesc ray = SunRay(origin, direction);
 			sun = StaticLampTransmittance(Scene, ray, 0, 0, GlassScenes);
 			[branch] if (useMoving && any(sun > 0) && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
 			{
-				moverBlocks = CasterOccluded(MovingScene, ray, true);
-				if (GlassScenes & kDirectMovingGlass)
+				testedMovers = true;
+				moverBlocks = (contacts & kMovingContact) || CasterOccluded(MovingScene, ray, true);
+				if ((GlassScenes & kDirectMovingGlass) && (surface || !moverBlocks))
 					sun *= GlassTransmittance(MovingScene, true, ray, surface);
 			}
 		} else {
-			sun = SunTransmittance(Scene, MovingScene, useMoving, origin, direction, MovingMin, MovingMax, ColouredSun != 0, GlassScenes, surface, WindowSun != 0, moverBlocks);
+			sun = SunTransmittance(Scene, MovingScene, useMoving, origin, direction, MovingMin, MovingMax, ColouredSun != 0, GlassScenes, surface, WindowSun != 0, moverBlocks, testedMovers);
 		}
 	}
+	moverBlocks = moverBlocks || (contacts & kMovingContact);
 	// Movers count behind window bars as well, or the bars would show as bright lines in their shadows.
-	[branch] if (surface && useMoving && !any(sun > 0))
+	[branch] if (surface && useMoving && !testedMovers && !moverBlocks && !any(sun > 0))
 	{
 		const RayDesc ray = SunRay(origin, direction);
 		moverBlocks = NativeRayMayIntersectBounds(ray, MovingMin, MovingMax) && CasterOccluded(MovingScene, ray, true);
 	}
-	moverBlocks = moverBlocks || (useMoving && ContactOccluded(receiver, direction, kNativeRayMaxDistance, true));
 	return sun;
 }
 
@@ -567,12 +593,12 @@ float PeakChannel(float3 color)
 }
 
 static const float3 kSunLevels = float3(2047, 2047, 1023);
-static const uint2 kSunShift = uint2(11, 22);
+static const uint2 kSunTintShift = uint2(11, 22);
 
 uint PackSun(float3 color)
 {
 	const uint3 bits = uint3(saturate(color) * kSunLevels + 0.5f);
-	return bits.r | (bits.g << kSunShift.x) | (bits.b << kSunShift.y);
+	return bits.r | (bits.g << kSunTintShift.x) | (bits.b << kSunTintShift.y);
 }
 
 float3 LoadSun(uint2 pixel, uint layer)
@@ -580,7 +606,7 @@ float3 LoadSun(uint2 pixel, uint layer)
 	if (!ColouredSun)
 		return 1;
 	const uint bits = PackedWork[uint3(pixel, layer)];
-	return float3(bits & 2047, (bits >> kSunShift.x) & 2047, bits >> kSunShift.y) / kSunLevels;
+	return float3(bits & 2047, (bits >> kSunTintShift.x) & 2047, bits >> kSunTintShift.y) / kSunLevels;
 }
 
 void StoreSun(uint2 pixel, uint layer, float3 color)
@@ -758,7 +784,7 @@ uint PrimaryOwner(uint2 pixel, float distance)
 {
 	[branch] if (!CanOwnDirect || !(distance > 0))
 		return 0;
-	const uint2 record = PrimaryRecords.Load2((pixel.x + pixel.y * Size.x) * kPrimaryRecordBytes);
+	const uint2 record = DirectPrimaryRecord(pixel);
 	const bool moving = (record.x & kPrimaryMoving) != 0;
 	const uint index = record.x & ~kPrimaryMoving;
 	if (record.x == kHitNoResource || index >= (moving ? MovingCount : StaticCount))
@@ -784,8 +810,73 @@ float LampIntensity(uint2 pixel, uint guide)
 	return asfloat(PackedWork[uint3(pixel, LampLayer(guide))]);
 }
 
+void StoreDirectSample(uint2 pixel, float3 normal, float signedDistance, float unshadowed, float4 visibility, float3 sun, float4 blocked, float confidence)
+{
+	PackedWork[uint3(pixel, LampLayer(GuideCurrent))] = asuint(unshadowed);
+	StoreSun(pixel, kDirectScratchLayer, sun);
+	StoreBlocked(pixel, kDirectScratchLayer, blocked);
+	Work[uint3(pixel, kDirectScratchLayer)] = visibility;
+	Work[uint3(pixel, GuideCurrent)] = float4(OctahedralNormal::Encode(normal), signedDistance, confidence);
+}
+
+/** @brief Resolve only from the completed opposite parity. Isolated receivers trace their own visibility. */
+bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float3 relative)
+{
+	const float distance = abs(signedDistance);
+	const float width = IlluminationReceiver::Window(distance, min(Filter.depthTolerance, IlluminationReceiver::kSpatialTolerance));
+	float4 visibility = 0, blocked = 0;
+	float3 sun = 0;
+	float unshadowed = 0, total = 0;
+	float best = 0;
+	uint2 nearest = 0;
+	uint instance = kHitNoResource;
+	[branch] if (CanOwnDirect || HasThinSheets)
+		instance = DirectPrimaryRecord(pixel).x;
+	[unroll] for (uint i = 0; i < kAxialCount; ++i)
+	{
+		const int2 p = int2(pixel) + kShadowDirections[i];
+		const float depth = ReceiverDistance(p);
+		if (depth * signedDistance <= 0 || abs(depth - signedDistance) >= width)
+			continue;
+		if (instance != kHitNoResource && DirectPrimaryRecord(p).x != instance)
+			continue;
+		const float plane = abs(dot(ViewDirection(p) * abs(depth) - relative, normal));
+		const float proximity = saturate(1 - plane / width) * (1 - abs(depth - signedDistance) / width);
+		[branch] if (PublishRaw) {
+			if (proximity > best) {
+				best = proximity;
+				nearest = p;
+			}
+			continue;
+		}
+		const float3 other = OctahedralNormal::Decode(Work[uint3(p, GuideCurrent)].xy);
+		const float alignment = saturate(dot(normal, other));
+		if (alignment < Filter.normalAgreement)
+			continue;
+		const float weight = proximity * pow(alignment, kFilterNormalPower);
+		visibility += weight * Work[uint3(p, kDirectScratchLayer)];
+		sun += weight * LoadSun(p, kDirectScratchLayer);
+		blocked += weight * LoadBlocked(p, kDirectScratchLayer);
+		unshadowed += weight * LampIntensity(p, GuideCurrent);
+		total += weight;
+	}
+	[branch] if (PublishRaw) {
+		if (best <= 0)
+			return false;
+		const float2 hue = Screen[uint3(nearest, kDirectScreenDistanceSlice)].zw;
+		Screen[uint3(pixel, kDirectScreenVisibilitySlice)] = Screen[uint3(nearest, kDirectScreenVisibilitySlice)];
+		Screen[uint3(pixel, kDirectScreenDistanceSlice)] = float4(distance, PrimaryOwner(pixel, distance), hue);
+		return true;
+	}
+	if (total <= EPSILON_DIVISION)
+		return false;
+	StoreDirectSample(pixel, normal, signedDistance, unshadowed / total, visibility / total, sun / total, blocked / total, kCheckerConfidence);
+	return true;
+}
+
 [numthreads(8, 8, 1)] void TraceDirectLighting(uint3 id : SV_DispatchThreadID)
 {
+	id.x = ShadowPixelX(id.x, id.y, TracePlane, TraceFrame, TraceFlags, Size.x);
 	if (any(id.xy >= Size))
 		return;
 	const float signedDistance = ReceiverDistance(id.xy);
@@ -803,13 +894,18 @@ float LampIntensity(uint2 pixel, uint guide)
 	}
 	const float3 relative = ViewDirection(id.xy) * distance;
 	const float3 normal = ReceiverNormal(id.xy, relative, distance);
+	[branch] if (TracePlane) {
+		if (ResolveDirectSample(id.xy, normal, signedDistance, relative))
+			return;
+	}
 	const float3 world = Eye.xyz + relative;
 	static const float kOffsetFloor = 0.1f, kOffsetScale = 0.0005f;
 	const float offset = kOffsetFloor + distance * kOffsetScale;
 	const float3 origin = world + normal * offset;
 	uint random = Random::murmur3(uint3(id.xy, Stamp));
-	const float2 noise = IlluminationSampling::PixelSequence(id.xy, 0, IlluminationSampling::kLampStream).xy;
-	const float choice = IlluminationSampling::PixelSequence(id.xy, Stamp, IlluminationSampling::kLampStream).z;
+	const uint sequence = IlluminationSampling::HilbertIndex(id.xy);
+	const float2 noise = IlluminationSampling::SequenceAtIndex(sequence, 0, IlluminationSampling::kLampStream).xy;
+	const float choice = IlluminationSampling::SequenceAtIndex(sequence, Stamp, IlluminationSampling::kLampStream).z;
 	ContactReceiver receiver;
 	receiver.position = relative;
 	receiver.normal = normal;
@@ -835,11 +931,7 @@ float LampIntensity(uint2 pixel, uint guide)
 		PublishVisibility(id.xy, visibility, ColouredSun ? sun : 1.0f, blocked, distance);
 		return;
 	}
-	PackedWork[uint3(id.xy, LampLayer(GuideCurrent))] = asuint(unshadowed);
-	StoreSun(id.xy, kDirectScratchLayer, sun);
-	StoreBlocked(id.xy, kDirectScratchLayer, blocked);
-	Work[uint3(id.xy, kDirectScratchLayer)] = visibility;
-	Work[uint3(id.xy, GuideCurrent)] = float4(OctahedralNormal::Encode(normal), signedDistance, 0);
+	StoreDirectSample(id.xy, normal, signedDistance, unshadowed, visibility, sun, blocked, 1);
 }
 
 void StoreSignal(uint2 pixel, uint layer, float4 value, float3 sun, float4 blocked)
@@ -908,6 +1000,7 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 		return;
 	const float4 current = Work[uint3(id.xy, kDirectScratchLayer)];
 	float4 guide = Work[uint3(id.xy, GuideCurrent)];
+	const float confidence = guide.w;
 	const bool single = Filter.historyFrames == 1;
 	const uint target = single ? kDirectSecondScratch : SignalCurrent;
 	if (guide.z == 0) {
@@ -958,18 +1051,18 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 		correction.rgb = min(correction.r, min(correction.g, correction.b));  // Channels that react apart would tint the light.
 		history = ChangedOccluders ? clamped : lerp(history, clamped, correction);
 		const float limit = min(guide.z < 0 ? kMaxMovingHistory : kMaxHistory, max(float(Filter.historyFrames), 2.0f));
-		historyLength = min(historyLength, limit - 1);
-		const float weight = single ? Filter.historyWeight : TemporalWeight(historyLength, limit);
+		historyLength = min(historyLength, limit - confidence);
+		const float weight = single ? Filter.historyWeight : TemporalWeight(historyLength / confidence, limit);
 		result = lerp(current, history, weight);
 		historySun = lerp(historySun, clamp(historySun, sunLow, sunHigh), ChangedOccluders ? 1.0f : kSunClampShare);
 		sun = lerp(sun, historySun, weight);
 		blockedMean /= count;
 		const float4 blockedError = kBlockedClampErrors * sqrt(max(blockedSquare / count - blockedMean * blockedMean, 0) / count);
-		const float blockedWeight = single ? weight : TemporalWeight(historyLength, min(limit, kMaxBlockedHistory));
+		const float blockedWeight = single ? weight : TemporalWeight(historyLength / confidence, min(limit, kMaxBlockedHistory));
 		blocked = lerp(blocked, clamp(historyBlocked, blockedMean - blockedError, blockedMean + blockedError), blockedWeight);
 	}
 	StoreSignal(id.xy, target, result, sun, blocked);
-	guide.w = single ? 1 : historyLength + 1;
+	guide.w = single ? confidence : historyLength + confidence;
 	Work[uint3(id.xy, GuideCurrent)] = guide;
 }
 
@@ -1012,7 +1105,7 @@ void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool s
 	const float3 normal = OctahedralNormal::Decode(guide.xy);
 	const float3 position = ViewDirection(id.xy) * distance;
 	const float unshadowed = LampIntensity(id.xy, GuideCurrent);
-	const float sigma = max(kFilterNoise / sqrt(max(guide.w, 1) * SampleCount), kFilterMinimumSigma);
+	const float sigma = max(kFilterNoise / sqrt(max(guide.w, kCheckerConfidence) * SampleCount), kFilterMinimumSigma);
 	float4 sum = centre;
 	float3 sunSum = centreSun;
 	float4 total = 1;

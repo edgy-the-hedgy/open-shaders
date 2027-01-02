@@ -220,9 +220,11 @@ RayDesc SunRay(float3 receiver, float3 direction)
 /** @brief Sunlight that arrives through Interior Sun windows, tinted by glass. Gaps in the walls admit it only if no window is needed.
  * A solid moving object on the ray is only reported, so callers can keep its shadow apart. */
 float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAccelerationStructure movingScene, bool hasMoving,
-	float3 receiver, float3 direction, float4 movingMin, float4 movingMax, bool coloured, uint glass, bool sharp, bool needsWindow, out bool moverBlocks)
+	float3 receiver, float3 direction, float4 movingMin, float4 movingMax, bool coloured, uint glass, bool sharp, bool needsWindow,
+	out bool moverBlocks, out bool testedMovers)
 {
 	moverBlocks = false;
+	testedMovers = false;
 	const RayDesc ray = SunRay(receiver, direction);
 	float3 pane = 1;
 	float nearest = kNativeRayMaxDistance, opening = 1;
@@ -256,6 +258,9 @@ float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAcceler
 		return 0;
 	const bool crossesMoving = hasMoving && NativeRayMayIntersectBounds(ray, movingMin, movingMax);
 	moverBlocks = crossesMoving && CasterOccluded(movingScene, ray, true);
+	testedMovers = true;
+	if (!sharp && moverBlocks)
+		return 0;
 	[branch] if (coloured)
 		pane *= SceneTint(scene, movingScene, crossesMoving, ray, glass, sharp);
 	return pane * opening;

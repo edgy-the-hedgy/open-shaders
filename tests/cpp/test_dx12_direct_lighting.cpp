@@ -5,6 +5,7 @@
 #include "Features/DX12/IlluminationCoverage.h"
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/IlluminationMip.h"
+#include "Features/DX12/ShadowSlotPolicy.h"
 #include "Features/LightLimitFix/RadiusMath.h"
 #include "Common/RaytracedIllumination.hlsli"
 
@@ -51,6 +52,59 @@ TEST_CASE("Direct lighting settings survive old and damaged profiles", "[dx12][d
 	CHECK(direct.lampSize == 0.0f);
 	CHECK(direct.sunSoftness == DX12::DirectLightingSettings{}.sunSoftness);
 	CHECK(json{ { "direct", 3 } }.get<IlluminationSettings>().direct == DX12::DirectLightingSettings{});
+}
+
+TEST_CASE("Direct checkerboarding preserves primary ownership and indirect settings", "[dx12][direct]")
+{
+	using DX12::IlluminationSettings;
+	using nlohmann::json;
+	const IlluminationSettings defaults;
+	CHECK_FALSE(defaults.direct.checkerboard);
+	CHECK_FALSE(json{ { "direct", { { "checkerboard", 1 } } } }.get<IlluminationSettings>().direct.checkerboard);
+	auto settings = defaults;
+	settings.direct.checkerboard = true;
+	CHECK(settings.direct != defaults.direct);
+	CHECK(settings.HistoryResetMask(defaults) == 0u);
+	settings.enableGI = settings.enableReflections = false;
+	settings.occlusion = DX12::AmbientOcclusion::Off;
+	for (auto mode : { DX12::ReconstructionMode::Off, DX12::ReconstructionMode::Performance, DX12::ReconstructionMode::Native }) {
+		settings.direct.mode = mode;
+		CHECK(json(settings).get<IlluminationSettings>() == settings);
+		CHECK(settings.NeedsPrimaryDepth());
+		CHECK(settings.NeedsMaterials());
+		CHECK(DX12::IlluminationPlan(settings).active == 0u);
+	}
+}
+
+TEST_CASE("Direct checkerboard resolve reads only completed neighbours on odd screens", "[dx12][direct]")
+{
+	constexpr uint32_t height = 5;
+	for (const auto width : { 1u, 3u, 17u }) {
+		const ShadowTraceLayout layout(width, height, false, true);
+		REQUIRE(layout.planes == kCheckerPhases);
+		for (const auto frame : { UINT32_MAX, 0u }) {
+			for (uint32_t y = 0; y < height; ++y) {
+				for (uint32_t x = 0; x < layout.columns; ++x) {
+					const auto px = ShadowPixelX(x, y, 1, frame, kCheckerShadow, width);
+					if (px >= width)
+						continue;
+					CHECK(px == ShadowPixelX(x, y, 0, frame + 1, kCheckerShadow, width));
+					const auto completed = [&](uint32_t col, uint32_t row) {
+						return ShadowPixelX(col / kCheckerPhases, row, 0, frame, kCheckerShadow, width) == col;
+					};
+					CHECK_FALSE(completed(px, y));
+					if (px)
+						CHECK(completed(px - 1, y));
+					if (px + 1 < width)
+						CHECK(completed(px + 1, y));
+					if (y)
+						CHECK(completed(px, y - 1));
+					if (y + 1 < height)
+						CHECK(completed(px, y + 1));
+				}
+			}
+		}
+	}
 }
 
 TEST_CASE("Vanilla occlusion yields only to a delivered replacement", "[dx12][direct]")
