@@ -136,8 +136,11 @@ bool HasOpaqueResponse(float4 plane)
 		return specular * (saturate(gloss) * maximum / max(maximum, peak));
 	}
 
-	float ReflectionGloss(float authored, uint controls)
+	// Polishing skin with the gloss control would make faces look wet.
+	float ReflectionGloss(float authored, bool skin, uint controls)
 	{
+		if (skin)
+			return authored;
 		const float amount = f16tof32(controls);
 		const float bias = 2.0f * amount - 1.0f;
 		return lerp(authored, bias > 0 ? 1.0f : 0.0f, abs(bias));

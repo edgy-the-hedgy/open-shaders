@@ -312,7 +312,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	float gloss = 0, weight = 0;
 	[branch] if ((Flags & kHitReflection) && peak > 0) {
 		const uint controls = RadianceCache[uint3(0, kIlluminationCacheSide, 3)];
-		gloss = RaytracedIllumination::ReflectionGloss(authoredGloss, controls);
+		gloss = RaytracedIllumination::ReflectionGloss(authoredGloss, sun.w < 0, controls);
 		if (1 - gloss <= MaxRoughness)
 			weight = RaytracedIllumination::OpaqueReflectionWeight(lobe, gloss, controls);
 	}

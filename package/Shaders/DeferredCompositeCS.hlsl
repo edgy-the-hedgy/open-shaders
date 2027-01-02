@@ -310,7 +310,7 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 		// If there is no native receiver, retain the material's environment response.
 		const uint controls = SharedData::lightLimitFixSettings.ReflectionControls;
 		const float3 lobe = ReflectanceTexture[dispatchID.xy];
-		rayGloss = RaytracedIllumination::ReflectionGloss(glossiness, controls);
+		rayGloss = RaytracedIllumination::ReflectionGloss(glossiness, subsurfaceSkin, controls);
 		if (all(isfinite(lobe)) && 1 - rayGloss <= asfloat(receiverControls.y)) {
 			reflectionWeight = RaytracedIllumination::OpaqueReflectionWeight(lobe, rayGloss, controls);
 			rayReflectance = lobe * reflectionWeight;

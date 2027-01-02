@@ -287,7 +287,7 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 				outgoing = float4(clamp(radiance, 0, kMaxBounceRadiance), distanceToEye);
 				const uint reflectionControls = SharedData::lightLimitFixSettings.ReflectionControls;
 				const float3 reflectance = (controls.x & kHitReflection) ? ReflectanceTexture[pixel] : 0;
-				const float gloss = any(reflectance > 0) ? RaytracedIllumination::ReflectionGloss(encoded.z, reflectionControls) : 0;
+				const float gloss = any(reflectance > 0) ? RaytracedIllumination::ReflectionGloss(encoded.z, OpaqueMasks[pixel].x > 0, reflectionControls) : 0;
 				const float weight = RaytracedIllumination::OpaqueReflectionWeight(reflectance, gloss, reflectionControls);
 				// A negative value skips the reflection ray while retaining the roughness guide for diffuse GI.
 				surface = float4(normalize(normal), weight > 0 && 1 - gloss <= asfloat(controls.y) ? gloss : -1.0f - gloss);
