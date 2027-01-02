@@ -932,9 +932,9 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	const bool illuminationMode = globals::features::dx12Control.ExecutesRaytracedIllumination();
 	if (illuminationMode && (rejectedCameraFrame == frame || !observation || !viewportWidth || !viewportHeight))
 		return;
-	// A speculative traversal would lock the old pose before this frame's moving player can be published.
+	// A speculative traversal would lock the old pose before this frame's moving actors can be published.
 	if (illuminationMode && !finalConsumer && frameIllumination.direct.characterReceivers &&
-		characterCasters && !runtime->shadows.HasOffer(frame) && characterCasters->PendingPlayerMotion(frame))
+		characterCasters && !runtime->shadows.HasOffer(frame) && characterCasters->PendingMotion(frame))
 		return;
 	if (finalConsumer && characterCasters)
 		characterCasters->HarvestActorWork(shadowLightScope.load(std::memory_order_acquire));

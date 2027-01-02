@@ -1395,12 +1395,16 @@ namespace DX12Native
 		uint64_t MoverRevision() const { return moverRevision; }
 		/** @brief Returns the revision counter for actor frame changes. */
 		uint64_t ActorRevision() const { return actorRevision; }
-		/** @brief Whether this frame has a new player placement still being skinned. */
-		[[nodiscard]] bool PendingPlayerMotion(uint32_t frame) const
+		/** @brief Whether this frame has new actor poses still being skinned. */
+		[[nodiscard]] bool PendingMotion(uint32_t frame) const
 		{
-			constexpr uint32_t kPlayerGroup = 1u;
-			if (!pendingActors || pendingActors->frame != frame ||
-			    (pendingActors->readyGroups.load(std::memory_order_acquire) & (1u << kPlayerGroup)))
+			constexpr uint32_t kNpcGroup = 0u, kPlayerGroup = 1u;
+			if (!pendingActors || pendingActors->frame != frame)
+				return false;
+			const auto ready = pendingActors->readyGroups.load(std::memory_order_acquire);
+			if (!(ready & (1u << kNpcGroup)) && pendingActors->inputs[kNpcGroup].admitted)
+				return true;
+			if (ready & (1u << kPlayerGroup))
 				return false;
 			const auto& input = pendingActors->inputs[kPlayerGroup];
 			const auto& previous = actorFrames[kPlayerGroup];
@@ -1408,6 +1412,16 @@ namespace DX12Native
 			                          previous->playerPose.root != input.playerPose.root ||
 			                          previous->playerPose.world != input.playerPose.world);
 		}
+		/** @brief Completes this frame's poses, on this thread when no worker has picked them up yet. */
+		void FinishActorWork()
+		{
+			if (!pendingActors || pendingActors->done.load(std::memory_order_acquire))
+				return;
+			ZoneScopedN("DX12::Characters::FinishPoses");
+			RunActorWork(this, pendingActors);
+			pendingActors->done.wait(false, std::memory_order_acquire);
+		}
+
 		/** @brief Publishes completed actor groups without waiting for unfinished work. */
 		void HarvestActorWork(uint32_t scope)
 		{
@@ -1552,8 +1566,9 @@ namespace DX12Native
 						return;
 				}
 			} catch (...) {}
-			pendingActors.reset();
 			TracyPlot("DX12.Characters.DeferredSubmission", int64_t(1));
+			if (!captureIllumination)
+				pendingActors.reset();
 		}
 
 		[[nodiscard]] bool IncompleteSnapshot() const noexcept { return incompleteSnapshot; }
@@ -1599,6 +1614,9 @@ namespace DX12Native
 			if (attemptedFrame == frame && attemptedScope == scope && attemptedMoverRevision == moverRevision && attemptedActorRevision == actorRevision)
 				return;
 			PrepareActors(backend, frame, scope, npcInterval, playerInterval);
+			// Raster draws this frame's pose, so tracing an older one leaves a second silhouette behind.
+			if (captureIllumination)
+				FinishActorWork();
 			HarvestActorWork(scope);
 			attemptedFrame = frame;
 			attemptedScope = scope;
