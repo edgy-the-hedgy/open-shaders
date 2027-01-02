@@ -1230,7 +1230,7 @@ uint AccumulateReflector(uint2 p, float4 raw, float4 surfaceData)
 			}
 		}
 		if (r.moving) {
-			limitHistory = LightChange::Passing(p, surfacePosition);
+			limitHistory = LightChange::Passing(p, surfacePosition, r.depth);
 			reusable = lerp(reusable, min(reusable, kMovingHistory), limitHistory);
 		}
 		// Follow the virtual point only for the camera component of motion.
