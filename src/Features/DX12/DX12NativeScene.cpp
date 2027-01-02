@@ -837,7 +837,7 @@ void DX12NativeScene::PrepareNativeFrame()
 		if (!characterCasters)
 			characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>(globals::features::dx12Control.ExecutesRaytracedIllumination());
 		characterCasters->Prepare(*backend, frame, scope,
-			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval, moverGrid.get());
+			DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval, moverGrid.get(), indirect && frameIllumination.deferActorTLAS);
 	}
 }
 
@@ -1004,7 +1004,7 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 	                         coverageAudit.load(std::memory_order_relaxed);
 	characterCasters->Publish(*backend, frame, built->scope,
 		DX12::kCharacterUpdateInterval, DX12::kCharacterUpdateInterval, auditMovers,
-		illuminationMode ? frameIllumination.direct.CharacterMask() : DX12Native::kMovingGeometry);
+		illuminationMode ? frameIllumination.direct.CharacterMask() : DX12Native::kMovingGeometry, illuminationMode && frameIllumination.deferActorTLAS);
 	if (illuminationMode && characterCasters->IncompleteSnapshot())
 		return runtime->shadows.ReportSkipped(DX12Native::ShadowMaskTrace::Outcome::NoFreeSlot);
 	auto characters = characterCasters->Get(frame, built->scope);

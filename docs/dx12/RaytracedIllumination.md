@@ -213,6 +213,8 @@ Baked cutouts retain their triangle silhouettes. Other cutouts use the same mate
 
 Vegetation reuses the mesh BLAS. A separate secondary TLAS is refitted with per-placement transforms sampled from the raster wind and collision inputs. The transform approximates bending between the root and tip. Individual blades and branches may differ from raster animation. Unavailable motion resources fall back to the original scene.
 
+**Defer standalone character TLAS** is enabled by default under **Direct light and shadows**. The combined scene uses the player and NPC geometry directly. A solo actor can need a separate command submission to prepare its own TLAS. Disable the option or send `{"deferActorTLAS":false}` to the `reconstruction` command to restore eager builds without restarting. The RT Shadows mode always builds eagerly.
+
 When a player pose is still being skinned, the renderer can defer early traversal until the first consumer. It never waits for the worker. A reused player pose follows the current transform of the same visual root, including its traversal bounds. Changing perspective or replacing the root invalidates that placement. A rejected capture can retain a previous pose only within the existing four-frame lifetime. Limb motion can still lag when skinning falls behind.
 
 Rigid movers can refit their acceleration structure while the instance count remains stable. The renderer reuses unchanged dynamic material records and UV uploads while refreshing geometry bindings. When DX12 work backs up, spare shader compilation workers can help with queued tasks. The scheduler reserves capacity for compilation and stops requesting assistance under load.

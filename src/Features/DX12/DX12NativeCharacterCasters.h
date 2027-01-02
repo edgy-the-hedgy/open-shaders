@@ -103,7 +103,8 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Fence> readyFence;
 		winrt::com_ptr<ID3D12Resource> acceleration, bottom, positions, scratch, bind, palette, indices, instance;
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
-		winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
+		winrt::com_ptr<ID3D12GraphicsCommandList4> commands, standaloneCommands;
+		bool standalonePending = false;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
 
@@ -113,11 +114,17 @@ namespace DX12Native
 		[[nodiscard]] bool HasTranslucent() const { return hasTranslucent; }
 		[[nodiscard]] bool HasThinSheet() const { return hasThinSheet; }
 
-		/** @brief Reports whether this frame was submitted for the given frame and scope. */
+		/** @brief The combined scene only needs the skinned BLAS, even if its standalone TLAS is stale. */
+		bool PoseSubmitted(uint32_t expectedFrame, uint32_t expectedScope) const
+		{
+			return expectedFrame - frame <= allowedAge && scope == expectedScope && readyFence &&
+			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX;
+		}
+
+		/** @brief Reports whether the published TLAS is valid for this frame and scope. */
 		bool Submitted(uint32_t expectedFrame, uint32_t expectedScope) const
 		{
-			return expectedFrame - frame <= allowedAge && scope == expectedScope && acceleration && readyFence &&
-			       readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX;
+			return acceleration && !standalonePending && PoseSubmitted(expectedFrame, expectedScope);
 		}
 	};
 
@@ -412,7 +419,7 @@ namespace DX12Native
 			std::vector<ActorPartInput> pendingParts;
 			size_t slot = 0;
 			uint32_t interval = 0, rejected = 0;
-			bool attempted = false, admitted = false, empty = false, samePose = false;
+			bool attempted = false, admitted = false, empty = false, samePose = false, deferStandalone = false;
 			std::shared_ptr<CharacterCasterFrame> result;
 			std::string failure;
 		};
@@ -1408,7 +1415,7 @@ namespace DX12Native
 				return false;
 			const auto& input = pendingActors->inputs[kPlayerGroup];
 			const auto& previous = actorFrames[kPlayerGroup];
-			return input.admitted && (!previous || !previous->Submitted(frame, pendingActors->scope) ||
+			return input.admitted && (!previous || !previous->PoseSubmitted(frame, pendingActors->scope) ||
 			                          previous->playerPose.root != input.playerPose.root ||
 			                          previous->playerPose.world != input.playerPose.world);
 		}
@@ -1507,7 +1514,7 @@ namespace DX12Native
 		uint32_t RejectedParts() const { return rejectedParts; }
 
 		/** @brief Submits actor preparation work for the current frame. */
-		void PrepareActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
+		void PrepareActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval, bool deferActorTLAS)
 		{
 			if (captureIllumination && !pipeline && Startup::Pending(backend.d3d12Device.get(), Startup::Stage::Skinning))
 				return;
@@ -1530,7 +1537,7 @@ namespace DX12Native
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
 				const auto& actor = actorFrames[group];
-				capture[group] = !(actor && actor->Submitted(frame, scope) && frame - actor->frame < interval);
+				capture[group] = !(actor && actor->PoseSubmitted(frame, scope) && frame - actor->frame < interval);
 			}
 			if (!capture[0] && !capture[1])
 				return;
@@ -1548,6 +1555,7 @@ namespace DX12Native
 			for (uint32_t group = 0; group < actorFrames.size(); ++group) {
 				const uint32_t interval = group == 0 ? npcInterval : playerInterval;
 				if (capture[group]) {
+					work->inputs[group].deferStandalone = captureIllumination && deferActorTLAS;
 					CaptureActorInput(backend, group, interval, work->inputs[group]);
 					admitted |= work->inputs[group].admitted;
 				}
@@ -1584,19 +1592,19 @@ namespace DX12Native
 
 		/** @brief Captures rigid movers and prepares actor casters for a frame. */
 		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval,
-			const DX12::Grid* placed = nullptr)
+			const DX12::Grid* placed = nullptr, bool deferActorTLAS = false)
 		{
 			if (!scope)
 				return;
 			RefreshKnownMovers(frame, scope);
-			PrepareActors(backend, frame, scope, npcInterval, playerInterval);
+			PrepareActors(backend, frame, scope, npcInterval, playerInterval, deferActorTLAS);
 			if (captureIllumination && placed)
 				DiscoverPlacedMovers(*placed, frame, scope);
 		}
 
 		/** @brief Publishes rigid mover casters for the current frame. */
 		void Publish(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval,
-			bool auditMovers, uint32_t requestedActorMask)
+			bool auditMovers, uint32_t requestedActorMask, bool deferActorTLAS)
 		{
 			if (!scope)
 				return;
@@ -1613,7 +1621,7 @@ namespace DX12Native
 			}
 			if (attemptedFrame == frame && attemptedScope == scope && attemptedMoverRevision == moverRevision && attemptedActorRevision == actorRevision)
 				return;
-			PrepareActors(backend, frame, scope, npcInterval, playerInterval);
+			PrepareActors(backend, frame, scope, npcInterval, playerInterval, deferActorTLAS);
 			// Raster draws this frame's pose, so tracing an older one leaves a second silhouette behind.
 			if (captureIllumination)
 				FinishActorWork();
@@ -1623,8 +1631,8 @@ namespace DX12Native
 			attemptedMoverRevision = moverRevision;
 			attemptedActorRevision = actorRevision;
 			TracyPlot("DX12.Characters.PendingPreparation", int64_t(pendingActors != nullptr));
-			TracyPlot("DX12.Characters.NPCPoseAge", actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? int64_t(frame - actorFrames[0]->frame) : int64_t(-1));
-			TracyPlot("DX12.Characters.PlayerPoseAge", actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? int64_t(frame - actorFrames[1]->frame) : int64_t(-1));
+			TracyPlot("DX12.Characters.NPCPoseAge", actorFrames[0] && actorFrames[0]->PoseSubmitted(frame, scope) ? int64_t(frame - actorFrames[0]->frame) : int64_t(-1));
+			TracyPlot("DX12.Characters.PlayerPoseAge", actorFrames[1] && actorFrames[1]->PoseSubmitted(frame, scope) ? int64_t(frame - actorFrames[1]->frame) : int64_t(-1));
 			PublishMovers(backend, frame, scope, auditMovers);
 			std::erase_if(moverMeshes, [&](const auto& entry) { return frame - entry.second->lastFrame > kMoverRetentionFrames; });
 		}
@@ -1918,6 +1926,17 @@ namespace DX12Native
 			uint64_t positionBytes = 0;
 		};
 
+		static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS ActorTopInput()
+		{
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS top{};
+			top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+			top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+			top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+			            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+			top.NumDescs = 1;
+			return top;
+		}
+
 		static void BuildActorAccelerationInputs(const Snapshot& snapshot, ActorAccelerationInputs& inputs)
 		{
 			auto& geometry = inputs.geometry;
@@ -1936,12 +1955,7 @@ namespace DX12Native
 			                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
 			bottomInput.NumDescs = 1;
 			bottomInput.pGeometryDescs = &geometry;
-			auto& topInput = inputs.topInput;
-			topInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-			topInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-			topInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
-			                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
-			topInput.NumDescs = 1;
+			inputs.topInput = ActorTopInput();
 			inputs.vertexCount = uint32_t(snapshot.vertices.size());
 			inputs.indexCount = uint32_t(snapshot.indices.size());
 			inputs.boneCount = uint32_t(snapshot.bones.size());
@@ -2072,7 +2086,8 @@ namespace DX12Native
 				instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 			instance.AccelerationStructure = next->bottom->GetGPUVirtualAddress();
 			if (reuse) {
-				input.samePose = captureIllumination && !writeBind && !writePalette && cutout == next->hasCutout &&
+				input.samePose = captureIllumination && (input.deferStandalone || !next->standalonePending) &&
+				                 !writeBind && !writePalette && cutout == next->hasCutout &&
 				                 next->topologyIndices == snapshot.indices && next->readyValue && next->readyValue != UINT64_MAX;
 				if (input.samePose)
 					return true;
@@ -2092,7 +2107,7 @@ namespace DX12Native
 		}
 
 		void RecordActorCommands(const std::shared_ptr<CharacterCasterFrame>& next, ActorAccelerationInputs& inputs,
-			bool reuse, bool refit)
+			bool reuse, bool refit, bool deferStandalone)
 		{
 			auto* cmd = next->commands.get();
 			if (reuse) {
@@ -2122,18 +2137,26 @@ namespace DX12Native
 			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 			const std::array barriers{ CD3DX12_RESOURCE_BARRIER::UAV(next->bottom.get()), CD3DX12_RESOURCE_BARRIER::UAV(next->scratch.get()) };
 			cmd->ResourceBarrier(UINT(barriers.size()), barriers.data());
-			build.Inputs = inputs.topInput;
-			build.Inputs.InstanceDescs = next->instance->GetGPUVirtualAddress();
-			build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
-			build.SourceAccelerationStructureData = 0;
+			if (!deferStandalone)
+				RecordStandalone(cmd, *next, refit && !next->standalonePending);
+			next->standalonePending = deferStandalone;
+			DX::ThrowIfFailed(cmd->Close());
+		}
+
+		static void RecordStandalone(ID3D12GraphicsCommandList4* cmd, const CharacterCasterFrame& actor, bool refit)
+		{
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+			build.Inputs = ActorTopInput();
+			build.Inputs.InstanceDescs = actor.instance->GetGPUVirtualAddress();
+			build.DestAccelerationStructureData = actor.acceleration->GetGPUVirtualAddress();
+			build.ScratchAccelerationStructureData = actor.scratch->GetGPUVirtualAddress();
 			if (refit) {
 				build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
 				build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
 			}
 			cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-			const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
+			const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(actor.acceleration.get());
 			cmd->ResourceBarrier(1, &ready);
-			DX::ThrowIfFailed(cmd->Close());
 		}
 
 		void RecordActor(const NativeActorBackend& backend, uint32_t frame, uint32_t scope, uint32_t group, ActorInput& input)
@@ -2170,7 +2193,7 @@ namespace DX12Native
 					input.failure.clear();
 					return;
 				}
-				RecordActorCommands(next, inputs, reuse, refit);
+				RecordActorCommands(next, inputs, reuse, refit, input.deferStandalone);
 				if (captureIllumination)
 					TracyPlot("DX12.Characters.ActorRefit", int64_t(refit));
 				next->readyValue = UINT64_MAX;
@@ -2216,11 +2239,42 @@ namespace DX12Native
 			return Finite(placement);
 		}
 
+		bool SubmitStandalone(const GraphicsBackend& backend, CharacterCasterFrame& actor)
+		{
+			CS_GPU_PASS("DX12::Characters::Standalone");
+			try {
+				Initialize(backend);
+				// The skinning list may still be executing, so append a second list without resetting its allocator.
+				auto& cmd = actor.standaloneCommands;
+				if (cmd) {
+					DX::ThrowIfFailed(cmd->Reset(actor.allocator.get(), nullptr));
+				} else {
+					DX::ThrowIfFailed(backend.d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, actor.allocator.get(), nullptr, IID_PPV_ARGS(cmd.put())));
+					cmd->SetName(L"NativeLLF::StandaloneCharacterCommands");
+				}
+				RecordStandalone(cmd.get(), actor, false);
+				DX::ThrowIfFailed(cmd->Close());
+				actor.readyValue = UINT64_MAX;
+				ID3D12CommandList* lists[]{ cmd.get() };
+				backend.commandQueue->ExecuteCommandLists(1, lists);
+				const auto value = ++nextFence;
+				DX::ThrowIfFailed(backend.commandQueue->Signal(completion.get(), value));
+				actor.readyValue = value;
+				actor.standalonePending = false;
+				return true;
+			} catch (const std::exception& error) {
+				if (actor.readyValue != UINT64_MAX)
+					actor.standaloneCommands = nullptr;
+				Util::StoreFailure(failure, error.what());
+				return false;
+			}
+		}
+
 		void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool auditMovers)
 		{
 			const bool hasMovers = moverFrame == frame && moverScope == scope && !movers.empty();
-			const auto npc = actorMask && actorFrames[0] && actorFrames[0]->Submitted(frame, scope) ? actorFrames[0] : nullptr;
-			auto player = actorMask && actorFrames[1] && actorFrames[1]->Submitted(frame, scope) ? actorFrames[1] : nullptr;
+			const auto npc = actorMask && actorFrames[0] && actorFrames[0]->PoseSubmitted(frame, scope) ? actorFrames[0] : nullptr;
+			auto player = actorMask && actorFrames[1] && actorFrames[1]->PoseSubmitted(frame, scope) ? actorFrames[1] : nullptr;
 			auto playerTransform = kIdentityPose;
 			if (captureIllumination && player && !PlayerPlacement(player->playerPose, playerTransform)) {
 				player.reset();
@@ -2228,10 +2282,20 @@ namespace DX12Native
 			}
 			const bool moved = playerTransform != kIdentityPose;
 			incompleteSnapshot = false;
-			const bool combineActors = NeedsCombinedActors(bool(npc), bool(player), actorMask, moved);
+			bool combineActors = NeedsCombinedActors(bool(npc), bool(player), actorMask, moved);
 			if (!hasMovers && !combineActors) {
-				combined = captureIllumination ? (npc ? npc : player) : nullptr;
-				return;
+				const auto& solo = npc ? npc : player;
+				if (!solo || !solo->standalonePending || SubmitStandalone(backend, *solo)) {
+					combined = captureIllumination ? solo : nullptr;
+					return;
+				}
+				if (solo->readyValue == UINT64_MAX) {
+					combined.reset();
+					incompleteSnapshot = true;
+					return;
+				}
+				// If a second command list was unavailable, the ordinary combined path can publish a single BLAS.
+				combineActors = true;
 			}
 			if (captureIllumination && combined && !auditMovers && combined->Submitted(frame, scope) &&
 			    combined->actorSource == npc && combined->playerSource == player &&
