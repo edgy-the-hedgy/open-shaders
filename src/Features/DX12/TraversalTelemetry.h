@@ -13,9 +13,9 @@ namespace DX12Native
 	/** @brief Report hardware queries separately from logical lighting samples. */
 	inline void PlotTraversals(const uint32_t* values, bool indirect)
 	{
-		const auto total = [&](uint32_t first, uint32_t last) {
+		const auto total = [&](uint32_t firstIndex, uint32_t lastIndex) {
 			int64_t count = 0;
-			for (uint32_t i = first; i <= last; ++i)
+			for (uint32_t i = firstIndex; i <= lastIndex; ++i)
 				count += values[i];
 			return count;
 		};
