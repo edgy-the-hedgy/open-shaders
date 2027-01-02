@@ -626,7 +626,8 @@ namespace DX12Native
 			                     a.allLampsCastShadows != b.allLampsCastShadows || a.fixtureClearance != b.fixtureClearance ||
 			                     a.glowLamps != b.glowLamps || a.colouredShadows != b.colouredShadows ||
 			                     a.lampSize != b.lampSize || a.sizeByReach != b.sizeByReach || a.stochastic != b.stochastic ||
-			                     a.sunSoftness != b.sunSoftness || a.glowStrength != b.glowStrength;
+			                     a.sunSoftness != b.sunSoftness || a.glowStrength != b.glowStrength ||
+			                     a.windowLight != b.windowLight || a.windowStrength != b.windowStrength;
 			constexpr uint32_t kOuterCascades = kDirectVolumeCascades - 1;
 			constexpr uint32_t kPriorityFrames = kOuterCascades * kDirectVolumePhases;
 			constexpr int kCells = kDirectVolumeSide * kDirectVolumeSide * kDirectVolumeSide;

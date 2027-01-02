@@ -6,6 +6,7 @@
 #include "Features/DX12/IlluminationMaterialPolicy.h"
 #include "Features/DX12/IlluminationMip.h"
 #include "Features/DX12/ShadowSlotPolicy.h"
+#include "Features/DX12/WindowSkyPolicy.h"
 #include "Features/LightLimitFix/RadiusMath.h"
 #include "Common/RaytracedIllumination.hlsli"
 
@@ -366,7 +367,7 @@ TEST_CASE("A fire that already has a lamp is not lit twice", "[dx12][direct]")
 	const std::vector<float3> lamps{ { 1000, 0, 70 } };
 	CHECK(SelectGlowEmitters(emitters, {}, {}, 1.0f) == std::vector<uint32_t>{ 0, 1 });
 	CHECK(SelectGlowEmitters(emitters, lamps, {}, 1.0f) == std::vector<uint32_t>{ 0 });
-	CHECK(SelectGlowEmitters(emitters, {}, { 1000, 0, 0 }, 1.0f, 1) == std::vector<uint32_t>{ 1 });
+	CHECK(SelectGlowEmitters(emitters, {}, { 1000, 0, 0 }, 1.0f, false, 1) == std::vector<uint32_t>{ 1 });
 	CHECK(SelectGlowEmitters(emitters, {}, {}, 0.0f).empty());
 	CHECK(GlowReach(GlowFade(emitters[0], 4.0f)) == Approx(2 * GlowReach(GlowFade(emitters[0], 1.0f))));
 	CHECK(GlowReach(1.0e9f) == 2048.0f);
@@ -473,6 +474,152 @@ TEST_CASE("Glowing surfaces hand their hue to lamps in gamma space", "[dx12][dir
 	CHECK(color.x == Approx(1.0f));
 	CHECK(color.y == Approx(kGreen));
 	CHECK(color.z == 0.0f);
+}
+
+TEST_CASE("Sky color at a window follows the night and never outshines a storm", "[dx12][direct]")
+{
+	const float3 day{ 1.0f, 0.94f, 0.8f }, night{ 0.16f, 0.25f, 0.29f };
+	const auto clear = SkyRadiance(day, 0.0f);
+	CHECK(clear.x == Approx(1.0f));
+	CHECK(clear.z < clear.y);
+	CHECK(PeakChannel(SkyRadiance(night, 0.0f)) < 0.1f * PeakChannel(clear));
+	const auto storm = SkyRadiance(day, 1.0f);
+	CHECK(PeakChannel(storm) == Approx(kStormSkyPeak));
+	CHECK(storm.z / storm.x == Approx(clear.z / clear.x));
+	// A weather mod that already darkens its windows must not be darkened again.
+	CHECK(SkyRadiance(night, 1.0f) == SkyRadiance(night, 0.0f));
+	CHECK(SkyRadiance({ std::numeric_limits<float>::quiet_NaN(), -1.0f, 1.0f }, 0.0f) == float3{ 0, 0, 1 });
+	CHECK(StormShare(true, false, 0.25f) == 0.25f);
+	CHECK(StormShare(false, true, 0.25f) == 0.75f);
+	CHECK(StormShare(true, true, 0.5f) == 1.0f);
+}
+
+TEST_CASE("Windows replace the lamps that stand in for their sky light", "[dx12][direct]")
+{
+	constexpr uint32_t kWall = 0x100, kRegion = 0x200;
+	GlowEmitter window;
+	window.position = { 0, 0, 100 };
+	window.extent = 60;
+	window.region = kRegion;
+	window.reference = kWall;
+	const std::vector<GlowEmitter> windows{ window };
+	const float3 deepInRoom{ 0, 900, 220 }, atGlass{ 0, 120, 100 };
+	CHECK(WindowReplacesLamp(windows, { .position = deepInRoom, .reference = kWall }));
+	CHECK(WindowReplacesLamp(windows, { .position = atGlass, .reference = 1, .skyLinked = true }));
+	CHECK_FALSE(WindowReplacesLamp(windows, { .position = deepInRoom, .reference = 1, .skyLinked = true }));
+	CHECK_FALSE(WindowReplacesLamp(windows, { .position = atGlass, .reference = 1 }));
+	CHECK_FALSE(WindowReplacesLamp(windows, { .position = atGlass, .reference = kWall, .flickers = true }));
+	CHECK_FALSE(WindowReplacesLamp(windows, { .position = atGlass, .reference = kWall, .carried = true }));
+	CHECK_FALSE(WindowReplacesLamp({}, { .position = atGlass, .reference = kWall, .skyLinked = true }));
+	CHECK_FALSE(WindowReplacesLamp(windows, { .position = atGlass }));
+}
+
+TEST_CASE("Window light is chosen by place and not by the hour", "[dx12][direct]")
+{
+	std::vector<GlowEmitter> emitters(3);
+	for (size_t i = 0; i < emitters.size(); ++i) {
+		emitters[i].position = { 1000.0f * i, 0, 0 };
+		emitters[i].intensity = { 2000, 2000, 2000 };
+	}
+	emitters[0].region = emitters[2].region = 7;
+	emitters[0].window = emitters[2].window = true;
+	CHECK(SelectWindows(emitters, {}) == std::vector<uint32_t>{ 0, 2 });
+	CHECK(SelectWindows(emitters, { 2000, 0, 0 }, 1) == std::vector<uint32_t>{ 2 });
+	// Glass without a glow of its own shines only as a window.
+	emitters[0].glows = false;
+	CHECK(SelectGlowEmitters(emitters, {}, {}, 1.0f, false) == std::vector<uint32_t>{ 1, 2 });
+	CHECK(SelectGlowEmitters(emitters, {}, {}, 1.0f, true) == std::vector<uint32_t>{ 1 });
+}
+
+TEST_CASE("Listed glass without a sky link borrows the nearest one", "[dx12][direct]")
+{
+	std::vector<GlowEmitter> emitters(4);
+	for (uint32_t i = 0; i < emitters.size(); ++i) {
+		emitters[i].position = { 1000.0f * i, 0, 0 };
+		emitters[i].reference = i + 1;
+	}
+	emitters[2].listed = true;
+	auto alone = std::vector<GlowEmitter>{ emitters[2] };
+	const auto regionOf = [](uint32_t reference) { return reference == 1 ? 5u : reference == 4 ? 6u :
+		                                                                                         0u; };
+	LinkWindows(emitters, regionOf);
+	CHECK(emitters[0].region == 5);
+	CHECK(emitters[1].region == 0);
+	CHECK(emitters[2].region == 6);
+	LinkWindows(alone, regionOf);
+	CHECK(alone[0].region == 0);
+}
+
+TEST_CASE("A tall window lights the middle of a room as well as a fill lamp", "[dx12][direct]")
+{
+	constexpr float kWidth = 53.0f, kHeight = 490.0f, kStep = 7.0f, kRoomMiddle = 400.0f;
+	std::vector<GlowSample> samples;
+	for (float x = 0; x < kWidth; x += kStep)
+		for (float z = 0; z < kHeight; z += kStep)
+			samples.push_back({ { x, 0, z }, { 0, -1, 0 }, { 1, 1, 1 }, kStep * kStep });
+	std::vector<GlowEmitter> panes;
+	AppendGlowEmitters(samples, panes);
+	REQUIRE(panes.size() == 4);
+	float light = 0;
+	for (const auto& pane : panes) {
+		const float fade = WindowFade(pane, 1.0f);
+		CHECK(GlowReach(fade) > kRoomMiddle);
+		light += fade * ISLMath::ScaledUnitsSq / (kRoomMiddle * kRoomMiddle);
+	}
+	CHECK(light > 0.1f);
+	CHECK(light < 1.0f);
+	CHECK(WindowFade(panes.front(), 0.0f) == 0.0f);
+}
+
+TEST_CASE("Window light does not depend on how bright the glow map is", "[dx12][direct]")
+{
+	const auto window = [](float brightness) {
+		std::vector<GlowSample> samples(20);
+		for (size_t i = 0; i < samples.size(); ++i) {
+			samples[i].area = 10;
+			samples[i].radiance = float3{ 1.0f, 0.9f, 0.8f } * (i % 4 ? brightness : brightness * 0.01f);
+		}
+		KeepPanes(samples);
+		return samples;
+	};
+	for (const float brightness : { 4.0f, 1.0f, 0.02f }) {
+		const auto panes = window(brightness);
+		REQUIRE(panes.size() == 15);
+		CHECK(PeakChannel(panes.front().radiance) == Approx(1.0f));
+		CHECK(panes.front().radiance.z == Approx(0.8f));
+	}
+	CHECK(window(0.0005f).empty());
+	std::vector<GlowSample> none;
+	KeepPanes(none);
+	CHECK(none.empty());
+}
+
+TEST_CASE("Windows follow a sky link that arrives or leaves after the search", "[dx12][direct]")
+{
+	constexpr uint32_t kWall = 0x100, kSky = 0x200;
+	std::vector<GlowEmitter> emitters(2);
+	emitters[0].glows = false;
+	emitters[0].window = true;
+	emitters[0].reference = emitters[1].reference = kWall;
+	emitters[0].intensity = emitters[1].intensity = { 2000, 2000, 2000 };
+	LinkWindows(emitters, [](uint32_t) { return 0u; });
+	CHECK(SelectWindows(emitters, {}).empty());
+	CHECK(SelectGlowEmitters(emitters, {}, {}, 1.0f, true) == std::vector<uint32_t>{ 1 });
+	LinkWindows(emitters, [](uint32_t reference) { return reference == kWall ? kSky : 0u; });
+	CHECK(SelectWindows(emitters, {}) == std::vector<uint32_t>{ 0 });
+	CHECK(SelectGlowEmitters(emitters, {}, {}, 1.0f, true).empty());
+	LinkWindows(emitters, [](uint32_t) { return 0u; });
+	CHECK(SelectWindows(emitters, {}).empty());
+}
+
+TEST_CASE("Window light settings load with bounds", "[dx12][direct]")
+{
+	const DX12::DirectLightingSettings defaults;
+	CHECK(defaults.windowLight);
+	const auto loaded = nlohmann::json{ { "windowLight", false }, { "windowStrength", 99.0f } }.get<DX12::DirectLightingSettings>();
+	CHECK_FALSE(loaded.windowLight);
+	CHECK(loaded.windowStrength == defaults.kWindowStrength.maximum);
+	CHECK(nlohmann::json(loaded).get<DX12::DirectLightingSettings>() == loaded);
 }
 
 TEST_CASE("Traced interiors drop the game's ambient light unless asked to keep it", "[dx12][direct]")

@@ -7,6 +7,7 @@
 #include "Features/DX12/DX12ControlMode.h"
 #include "Features/DX12/DX12NativeScene.h"
 #include "Features/DX12/DX12TaskScheduler.h"
+#include "Features/DX12/WindowSky.h"
 #include "Features/LightLimitFix/Common.h"
 #include "Features/LightLimitFix/RadiusMath.h"
 #include "Features/LightLimitFix/ShadowCasterManager.h"
@@ -136,7 +137,7 @@ namespace NativeLLF
 		}
 
 		void ReadOwner(const RE::NiLight* light, uint32_t& owner, uint32_t& placed, const RE::TESObjectLIGH*& authoredBase,
-			bool* carried = nullptr, std::optional<float3>* position = nullptr) noexcept
+			bool* carried = nullptr, std::optional<float3>* position = nullptr, bool* skyLinked = nullptr) noexcept
 		{
 			__try {
 				if (auto* ref = Util::FindSceneOwner(light)) {
@@ -149,6 +150,8 @@ namespace NativeLLF
 						authoredBase = form;
 						if (position)
 							*position = PlacedPosition(*ref);
+						if (skyLinked)
+							*skyLinked = DX12Native::SkySource(ref) != nullptr;
 					}
 				}
 			} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
@@ -565,7 +568,7 @@ namespace NativeLLF
 			uint32_t ownerID = 0, placedID = 0, lastUpdate = 0, lastOwnerUpdate = 0;
 			std::optional<AuthoredLight> authored;
 			std::array<float, 5> rawValues{};
-			bool hidden = true, flickers = false, carried = false;
+			bool hidden = true, flickers = false, carried = false, skyLinked = false;
 			float3 position{}, rest{};
 			std::optional<float3> placedPosition;
 			LightInput input;
@@ -576,7 +579,7 @@ namespace NativeLLF
 			DX12::PreparedLight value;
 			Policy::AuthoredLight authored;
 			float3 color{};
-			bool enabled = false, resolved = false;
+			bool enabled = false, resolved = false, skyLinked = false;
 			uint32_t lastUpdate = 0;
 		};
 		uint32_t frame = 0, scope = 0, interval = 1, workloadStage = 0;
@@ -595,7 +598,9 @@ namespace NativeLLF
 		std::shared_ptr<const DX12::Grid> residency;
 		ParticleLighting::Pipeline::NativeSnapshot particles;
 		std::shared_ptr<const std::vector<DX12Native::GlowEmitter>> glowing;
-		float glowStrength = 0;
+		std::vector<DX12Native::GlowEmitter> windows;
+		float glowStrength = 0, windowStrength = 0;
+		bool skyWindows = false;
 	};
 
 	struct Producer::AsyncState : std::enable_shared_from_this<AsyncState>
@@ -608,7 +613,7 @@ namespace NativeLLF
 			bool Same(const Raw& other) const
 			{
 				return source.prepared == other.source.prepared && source.flickers == other.source.flickers &&
-				       source.carried == other.source.carried &&
+				       source.carried == other.source.carried && source.skyLinked == other.source.skyLinked &&
 				       source.restPosition == other.source.restPosition &&
 				       source.light.runtimeIdentity == other.source.light.runtimeIdentity &&
 				       DX12Native::SamePreparedShadowLight(source.light, other.source.light) && input.Same(other.input);
@@ -813,6 +818,7 @@ namespace NativeLLF
 				source.restPosition = observed.rest;
 				source.flickers = observed.flickers;
 				source.carried = observed.carried;
+				source.skyLinked = observed.skyLinked;
 				if (const auto found = anchors.find(observed.placedID); found != anchors.end()) {
 					source.prepared = true;
 					source.restPosition = observed.placedPosition.value_or(found->second->value.position);
@@ -853,6 +859,7 @@ namespace NativeLLF
 				raw.source.light = light;
 				raw.source.restPosition = light.position;
 				raw.source.flickers = observed.authored.flickers;
+				raw.source.skyLinked = observed.skyLinked;
 				auto& value = raw.input.value;
 				value.color = observed.color;
 				value.radius = light.radius;
@@ -899,6 +906,12 @@ namespace NativeLLF
 			}
 		}
 
+		bool ReplacedByWindow(const Source& source) const
+		{
+			return DX12Native::WindowReplacesLamp(observation->windows,
+				{ source.flickers ? source.restPosition : source.light.position, source.light.referenceID, source.skyLinked, source.flickers, source.carried });
+		}
+
 		void CommitCollection()
 		{
 			ZoneScopedN("NativeLLF::InventoryCommit");
@@ -924,7 +937,7 @@ namespace NativeLLF
 					++frame->changedInputs;
 					cache.insert_or_assign(key, AsyncState::Cached{ std::move(raw), value, observation->frame });
 				}
-				if (value.valid) {
+				if (value.valid && !ReplacedByWindow(value.source)) {
 					if (live && equipped.Contains(key)) {
 						if (key != selectedLight)
 							continue;
@@ -1271,6 +1284,36 @@ namespace NativeLLF
 			frame->adaptiveExcluded = uint32_t(count);
 		}
 
+		void AppendGlow(const DX12Native::GlowEmitter& emitter, float fade, std::vector<Source>& sources,
+			std::vector<ClusteredLighting::NativeLightData>& outputRaster)
+		{
+			auto& value = outputRaster.emplace_back();
+			value.color = DX12Native::GlowLampColor(emitter);
+			value.fade = fade;
+			value.radius = DX12Native::GlowReach(value.fade);
+			value.invRadius = 1.0f / value.radius;
+			value.fadeZone = 1.0f / std::min(value.radius, ISLMath::FadeZoneBase);
+			value.lightFlags.set(F::OmniDirectional, F::InverseSquare);
+			value.sizeBias = emitter.radius * emitter.radius;
+			value.nativeSpot = { emitter.normal.x, emitter.normal.y, emitter.normal.z, DX12Native::kDirectGlowCone };
+			Source source{};
+			source.light.position = source.restPosition = emitter.position;
+			source.authoredShadowCaster = true;
+			source.carried = emitter.moving;
+			ReadRaster(source.light, value);
+			SetWorldPosition(value, emitter.position);
+			sources.push_back(std::move(source));
+		}
+
+		void AppendWindows(std::vector<Source>& sources, std::vector<ClusteredLighting::NativeLightData>& outputRaster)
+		{
+			for (const auto& window : observation->windows) {
+				const float fade = DX12Native::WindowFade(window, observation->windowStrength);
+				if (sources.size() < ClusteredLighting::kMaxLights && DX12Native::GlowReach(fade) >= DX12Native::kShortestGlowReach)
+					AppendGlow(window, fade, sources, outputRaster);
+			}
+		}
+
 		// Glowing surfaces come last so that they never displace a placed lamp.
 		void AppendGlowingSurfaces(std::vector<Source>& sources, std::vector<ClusteredLighting::NativeLightData>& outputRaster)
 		{
@@ -1283,26 +1326,10 @@ namespace NativeLLF
 					lamps.push_back(source.flickers ? source.restPosition : source.light.position);
 			const auto& emitters = *observation->glowing;
 			const auto& player = *observation->playerPosition;
-			for (const auto index : DX12Native::SelectGlowEmitters(emitters, lamps, { player.x, player.y, player.z }, observation->glowStrength)) {
+			for (const auto index : DX12Native::SelectGlowEmitters(emitters, lamps, { player.x, player.y, player.z }, observation->glowStrength, observation->skyWindows)) {
 				if (sources.size() >= ClusteredLighting::kMaxLights)
 					break;
-				const auto& emitter = emitters[index];
-				auto& value = outputRaster.emplace_back();
-				value.color = DX12Native::GlowLampColor(emitter);
-				value.fade = DX12Native::GlowFade(emitter, observation->glowStrength);
-				value.radius = DX12Native::GlowReach(value.fade);
-				value.invRadius = 1.0f / value.radius;
-				value.fadeZone = 1.0f / std::min(value.radius, ISLMath::FadeZoneBase);
-				value.lightFlags.set(F::OmniDirectional, F::InverseSquare);
-				value.sizeBias = emitter.radius * emitter.radius;
-				value.nativeSpot = { emitter.normal.x, emitter.normal.y, emitter.normal.z, DX12Native::kDirectGlowCone };
-				Source source{};
-				source.light.position = source.restPosition = emitter.position;
-				source.authoredShadowCaster = true;
-				source.carried = emitter.moving;
-				ReadRaster(source.light, value);
-				SetWorldPosition(value, emitter.position);
-				sources.push_back(std::move(source));
+				AppendGlow(emitters[index], DX12Native::GlowFade(emitters[index], observation->glowStrength), sources, outputRaster);
 			}
 		}
 
@@ -1393,6 +1420,7 @@ namespace NativeLLF
 			frame->preparedCount = uint32_t(sources.size());
 			append(runtime);
 			AppendGlowingSurfaces(sources, outputRaster);
+			AppendWindows(sources, outputRaster);
 			for (size_t i = 0; i < representative.size(); ++i)
 				if (originalIdentities[i] && representative[i] != SIZE_MAX)
 					frame->sourceIndices.insert_or_assign(originalIdentities[i], outputIndex[representative[i]]);
@@ -1810,11 +1838,17 @@ namespace NativeLLF
 		if (const auto& direct = globals::features::dx12Control.GetIlluminationSettings().direct; input->tracedVisibility && direct.glowLamps) {
 			input->glowing = scene.GlowingLamps();
 			input->glowStrength = direct.glowStrength;
+			input->windowStrength = direct.windowStrength;
+			input->skyWindows = direct.windowLight && Util::IsInterior();
 		}
 		if (const auto* player = globals::game::player) {
 			const auto position = player->GetPosition();
 			if (std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z))
 				input->playerPosition = position;
+		}
+		if (input->glowing && input->playerPosition && input->skyWindows) {
+			const auto& player = *input->playerPosition;
+			input->windows = DX12Native::ObserveWindows(*input->glowing, { player.x, player.y, player.z });
 		}
 		input->particleDetection = particleInput.DetectionEnabled();
 		const int eyeCount = static_cast<int>(Util::EyeCount());
@@ -1915,6 +1949,7 @@ namespace NativeLLF
 							observed.placedID = cached.placedID;
 							observed.placedPosition = cached.placedPosition;
 							observed.carried = cached.carried;
+							observed.skyLinked = cached.skyLinked;
 							observed.authored = cached.authored;
 							observed.lastOwnerUpdate = cached.lastOwnerUpdate;
 							reusedOwner = true;
@@ -1928,7 +1963,7 @@ namespace NativeLLF
 			observed.carried = true;
 			observed.ownerID = globals::game::player->GetFormID();
 		} else if (!reusedOwner) {
-			ReadOwner(ni, observed.ownerID, observed.placedID, authoredBase, &observed.carried, &observed.placedPosition);
+			ReadOwner(ni, observed.ownerID, observed.placedID, authoredBase, &observed.carried, &observed.placedPosition, &observed.skyLinked);
 			++ownerReads;
 		}
 		if (observed.placedID && !preparedCandidates.empty())
@@ -2035,6 +2070,7 @@ namespace NativeLLF
 							entry.authored = ReadAuthored(*form);
 							observedForms.emplace(formID, entry.authored);
 						}
+						entry.skyLinked = DX12Native::SkySource(ref) != nullptr;
 						entry.color = value.color;
 						Feature::ApplyPointLightColorOverrides(entry.color);
 						if (const auto position = PlacedPosition(*ref)) {

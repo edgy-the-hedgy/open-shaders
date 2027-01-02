@@ -333,6 +333,11 @@ void DX12Control::DrawIlluminationSettings()
 			T("menu.dx12.illumination.direct_glow_tip", "Bright windows, embers, lava and other glowing meshes cast light and soft shadows. A glowing surface is skipped where the game already placed a lamp beside it."));
 		ImGui::BeginDisabled(!direct.glowLamps);
 		changed |= slider(T("menu.dx12.illumination.direct_glow_strength", "Glowing surface strength"), direct.glowStrength, direct.kGlowStrength, "%.2f");
+		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_window", "Windows shine with the sky"), &direct.windowLight,
+			T("menu.dx12.illumination.direct_window_tip", "Window glass lights the room over its whole area in the color the game gives it for the time of day, dimmed in rain and snow. Lamps that only imitate this light are left out. Windows the game does not link to the sky keep their own glow."));
+		ImGui::BeginDisabled(!direct.windowLight);
+		changed |= slider(T("menu.dx12.illumination.direct_window_strength", "Window light strength"), direct.windowStrength, direct.kWindowStrength, "%.2f");
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::BeginDisabled(!values.TraceGI());
 		changed |= slider(T("menu.dx12.illumination.direct_fill", "Game ambient light"), direct.authoredFill, direct.kAuthoredFill, "%.2f");
@@ -652,7 +657,7 @@ void DX12Control::RegisterUxActions()
 		return;
 	FEATURE_QUERY("status", "Native shadow pipeline readiness, grid, published TLAS counts and last indirect reconstruction masks (GI 1, reflections 2, AO 256). Params: none.",
 		[](const Feature*, const json&) -> json { return globals::features::dx12NativeScene().GetStatus(); });
-	FEATURE_QUERY("illumination", "Current Raytraced Illumination settings. direct.mode, giMode, aoMode and reflectionMode select 0 Off, 1 Performance or 2 Native reconstruction. direct.enabled and direct.shadows control direct light and shadow casting independently. direct.checkerboard alternates visibility. directBounce selects 0 Current, 1 Additional or 2 Hybrid. secondBounce and reflectionBounce control GI and reflection continuations. materialView selects the rendered scene (0) or a physical material diagnostic (1-10).",
+	FEATURE_QUERY("illumination", "Current Raytraced Illumination settings. direct.mode, giMode, aoMode and reflectionMode select 0 Off, 1 Performance or 2 Native reconstruction. direct.enabled and direct.shadows control direct light and shadow casting independently. direct.checkerboard alternates visibility. directBounce selects 0 Current, 1 Additional or 2 Hybrid. secondBounce and reflectionBounce control GI and reflection continuations. direct.windowLight lights interiors with the sky through window glass and replaces the lamps that imitate it, direct.windowStrength (0-4) scales it; both need direct.glowLamps. materialView selects the rendered scene (0) or a physical material diagnostic (1-10).",
 		[](const Feature*, const json&) -> json { return globals::features::dx12Control.GetIlluminationSettings(); });
 	if (ExecutesRaytracedIllumination()) {
 		FEATURE_COMMAND("reconstruction", "Update Raytraced Illumination settings for comparison. Supply a partial settings object using the same fields as the illumination query, including materialView (0-10). directSurvival, giSurvival and reflectionSurvival accept integer percentages 100, 50 or 25. Unspecified fields are preserved.",

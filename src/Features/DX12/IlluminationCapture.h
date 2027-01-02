@@ -67,6 +67,10 @@ namespace DX12
 		uint32_t alphaCutoff = 0;
 		bool castsShadow = false;
 		uint32_t responseScales = kIlluminationUnitScales;
+		// Glass that can show the sky, the object that holds it and its glow under a white sky.
+		bool window = false;
+		uint32_t skyReference = 0;
+		float3 skyGlow{};
 
 		/** @brief Reports a surface bright enough to light its surroundings. */
 		[[nodiscard]] bool Glows() const
@@ -136,6 +140,7 @@ namespace DX12
 	{
 		return firstTriangle == other.firstTriangle && flags == other.flags && hasUV == other.hasUV &&
 		       alphaCutoff == other.alphaCutoff && responseScales == other.responseScales && tint == other.tint &&
+		       window == other.window && skyReference == other.skyReference && skyGlow == other.skyGlow &&
 		       emission == other.emission && path == other.path && glowPath == other.glowPath && responsePath == other.responsePath &&
 		       (physical == other.physical || (physical && other.physical && *physical == *other.physical)) &&
 		       (layers == other.layers || (layers && other.layers && *layers == *other.layers));
