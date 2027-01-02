@@ -229,10 +229,16 @@ float3 GeometricNormal(uint bits)
 
 Texture2DArray<float4> Receivers : register(t0);
 
-float DiffuseDepth(int2 pixel)
+float4 DiffuseReprojection(int2 pixel)
 {
-	return Inside(pixel) ? Receivers[uint3(pixel, RaytracedIllumination::kSpecularDepthDelta)].y + Receivers[uint3(pixel, RaytracedIllumination::kMotion)].z : 0;
+	if (!Inside(pixel))
+		return 0;
+	const float4 delta = Receivers[uint3(pixel, RaytracedIllumination::kSpecularDepthDelta)];
+	const float3 motion = Receivers[uint3(pixel, RaytracedIllumination::kMotion)].xyz;
+	return float4(motion.xy, delta.y + motion.z, delta.a);
 }
+
+float DiffuseDepth(int2 pixel) { return DiffuseReprojection(pixel).z; }
 
 float GuideDepth(uint2 guide) { return abs(asfloat(guide.x)); }
 bool GuideMoves(uint2 guide) { return asfloat(guide.x) < 0; }
@@ -553,7 +559,7 @@ namespace Diffuse
 
 	static const uint kDepthStride = kIlluminationGroup + 2;
 	static const uint kDepthCount = kDepthStride * kDepthStride;
-	static const uint kThreads = kIlluminationGroup * kIlluminationGroup;
+	static const uint kDepthBorders = 4u;
 	groupshared float DepthTile[kDepthCount];
 
 	uint DepthIndex(uint2 pixel)
@@ -563,15 +569,17 @@ namespace Diffuse
 	}
 
 	/** @brief Each accumulation group lies inside a single light-change tile. */
-	void GatherTile(uint2 pixel, uint index)
+	void GatherTile(uint2 pixel, uint index, float depth)
 	{
-		const int2 origin = int2((pixel / kIlluminationGroup) * kIlluminationGroup) - 1;
-		[unroll] for (uint base = 0; base < kDepthCount; base += kThreads) {
-			const uint i = base + index;
-			if (i >= kDepthCount)
-				continue;
-			const int2 offset = int2(i % kDepthStride, i / kDepthStride);
-			DepthTile[i] = DiffuseDepth(origin + offset);
+		DepthTile[DepthIndex(pixel)] = depth;
+		// EdgeVector only visits cardinal neighbours, so the four corners are unused.
+		if (index < kDepthBorders * kIlluminationGroup) {
+			const uint side = index / kIlluminationGroup;
+			const uint edge = (side & 1u) ? kDepthStride - 1u : 0u;
+			const uint along = index % kIlluminationGroup + 1u;
+			const uint2 offset = side < 2u ? uint2(along, edge) : uint2(edge, along);
+			const int2 origin = int2((pixel / kIlluminationGroup) * kIlluminationGroup) - 1;
+			DepthTile[offset.y * kDepthStride + offset.x] = DiffuseDepth(origin + int2(offset));
 		}
 		if (index == 0 && (Signals & kHitGI)) {
 			GroupChange = ChangeOfLight(Change, pixel);
@@ -646,10 +654,11 @@ namespace Diffuse
 			Diffuse::Guide[p] = 0;
 		return;
 	}
-	Diffuse::GatherTile(p, index);
+	const float4 reprojection = DiffuseReprojection(int2(p));
+	const float depth = reprojection.z;
+	Diffuse::GatherTile(p, index, depth);
 	if (any(p >= Size))
 		return;
-	const float depth = Diffuse::DepthTile[Diffuse::DepthIndex(p)];
 	if (depth <= 0) {
 		Diffuse::Guide[p] = 0;
 		return;
@@ -661,8 +670,8 @@ namespace Diffuse
 	Diffuse::Guide[p] = uint2(asuint(moving ? -depth : depth), PackNormals(shading, normal));
 
 	// History stays on the pixel grid, because following the jitter would resample and smear it every frame.
-	const float2 previous = float2(p) + Receivers[uint3(p, RaytracedIllumination::kMotion)].xy * Size;
-	const float expected = depth + Receivers[uint3(p, RaytracedIllumination::kSpecularDepthDelta)].a;
+	const float2 previous = float2(p) + reprojection.xy * Size;
+	const float expected = depth + reprojection.w;
 	const float2 window = float2(HistoryWindow(GI, moving, expected), HistoryWindow(AO, moving, expected));
 	const float2 agreement = float2(GI.normalAgreement, AO.normalAgreement);
 	const bool2 reuse = (History & uint2(kHitGI, kHitAO)) != 0;
@@ -1369,14 +1378,19 @@ namespace ReflectionBlur
 		const uint2 other = ReflectionBlur::Guide[q];
 		if (ReflectorKind(other.y) != kind || GuideMoves(other) != GuideMoves(guide))
 			continue;
+		const float agreement = dot(ReflectorNormal(other.y), normal);
+		const float gloss = saturate(1 - kGlossFalloff * abs(ReflectorRoughness(other.y) - roughness));
+		if (agreement < Reflection.normalAgreement || gloss == 0)
+			continue;
+		const float plane = PlaneWeight(q, GuideDepth(other), position, normal, depth, Reflection);
+		[branch] if (plane == 0)
+			continue;
 		const float3 otherState = ReflectionState(ReflectionBlur::State[q]);
 		const float hitDistance = state.z > 0 ? abs(otherState.y - state.y) / max((kHitScale * depth + max(otherState.y, state.y)) * (kHitSoftening + lobe), EPSILON_DIVISION) : 0;
-		const float agreement = dot(ReflectorNormal(other.y), normal);
-		if (agreement < Reflection.normalAgreement)
+		const float w = otherState.z * plane *
+		                exp(2 * (agreement - 1) / (angle * angle) - kTapFalloff * area - kHitSharpness * hitDistance) * gloss;
+		[branch] if (w == 0)
 			continue;
-		const float w = otherState.z * PlaneWeight(q, GuideDepth(other), position, normal, depth, Reflection) *
-		                exp(2 * (agreement - 1) / (angle * angle) - kTapFalloff * area - kHitSharpness * hitDistance) *
-		                saturate(1 - kGlossFalloff * abs(ReflectorRoughness(other.y) - roughness));
 		sum += w * ReflectionBlur::Input[q];
 		states += w * otherState;
 		square += w * otherState.x * otherState.x;

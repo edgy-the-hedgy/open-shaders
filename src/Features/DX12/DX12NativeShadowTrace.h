@@ -7,6 +7,7 @@
 #include "IlluminationMotion.h"
 #include "IlluminationPipeline.h"
 #include "IlluminationSettings.h"
+#include "TraversalTelemetry.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
@@ -105,6 +106,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commands;
 		uint64_t readyValue = 0, allocationBytes = 0;
+		TraversalTelemetry traversals;
 #ifdef TRACY_ENABLE
 		winrt::com_ptr<ID3D12QueryHeap> timestamps;
 		winrt::com_ptr<ID3D12Resource> timestampReadback;

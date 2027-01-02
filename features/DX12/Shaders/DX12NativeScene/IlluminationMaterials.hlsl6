@@ -20,6 +20,9 @@ cbuffer IlluminationInputs : register(b0)
 	uint LightCount;
 	uint CheckerMask;
 	uint QuarterMask;
+	float4 ReceiverMin, ReceiverMax;
+	float4 StaticGlassMin, StaticGlassMax;
+	float4 MovingGlassMin, MovingGlassMax;
 };
 
 cbuffer ReceiverCamera : register(b2)
@@ -86,12 +89,6 @@ float3 ViewRay(uint2 pixel)
 	return normalize(mid.xyz / mid.w - Eye);
 }
 
-bool HitUV(uint3 record, HitInstance instance, HitPart part, out float2 uv)
-{
-	const float2 bary = float2(record.z & kPrimaryBaryMax, record.z >> 16) / kPrimaryBaryMax;
-	return SurfaceUV(false, instance, part, record.y, bary, uv);
-}
-
 #include "PrimaryMaterial.hlsli"
 
 // A static hit without G-buffer attributes can still supply the radiance cache.
@@ -107,10 +104,13 @@ void RememberWithoutSurface(uint2 pixel, uint3 record, float3 position, float di
 	const HitPart part = FindPart(StaticDirectory, instance, StaticCount, record.y);
 	if (!instance.partCount || (part.flags & (kIlluminationGlass | kIlluminationTranslucent)))
 		return;
-	float2 uv, u, v;
-	const bool mapped = HitUV(record, instance, part, uv);
+	uint3 packedUV, indices;
+	const bool mapped = LoadTriangleUV(false, instance, part, record.y, packedUV, indices);
+	const float2 uv = mapped ? InterpolateUV(packedUV, PrimaryBarycentrics(record)) : 0;
 	float footprint = 1;
-	if (mapped && HitUV(x, instance, part, u) && HitUV(y, instance, part, v)) {
+	if (mapped) {
+		const float2 u = InterpolateUV(packedUV, PrimaryBarycentrics(x));
+		const float2 v = InterpolateUV(packedUV, PrimaryBarycentrics(y));
 		const float span = max(length(u - uv), length(v - uv)) * kHitTextureSide;
 		footprint = saturate(span - 1);
 	}
@@ -135,17 +135,30 @@ void RememberWithoutSurface(uint2 pixel, uint3 record, float3 position, float di
 		RememberRadiance(world, clamp(value, 0, 32.0f), normal, record.x, true);
 }
 
-// Build the forward opacity response alongside the material resolve. Layer zero is the
-// user's model. The other layers preserve explicit per-mesh overrides without user tuning.
+// Only layer zero depends on user controls. Cache clears also invalidate the fixed mesh overrides.
 void ResolveOpacity(uint2 p)
 {
+	const uint layers = RadianceCache[RaytracedIllumination::OpacityControl(kOpacityDirtyLayers)];
+	[branch] if (!layers)
+		return;
+	uint4 controls;
+	[unroll] for (uint i = 0; i < kOpacityFields; ++i)
+		controls[i] = RadianceCache[RaytracedIllumination::OpacityControl(kOpacityRequested + i)];
+	// Only the next DX11 capture reads the committed key, after the material dispatch fence.
+	[branch] if (!any(p)) {
+		[unroll] for (uint j = 0; j < kOpacityFields; ++j)
+			RadianceCache[RaytracedIllumination::OpacityControl(kOpacityCommitted + j)] = controls[j];
+		RadianceCache[RaytracedIllumination::OpacityControl(kOpacityReady)] = 1;
+	}
 	const float2 uv = float2(p) / float(kOpacitySide - 1);
 	const uint2 texel = RaytracedIllumination::OpacityTexel(p);
-	const uint model = RadianceCache[uint3(4, kIlluminationCacheSide, 3)];
-	const float reduction = asfloat(RadianceCache[uint3(5, kIlluminationCacheSide, 3)]);
-	const float softness = asfloat(RadianceCache[uint3(6, kIlluminationCacheSide, 3)]);
-	const float strength = asfloat(RadianceCache[uint3(7, kIlluminationCacheSide, 3)]);
+	const uint model = controls.x;
+	const float reduction = asfloat(controls.y);
+	const float softness = asfloat(controls.z);
+	const float strength = asfloat(controls.w);
 	[unroll] for (uint layer = 0; layer < kIlluminationCacheLayers; ++layer) {
+		if (layer >= layers)
+			break;
 		const uint mode = layer ? layer : model;
 		const float a = layer ? uv.x : uv.x * (1 - reduction);
 		const float limit = layer ? 2 : 2 - softness;

@@ -8,7 +8,12 @@ StructuredBuffer<HitLight> Lights : register(t8);
 Texture2D<uint> Clusters : register(t9);
 #include "PhysicalLighting.hlsli"
 
-bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPart part, SurfaceFrame f, out float2 deltaUV, out float3 deltaPosition)
+float2 PrimaryBarycentrics(uint3 record)
+{
+	return float2(record.z & kPrimaryBaryMax, record.z >> 16) / kPrimaryBaryMax;
+}
+
+bool Differential(uint2 p, uint2 axis, uint3 record, uint3 packedUV, SurfaceFrame f, out float2 deltaUV, out float3 deltaPosition)
 {
 	deltaUV = 0;
 	deltaPosition = 0;
@@ -19,10 +24,7 @@ bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPa
 		const uint3 neighbor = PrimaryHit(uint2(q));
 		if (any(neighbor.xy != record.xy))
 			continue;
-		const float2 bary = float2(neighbor.z & kPrimaryBaryMax, neighbor.z >> 16) / kPrimaryBaryMax;
-		float2 uv;
-		if (!SurfaceUV(f.moving, instance, part, neighbor.y, bary, uv))
-			continue;
+		const float2 uv = InterpolateUV(packedUV, PrimaryBarycentrics(neighbor));
 		deltaUV = (uv - f.uv) * signAxis;
 		deltaPosition = (ViewRay(uint2(q)) * abs(asfloat(PrimaryDepth[q])) + f.distanceToEye * f.v) * signAxis;
 		return all(isfinite(deltaPosition)) && all(isfinite(deltaUV));
@@ -30,16 +32,16 @@ bool Differential(uint2 p, uint2 axis, uint3 record, HitInstance instance, HitPa
 	return false;
 }
 
-void BuildFrame(uint2 p, uint3 record, HitInstance instance, HitPart part, inout SurfaceFrame f)
+void BuildFrame(uint2 p, uint3 record, uint3 packedUV, inout SurfaceFrame f)
 {
 	float2 u, v;
 	float3 x, y;
-	const bool horizontal = Differential(p, uint2(1, 0), record, instance, part, f, u, x);
-	const bool vertical = Differential(p, uint2(0, 1), record, instance, part, f, v, y);
+	const bool horizontal = Differential(p, uint2(1, 0), record, packedUV, f, u, x);
+	const bool vertical = Differential(p, uint2(0, 1), record, packedUV, f, v, y);
 	[branch] if (!horizontal || !vertical) {
 		float2 diagonalUV;
 		float3 diagonalPosition;
-		if (horizontal == vertical || !Differential(p, uint2(1, 1), record, instance, part, f, diagonalUV, diagonalPosition))
+		if (horizontal == vertical || !Differential(p, uint2(1, 1), record, packedUV, f, diagonalUV, diagonalPosition))
 			return;
 		if (!horizontal) {
 			u = diagonalUV - v;
@@ -181,12 +183,14 @@ bool PrimaryMaterial(uint2 p, uint3 record, float3 position, float3 rasterNormal
 	f.world = position + CameraAdjust.xyz;
 	f.v = -ViewRay(p);
 	f.distanceToEye = distanceToEye;
-	const float2 bary = float2(record.z & kPrimaryBaryMax, record.z >> 16) / kPrimaryBaryMax;
-	f.mapped = SurfaceUV(moving, instance, part, record.y, bary, f.uv);
+	const float2 bary = PrimaryBarycentrics(record);
+	uint3 packedUV, indices;
+	f.mapped = LoadTriangleUV(moving, instance, part, record.y, packedUV, indices);
+	f.uv = f.mapped ? InterpolateUV(packedUV, bary) : 0;
 	f.span = rcp(float(kHitTextureSide));
 	[branch] if (f.mapped && (part.physicalOffset != kHitNoResource || part.firstLayer != kHitNoResource))
-		BuildFrame(p, record, instance, part, f);
-	if (!ReadPhysicalSurface(f, instance, part, record.y, bary, m)) {
+		BuildFrame(p, record, packedUV, f);
+	if (!ReadPhysicalSurface(f, instance, part, record.y, bary, indices, m)) {
 		if (part.responseTexture != kHitNoResource) {
 			const HitTexture map = Textures[part.responseTexture + (moving ? StaticTextures : 0)];
 			reason = map.mip == kHitMissingTexture ? float3(1, 0, 0) : float3(0.5f, 0, 1);

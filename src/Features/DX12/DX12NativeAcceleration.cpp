@@ -19,6 +19,7 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -401,6 +402,7 @@ namespace DX12Native
 		std::unordered_set<const BottomLevel*> counted;
 		std::unordered_set<const ID3D12Resource*> resident, alphaResident;
 		std::unordered_set<const BottomLevel*> alphaCounted;
+		std::unordered_map<const BottomLevel*, CasterBounds> glassMeshes;
 		std::shared_ptr<VegetationInstances> vegetation;
 		if (target->movingVegetation) {
 			vegetation = std::make_shared<VegetationInstances>();
@@ -422,6 +424,16 @@ namespace DX12Native
 			if (!input->alphaBaked && input->illumination && input->illumination->HasCutout())
 				desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
+			if (desc.InstanceMask & kTranslucentCaster) {
+				const auto* bottom = found->second.get();
+				const auto [it, inserted] = glassMeshes.try_emplace(bottom);
+				if (inserted)
+					for (const auto& p : bottom->shape->positions)
+						it->second.IncludePoint({ p.x, p.y, p.z });
+				// Deformation can move vertices outside the rest-pose box.
+				top->glassBounds.Include(input->illumination->motion ? CasterBounds{} :
+					CasterBounds::Transform(it->second, input->transform));
+			}
 			const size_t first = instances.size();
 			instances.push_back(desc);
 			// Static hit records are indexed by InstanceID so all placements use one material and one BLAS.

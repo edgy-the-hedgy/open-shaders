@@ -56,6 +56,7 @@ void ClosestDistance(RaytracingAccelerationStructure scene, RayDesc ray, uint ma
 {
 	OcclusionPayload result;
 	result.maskOrDistance = mask & kMovingGeometry;
+	CountTraversal((mask & kMovingGeometry) ? kMovingHitLaunch : kStaticHitLaunch);
 	TraceRay(scene, RAY_FLAG_NONE, mask, kDistanceRecord, 0, kDistanceRecord, ray, result);
 	if (asfloat(result.maskOrDistance) > 0)
 		distance = min(distance, asfloat(result.maskOrDistance));
@@ -66,6 +67,7 @@ void Closest(RaytracingAccelerationStructure scene, RayDesc ray, uint mask, bool
 	IlluminationPayload candidate = (IlluminationPayload)0;
 	// This field selects the hit directory until the closest hit writes its row.
 	candidate.instance = mask & kMovingGeometry;
+	CountTraversal(moving ? kMovingHitLaunch : kStaticHitLaunch);
 	TraceRay(scene, RAY_FLAG_NONE, mask, 0, 0, 0, ray, candidate);
 	if (candidate.distance != kIlluminationMiss && candidate.distance < hit.distance) {
 		hit.distance = candidate.distance;
@@ -81,6 +83,9 @@ bool IlluminationOccluder(RaytracingAccelerationStructure scene, RayDesc ray, ui
 {
 	OcclusionPayload hit;
 	hit.maskOrDistance = mask & kMovingGeometry;
+	if (hit.maskOrDistance && !MayTraceCaster(ray))
+		return false;
+	CountTraversal(hit.maskOrDistance ? kMovingShadowLaunch : kStaticShadowLaunch);
 	TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
 		mask, kDistanceRecord, 0, kDistanceRecord, ray, hit);
 	return hit.maskOrDistance != asuint(kIlluminationMiss);

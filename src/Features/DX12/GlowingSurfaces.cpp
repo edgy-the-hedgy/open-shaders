@@ -8,6 +8,8 @@
 #include "Utils/TracyZones.h"
 #include "WindowSky.h"
 
+#include <span>
+
 namespace DX12Native
 {
 	namespace
@@ -68,8 +70,15 @@ namespace DX12Native
 			return points;
 		}
 
-		void SamplePart(const DX12::Shape& shape, size_t first, size_t last, const float3& emission, const TileColor& glow, const TileColor& base,
-			const DX12::IlluminationPart& part, std::vector<GlowSample>& samples, float dimmest = kMinGlowRadiance)
+		struct GlowTarget
+		{
+			float3 emission;
+			std::vector<GlowSample>* samples;
+			float dimmest;
+		};
+
+		void SamplePart(const DX12::Shape& shape, size_t first, size_t last, const TileColor& glow, const TileColor& base,
+			const DX12::IlluminationPart& part, std::span<const GlowTarget> targets)
 		{
 			if (last <= first)
 				return;
@@ -109,15 +118,20 @@ namespace DX12Native
 				for (const auto& b : points) {
 					const float a = 1 - b.x - b.y;
 					const auto at = uv[0] * a + uv[1] * b.x + uv[2] * b.y;
-					auto radiance = emission * glow.At(at, part.hasUV, flags) * base.At(at, part.hasUV, flags);
+					const auto glowColor = glow.At(at, part.hasUV, flags);
+					const auto baseColor = base.At(at, part.hasUV, flags);
+					float3 linear{};
 					if (vertexTint) {
 						const auto rgb = tint[0] * a + tint[1] * b.x + tint[2] * b.y;
-						float3 linear;
 						DirectX::XMStoreFloat3(&linear, DirectX::XMColorSRGBToRGB(DirectX::XMLoadFloat3(&rgb)));
-						radiance *= linear;
 					}
-					if (PeakChannel(radiance) >= dimmest)
-						samples.push_back({ p[0] * a + p[1] * b.x + p[2] * b.y, normal, radiance, doubled * 0.5f * stride / points.size() });
+					for (const auto& target : targets) {
+						auto radiance = target.emission * glowColor * baseColor;
+						if (vertexTint)
+							radiance *= linear;
+						if (PeakChannel(radiance) >= target.dimmest)
+							target.samples->push_back({ p[0] * a + p[1] * b.x + p[2] * b.y, normal, radiance, doubled * 0.5f * stride / points.size() });
+					}
 				}
 			}
 		}
@@ -156,13 +170,14 @@ namespace DX12Native
 			constexpr float kNeutral = 0.18f;
 			const auto& parts = shape.illumination->parts;
 			const size_t triangles = shape.indices.size() / 3;
-			std::vector<GlowSample> samples, ownGlow, panes;
+			std::vector<GlowSample> samples, ownGlow, panes, glass;
 			bool loaded = true, named = false;
 			uint32_t reference = shape.source.formID;
 			for (size_t i = 0; i < parts.size(); ++i) {
 				const auto& part = parts[i];
-				const bool window = still && part.window, listed = still && part.Glows() && IsListedWindow(part.path);
-				if (!window && !part.Glows())
+				const bool glows = part.Glows();
+				const bool window = still && part.window, listed = still && glows && IsListedWindow(part.path);
+				if (!window && !glows)
 					continue;
 				TileColor glow, base;
 				const bool plain = (part.flags & DX12::kIlluminationSelfLit) != 0 ||
@@ -173,14 +188,17 @@ namespace DX12Native
 					continue;
 				}
 				const size_t last = i + 1 < parts.size() ? parts[i + 1].firstTriangle : triangles;
-				const auto sample = [&](const float3& emission, std::vector<GlowSample>& output, float dimmest) {
-					SamplePart(shape, part.firstTriangle, std::min(last, triangles), plain ? emission : emission * part.tint, glow, base, part, output, dimmest);
-				};
-				if (part.Glows())
-					sample(part.emission, window || listed ? ownGlow : samples, kMinGlowRadiance);
+				glass.clear();
+				constexpr size_t kGlowTargets = 2;
+				std::array<GlowTarget, kGlowTargets> targets{};
+				size_t count = 0;
+				const auto emission = [&](const float3& color) { return plain ? color : color * part.tint; };
+				if (glows)
+					targets[count++] = { emission(part.emission), window || listed ? &ownGlow : &samples, kMinGlowRadiance };
+				if (window || listed)
+					targets[count++] = { emission(window ? part.skyGlow : part.emission), &glass, 0.0f };
+				SamplePart(shape, part.firstTriangle, std::min(last, triangles), glow, base, part, std::span(targets).first(count));
 				if (window || listed) {
-					std::vector<GlowSample> glass;
-					sample(window ? part.skyGlow : part.emission, glass, 0.0f);
 					KeepPanes(glass);
 					panes.insert(panes.end(), glass.begin(), glass.end());
 				}

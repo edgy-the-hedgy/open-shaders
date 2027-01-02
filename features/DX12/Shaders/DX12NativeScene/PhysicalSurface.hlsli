@@ -338,11 +338,11 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 	return authored || ((m.flags & kPhysicalMarked) && any(m.emission > 0));
 }
 
-bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uint primitive, float2 bary, out PhysicalSurface m)
+bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uint primitive, float2 bary, uint3 indices, out PhysicalSurface m)
 {
 	f.options = RadianceCache[uint3(3, kIlluminationCacheSide, 3)];
 	float4 high;
-	const float4 low = SurfaceVertex(f.moving, instance, primitive, bary, high);
+	const float4 low = SurfaceVertex(f.moving, instance, primitive, bary, indices, f.mapped, high);
 	if (part.firstLayer == kHitNoResource || !(instance.attributeFlags & kHitHasWeights))
 		return ReadPhysicalLayer(f, part, low, false, m);
 

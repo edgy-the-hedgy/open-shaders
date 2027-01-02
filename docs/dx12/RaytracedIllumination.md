@@ -191,13 +191,34 @@ In interiors, sunlight enters a room only through the windows Interior Sun knows
 
 ## DevBench
 
-The direct pass measures each uncached fixture with 64 parallel probes. Screen visibility shares full-precision depth between nearby pixels and reads the original texture for contacts outside the tile. The forward volume refreshes the same phases and schedules newly exposed cells separately. In Tracy, `DX12.Direct.VolumeLayers` counts dispatched group layers, including padding. `DX12.Direct.VolumeCells` counts cells scheduled for lighting.
+Each uncached fixture gets 64 parallel directions. An enclosing object determines clearance directly, saving the second set of 64 rays. Other fixtures still use both sets with the original sampling offsets. Cached and deferred rows share copy groups of 64 threads.
+
+The primary, direct and indirect passes bound moving receivers, solid casters and glass separately. Static glass has its own bounds. Empty roles skip the query and unreliable bounds leave tracing enabled. Interior sun contacts can resolve solid occlusion while the shader still evaluates window openings and coloured transmission.
+
+The direct pass skips intermediate filter storage for empty sky pixels and publishes neutral visibility at the end. Screen visibility shares full-precision depth between nearby pixels and reads the original texture for contacts outside the tile. The forward volume refreshes the same phases and schedules newly exposed cells separately. In Tracy, `DX12.Direct.VolumeLayers` counts dispatched group layers, including padding. `DX12.Direct.VolumeCells` counts cells scheduled for lighting.
+
+Native diffuse reconstruction shares motion and depth reads for each 8 by 8 group and loads only the four edges around it. Reflection filtering rejects samples with zero weight before loading light. Material gradients reuse triangle data with the original per-pixel barycentrics. The opacity lookup rebuilds after a cache clear, and only its configurable layer changes when opacity controls change.
 
 Native diffuse reconstruction skips tiles with no receivers. A black sample or a skipped checkerboard position still counts as a receiver when it has valid depth. Secondary shading reuses moving triangle data and normal maps while keeping the same texture footprints.
 
 Set `direct.checkerboard` for direct visibility and `directBounce` to 0 for Current path, 1 for Additional bounce or 2 for Hybrid. Use `secondBounce` for GI and `reflectionBounce` for reflections. Each of `directSurvival`, `giSurvival` and `reflectionSurvival` accepts 100, 50 or 25.
 
 Compare the same camera and resolution in Dragonsreach and outdoors. Check moving silhouettes, glass and water while switching densities. In Tracy, compare `DX12.Direct.VisibilityGpuMs` and `DX12.Direct.ReconstructionGpuMs` together. Under `DX12.Illumination`, compare `TraceGpuMs` and `ReconstructionGpuMs` alongside `DirectBounceRays`, `GISecondRays`, `ReflectionSecondRays`, `SecondaryShadowQueries` and `SharedAORays`. Hybrid contributes to secondary shadow queries.
+
+### Traversal counters
+
+Tracy reports the following per submission. On-demand builds collect counters while connected. The primary diagnostic overlay takes priority over primary counters because the two share a UAV slot.
+
+| Tracy prefix | Counters |
+| --- | --- |
+| `DX12.Primary` | `StaticTraces`, `MovingTraces`, `StaticShadowTraces`, `MovingShadowTraces`, `ReceiverBoundsSkips`, `CasterBoundsSkips` |
+| `DX12.Direct` and `DX12.Illumination` | `Traversals`, `Skipped`, `StaticShadowTraces`, `MovingShadowTraces`, `StaticGlassTraces`, `MovingGlassTraces`, `CasterBoundsSkips`, `StaticGlassSkips`, `MovingGlassSkips`, `ZeroTintSkips` |
+| `DX12.Direct` | `FixtureTraces`, `EnclosureSkips`, `ContactSkips` |
+| `DX12.Illumination` | `StaticHitsTraced`, `MovingHitsTraced`, `ReceiverBoundsSkips` |
+
+`Traversals` counts shader calls to `TraceRay` and `TraceRayInline`, including misses. One logical `SecondaryShadowQueries` request may launch several queries for different masks or intervals. `Skipped` sums early decisions at the instrumented gates. A gate can bypass several operations, so this value alone cannot predict frame time.
+
+### Settings and status
 
 The DX12 `illumination` query returns settings. The `reconstruction` command accepts a partial object with the same fields. For example, `{"direct":{"enabled":true,"shadows":false},"giMode":1}` enables the unshadowed comparison and Performance GI. The selectors `direct.mode`, `giMode`, `aoMode` and `reflectionMode` accept 0 for Off, 1 for Performance and 2 for Native reconstruction. The matching filter objects are `direct.filter`, `giNative`, `aoNative` and `reflectionNative`.
 

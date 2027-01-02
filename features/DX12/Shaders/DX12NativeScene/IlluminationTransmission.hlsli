@@ -70,6 +70,11 @@ float3 GlassTransmittance(RaytracingAccelerationStructure scene, bool moving, Ra
 	float3 transmittance = 1;
 	if (ray.TMax <= ray.TMin)
 		return transmittance;
+	if (!NativeRayMayIntersectBounds(ray, moving ? MovingGlassMin : StaticGlassMin, moving ? MovingGlassMax : StaticGlassMax)) {
+		CountTraversal(moving ? kMovingGlassRejected : kStaticGlassRejected);
+		return transmittance;
+	}
+	CountTraversal(moving ? kMovingGlassLaunch : kStaticGlassLaunch);
 	uint2 last = kHitNoResource;
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
 	query.TraceRayInline(scene, RAY_FLAG_NONE, kTranslucentCaster, ray);
@@ -103,9 +108,22 @@ float3 SceneTint(RaytracingAccelerationStructure scene, RaytracingAccelerationSt
 	float3 tint = 1;
 	[branch] if (glass & kDirectStaticGlass)
 		tint = GlassTransmittance(scene, false, ray, sharp);
-	[branch] if ((glass & kDirectMovingGlass) && crossesMoving)
+	[branch] if ((glass & kDirectMovingGlass) && crossesMoving) {
+		if (all(tint == 0)) {
+			CountTraversal(kTintRejected);
+			return 0;
+		}
 		tint *= GlassTransmittance(movingScene, true, ray, sharp);
+	}
 	return tint;
+}
+
+bool MayTraceCaster(RayDesc ray)
+{
+	if (NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
+		return true;
+	CountTraversal(kCasterRejected);
+	return false;
 }
 
 /** @brief Tests caster opacity using the same cutout coverage as the receiver pass. */
@@ -114,6 +132,11 @@ bool CasterOccluded(RaytracingAccelerationStructure scene, RayDesc ray, bool mov
 #if defined(RTI_PIPELINE)
 	return IntersectsNativeScene(scene, ray, moving);
 #else
+	if (moving) {
+		if (!MayTraceCaster(ray))
+			return false;
+	}
+	CountTraversal(moving ? kMovingShadowLaunch : kStaticShadowLaunch);
 	RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
 	query.TraceRayInline(scene, RAY_FLAG_NONE, moving ? kDynamicCaster : kSampledStaticCasters, ray);
 	while (query.Proceed()) {
@@ -123,6 +146,15 @@ bool CasterOccluded(RaytracingAccelerationStructure scene, RayDesc ray, bool mov
 	}
 	return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 #endif
+}
+
+bool MovingSunBlocked(RaytracingAccelerationStructure scene, RayDesc ray, bool contact)
+{
+	[branch] if (contact) {
+		CountTraversal(kContactRejected);
+		return true;
+	}
+	return CasterOccluded(scene, ray, true);
 }
 
 static const float kCarriedLampClearance = 16.0f;
@@ -145,13 +177,18 @@ bool IsOwnFixture(HitInstance instance, uint reference)
 bool SurroundingsOccluded(RaytracingAccelerationStructure scene, RayDesc ray, uint reference)
 {
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+	CountTraversal(kStaticShadowLaunch);
 	query.TraceRayInline(scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const uint index = query.CandidateInstanceID();
 		if (index >= StaticCount)
 			return true;
-		if (!IsOwnFixture(StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance)), reference) &&
-			AcceptCutout(false, index, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+		const HitInstance instance = StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance));
+		if (IsOwnFixture(instance, reference))
+			continue;
+		const uint primitive = query.CandidatePrimitiveIndex();
+		const HitPart part = FindPart(StaticDirectory, instance, StaticCount, primitive);
+		if (AcceptResolvedCutout(false, instance, part, primitive, query.CandidateTriangleBarycentrics()))
 			return true;
 	}
 	return false;
@@ -179,8 +216,7 @@ float3 StaticLampTransmittance(RaytracingAccelerationStructure scene, RayDesc ra
 }
 
 /** @brief Lamp light that moving objects let through. */
-float3 MovingLampTransmittance(RaytracingAccelerationStructure movingScene, RayDesc ray, float packedClearance, uint reference,
-	float4 movingMin, float4 movingMax, uint glass)
+float3 MovingLampTransmittance(RaytracingAccelerationStructure movingScene, RayDesc ray, float packedClearance, uint reference, uint glass)
 {
 	const float reach = ray.TMax;
 	const float clearance = FixtureClearance(packedClearance);
@@ -189,7 +225,7 @@ float3 MovingLampTransmittance(RaytracingAccelerationStructure movingScene, RayD
 	// A carried torch sits inside its own mesh and the hand. A moving object that glows sits inside its own light.
 	const float ownMesh = reference == kHitAnyFixture ? clearance : min(clearance, kCarriedLampClearance);
 	ray.TMax = reach - (packedClearance >= kDirectCarriedLamp ? ownMesh : 0.0f);
-	if (ray.TMax <= ray.TMin || !NativeRayMayIntersectBounds(ray, movingMin, movingMax))
+	if (ray.TMax <= ray.TMin)
 		return 1;
 	if (CasterOccluded(movingScene, ray, true))
 		return 0;
@@ -199,11 +235,11 @@ float3 MovingLampTransmittance(RaytracingAccelerationStructure movingScene, RayD
 
 /** @brief Lamp light that arrives along a ray. */
 float3 LampRayTransmittance(RaytracingAccelerationStructure scene, RaytracingAccelerationStructure movingScene, bool hasMoving,
-	RayDesc ray, float packedClearance, uint reference, float4 movingMin, float4 movingMax, uint glass)
+	RayDesc ray, float packedClearance, uint reference, uint glass)
 {
 	float3 light = StaticLampTransmittance(scene, ray, packedClearance, reference, glass);
 	if (hasMoving && any(light > 0))
-		light *= MovingLampTransmittance(movingScene, ray, packedClearance, reference, movingMin, movingMax, glass);
+		light *= MovingLampTransmittance(movingScene, ray, packedClearance, reference, glass);
 	return light;
 }
 
@@ -220,7 +256,7 @@ RayDesc SunRay(float3 receiver, float3 direction)
 /** @brief Sunlight that arrives through Interior Sun windows, tinted by glass. Gaps in the walls admit it only if no window is needed.
  * A solid moving object on the ray is only reported, so callers can keep its shadow apart. */
 float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAccelerationStructure movingScene, bool hasMoving,
-	float3 receiver, float3 direction, float4 movingMin, float4 movingMax, bool coloured, uint glass, bool sharp, bool needsWindow,
+	float3 receiver, float3 direction, bool coloured, uint glass, bool sharp, bool needsWindow, bool movingContact,
 	out bool moverBlocks, out bool testedMovers)
 {
 	moverBlocks = false;
@@ -228,6 +264,7 @@ float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAcceler
 	const RayDesc ray = SunRay(receiver, direction);
 	float3 pane = 1;
 	float nearest = kNativeRayMaxDistance, opening = 1;
+	CountTraversal(kStaticShadowLaunch);
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
 	query.TraceRayInline(scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
@@ -237,7 +274,7 @@ float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAcceler
 		const HitInstance instance = StaticDirectory.Load<HitInstance>(index * sizeof(HitInstance));
 		const HitPart part = FindPart(StaticDirectory, instance, StaticCount, primitive);
 		if (!instance.partCount || !(part.flags & kIlluminationWindow)) {
-			if (AcceptCutout(false, index, primitive, query.CandidateTriangleBarycentrics()))
+			if (AcceptResolvedCutout(false, instance, part, primitive, query.CandidateTriangleBarycentrics()))
 				return 0;
 			continue;
 		}
@@ -256,13 +293,13 @@ float3 SunTransmittance(RaytracingAccelerationStructure scene, RaytracingAcceler
 	}
 	if (opening <= 0 || (needsWindow && nearest == kNativeRayMaxDistance))
 		return 0;
-	const bool crossesMoving = hasMoving && NativeRayMayIntersectBounds(ray, movingMin, movingMax);
-	moverBlocks = crossesMoving && CasterOccluded(movingScene, ray, true);
+	[branch] if (hasMoving)
+		moverBlocks = MovingSunBlocked(movingScene, ray, movingContact);
 	testedMovers = true;
 	if (!sharp && moverBlocks)
 		return 0;
 	[branch] if (coloured)
-		pane *= SceneTint(scene, movingScene, crossesMoving, ray, glass, sharp);
+		pane *= SceneTint(scene, movingScene, hasMoving, ray, glass, sharp);
 	return pane * opening;
 }
 #endif

@@ -102,4 +102,25 @@ namespace DX12Native
 			return result;
 		}
 	};
+
+	/** @brief Empty roles can be skipped. Unreliable nonempty bounds must always trace. */
+	struct TraversalBounds
+	{
+		CasterBounds box;
+		bool present = false;
+
+		void Include(const CasterBounds& bounds)
+		{
+			present = true;
+			box.Include(bounds);
+		}
+
+		[[nodiscard]] CasterBounds::Packed Pack() const
+		{
+			auto result = box.Pack();
+			if (!present)
+				result.lower[3] = -1.0f;
+			return result;
+		}
+	};
 }

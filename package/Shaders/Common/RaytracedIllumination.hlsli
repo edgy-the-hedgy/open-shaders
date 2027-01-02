@@ -49,8 +49,19 @@ RTI_CONST kWaterTileCount = kWaterTileAxis * kWaterTileAxis;
 #ifdef __cplusplus
 }
 #else
+static const uint kOpacityFields = 4u;
+static const uint kOpacityRequested = 4u;
+static const uint kOpacityCommitted = kOpacityRequested + kOpacityFields;
+static const uint kOpacityReady = kOpacityCommitted + kOpacityFields;
+static const uint kOpacityDirtyLayers = kOpacityReady + 1u;
+
 namespace RaytracedIllumination
 {
+	uint3 OpacityControl(uint column)
+	{
+		return uint3(column, kIlluminationCacheSide, kIlluminationCacheLayers - 1u);
+	}
+
 	uint2 OpacityTexel(uint2 p)
 	{
 		const uint index = p.y * kOpacitySide + p.x;

@@ -98,8 +98,9 @@ namespace DX12Native
 			float giStrength, reflectionStrength, giDistance, reflectionDistance;
 			float maxRoughness;
 			uint32_t lightCount, checkerMask, quarterMask;
+			CasterBounds::Packed receivers, staticGlass, movingGlass;
 		};
-		static_assert(sizeof(TraceConstants) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(offsetof(TraceConstants, receivers) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 		static_assert(offsetof(TraceConstants, checkerMask) == 248);
 		constexpr UINT kGeometryStart = kInputCount + kOutputCount + 1;
 		constexpr UINT kMaterialStart = kGeometryStart + kHitGeometrySlots;
@@ -126,6 +127,7 @@ namespace DX12Native
 			uint32_t guideRetry = 0;
 			uint32_t retryDelay = 0;
 			bool resetHistory = false;
+			bool cacheReady = false;
 			bool requestedGuides = false;
 			bool physical = false;
 			bool requestedMaterials = false;
@@ -410,9 +412,10 @@ namespace DX12Native
 			const auto scope = scene.scope;
 			// Cache entries age out in twelve frames. Streaming one mesh must not invalidate the entire room.
 			current->resetHistory = current->scope != scope || globals::state->ShouldResetHistory();
-			if (current->resetHistory) {
+			if (!current->cacheReady || current->resetHistory) {
 				const UINT zero[4]{};
 				context->ClearUnorderedAccessViewUint(current->cache->uav, zero);
+				current->cacheReady = true;
 				current->scope = scope;
 			}
 			ID3D11ShaderResourceView* sources[]{ inputs.main, inputs.normalGloss, inputs.reflectance, inputs.receiverDepth,
@@ -620,9 +623,14 @@ namespace DX12Native
 			TraceConstants constants{
 				frame.CameraViewProj, frame.CameraViewProjInverse, frame.CameraPosAdjust,
 				{ view.m[0][3], view.m[1][3], view.m[2][3] }, kSecondarySunOff,
-				slot.moving ? slot.moving->bounds.Pack() : CasterBounds::Packed{},
+				slot.moving ? slot.moving->casters.Pack() : CasterBounds::Packed{},
 				targets.width, targets.height, globals::state->frameCount + 1u, globals::game::graphicsState->GetFrameCount()
 			};
+			if (slot.moving) {
+				constants.receivers = slot.moving->receivers.Pack();
+				constants.movingGlass = slot.moving->glass.Pack();
+			}
+			constants.staticGlass = slot.scene->glassBounds.Pack();
 			const auto scene = slot.secondaryScene;
 			list->SetComputeRootSignature(root.get());
 			list->SetComputeRootShaderResourceView(StaticScene, scene);

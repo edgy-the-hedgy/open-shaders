@@ -28,6 +28,7 @@ RWTexture2DArray<float4> Screen : register(u1);
 RWTexture2DArray<float4> Volume : register(u2);
 RWTexture2DArray<uint> PackedWork : register(u3);
 RWStructuredBuffer<HitLight> MeasuredLights : register(u4);
+RWByteAddressBuffer DirectStats : register(u5);
 
 cbuffer DirectInputs : register(b0)
 {
@@ -54,6 +55,9 @@ cbuffer DirectInputs : register(b0)
 	IlluminationReceiver::FilterSettings Filter;
 	uint PublishRaw, WarmVolume, VolumeLayers, ExposedVolume;
 	uint ChangedOccluders, SuppressMovingContacts, HasThinSheets, CanOwnDirect;
+	float4 StaticGlassMin, StaticGlassMax;
+	float4 MovingGlassMin, MovingGlassMax;
+	uint EnableTraversalStats;
 };
 
 cbuffer FilterInputs : register(b1)
@@ -62,6 +66,10 @@ cbuffer FilterInputs : register(b1)
 	uint TraceFlags, TracePlane, TraceFrame;
 };
 
+#define TRAVERSAL_ENABLED EnableTraversalStats
+#define TRAVERSAL_BUFFER DirectStats
+#define TRAVERSAL_BASE 0u
+#include "Common/NativeTraversal.hlsli"
 #include "IlluminationTransmission.hlsli"
 
 static const uint kFilterToScreen = 0xffffffffu;
@@ -514,9 +522,13 @@ LampRay AimAtLamp(HitLight light, float3 origin, ContactReceiver receiver, float
 float3 LampTransmittance(HitLight light, float3 origin, ContactReceiver receiver, float2 xi, float choice, bool useMoving)
 {
 	const LampRay aim = AimAtLamp(light, origin, receiver, xi, choice);
-	if (!aim.lit || ContactMask(receiver, aim.ray.Direction, aim.ray.TMax - FixtureClearance(aim.clearance), false, true))
+	if (!aim.lit)
 		return 0;
-	return LampRayTransmittance(Scene, MovingScene, useMoving, aim.ray, aim.clearance, light.reference, MovingMin, MovingMax, GlassScenes);
+	if (ContactMask(receiver, aim.ray.Direction, aim.ray.TMax - FixtureClearance(aim.clearance), false, true)) {
+		CountTraversal(kContactRejected);
+		return 0;
+	}
+	return LampRayTransmittance(Scene, MovingScene, useMoving, aim.ray, aim.clearance, light.reference, GlassScenes);
 }
 
 /** @brief Share of a lamp's light that would reach a point if moving objects were not in the way. */
@@ -529,14 +541,22 @@ float3 BlockedByMovers(HitLight light, float3 origin, ContactReceiver receiver, 
 	uint contacts = 0;
 	[branch] if (receiver.nearMover) {
 		contacts = ContactMask(receiver, aim.ray.Direction, contactReach, true, true);
-		if (contacts & kStaticContact)
+		if (contacts & kStaticContact) {
+			CountTraversal(kContactRejected);
 			return 0;
+		}
 	}
 	float3 passing = 0;
 	if (!(contacts & kMovingContact))
-		passing = MovingLampTransmittance(MovingScene, aim.ray, aim.clearance, light.reference, MovingMin, MovingMax, GlassScenes);
-	if (all(passing >= 1) || (!receiver.nearMover && ContactMask(receiver, aim.ray.Direction, contactReach, false, true)))
+		passing = MovingLampTransmittance(MovingScene, aim.ray, aim.clearance, light.reference, GlassScenes);
+	else
+		CountTraversal(kContactRejected);
+	if (all(passing >= 1))
 		return 0;
+	if (!receiver.nearMover && ContactMask(receiver, aim.ray.Direction, contactReach, false, true)) {
+		CountTraversal(kContactRejected);
+		return 0;
+	}
 	return StaticLampTransmittance(Scene, aim.ray, aim.clearance, light.reference, GlassScenes) * (1 - passing);
 }
 
@@ -607,23 +627,26 @@ float3 SunVisibility(float3 origin, ContactReceiver receiver, bool useMoving, fl
 		if (Exterior) {
 			const RayDesc ray = SunRay(origin, direction);
 			sun = StaticLampTransmittance(Scene, ray, 0, 0, GlassScenes);
-			[branch] if (useMoving && any(sun > 0) && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax))
+			[branch] if (useMoving && any(sun > 0))
 			{
 				testedMovers = true;
-				moverBlocks = (contacts & kMovingContact) || CasterOccluded(MovingScene, ray, true);
+				moverBlocks = MovingSunBlocked(MovingScene, ray, (contacts & kMovingContact) != 0);
 				if ((GlassScenes & kDirectMovingGlass) && (surface || !moverBlocks))
 					sun *= GlassTransmittance(MovingScene, true, ray, surface);
 			}
 		} else {
-			sun = SunTransmittance(Scene, MovingScene, useMoving, origin, direction, MovingMin, MovingMax, ColouredSun != 0, GlassScenes, surface, WindowSun != 0, moverBlocks, testedMovers);
+			sun = SunTransmittance(Scene, MovingScene, useMoving, origin, direction, ColouredSun != 0, GlassScenes, surface,
+				WindowSun != 0, surface && (contacts & kMovingContact), moverBlocks, testedMovers);
 		}
+	} else {
+		CountTraversal(kContactRejected);
 	}
 	moverBlocks = moverBlocks || (contacts & kMovingContact);
 	// Movers count behind window bars as well, or the bars would show as bright lines in their shadows.
 	[branch] if (surface && useMoving && !testedMovers && !moverBlocks && !any(sun > 0))
 	{
 		const RayDesc ray = SunRay(origin, direction);
-		moverBlocks = NativeRayMayIntersectBounds(ray, MovingMin, MovingMax) && CasterOccluded(MovingScene, ray, true);
+		moverBlocks = CasterOccluded(MovingScene, ray, true);
 	}
 	return sun;
 }
@@ -673,7 +696,7 @@ void StoreBlocked(uint2 pixel, uint layer, float4 blocked)
 	PackedWork[uint3(pixel, layer + kDirectBlockedLayer)] = bits.r | (bits.g << 8) | (bits.b << 16) | (min(bits.a, 255u) << 24);
 }
 
-static const uint kProbeRays = 64u;
+static const uint kProbeRays = kDirectProbeRays;
 // Share of rays that must leave a lamp. A single limit would make a swaying lamp blink.
 static const uint4 kProbeOpenRays = uint4(16, 21, 26, 32);
 static const float kProbeMargin = 0.25f;
@@ -683,6 +706,7 @@ float LastFixtureSurface(HitLight light, RayDesc ray)
 {
 	float last = 0;
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+	CountTraversal(kFixtureLaunch);
 	query.TraceRayInline(Scene, RAY_FLAG_NONE, kSampledStaticCasters, ray);
 	while (query.Proceed()) {
 		const float distance = query.CandidateTriangleRayT();
@@ -714,6 +738,7 @@ ProbeExit FirstSurface(HitLight light, RayDesc ray, inout int inside)
 	result.reference = 0;
 	ray.TMax = kDirectProbeReach;
 	RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+	CountTraversal(kFixtureLaunch);
 	query.TraceRayInline(Scene, RAY_FLAG_NONE, kStaticCasters, ray);
 	while (query.Proceed()) {
 		const uint index = query.CandidateInstanceID();
@@ -781,37 +806,61 @@ float4 FixtureClearances(uint lane, float last, float limit)
 	return float4(ProbeClearances[0], ProbeClearances[1], ProbeClearances[2], ProbeClearances[3]);
 }
 
-/** @brief Each group measures one lamp with one thread per probe direction. */
-[numthreads(kProbeRays, 1, 1)] void MeasureLamps(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) {
-	HitLight light = Lights[id.x];
+float4 ProbeFixture(inout HitLight light, uint lane)
+{
 	const float limit = light.colorClearance.w;
 	float4 clearance = limit;
-	[branch] if (!light.reserved && StaticCount && limit > 0 && limit < kDirectCarriedLamp && light.reference != kHitAnyFixture) {
-		const float radius = light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
+	[branch] if (StaticCount) {
 		const float2 xi = Random::R2Sequence(float(lane), 0);
 		const float z = 1 - 2 * (lane + 0.5f) / kProbeRays;
 		float2 around;
 		sincos(Math::TAU * xi.x, around.y, around.x);
 		const float3 outward = float3(around * sqrt(1 - z * z), z);
 		RayDesc ray;
-		ray.Origin = light.positionRadius.xyz + DirectionThroughDisk(outward, radius, xi.yx) - outward;
+		ray.Origin = light.positionRadius.xyz;
 		ray.Direction = outward;
 		ray.TMin = 0;
 		ray.TMax = limit;
-		float last = LastFixtureSurface(light, ray);
-		ray.Origin = light.positionRadius.xyz;
 		int inside = 0;
 		const ProbeExit probe = FirstSurface(light, ray, inside);
 		const uint enclosure = EnclosingObject(lane, probe.reference, inside);
-		if (enclosure) {
+		float last;
+		[branch] if (enclosure) {
+			CountTraversal(kFixtureRejected);
 			light.reference = enclosure;
 			light.colorClearance.w = kMaxBurial;
 			last = probe.reference == enclosure ? probe.distance : kNoExit;
+		} else {
+			const float radius = light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
+			ray.Origin = light.positionRadius.xyz + DirectionThroughDisk(outward, radius, xi.yx) - outward;
+			last = LastFixtureSurface(light, ray);
 		}
 		clearance = FixtureClearances(lane, last, light.colorClearance.w);
 	}
-	if (lane)
-		return;
+	return clearance;
+}
+
+/** @brief One group per probe job, then one lane per inventory row for copies and deferred lamps. */
+[numthreads(kProbeRays, 1, 1)] void MeasureLamps(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) {
+	const uint probeCount = FilterSource;
+	uint index;
+	HitLight light;
+	float4 clearance;
+	[branch] if (id.x < probeCount) {
+		index = Lights[id.x].clearances0;
+		light = Lights[index];
+		clearance = ProbeFixture(light, lane);
+		if (lane)
+			return;
+	} else {
+		index = (id.x - probeCount) * kProbeRays + lane;
+		if (index >= LightCount)
+			return;
+		light = Lights[index];
+		if (light.clearances1)
+			return;
+		clearance = light.colorClearance.w;
+	}
 	[branch] if (light.reserved && light.reserved != kDeferredFixture) {
 		const HitLight cached = PriorLamps[light.reserved - 1u];
 		light.reference = cached.reference;
@@ -823,7 +872,7 @@ float4 FixtureClearances(uint lane, float last, float limit)
 		light.clearances1 = PackClearances(clearance.zw);
 	}
 	light.reserved = 0;
-	MeasuredLights[id.x] = light;
+	MeasuredLights[index] = light;
 }
 
 uint PartOwner(ByteAddressBuffer directory, uint count, uint index, uint primitive)
@@ -947,10 +996,7 @@ bool ResolveDirectSample(uint2 pixel, int2 local, float3 normal, float signedDis
 			PublishVisibility(id.xy, 1, 1, 0, 0);
 			return;
 		}
-		Work[uint3(id.xy, kDirectScratchLayer)] = 1;
 		Work[uint3(id.xy, GuideCurrent)] = 0;
-		StoreSun(id.xy, kDirectScratchLayer, 1);
-		StoreBlocked(id.xy, kDirectScratchLayer, 0);
 		return;
 	}
 	const float3 relative = ViewDirection(id.xy) * distance;
@@ -1060,15 +1106,16 @@ void AccumulateLight(uint3 id, const int reach, const int spacing, const float r
 {
 	if (any(id.xy >= Size))
 		return;
-	const float4 current = Work[uint3(id.xy, kDirectScratchLayer)];
 	float4 guide = Work[uint3(id.xy, GuideCurrent)];
 	const float confidence = guide.w;
 	const bool single = Filter.historyFrames == 1;
 	const uint target = single ? kDirectSecondScratch : SignalCurrent;
 	if (guide.z == 0) {
-		StoreSignal(id.xy, target, 1, 1, 0);
+		if (confidence > 0)
+			StoreSignal(id.xy, target, 1, 1, 0);
 		return;
 	}
+	const float4 current = Work[uint3(id.xy, kDirectScratchLayer)];
 	const float signedDistance = ReceiverDistance(id.xy);
 	const float distance = abs(signedDistance);
 	float historyLength;
@@ -1152,6 +1199,12 @@ void WriteFiltered(uint2 pixel, float4 value, float3 sun, float4 blocked, bool s
 	if (any(id.xy >= Size))
 		return;
 	const float4 guide = Work[uint3(id.xy, GuideCurrent)];
+	// A true miss clears the guide. Checkerboard fills and depths rounded to zero retain confidence.
+	if (guide.z == 0 && guide.w == 0) {
+		if (FilterTarget == kFilterToScreen)
+			PublishVisibility(id.xy, 1, 1, 0, 0);
+		return;
+	}
 	const bool settled = guide.w >= kFilterSettledHistory;
 	// Settled pixels publish at step four but leave their values for neighbours that need step eight.
 	if (settled && FilterStep > kFilterWidestSettledStep)

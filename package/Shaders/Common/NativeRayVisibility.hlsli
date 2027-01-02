@@ -19,6 +19,8 @@ bool IntersectsNativeScene(RaytracingAccelerationStructure scene, RayDesc ray, b
 
 bool NativeRayMayIntersectBounds(RayDesc ray, float4 lower, float4 upper)
 {
+	if (lower.w < 0.0f)
+		return false;
 	if (lower.w == 0.0f || !all(isfinite(ray.Origin)) || !all(isfinite(ray.Direction)))
 		return true;
 	float nearT = ray.TMin, farT = ray.TMax;

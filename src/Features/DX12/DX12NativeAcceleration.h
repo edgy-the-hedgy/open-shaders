@@ -2,6 +2,7 @@
 
 #include "DX12NativeSceneInputs.h"
 #include "GraphicsBackend.h"
+#include "NativeCasterBounds.h"
 #include "VideoMemoryBudget.h"
 
 #include <array>
@@ -39,6 +40,7 @@ namespace DX12Native
 		uint64_t blasBytes = 0, tlasBytes = 0;
 		uint64_t alphaBlasBytes = 0;
 		uint32_t alphaInstances = 0, alphaUniqueBlas = 0;
+		TraversalBounds glassBounds;
 		uint64_t geometryRevision = 0;
 		uint32_t scope = 0;
 

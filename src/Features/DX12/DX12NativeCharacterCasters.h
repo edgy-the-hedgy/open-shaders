@@ -98,6 +98,20 @@ namespace DX12Native
 		std::vector<CharacterSurface> surfaces;
 		std::vector<std::pair<DX12::CasterSource, std::array<float, 12>>> auditedMovers;
 		CasterBounds bounds;
+		TraversalBounds receivers, casters, glass;
+
+		/** @brief Keep query bounds aligned with the actual TLAS instance mask and placement. */
+		void IncludeInstance(const CasterBounds& placement, uint32_t mask)
+		{
+			bounds.Include(placement);
+			if (mask & kDynamicReceiver)
+				receivers.Include(placement);
+			if (mask & kDynamicCaster)
+				casters.Include(placement);
+			if (mask & kTranslucentCaster)
+				glass.Include(placement);
+		}
+
 		std::shared_ptr<const CharacterCasterFrame> actorSource, playerSource;
 		std::vector<winrt::com_ptr<ID3D12Resource>> rigidResources;
 		winrt::com_ptr<ID3D12Fence> readyFence;
@@ -2044,6 +2058,7 @@ namespace DX12Native
 			next->vertices = uint32_t(snapshot.vertices.size());
 			next->triangles = uint32_t(snapshot.indices.size() / 3);
 			next->bounds = snapshot.Bounds();
+			next->receivers = next->casters = { next->bounds, true };
 			TracyPlot("DX12.Characters.ReusedTopologyParts", int64_t(snapshot.reusedTopology));
 			if (!reuse)
 				next->allocationBytes = required;
@@ -2358,6 +2373,7 @@ namespace DX12Native
 				next->rigidInstances = 0;
 				next->hasCutout = next->hasTranslucent = next->hasThinSheet = false;
 				next->bounds = {};
+				next->receivers = next->casters = next->glass = {};
 				constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 				const auto makeBuffer = [&](uint64_t bytes, D3D12_RESOURCE_STATES state, const wchar_t* name, D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT) {
 					const auto flags = heap == D3D12_HEAP_TYPE_DEFAULT ? uav : D3D12_RESOURCE_FLAG_NONE;
@@ -2400,7 +2416,7 @@ namespace DX12Native
 						next->surfaces.push_back(actor->surfaces.front());
 						next->surfaces.back().bounds = bounds;
 					}
-					next->bounds.Include(bounds);
+					next->IncludeInstance(bounds, instance.InstanceMask);
 					if (captureIllumination)
 						next->allowedAge = std::min(next->allowedAge, actor->allowedAge - (frame - actor->frame));
 				}
@@ -2475,7 +2491,7 @@ namespace DX12Native
 					}
 					if (auditMovers)
 						next->auditedMovers.emplace_back(mesh.source, mover.transform);
-					next->bounds.Include(bounds);
+					next->IncludeInstance(bounds, instance.InstanceMask);
 					++next->rigidInstances;
 				}
 				if (!next->rigidInstances && !combineActors) {

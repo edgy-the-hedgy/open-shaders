@@ -32,6 +32,9 @@ cbuffer IlluminationInputs : register(b0)
 	uint LightCount;
 	uint CheckerMask;
 	uint QuarterMask;
+	float4 ReceiverMin, ReceiverMax;
+	float4 StaticGlassMin, StaticGlassMax;
+	float4 MovingGlassMin, MovingGlassMax;
 };
 
 #include "Common/IlluminationHit.hlsli"
@@ -55,9 +58,23 @@ void CountTrace(uint index, uint amount)
 	}
 }
 
+#define TRAVERSAL_ENABLED (Flags & kHitCounters)
+#define TRAVERSAL_BUFFER TraceStats
+#define TRAVERSAL_BASE kIndirectTraversalBase
+#include "Common/NativeTraversal.hlsli"
 #include "IlluminationShading.hlsli"
 static const uint kCacheLifetime = 12u;
 #include "IlluminationTraceRay.hlsli"
+
+bool MayTraceReceiver(RayDesc ray)
+{
+	if (!(Flags & kHitMoving))
+		return false;
+	if (NativeRayMayIntersectBounds(ray, ReceiverMin, ReceiverMax))
+		return true;
+	CountTraversal(kReceiverRejected);
+	return false;
+}
 
 // The signed primary distance is authoritative even when raster attributes are unavailable.
 float PrimaryDistance(int2 pixel)
@@ -137,7 +154,7 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 	[branch] if (occlusionOnly) {
 		ClosestDistance(Scene, ray, kIlluminationGeometry, hit.distance);
 		ray.TMax = hit.distance;
-		if ((Flags & kHitMoving) && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax)) {
+		if (MayTraceReceiver(ray)) {
 			CountTrace(kMovingQueries, 1);
 			ClosestDistance(MovingScene, ray, kDynamicReceiver, hit.distance);
 		}
@@ -146,7 +163,7 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 	}
 	Closest(Scene, ray, kIlluminationGeometry, false, hit);
 	ray.TMax = hit.distance;
-	if ((Flags & kHitMoving) && NativeRayMayIntersectBounds(ray, MovingMin, MovingMax)) {
+	if (MayTraceReceiver(ray)) {
 		CountTrace(kMovingQueries, 1);
 		Closest(MovingScene, ray, kDynamicReceiver, true, hit);
 	}

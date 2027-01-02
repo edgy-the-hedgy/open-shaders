@@ -46,6 +46,7 @@ namespace DX12Native
 	DIRECT_UINT kDirectScreenSlices = 2u;
 	DIRECT_FLOAT kDirectTintTag = 1.0f;
 	DIRECT_UINT kDeferredFixture = 0xffffffffu;
+	DIRECT_UINT kDirectProbeRays = 64u;
 	DIRECT_FLOAT kDirectProbeReach = 1024.0f;
 
 	DIRECT_UINT kDirectScratchLayer = 0u;

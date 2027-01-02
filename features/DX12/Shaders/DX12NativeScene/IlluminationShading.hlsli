@@ -48,7 +48,7 @@ float3 LimitRadiance(float3 radiance, float limit)
 
 bool Visible(float3 world, float3 direction, float distance)
 {
-	return !NativeEmitterOccludedBounded(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, distance, 0, MovingMin, MovingMax);
+	return !NativeEmitterOccluded(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, distance, 0);
 }
 
 uint GlassScenes()
@@ -66,10 +66,10 @@ float3 SunArrival(float3 world, float3 direction)
 		return Visible(world, direction, kNativeRayMaxDistance);
 	// Outdoor bounces use the same cutout and glass rules as the primary directional light.
 	if (mode == kSecondarySunExterior)
-		return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, SunRay(world, direction), 0, 0, MovingMin, MovingMax, GlassScenes());
+		return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, SunRay(world, direction), 0, 0, GlassScenes());
 	bool moverBlocks, testedMovers;
-	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction, MovingMin, MovingMax,
-		(Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, moverBlocks, testedMovers);
+	const float3 sun = SunTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, world, direction,
+		(Flags & kHitTranslucent) != 0, GlassScenes(), false, (Flags & kHitWindowSun) != 0, false, moverBlocks, testedMovers);
 	return moverBlocks ? 0.0f : sun;
 }
 
@@ -85,7 +85,7 @@ float3 LampArrival(float3 world, float3 direction, float distance, float clearan
 	ray.Direction = direction;
 	ray.TMin = kNativeRayMinDistance;
 	ray.TMax = min(distance, kNativeRayMaxDistance) - kNativeRayMinDistance;
-	return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, ray, clearance, reference, MovingMin, MovingMax, GlassScenes());
+	return LampRayTransmittance(Scene, MovingScene, (Flags & kHitMoving) != 0, ray, clearance, reference, GlassScenes());
 }
 
 float3 VisibilityOrigin(float3 front, SurfaceFrame f, bool sheet, float3 direction)
@@ -171,14 +171,14 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 	HitPart part;
 	float3 normal = 0;
 	float4 movingTangent = 0;
-	uint3 packedUV = 0;
+	uint3 packedUV = 0, indices = 0;
 	if (hit.moving) {
 		instance = MovingDirectory.Load<HitInstance>(address);
 		part = FindPart(MovingDirectory, instance, MovingCount, hit.primitive);
 		if (instance.offset == kHitNoResource)
 			part.hasUV = 0;
 		if (instance.geometry != kHitNoResource) {
-			const uint3 indices = Geometry[NonUniformResourceIndex(instance.geometry + 1)].Load3(12 * hit.primitive);
+			indices = MovingIndices(instance, hit.primitive);
 			float3 p[3];
 			[unroll] for (uint i = 0; i < 3; ++i)
 			{
@@ -228,7 +228,7 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 		const float3 t = mul(tangent.xyz, hit.worldToObject);
 		f.t = SafeDirection(t - dot(t, f.n) * f.n, 0);
 		f.b = cross(f.n, f.t) * tangent.w;
-		physical = ReadPhysicalSurface(f, instance, part, hit.primitive, hit.barycentrics, m);
+		physical = ReadPhysicalSurface(f, instance, part, hit.primitive, hit.barycentrics, indices, m);
 	}
 	if (!physical) {
 		const SurfaceResponse evaluated = EvaluateSurface(part, hit.moving, f.mapped, f.uv, f.footprint, !reflection);

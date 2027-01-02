@@ -70,6 +70,21 @@ void CaptureLighting(uint column)
 		RadianceCache[uint3(column, kIlluminationCacheSide, channel)] = asuint(value[channel]);
 }
 
+void CaptureOpacity()
+{
+	const uint4 controls = uint4(SharedData::extendedTranslucencySettings.MaterialModel,
+		asuint(SharedData::extendedTranslucencySettings.Reduction),
+		asuint(SharedData::extendedTranslucencySettings.Softness),
+		asuint(SharedData::extendedTranslucencySettings.Strength));
+	bool changed = false;
+	[unroll] for (uint i = 0; i < kOpacityFields; ++i) {
+		RadianceCache[RaytracedIllumination::OpacityControl(kOpacityRequested + i)] = controls[i];
+		changed = changed || controls[i] != RadianceCache[RaytracedIllumination::OpacityControl(kOpacityCommitted + i)];
+	}
+	const uint ready = RadianceCache[RaytracedIllumination::OpacityControl(kOpacityReady)];
+	RadianceCache[RaytracedIllumination::OpacityControl(kOpacityDirtyLayers)] = ready ? uint(changed) : kIlluminationCacheLayers;
+}
+
 void RememberRadiance(float3 world, float3 radiance, float3 normal)
 {
 	const uint key = RaytracedIllumination::CacheKey(world);
@@ -182,10 +197,7 @@ float RoomShare(float2 motion, float2 roomMotion, float2 extent)
 		RadianceCache[uint3(0, kIlluminationCacheSide, 3)] = SharedData::lightLimitFixSettings.ReflectionControls;
 		RadianceCache[uint3(1, kIlluminationCacheSide, 3)] = controls.x >> kMaterialViewShift;
 		RadianceCache[uint3(2, kIlluminationCacheSide, 3)] = asuint(DirectLighting::IsActive() ? DirectLighting::MicroShadowStrength() : 0.0f);
-		RadianceCache[uint3(4, kIlluminationCacheSide, 3)] = SharedData::extendedTranslucencySettings.MaterialModel;
-		RadianceCache[uint3(5, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Reduction);
-		RadianceCache[uint3(6, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Softness);
-		RadianceCache[uint3(7, kIlluminationCacheSide, 3)] = asuint(SharedData::extendedTranslucencySettings.Strength);
+		CaptureOpacity();
 		RadianceCache[uint3(3, kIlluminationCacheSide, 3)] =
 			(SharedData::extendedMaterialSettings.EnableParallax ? kMaterialParallax : 0u) |
 			(SharedData::extendedMaterialSettings.EnableComplexMaterial ? kMaterialComplex : 0u) |

@@ -167,8 +167,10 @@ namespace DX12Native
 			uint32_t diagnosticStride, diagnosticLight, staticGeometryMask, guideEnabled;
 			float softness, emitterRadius;
 			float4 dominantLight;
+			CasterBounds::Packed receiverBounds;
+			uint32_t countTraversals;
 		};
-		static_assert(sizeof(Constants) <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+		static_assert(offsetof(Constants, receiverBounds) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 		static_assert(offsetof(Constants, dynamicBoundsMin) == 176 && offsetof(Constants, staticValidationPhase) == 208 &&
 					  offsetof(Constants, shareReceiver) == 212 && offsetof(Constants, diagnosticStride) == 216 &&
 					  offsetof(Constants, staticGeometryMask) == 224 && offsetof(Constants, softness) == 232 &&
@@ -752,7 +754,11 @@ namespace DX12Native
 			requested.d3d12Device->CreateShaderResourceView(nullptr, &nullGuide, guideHandle);
 			guideHandle.ptr += descriptorStep;
 		}
-		replacement->cameraUpload = UploadBuffer(requested.d3d12Device.get(), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+		if (illumination)
+			replacement->traversals.Prepare(requested.d3d12Device.get());
+		constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+		constexpr auto cameraBytes = ((sizeof(Constants) + alignment - 1) / alignment) * alignment;
+		replacement->cameraUpload = UploadBuffer(requested.d3d12Device.get(), cameraBytes,
 			L"DX12NativeScene::LightVisibilityCameraUpload");
 		DX::ThrowIfFailed(requested.d3d12Device->CreateCommandAllocator(
 			requested.commandQueue->GetDesc().Type, IID_PPV_ARGS(replacement->allocator.put())));
@@ -1143,6 +1149,7 @@ namespace DX12Native
 			if (!slot || (pending && slot == pending->slot) || slot->readyValue == UINT64_MAX || slot->readyValue > finished)
 				continue;
 #ifdef TRACY_ENABLE
+			slot->traversals.Collect(true);
 			if (slot->timingPending && slot->timestampReadback && slot->timestampFrequency) {
 				void* mapped = nullptr;
 				const D3D12_RANGE read{ 0, 3 * sizeof(uint64_t) };
@@ -1289,7 +1296,9 @@ namespace DX12Native
 		                         (cluster.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
 		slot->clusterOwner = useClusters ? cluster.owner : nullptr;
 		params.useClusters = useClusters;
-		const auto bounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
+		const auto bounds = slot->characters ?
+		                        (params.controls.illumination ? slot->characters->casters.Pack() : slot->characters->bounds.Pack()) :
+		                        CasterBounds::Packed{};
 		bool useGuides = params.guides && std::ranges::any_of(params.guides->entries, [](const auto& entry) { return bool(entry); });
 		if (useGuides) {
 			try {
@@ -1319,7 +1328,9 @@ namespace DX12Native
 			{ bounds.upper[0], bounds.upper[1], bounds.upper[2], bounds.upper[3] },
 			params.frame, controls.illumination ? flags : 0u,
 			slot->diagnosticStride, slot->diagnosticLight, slot->diagnosticGeometryMask, useGuides ? 1u : 0u,
-			controls.softness, controls.emitterRadius, controls.dominantLight
+			controls.softness, controls.emitterRadius, controls.dominantLight,
+			slot->characters ? slot->characters->receivers.Pack() : CasterBounds::Packed{},
+			slot->traversals.Select(!slot->diagnosticStride) ? 1u : 0u
 		};
 		Util::WriteNativeUpload(slot->cameraUpload.get(), &camera, sizeof(camera));
 
@@ -1357,7 +1368,10 @@ namespace DX12Native
 		diagnosticView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 		diagnosticView.Buffer.NumElements = UINT(kShadowDiagnosticBytes / sizeof(uint32_t));
 		diagnosticView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-		requested.d3d12Device->CreateUnorderedAccessView(slot->diagnosticStride ? slot->diagnosticBuffer.get() : nullptr, nullptr, &diagnosticView, cpu);
+		if (slot->diagnosticStride)
+			requested.d3d12Device->CreateUnorderedAccessView(slot->diagnosticBuffer.get(), nullptr, &diagnosticView, cpu);
+		else
+			slot->traversals.Bind(requested.d3d12Device.get(), cpu);
 		cpu.ptr += SIZE_T(kShadowAuxiliaryUAVs - 1u) * step;
 		slot->guideOwner = useGuides ? guides : nullptr;
 		D3D12_SHADER_RESOURCE_VIEW_DESC guideView{};
@@ -1403,6 +1417,8 @@ namespace DX12Native
 
 #ifdef TRACY_ENABLE
 		params.timed = slot->timestamps && slot->timestampReadback && slot->timestampFrequency;
+		if (!slot->diagnosticStride)
+			slot->traversals.Begin(command);
 		if (params.timed)
 			command->EndQuery(slot->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 #endif
@@ -1454,6 +1470,8 @@ namespace DX12Native
 			command->EndQuery(slot->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
 			command->ResolveQueryData(slot->timestamps.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, slot->timestampReadback.get(), 0);
 		}
+		if (!slot->diagnosticStride)
+			slot->traversals.Finish(command);
 #endif
 		for (UINT i = 0; i < writeCount; ++i)
 			std::swap(writes[i].Transition.StateBefore, writes[i].Transition.StateAfter);
@@ -1497,6 +1515,7 @@ namespace DX12Native
 			params.inputs->resident = true;
 #ifdef TRACY_ENABLE
 		slot->timingPending = params.timed;
+		slot->traversals.Submitted();
 #endif
 		DX::ThrowIfFailed(requested.commandQueue->Signal(params.visibilityFence.get(), params.visibilityValue));
 		slot->readyValue = params.visibilityValue;
