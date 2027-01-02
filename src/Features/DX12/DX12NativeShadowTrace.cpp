@@ -1696,7 +1696,7 @@ namespace DX12Native
 			}
 			const uint32_t source = controls.diagnosticGeometryMask & 0xffu;
 			slot->characters = (source == 0xff || source == 3u || (controls.diagnosticGeometryMask & 0x100u)) &&
-			                           controls.characters && controls.characters->Submitted(scene->scope) ?
+			                           controls.characters && controls.characters->Submitted(frame, scene->scope) ?
 			                       controls.characters :
 			                       nullptr;
 			slot->frame = frame;

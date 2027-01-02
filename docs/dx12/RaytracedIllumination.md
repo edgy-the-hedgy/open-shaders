@@ -225,11 +225,10 @@ In a Tracy build, turn off **Dev → Detailed Tracy counters** or send `{"detail
 | `DX12.Illumination` | `StaticHitsTraced`, `MovingHitsTraced`, `ReceiverBoundsSkips` |
 | `DX12.Direct` | `LampVisibilityReuses`, `RejectedTaps`, `EmptyGroups`, `GlowShapesScanned` |
 | `DX12.Illumination` | `DetailedCounters`, `DiffuseRejectedTaps`, `ReflectionRejectedTaps`, `EmptyDiffuseGroups`, `EmptyReflectionGroups`, `SpreadPositionsSkipped`, `DiffuseHistoryStateSkips`, `GlassBoundsInvalidated`, `GlassMeshesScanned` |
-| `DX12.Characters` | `StandaloneBuilds`, `StandaloneRefits`, `StandaloneDeferred`, `StandaloneLateSubmissions`, `ReusedActorGeometry`, `CombinedBuildsAvoided`, `ActorCaptureDisabled` |
 
 `Traversals` counts shader calls to `TraceRay` and `TraceRayInline`, including misses. One logical `SecondaryShadowQueries` request may launch several queries for different masks or intervals. `Skipped` sums early decisions at the instrumented gates. A gate can bypass several operations, so this value alone cannot predict frame time.
 
-Direct temporal tap rejections include screen edges. Diffuse and reflection blur rejections count in-bounds neighbors other than the center that were discarded before reading their light. Empty groups count 8 by 8 accumulation groups. Mesh scans and character scheduling are CPU events and remain available with detailed shader counters off.
+Direct temporal tap rejections include screen edges. Diffuse and reflection blur rejections count in-bounds neighbors other than the center that were discarded before reading their light. Empty groups count 8 by 8 accumulation groups. Mesh scans and pose age remain available with detailed shader counters off.
 
 ### Settings and status
 
@@ -246,10 +245,6 @@ Camera, shadow, GI, AO and reflection rays include the same admitted solids. Ter
 Baked cutouts retain their triangle silhouettes. Other cutouts use the same material threshold and 32 by 32 alpha tile in every DXR pass. Opaque parts in a mixed actor mesh remain solid while textures load. Eyes are traced as cutouts and receive their own GI, although the game draws them after the deferred pass. In direct light, a cutout that casts shadows blocks lamps and the sun where its texture is solid, and lets them through its holes. Cutouts with missing UVs, unavailable triangle pages or unresolved textures are skipped. Static light guides wait for the alpha lookup to finish and rebuild when static geometry or alpha tiles change. Tracy reports outstanding texture requests in `DX12.Illumination.PendingCutouts`.
 
 Vegetation reuses the mesh BLAS. A separate secondary TLAS is refitted with per-placement transforms sampled from the raster wind and collision inputs. The transform approximates bending between the root and tip. Individual blades and branches may differ from raster animation. Unavailable motion resources fall back to the original scene.
-
-**Defer standalone character TLAS** is enabled by default under **Direct light and shadows**. The combined scene uses the player and NPC geometry directly. A predicted solo actor with both ray roles builds on the skinning list. A late change in placement or admission can still require another submission. Disable the option or send `{"deferActorTLAS":false}` to the `reconstruction` command to restore eager builds without restarting. The RT Shadows mode always builds eagerly.
-
-An unchanged actor can reuse the published geometry across frame slots after a fresh pose and material comparison. Pose age belongs to the publication so previous GPU readers keep immutable data. Disabling both character ray roles stops actor capture and skinning while rigid objects and glowing surfaces continue to update. Enabling either role requests a fresh capture.
 
 When a player pose is still being skinned, the renderer can defer early traversal until the first consumer. It never waits for the worker. A reused player pose follows the current transform of the same visual root, including its traversal bounds. Changing perspective or replacing the root invalidates that placement. A rejected capture can retain a previous pose only within the existing four-frame lifetime. Limb motion can still lag when skinning falls behind.
 

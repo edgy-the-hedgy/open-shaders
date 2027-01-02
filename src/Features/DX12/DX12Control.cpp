@@ -328,8 +328,6 @@ void DX12Control::DrawIlluminationSettings()
 			T("menu.dx12.illumination.character_receivers_tip", "Include the player and NPCs in primary hits, ray-traced AO, GI and reflections. Turning this off keeps the visible models and lets these rays reach the scene behind them."));
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.character_casters", "Character shadow casting"), &direct.characterCasters,
 			T("menu.dx12.illumination.character_casters_tip", "Let the player and NPCs block lamp and sun rays. Turning this off while character hits are on also suppresses contact shadows from moving objects because they share one depth channel."));
-		changed |= Util::CheckboxTip(T("menu.dx12.illumination.character_tlas", "Defer standalone character TLAS"), &values.deferActorTLAS,
-			T("menu.dx12.illumination.character_tlas_tip", "Skip separate character structures when a shared scene is expected. A solo actor can build during skinning. Turn this off to restore eager builds without restarting."));
 		ImGui::BeginDisabled(!direct.enabled);
 		changed |= Util::CheckboxTip(T("menu.dx12.illumination.direct_glow", "Glowing surfaces light the room"), &direct.glowLamps,
 			T("menu.dx12.illumination.direct_glow_tip", "Bright windows, embers, lava and other glowing meshes cast light and soft shadows. A glowing surface is skipped where the game already placed a lamp beside it."));

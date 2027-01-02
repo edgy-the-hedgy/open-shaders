@@ -225,7 +225,6 @@ namespace DX12
 
 		static constexpr uint32_t kLastMaterialView = DX12Native::kViewPrimaryMatch;
 		uint32_t materialView = 0;
-		bool deferActorTLAS = true;
 		bool detailedCounters = true;
 		bool enableGI = true;
 		bool enableReflections = true;
@@ -384,7 +383,7 @@ namespace DX12
 	};
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
-		IlluminationSettings, materialView, deferActorTLAS, detailedCounters, enableGI, enableReflections, waterReflections, offscreenGI, secondBounce, offscreenReflections,
+		IlluminationSettings, materialView, detailedCounters, enableGI, enableReflections, waterReflections, offscreenGI, secondBounce, offscreenReflections,
 		secondaryShadows, reflectionBounce, directBounce, giSurvival, reflectionSurvival, directSurvival, glossyReflectionsOnly, reflectionEdgeGlow,
 		giStrength, reflectionStrength, giDistance, reflectionDistance,
 		maxRoughness, giTrace, reflectionTrace, giMode, aoMode, reflectionMode,
@@ -449,7 +448,6 @@ namespace DX12
 		slider("waterReflectionStrength", values.waterReflectionStrength, values.kRoughness);
 		slider("reflectionGlossiness", values.reflectionGlossiness, values.kRoughness);
 		values.QuantizeWaterStrength();
-		ReadTraceToggle(input, "deferActorTLAS", values.deferActorTLAS);
 		ReadTraceToggle(input, "detailedCounters", values.detailedCounters);
 		ReadTraceToggle(input, "enableGI", values.enableGI);
 		ReadTraceToggle(input, "enableReflections", values.enableReflections);
