@@ -136,7 +136,7 @@ namespace DX12Native
 			UpdateTable(result.get(), values);
 			return result;
 		}
-		static constexpr uint32_t kMaxActors = 24, kMaxParts = 512, kMaxVertices = 524288,
+		static constexpr uint32_t kMaxActors = 24, kMaxSkinnedMovers = 48, kMaxParts = 512, kMaxVertices = 524288,
 								  kMaxIndices = 1572864, kMaxBones = 16384, kMaxPartitions = 64;
 		static constexpr uint32_t kMaxRefits = 16;
 		struct Vertex
@@ -1031,19 +1031,9 @@ namespace DX12Native
 			BindCache next;
 			size_t reused = 0;
 			const auto needsMore = [&] { return input.pendingParts.size() < kMaxParts && stagedBytes < kStagingBytes; };
-			const auto captureActor = [&](RE::Actor* actor, float distanceSquared) {
-				if (actors >= kMaxActors || !needsMore())
-					return;
-				RE::NiPointer<RE::NiAVObject> actorRoot{ ActorVisual(actor, playerOnly) };
-				if (!actorRoot)
-					return;
-				if (captureIllumination && playerOnly)
-					input.playerPose = { reinterpret_cast<uintptr_t>(actorRoot.get()), actorRoot->world };
-				++actors;
-				const auto interval = captureIllumination && !playerOnly ?
-					std::min(DX12::kMaximumCharacterPoseAge, DX12::MoverUpdateInterval(DX12::WorkloadBudget().Stage(), distanceSquared)) : 1u;
-				Util::ForEachGeometryWhile(actorRoot.get(), [&](RE::BSGeometry* geometry) {
-					if (!ActivePath(*geometry, nullptr, captureIllumination))
+			const auto captureParts = [&](RE::NiAVObject* root, RE::FormID owner, uint32_t interval, bool skinnedOnly) {
+				Util::ForEachGeometryWhile(root, [&](RE::BSGeometry* geometry) {
+					if ((skinnedOnly && !geometry->GetGeometryRuntimeData().skinInstance) || !ActivePath(*geometry, nullptr, captureIllumination))
 						return true;
 					ActorPartInput part;
 					uint64_t visible = UINT64_MAX;
@@ -1059,7 +1049,7 @@ namespace DX12Native
 						part.casterOnly = runtime.shaderProperty && !runtime.shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kZBufferWrite);
 					}
 					if (!CapturePart(geometry, part.rigid, false, &part.skin, captureIllumination ? &previous : nullptr,
-							interval > 1u ? actor->GetFormID() : 0u, interval, visible)) {
+							interval > 1u ? owner : 0u, interval, visible)) {
 						++result.rejected;
 						return true;
 					}
@@ -1082,6 +1072,19 @@ namespace DX12Native
 					input.pendingParts.push_back(std::move(part));
 					return needsMore();
 				});
+			};
+			const auto captureActor = [&](RE::Actor* actor, float distanceSquared) {
+				if (actors >= kMaxActors || !needsMore())
+					return;
+				RE::NiPointer<RE::NiAVObject> actorRoot{ ActorVisual(actor, playerOnly) };
+				if (!actorRoot)
+					return;
+				if (captureIllumination && playerOnly)
+					input.playerPose = { reinterpret_cast<uintptr_t>(actorRoot.get()), actorRoot->world };
+				++actors;
+				const auto interval = captureIllumination && !playerOnly ?
+					std::min(DX12::kMaximumCharacterPoseAge, DX12::MoverUpdateInterval(DX12::WorkloadBudget().Stage(), distanceSquared)) : 1u;
+				captureParts(actorRoot.get(), actor->GetFormID(), interval, false);
 			};
 			if (playerOnly) {
 				ZoneScopedN("DX12::Characters::PlayerCapture");
@@ -1107,6 +1110,27 @@ namespace DX12Native
 					captureActor(candidate.actor.get(), candidate.distance);
 				}
 				TracyPlot("DX12.Characters.NPCActorsCaptured", int64_t(actors));
+				struct SkinnedMover
+				{
+					RE::NiPointer<RE::NiAVObject> root;
+					RE::FormID owner = 0;
+					float distance = 0.0f;
+				};
+				std::vector<SkinnedMover> skinned;
+				std::erase_if(skinnedMovers, [&](const RE::ObjectRefHandle& handle) {
+					const auto ref = handle.get();
+					auto* moverRoot = ref ? MoverRoot(*ref, moverScope) : nullptr;
+					if (moverRoot && !moverRoot->GetAppCulled())
+						skinned.push_back({ RE::NiPointer<RE::NiAVObject>(moverRoot), ref->GetFormID(), origin.GetSquaredDistance(ref->GetPosition()) });
+					return !moverRoot;
+				});
+				KeepNearest(skinned, kMaxSkinnedMovers);
+				for (const auto& mover : skinned) {
+					if (!needsMore())
+						break;
+					captureParts(mover.root.get(), mover.owner, DX12::kMaximumCharacterPoseAge, true);
+				}
+				TracyPlot("DX12.Characters.SkinnedMoversCaptured", int64_t(skinned.size()));
 			}
 			if (captureIllumination) {
 				TracyPlot("DX12.Characters.ReusedBindStreams", int64_t(reused));
@@ -1628,8 +1652,12 @@ namespace DX12Native
 				if (moverRoot && !moverRoot->GetAppCulled()) {
 					Util::ForEachGeometryWhile(moverRoot.get(), [&](RE::BSGeometry* geometry) {
 						++shapes;
-						if (geometry && !geometry->GetAppCulled() && ActivePath(*geometry, moverRoot.get(), true))
-							ObserveRigidMover(*geometry, frame, scope, true, nullptr, handle);
+						if (geometry && !geometry->GetAppCulled() && ActivePath(*geometry, moverRoot.get(), true)) {
+							if (!geometry->GetGeometryRuntimeData().skinInstance)
+								ObserveRigidMover(*geometry, frame, scope, true, nullptr, handle);
+							else if (!std::ranges::contains(skinnedMovers, handle))
+								skinnedMovers.push_back(handle);
+						}
 						return more();
 					});
 				}
@@ -1655,6 +1683,7 @@ namespace DX12Native
 				moverReadbacks = {};
 				queuedReadbacks = {};
 				placedCursor = 0;
+				skinnedMovers.clear();
 				moverScope = scope;
 				moverFrame = refreshedMoverFrame = UINT32_MAX;
 			}
@@ -2464,6 +2493,7 @@ namespace DX12Native
 		std::shared_ptr<CharacterCasterFrame> combined;
 		uint32_t moverScope = 0, newMoverMeshes = 0;
 		size_t placedCursor = 0;
+		std::vector<RE::ObjectRefHandle> skinnedMovers;
 		MoverReadbacks moverReadbacks, queuedReadbacks;
 		std::array<float, 3> moverPlayerPosition{};
 		bool moverPlayerValid = false;
