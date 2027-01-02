@@ -2062,6 +2062,10 @@ TEST_CASE("Illumination alpha tiles preserve the four cutoff bytes per word", "[
 	CHECK(tile.AlphaWord(0) == 0xff807f00u);
 	CHECK(tile.AlphaWord(1) == 0x000000f0u);
 	CHECK(tile.AlphaWord(tile.pixels.size() / sizeof(uint32_t) - 1) == 0x12000000u);
+	tile.detail.assign(size_t(tile.kSide) * tile.kSide * 4, 0x55ffffffu);
+	tile.detail.back() = 0xaa000000u;
+	CHECK(tile.AlphaWord(0) == 0x55555555u);
+	CHECK(tile.AlphaWord(tile.detail.size() / sizeof(uint32_t) - 1) == 0xaa555555u);
 }
 
 TEST_CASE("Native geometry source and ray purpose masks are disjoint", "[dx12][runtime-task]")

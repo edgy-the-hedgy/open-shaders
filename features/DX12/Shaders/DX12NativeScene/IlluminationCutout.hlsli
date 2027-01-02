@@ -75,24 +75,26 @@ float2 AddressHitUV(float2 uv, uint flags, uint side)
 	return result;
 }
 
-float CutoutTexel(ByteAddressBuffer tiles, uint offset, uint2 coord)
+float CutoutTexel(ByteAddressBuffer tiles, uint offset, uint side, uint2 coord)
 {
-	const uint2 p = coord & (kHitTextureSide - 1);
-	const uint index = p.y * kHitTextureSide + p.x;
+	const uint2 p = coord & (side - 1);
+	const uint index = p.y * side + p.x;
 	const uint word = tiles.Load(offset + (index & ~3u));
 	return float((word >> (8u * (index & 3u))) & 255u);
 }
 
 bool CutoutSample(ByteAddressBuffer tiles, HitPart part, float2 uv)
 {
-	const uint offset = tiles.Load(4 * part.textureIndex);
-	if (offset == kHitNoResource)
+	const uint mask = tiles.Load(4 * part.textureIndex);
+	if (mask == kHitNoResource)
 		return false;
-	const float2 xy = AddressHitUV(uv, part.addressFlags, kHitTextureSide) * kHitTextureSide - 0.5f;
+	const uint side = tiles.Load(mask);
+	const uint offset = mask + 4;
+	const float2 xy = AddressHitUV(uv, part.addressFlags, side) * side - 0.5f;
 	const float2 w = frac(xy);
 	const uint2 p = uint2(int2(floor(xy)));
-	const float alpha = lerp(lerp(CutoutTexel(tiles, offset, p), CutoutTexel(tiles, offset, p + uint2(1, 0)), w.x),
-		lerp(CutoutTexel(tiles, offset, p + uint2(0, 1)), CutoutTexel(tiles, offset, p + 1), w.x), w.y);
+	const float alpha = lerp(lerp(CutoutTexel(tiles, offset, side, p), CutoutTexel(tiles, offset, side, p + uint2(1, 0)), w.x),
+		lerp(CutoutTexel(tiles, offset, side, p + uint2(0, 1)), CutoutTexel(tiles, offset, side, p + 1), w.x), w.y);
 	return alpha >= part.alphaCutoff;
 }
 

@@ -20,7 +20,10 @@ namespace DX12Native
 	{
 		constexpr size_t kTileBytes = sizeof(DX12::IlluminationTexture::pixels);
 		constexpr uint32_t kMaxTiles = 8192, kMaxPaneTiles = 1024;
-		constexpr size_t kAlphaWords = kHitTextureSide * kHitTextureSide / sizeof(uint32_t);
+		constexpr uint32_t kSharpCutoutSide = 512;
+		constexpr size_t kSharpCutoutsPerFrame = 2;
+		constexpr size_t AlphaWords(uint32_t side) { return size_t(side) * side / sizeof(uint32_t); }
+		constexpr size_t kMaxAlphaWords = kMaxTiles * (1 + AlphaWords(kHitTextureSide));
 		constexpr size_t kMaxRequestsPerFrame = 128;
 		constexpr size_t kUploadBytesPerFrame = kTileBytes * kMaxRequestsPerFrame;
 		constexpr size_t kAlphaPages = 3;
@@ -95,6 +98,7 @@ namespace DX12Native
 	{
 		Table next;
 		next.pages = std::move(pages);
+		next.sharp = sharp;
 		for (const auto& page : next.pages)
 			page->uploaded = 0;
 		for (uint32_t i = 0; i < paths.size(); ++i) {
@@ -115,8 +119,10 @@ namespace DX12Native
 				const auto first = words.begin() + found->second;
 				const auto offset = uint32_t(next.words.size());
 				next.words[i] = uint32_t(offset * sizeof(uint32_t));
-				next.words.insert(next.words.end(), first, first + kAlphaWords);
+				next.words.insert(next.words.end(), first, first + 1 + AlphaWords(*first));
 				next.offsets.emplace(path, offset);
+				if (sharp && *first == kHitTextureSide)
+					next.sharpening.push_back(i);
 			} else {
 				next.offsets.emplace(path, kHitNoResource);
 			}
@@ -124,9 +130,24 @@ namespace DX12Native
 		*this = std::move(next);
 	}
 
+	bool CutoutCache::Table::Append(const DX12::IlluminationTexture& texture, const std::string& path, uint32_t id, size_t pathCount)
+	{
+		const auto count = AlphaWords(texture.side);
+		if (words.size() - pathCount + 1 + count > kMaxAlphaWords)
+			return false;
+		const auto offset = words.size();
+		words.reserve(offset + 1 + count);
+		words.push_back(texture.side);
+		for (size_t i = 0; i < count; ++i)
+			words.push_back(texture.AlphaWord(i));
+		words[id] = uint32_t(offset * sizeof(uint32_t));
+		offsets.insert_or_assign(path, uint32_t(offset));
+		return true;
+	}
+
 	void CutoutCache::Table::Update(ID3D12Device* device, DX12::IlluminationTextures& textures, const std::vector<std::string>& paths)
 	{
-		if (words.empty() || (pending.empty() && buffer))
+		if (words.empty() || (pending.empty() && sharpening.empty() && buffer))
 			return;
 		const auto before = words.size();
 		const auto attempts = std::min(pending.size(), kMaxRequestsPerFrame);
@@ -142,14 +163,17 @@ namespace DX12Native
 				offsets.emplace(paths[id], kHitNoResource);
 				continue;
 			}
-			if ((words.size() - paths.size()) / kAlphaWords >= kMaxTiles)
-				continue;
-			const auto offset = words.size();
-			words.resize(offset + kAlphaWords);
-			words[id] = uint32_t(offset * sizeof(uint32_t));
-			offsets.emplace(paths[id], uint32_t(offset));
-			for (size_t j = 0; j < kAlphaWords; ++j)
-				words[offset + j] = texture->AlphaWord(j);
+			if (Append(*texture, paths[id], id, paths.size()) && sharp)
+				sharpening.push_back(id);
+		}
+		for (size_t i = std::min(sharpening.size(), kSharpCutoutsPerFrame); i; --i) {
+			const auto id = sharpening.front();
+			sharpening.pop_front();
+			const auto texture = textures.Request(paths[id], kSharpCutoutSide);
+			if (!texture)
+				sharpening.push_back(id);
+			else if (texture->valid && !texture->detail.empty())
+				Append(*texture, paths[id], id, paths.size());
 		}
 		if (before == words.size() && buffer)
 			return;

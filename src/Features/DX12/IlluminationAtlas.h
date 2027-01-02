@@ -50,15 +50,19 @@ namespace DX12Native
 			};
 			std::deque<std::shared_ptr<Page>> pages;
 			std::shared_ptr<Page> current;
-			std::deque<uint32_t> pending;
+			/** @brief Moving cutouts have no baked triangles, so they stream a sharper mask after the first tile. */
+			bool sharp = false;
+			std::deque<uint32_t> pending, sharpening;
+			/** @brief One offset per path, then each mask as its side followed by packed alpha. */
 			std::vector<uint32_t> words;
 			std::unordered_map<std::string, uint32_t> offsets;
 			winrt::com_ptr<ID3D12Resource> buffer;
 
 			void Reset(const std::vector<std::string>& paths);
+			bool Append(const DX12::IlluminationTexture& texture, const std::string& path, uint32_t id, size_t pathCount);
 			void Update(ID3D12Device* device, DX12::IlluminationTextures& textures, const std::vector<std::string>& paths);
 		};
-		Table stationary, moving;
+		Table stationary, moving{ .sharp = true };
 		std::vector<std::string> paths;
 		std::shared_ptr<const CutoutSet> published;
 	};
