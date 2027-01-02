@@ -114,7 +114,8 @@ float HistoryWindow(IlluminationReceiver::FilterSettings settings, bool moving, 
 // At 0.5 each fresh sample carries the same weight as one accumulated sample.
 float SampleWeight(IlluminationReceiver::FilterSettings settings, float age)
 {
-	static const float kMinimumFresh = 0.01f;
+	// The blurs feed the history, so with less new light their small gains add up and the surface starts to glow.
+	static const float kMinimumFresh = 0.03f;
 	const float prior = min(age, max(1.0f, float(settings.historyFrames) - 1));
 	const float fresh = 1 - settings.historyWeight;
 	return prior > 0 ? max(kMinimumFresh, fresh / max(EPSILON_DIVISION, fresh + prior * settings.historyWeight)) : 1;
@@ -789,6 +790,7 @@ namespace DiffuseBlur
 	const float flatten = 1 - max(abs(dot(normal, normalize(ray))), kLeastFacing);
 	float2 total = state.xy;
 	float4 sum = centre * total.xxxy;
+	float brightest = dot(centre.rgb, kLuminance);
 	float2 ages = state.xy * total;
 	float2 inverseHit = state.zw * total;
 	float4 flow = 0;
@@ -825,7 +827,10 @@ namespace DiffuseBlur
 				continue;
 			const float4 otherState = DiffuseState(DiffuseBlur::State[q]);
 			const float2 trust = w * otherState.xy;
-			sum += DiffuseBlur::Input[q] * trust.xxxy * float2(turned, 1).xxxy;
+			const float4 light = DiffuseBlur::Input[q];
+			if (trust.x > 0)
+				brightest = max(brightest, dot(light.rgb, kLuminance));
+			sum += light * trust.xxxy * float2(turned, 1).xxxy;
 			ages += otherState.xy * trust;
 			inverseHit += otherState.zw * trust;
 			total += trust;
@@ -841,7 +846,10 @@ namespace DiffuseBlur
 	}
 	const float2 known = float2(total > 0);
 	const float2 scale = known / max(total, EPSILON_DIVISION);
-	const float3 rgb = !taps.x ? centre.rgb : (known.x > 0 ? sum.rgb * scale.x * kRoundingGain : float3(-1, 0, 0));
+	// Turning light towards this normal may only restore relief. A gain would grow every frame.
+	const float3 average = sum.rgb * scale.x;
+	const float limited = min(1, brightest / max(dot(average, kLuminance), EPSILON_DIVISION));
+	const float3 rgb = !taps.x ? centre.rgb : (known.x > 0 ? average * limited * kRoundingGain : float3(-1, 0, 0));
 	const float occlusion = !taps.y ? centre.a : (known.y > 0 ? sum.a * scale.y * kRoundingGain : -1);
 	const float2 limits = max(1.0f, min(float2(GI.historyFrames, AO.historyFrames), kAdoptedAge));
 	const float2 nextAge = max(state.xy, min(ages * scale, limits));
