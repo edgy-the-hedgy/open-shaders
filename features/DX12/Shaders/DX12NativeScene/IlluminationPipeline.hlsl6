@@ -41,7 +41,6 @@ static const uint kMissingSurfaceCount = 0u, kGICount = 1u, kAOCount = 2u, kShar
 static const uint kReflectionCount = 4u, kWaterCount = 5u, kScreenCount = 6u, kCacheCount = 7u;
 static const uint kShadeCount = 8u, kLightCandidates = 9u, kMovingQueries = 10u, kOpaqueCount = 11u;
 static const uint kCacheFallback = 12u, kShadowQueries = 13u;
-static const uint kCacheSkipped = 14u, kCacheDeferred = 15u;
 
 void CountTrace(uint index, uint amount)
 {
@@ -64,8 +63,9 @@ float PrimaryDistance(int2 pixel)
 	return RaytracedIllumination::PrimaryDistance(PrimaryDepth.Load(int3(pixel, 0)));
 }
 
-float4 ScreenRadiance(float3 world, float3 incident, BounceHit hit)
+float4 ScreenRadiance(float3 world, float3 incident, BounceHit hit, out BouncePath next)
 {
+	next = (BouncePath)0;
 	const float3 position = world - CameraAdjust.xyz;
 	const float4 clip = mul(ViewProjection, float4(position, 1));
 	if (clip.w > EPSILON_PROJECTION_DIVISION) {
@@ -87,32 +87,37 @@ float4 ScreenRadiance(float3 world, float3 incident, BounceHit hit)
 			static const float kPlaneTolerance = 0.5f;
 			static const float kFootprint = 4.0f;
 			if (radial > 0 && dot(incident, normal) < 0 && abs(dot(delta, normal)) <= kPlaneTolerance &&
-				dot(delta, delta) <= kFootprint * kFootprint)
+				dot(delta, delta) <= kFootprint * kFootprint) {
+				[branch] if (Flags & kHitRecordDistances) {
+					next.world = world;
+					next.normal = normal;
+					if (RaytracedIllumination::HasOpaqueResponse(Receivers[uint3(pixel, RaytracedIllumination::kWater)]))
+						next.albedo = saturate(Receivers[uint3(pixel, RaytracedIllumination::kWaterMotionDepth)].rgb);
+				}
 				return float4(sampleValue.rgb, 1);
+			}
 		}
 	}
 	return 0;
 }
 
-float4 CachedRadiance(float3 world, float3 incident, uint instance, bool approximate, out bool stable)
+float4 CachedRadiance(float3 world, float3 incident, uint instance, bool approximate)
 {
-	stable = false;
 	const uint key = SurfaceCacheKey(world, instance) ^ (approximate ? kApproximateSurface : 0u);
 	const uint2 pixel = RaytracedIllumination::CachePixel(key);
 	const uint last = RadianceCache[uint3(pixel, 0)];
 	if (last && Stamp - last <= kCacheLifetime && RadianceCache[uint3(pixel, 1)] == key) {
 		const uint rg = RadianceCache[uint3(pixel, 2)];
 		const uint b = RadianceCache[uint3(pixel, 3)];
-		static const uint kRecentFrames = 2u;
-		stable = Stamp - last <= kRecentFrames && (b & RaytracedIllumination::kStableRadiance) != 0;
 		if (dot(incident, RaytracedIllumination::CacheNormal(b)) < 0)
 			return float4(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b), 1);
 	}
 	return 0;
 }
 
-float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflection, bool occlusionOnly, bool water, float lampChoice, out float distanceToHit)
+float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflection, bool occlusionOnly, bool water, float lampChoice, out float distanceToHit, out BouncePath next)
 {
+	next = (BouncePath)0;
 	// Analytical water has no self triangle. A shadow-sized normal offset skips contact geometry.
 	static const float kWaterRayMinDistance = 0.01f;
 	RayDesc ray;
@@ -144,41 +149,22 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 		return 0;
 	const float3 world = ray.Origin + direction * hit.distance;
 	const bool shade = (Flags & (reflection ? kHitOffscreenReflection : kHitOffscreenGI)) != 0;
-	// The screen and the cache hold the glow as well, which a lamp already stands for.
-	const bool reusable = reflection || !shade || !GlowsAsLamp(hit);
-	const bool cacheable = reusable && !hit.moving;
 	float4 lit = 0;
-	[branch] if (reusable)
-		lit = ScreenRadiance(world, direction, hit);
-	CountTrace(kScreenCount, uint(lit.a > 0));
-	float4 cached = 0;
-	const bool deferred = cacheable && reflection && shade && (Flags & kHitTracedLamps);
-	[branch] if (lit.a <= 0 && cacheable && !deferred) {
-		bool stable;
-		cached = CachedRadiance(world, direction, hit.instance, false, stable);
-		// Near lamps, unstable samples can flicker. Only coherent diffuse cells may replace hit shading.
-		if (!shade || !(Flags & kHitTracedLamps) || (stable && !reflection))
-			lit = cached;
-		CountTrace(kCacheCount, uint(lit.a > 0));
-	}
-	[branch] if (lit.a <= 0 && shade) {
+	[branch] if (shade) {
 		CountTrace(kShadeCount, 1);
-		lit = ShadeHit(hit, world, direction, reflection, lampChoice);
-		[branch] if (deferred) {
-			CountTrace(kCacheDeferred, 1);
-			CountTrace(kCacheSkipped, uint(lit.a > 0));
-			[branch] if (lit.a <= 0) {
-				bool stable;
-				cached = CachedRadiance(world, direction, hit.instance, false, stable);
+		lit = ShadeHit(hit, world, direction, reflection, lampChoice, next);
+	}
+	// The screen and the cache hold the glow as well, which a lamp already stands for.
+	[branch] if (lit.a <= 0 && (reflection || !shade || !GlowsAsLamp(hit))) {
+		lit = ScreenRadiance(world, direction, hit, next);
+		CountTrace(kScreenCount, uint(lit.a > 0));
+		[branch] if (lit.a <= 0 && !hit.moving) {
+			lit = CachedRadiance(world, direction, hit.instance, false);
+			CountTrace(kCacheCount, uint(lit.a > 0));
+			[branch] if (lit.a <= 0 && shade && HasNativeMaterials) {
+				lit = CachedRadiance(world, direction, hit.instance, true);
+				CountTrace(kCacheFallback, uint(lit.a > 0));
 			}
-		}
-		if (lit.a <= 0) {
-			lit = cached;
-			[branch] if (lit.a <= 0 && cacheable && HasNativeMaterials) {
-				bool unused;
-				lit = CachedRadiance(world, direction, hit.instance, true, unused);
-			}
-			CountTrace(kCacheFallback, uint(lit.a > 0));
 		}
 	}
 	return lit;
@@ -260,8 +246,13 @@ uint Skipped(uint2 pixel, uint signal, uint lane)
 			specular.a = water ? RaytracedIllumination::kWaterHole : -1;
 
 		// Keep a single copy of the hit shader and its nested visibility traces in raygen.
-		[loop] for (uint lane = 0; lane < 2; ++lane) {
-			const bool reflection = lane != 0;
+		static const uint kSecondLane = 1u, kMirrorLane = 2u, kLanes = 3u;
+		// One ray stands for a whole hemisphere, so a rare very bright hit would flicker through the filters.
+		static const float kMaxTracedLampBounce = 8.0f;
+		BouncePath path = (BouncePath)0;
+		[loop] for (uint lane = 0; lane < kLanes; ++lane) {
+			const bool reflection = lane == kMirrorLane;
+			const bool second = lane == kSecondLane;
 			float3 origin = position, offset = normal, bounce;
 			float lampChoice;
 			if (reflection) {
@@ -282,6 +273,16 @@ uint Skipped(uint2 pixel, uint signal, uint lane)
 				lampChoice = xi.z;
 				CountTrace(kReflectionCount, uint(!water));
 				CountTrace(kWaterCount, uint(water));
+			} else if (second) {
+				if (!(SunMode & kSecondaryBounce) || !any(path.albedo > 0))
+					continue;
+				// A step of the first ray's sequence would tie both directions together and bias the result.
+				uint random = Random::murmur3(uint3(pixel, Stamp));
+				const float u = Random::f1(random), v = Random::f1(random);
+				origin = path.world - CameraAdjust.xyz;
+				offset = path.normal;
+				bounce = DiffuseDirection(offset, float2(u, v));
+				lampChoice = Random::f1(random);
 			} else {
 				if (!opaque || !(trace & (kHitGI | kHitAO)))
 					continue;
@@ -297,7 +298,8 @@ uint Skipped(uint2 pixel, uint signal, uint lane)
 				CountTrace(kSharedAOCount, uint((trace & (kHitGI | kHitAO)) == (kHitGI | kHitAO)));
 			}
 			float hit;
-			const float4 value = TraceBounce(origin, offset, bounce, reflection, !reflection && !(trace & kHitGI), reflection && water, lampChoice, hit);
+			BouncePath next;
+			const float4 value = TraceBounce(origin, offset, bounce, reflection, !reflection && !(trace & kHitGI), reflection && water, lampChoice, hit, next);
 			if (reflection) {
 				specular = value;
 				distances.y = hit;
@@ -305,9 +307,10 @@ uint Skipped(uint2 pixel, uint signal, uint lane)
 					specular.a = specular.a > 0 ? RaytracedIllumination::kWaterHit : RaytracedIllumination::kWaterMiss;
 				else
 					specular.rgb *= ReflectionStrength;
+			} else if (second) {
+				diffuse.rgb += path.albedo * LimitRadiance(value.rgb, kMaxTracedLampBounce) * GiStrength * GiStrength;
 			} else {
-				// One ray stands for a whole hemisphere, so a rare very bright hit would flicker through the filters.
-				static const float kMaxTracedLampBounce = 8.0f;
+				path = next;
 				diffuse.rgb = value.rgb;
 				if (Flags & kHitTracedLamps)
 					diffuse.rgb = LimitRadiance(diffuse.rgb, kMaxTracedLampBounce);

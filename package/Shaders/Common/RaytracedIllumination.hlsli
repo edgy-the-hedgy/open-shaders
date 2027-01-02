@@ -81,7 +81,6 @@ bool HasOpaqueResponse(float4 plane)
 	static const float kMaxDistance = 60000.0f;
 	static const float kCacheCell = 1.0f;
 	static const uint kNormalMask = 31u;
-	static const uint kStableRadiance = 1u << 31u;
 	static const float kMissingSurface = -3.0f;
 
 	// ReceiverDepth stores signed radial distance, with negative values for movers.

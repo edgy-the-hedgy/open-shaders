@@ -87,9 +87,9 @@ The shared camera pass traces at the internal render resolution before upscaling
 | Signal | Default settings | Quarter trace | Checkerboard |
 | --- | --- | --- | --- |
 | Direct light and shadows | On, dominant light and stochastic sampling enabled, one lamp ray per pixel | Full resolution | Off |
-| Diffuse GI | On, strength 1.50, distance 8192, offscreen GI on | On | Off |
+| Diffuse GI | On, strength 1.50, distance 8192, ray-lit GI hits on | On | Off |
 | Ray-traced AO | Radius 64, strength 1.00 | On | On |
-| Reflections | On, strength 1.50, distance 8192, maximum roughness 0.50, offscreen reflections on | Off | On |
+| Reflections | On, strength 1.50, distance 8192, maximum roughness 0.50, ray-lit reflection hits on | Off | On |
 
 Secondary hits trace shadows by default. Distances and radii use game units.
 
@@ -151,7 +151,7 @@ With shadows enabled, disabling direct lighting or encountering a direct pass fa
 
 The pass samples lamps in proportion to their unshadowed contribution and stores the share of lamp light (RGB) and sunlight (A) that arrives. Materials evaluate their own BRDF and multiply by it. Fog, particles, water, grass and the first-person view read the same ratio from three camera-centered 96³ grids with 8, 24 and 80 unit cells. Shadows on them are therefore coarser away from the camera.
 
-The screen filter keeps moving occluders separate from static visibility. Moving receivers use up to six samples and the blocked component uses up to eight. The screen denoiser controls do not disable the separate volume update used by forward materials. **Trace dominant light** includes the sun. **Stochastic emitter sampling** samples across lamp and sun disks. **Trace shadows at secondary hits** controls additional visibility tests for offscreen GI and reflections while **Cast shadows** is on.
+The screen filter keeps moving occluders separate from static visibility. Moving receivers use up to six samples and the blocked component uses up to eight. The screen denoiser controls do not disable the separate volume update used by forward materials. **Trace dominant light** includes the sun. **Stochastic emitter sampling** samples across lamp and sun disks. **Trace shadows at secondary hits** controls additional visibility tests at the surfaces that GI and reflection rays hit while **Cast shadows** is on.
 
 | Control                                   | Default | Notes                                                                                            |
 | ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
@@ -183,7 +183,7 @@ The `status` query reports `directLighting.replacesShadowMaps`, `directLighting.
 
 ## Scene coverage and limits
 
-When a reflected object has a geometry hit but no triangle shading data, the renderer uses its average material, emission and ambient lighting. Current-frame reuse checks the distance and plane of the visible surface. Only static receivers populate the persistent cache. Entries expire after 12 frames and require a matching one-unit cell and a compatible normal. Changes to static geometry or its alpha coverage invalidate the cache. Reconstruction history survives them and rejects mismatched depth and normals per pixel. Offscreen GI samples coarse tiles and fades to averages with distance. Reflections can mix resident detail with the coarse tile. Both paths use the same authored material and emission data. Fine details can disappear. Unsupported or unloaded geometry cannot contribute.
+When a reflected object has a geometry hit but no triangle shading data, the renderer uses its average material, emission and ambient lighting. GI and reflection hits are lit from their own material, lamps and sun. Light from the screen or the cache stands in when a hit cannot be lit, or when **Light GI hits with rays** or **Light reflection hits with rays** is off. Current-frame reuse checks the distance and plane of the visible surface. Only static receivers populate the persistent cache. Entries expire after 12 frames and require a matching one-unit cell and a compatible normal. Changes to static geometry or its alpha coverage invalidate the cache. Reconstruction history survives them and rejects mismatched depth and normals per pixel. GI hits sample coarse tiles and fade to averages with distance. Reflections can mix resident detail with the coarse tile. Both paths use the same authored material and emission data. Fine details can disappear. Unsupported or unloaded geometry cannot contribute.
 
 Camera, shadow, GI, AO and reflection rays include the same admitted solids. Terrain, streamed object and tree LOD, grass, actors and movable objects can all block light. Local shadow rays test the segment up to the sampled emitter. Interior and exterior observation can stage missing vertex or index streams from GPU buffers. Readback and publication are asynchronous, so new geometry can take several frames to appear. On a cold start the renderer prioritizes solid blockers ahead of supplemental cutouts and animated vegetation. If memory runs short it can publish the original shadow set first.
 

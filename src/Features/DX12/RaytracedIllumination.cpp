@@ -550,6 +550,8 @@ namespace DX12Native
 			                  (tracedLamps && settings.direct.glowLamps ? kHitGlowLamps : 0) |
 			                  (tracedLamps && constants.sunMode == kSecondarySunInterior && globals::features::interiorSun.SunNeedsWindow() ? kHitWindowSun : 0) |
 			                  (slot.targets->distances ? kHitRecordDistances : 0);
+			if (!exterior && tracedLamps && settings.TraceSecondBounce())
+				constants.sunMode |= kSecondaryBounce;
 			constants.checkerMask = plan.checker;
 			constants.quarterMask = plan.quarter;
 			constants.giStrength = settings.TraceGI() ? settings.giStrength : 0.f;

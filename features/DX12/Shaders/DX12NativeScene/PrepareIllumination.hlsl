@@ -79,20 +79,9 @@ void RememberRadiance(float3 world, float3 radiance, float3 normal)
 	InterlockedExchange(RadianceCache[uint3(cell, 0)], stamp, previous);
 	if (previous == stamp)
 		return;
-	static const float kCacheAgreement = 0.125f;
-	static const float kCacheFloor = 0.0625f;
-	bool stable = false;
-	[branch] if (previous != 0 && previous + 1u == stamp && RadianceCache[uint3(cell, 1)] == key) {
-		const uint rg = RadianceCache[uint3(cell, 2)];
-		const uint b = RadianceCache[uint3(cell, 3)];
-		const float3 prior = float3(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b));
-		stable = all(abs(prior - radiance) <= kCacheAgreement * max(kCacheFloor, radiance)) &&
-		         RaytracedIllumination::PackCacheNormal(normal) == (b & ~(RaytracedIllumination::kStableRadiance | 0xffffu));
-	}
 	RadianceCache[uint3(cell, 1)] = key;
 	RadianceCache[uint3(cell, 2)] = f32tof16(radiance.x) | (f32tof16(radiance.y) << 16);
-	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal) |
-		(stable ? RaytracedIllumination::kStableRadiance : 0u);
+	RadianceCache[uint3(cell, 3)] = f32tof16(radiance.z) | RaytracedIllumination::PackCacheNormal(normal);
 }
 
 void IntersectWaterTile(float3 eye, float3 direction, float height, inout float nearest)

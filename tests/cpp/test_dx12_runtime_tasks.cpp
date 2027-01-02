@@ -612,6 +612,15 @@ TEST_CASE("Native reconstruction changes reset only the affected indirect signal
 	edited.reflectionNative.historyFrames = 5;
 	CHECK(edited.HistoryResetMask(original) == (kHitAO | kHitReflection));
 	edited = original;
+	edited.secondBounce = false;
+	CHECK(edited.HistoryResetMask(original) == kHitGI);
+	CHECK(original.TraceSecondBounce());
+	CHECK_FALSE(edited.TraceSecondBounce());
+	CHECK(nlohmann::json(edited).get<IlluminationSettings>() == edited);
+	edited.secondBounce = true;
+	edited.offscreenGI = false;
+	CHECK_FALSE(edited.TraceSecondBounce());
+	edited = original;
 	edited.reflectionEdgeGlow = false;
 	CHECK(edited.HistoryResetMask(original) == kHitReflection);
 	edited = original;

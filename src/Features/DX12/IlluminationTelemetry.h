@@ -123,14 +123,12 @@ namespace DX12Native
 			TracyPlot("DX12.Illumination.WaterRays", int64_t(counts[5]));
 			TracyPlot("DX12.Illumination.ScreenHits", int64_t(counts[6]));
 			TracyPlot("DX12.Illumination.CacheHits", int64_t(counts[7]));
-			TracyPlot("DX12.Illumination.OffscreenShades", int64_t(counts[8]));
+			TracyPlot("DX12.Illumination.ShadedHits", int64_t(counts[8]));
 			TracyPlot("DX12.Illumination.LightCandidates", int64_t(counts[9]));
 			TracyPlot("DX12.Illumination.MovingQueries", int64_t(counts[10]));
 			TracyPlot("DX12.Illumination.OpaqueReceivers", int64_t(counts[11]));
 			TracyPlot("DX12.Illumination.CacheFallback", int64_t(counts[12]));
 			TracyPlot("DX12.Illumination.SecondaryShadowQueries", int64_t(counts[13]));
-			TracyPlot("DX12.Reflections.CacheProbesSkipped", int64_t(counts[14]));
-			TracyPlot("DX12.Reflections.CacheProbesDeferred", int64_t(counts[15]));
 			TracyPlot("DX12.Reflections.GlowConverted", int64_t(counts[31]));
 			TracyPlot("DX12.Illumination.FreshGI", int64_t(counts[16]));
 			TracyPlot("DX12.Illumination.FreshAO", int64_t(counts[17]));
