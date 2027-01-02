@@ -52,7 +52,7 @@ cbuffer DirectInputs : register(b0)
 	uint WindowSun;
 	uint Exterior, ReuseScreen;
 	IlluminationReceiver::FilterSettings Filter;
-	uint PublishRaw, WarmVolume, VolumeCount, ExposedVolume;
+	uint PublishRaw, WarmVolume, VolumeLayers, ExposedVolume;
 	uint ChangedOccluders, SuppressMovingContacts, HasThinSheets, CanOwnDirect;
 };
 
@@ -168,41 +168,76 @@ bool ThinReceiver(uint2 pixel, bool moving)
 	return ThinPart(StaticDirectory, StaticCount, index, record.y);
 }
 
-/** @brief Reciprocal view depth, linear in screen space across a flat surface. Zero marks a miss. */
-float ReciprocalDepth(int2 pixel)
+// Both checkerboard planes need the two full-resolution neighbours on either side of every normal.
+static const uint kDepthBorder = 2u;
+static const uint kDepthRows = kShadowTileAxis + 2u * kDepthBorder;
+static const uint kDepthColumns = kShadowTileAxis * kCheckerPhases + 2u * kDepthBorder;
+groupshared float2 ReceiverDepths[kDepthRows][kDepthColumns];
+
+struct ReceiverTile
 {
-	const float distance = abs(ReceiverDistance(pixel));
-	return distance > 0 ? 1 / (distance * abs(dot(ViewDirection(pixel), normalize(cross(RayColumn.xyz, RayRow.xyz))))) : 0;
+	int2 origin;
+	uint width;
+};
+
+/** @brief Cache signed radial distance and reciprocal view depth before any lane can exit. */
+ReceiverTile LoadReceiverTile(uint2 group, uint lane)
+{
+	const uint columns = kShadowTileAxis * ((TraceFlags & kCheckerShadow) ? kCheckerPhases : 1u);
+	ReceiverTile tile;
+	tile.origin = int2(group * uint2(columns, kShadowTileAxis)) - int(kDepthBorder);
+	tile.width = columns + 2u * kDepthBorder;
+	const float3 forward = normalize(cross(RayColumn.xyz, RayRow.xyz));
+	[loop] for (uint i = lane; i < tile.width * kDepthRows; i += kShadowTileAxis * kShadowTileAxis)
+	{
+		const uint2 p = tile.width == kDepthColumns ? uint2(i % kDepthColumns, i / kDepthColumns) : uint2(i % kDepthRows, i / kDepthRows);
+		const int2 pixel = tile.origin + int2(p);
+		const float radial = ReceiverDistance(pixel);
+		const float distance = abs(radial);
+		const float inverseDepth = distance > 0 ? 1 / (distance * abs(dot(ViewDirection(pixel), forward))) : 0;
+		ReceiverDepths[p.y][p.x] = float2(radial, inverseDepth);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	return tile;
+}
+
+float ContactDistance(ReceiverTile tile, int2 pixel)
+{
+	const uint2 p = uint2(pixel - tile.origin);
+	[branch] if (p.x < tile.width && p.y < kDepthRows)
+		return ReceiverDepths[p.y][p.x].x;
+	return ReceiverDistance(pixel);
 }
 
 /** @brief How far a pixel lies off the plane that its two neighbours on one side continue. */
-float PlaneError(int2 pixel, int2 direction, float centre)
+float PlaneError(int2 p, int2 direction, float centre)
 {
 	static const float kNoNeighbour = 1e30f;
-	const float first = ReciprocalDepth(pixel + direction);
+	const int2 nearPixel = p + direction, farPixel = p + 2 * direction;
+	const float first = ReceiverDepths[nearPixel.y][nearPixel.x].y;
 	if (first <= 0)
 		return kNoNeighbour;
-	const float second = ReciprocalDepth(pixel + 2 * direction);
+	const float second = ReceiverDepths[farPixel.y][farPixel.x].y;
 	return abs((second > 0 ? 2 * first - second : first) - centre);
 }
 
-float3 NeighbourEdge(int2 pixel, int2 axis, float3 centre)
+float3 NeighbourEdge(int2 origin, int2 p, int2 axis, float3 centre)
 {
 	// Comparing distances would step across low ledges such as carpet edges.
-	const float depth = ReciprocalDepth(pixel);
-	const bool useAfter = PlaneError(pixel, axis, depth) <= PlaneError(pixel, -axis, depth);
-	const int2 neighbour = useAfter ? pixel + axis : pixel - axis;
-	const float distance = abs(ReceiverDistance(neighbour));
+	const float depth = ReceiverDepths[p.y][p.x].y;
+	const bool useAfter = PlaneError(p, axis, depth) <= PlaneError(p, -axis, depth);
+	const int2 neighbour = useAfter ? p + axis : p - axis;
+	const float distance = abs(ReceiverDepths[neighbour.y][neighbour.x].x);
 	if (distance <= 0)
 		return 0;
-	const float3 edge = ViewDirection(neighbour) * distance - centre;
+	const float3 edge = ViewDirection(origin + neighbour) * distance - centre;
 	return useAfter ? edge : -edge;
 }
 
-float3 ReceiverNormal(int2 pixel, float3 centre, float centreDistance)
+float3 ReceiverNormal(int2 origin, int2 p, float3 centre, float centreDistance)
 {
 	const float3 toEye = -centre / centreDistance;
-	const float3 n = cross(NeighbourEdge(pixel, int2(1, 0), centre), NeighbourEdge(pixel, int2(0, 1), centre));
+	const float3 n = cross(NeighbourEdge(origin, p, int2(1, 0), centre), NeighbourEdge(origin, p, int2(0, 1), centre));
 	const float d2 = dot(n, n);
 	if (d2 <= EPSILON_LENGTH_SQ_DEGENERATE)
 		return toEye;
@@ -281,7 +316,8 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 	const bool patched = UseClusters == kPatchedClusters;
 	uint extra = 0;
 	LampBins bins = (LampBins)0;
-	if (UseClusters == kCoarseClusters && !patched) {
+	const bool coarse = UseClusters == kCoarseClusters;
+	if (coarse) {
 		bins = FindLampBins(world);
 		count = bins.count;
 	} else if (UseClusters) {
@@ -292,13 +328,13 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 		count += extra;
 	}
 	// Reading this inside the loop gives some pixels another cluster's lamps where a wave spans two clusters.
-	const uint clusterStart = UseClusters ? NativePackedClusterStart(Clusters, cluster) : 0;
+	const uint clusterStart = UseClusters && !coarse && count > extra ? NativePackedClusterStart(Clusters, cluster) : 0;
 	[loop] for (uint i = 0; i < count; ++i)
 	{
 		uint index = i;
 		[branch] if (i < extra)
 			index = ExtraLamp(i);
-		else if (UseClusters == kCoarseClusters && !patched)
+		else if (coarse)
 			index = NextLamp(bins);
 		else if (UseClusters) {
 			index = NativePackedLightAt(Clusters, clusterStart, i - extra);
@@ -361,6 +397,7 @@ LampSelection SelectLamps(float3 world, float3 normal, bool surface, bool sheet,
 /** @brief The traced surface a visibility query starts from, relative to the eye. */
 struct ContactReceiver
 {
+	ReceiverTile tile;
 	float3 position, normal;
 	float distance, noise;
 	float sheetOffset;  // Distance between the two shadow ray origins of a thin sheet.
@@ -391,7 +428,7 @@ uint ContactMask(ContactReceiver receiver, float3 direction, float reach, bool i
 	{
 		const float3 position = receiver.position + direction * (span * (i + receiver.noise) / kContactSteps);
 		const int2 pixel = ProjectReceiver(position);
-		const float signedSurface = ReceiverDistance(pixel);
+		const float signedSurface = ContactDistance(receiver.tile, pixel);
 		const float surface = abs(signedSurface);
 		const uint kind = signedSurface < 0 ? kMovingContact : kStaticContact;
 		if (surface <= 0 || !(kind & requested) || (kind & contacts))
@@ -408,19 +445,19 @@ uint ContactMask(ContactReceiver receiver, float3 direction, float reach, bool i
 }
 
 /** @brief Reports whether a moving object is visible within contact range, so that most pixels skip the march for each lamp. */
-bool MoverInContactRange(int2 pixel, float distance)
+bool MoverInContactRange(ReceiverTile tile, int2 pixel, float signedDistance)
 {
 	static const uint kProbes = 8u;
 	if (ContactLength <= 0)
 		return false;
-	if (ReceiverDistance(pixel) < 0)
+	if (signedDistance < 0)
 		return true;
-	const float reach = ContactLength / max(distance * length(RayColumn.xyz), EPSILON_DIVISION);
+	const float reach = ContactLength / max(signedDistance * length(RayColumn.xyz), EPSILON_DIVISION);
 	[loop] for (uint i = 0; i < kProbes; ++i)
 	{
 		float2 around;
 		sincos(Math::TAU * i / kProbes, around.y, around.x);
-		if (ReceiverDistance(pixel + int2(around * reach * (i & 1 ? 1.0f : 0.5f))) < 0)
+		if (ContactDistance(tile, pixel + int2(around * reach * (i & 1 ? 1.0f : 0.5f))) < 0)
 			return true;
 	}
 	return false;
@@ -527,9 +564,13 @@ float3 BlockedLampLight(BlockableLamps lamps, float3 total, float3 origin, Conta
 
 float3 LampVisibility(float3 world, float3 origin, ContactReceiver receiver, bool surface, uint budget, bool useMoving, float2 noise, float choice, inout uint random, out float unshadowed, out float3 blocked)
 {
+	blocked = 0;
+	[branch] if (!LightCount) {
+		unshadowed = 0;
+		return 1;
+	}
 	BlockableLamps blockable;
 	const LampSelection lamps = SelectLamps(world, receiver.normal, surface, receiver.sheetOffset > 0, budget, choice, random, blockable);
-	blocked = 0;
 	unshadowed = LightMagnitude(lamps.total);
 	if (!lamps.candidates || !any(lamps.total > 0))
 		return 1;
@@ -690,81 +731,98 @@ ProbeExit FirstSurface(HitLight light, RayDesc ray, inout int inside)
 	return result;
 }
 
-/** @brief Finds the object that hides most of a buried lamp. Returns zero for a lamp in open space. */
-uint EnclosingObject(ProbeExit exits[kProbeRays], int inside)
+groupshared uint ProbeReferences[kProbeRays];
+groupshared int ProbeBalance;
+groupshared uint ProbeWinner;
+groupshared float ProbeDistances[kProbeRays];
+groupshared float ProbeClearances[4];
+
+/** @brief The most frequent exit wins, with equal counts resolved by the earliest probe. */
+uint EnclosingObject(uint lane, uint reference, int inside)
 {
-	uint best = 0, bestCount = kProbeOpenRays.x - 1;
-	if (inside <= 0)
-		return best;
-	[loop] for (uint i = 0; i < kProbeRays; ++i)
-	{
-		uint count = 0;
-		[loop] for (uint j = 0; j < kProbeRays; ++j)
-			count += exits[j].reference == exits[i].reference;
-		if (exits[i].reference && count > bestCount) {
-			best = exits[i].reference;
-			bestCount = count;
-		}
+	if (lane == 0) {
+		ProbeBalance = 0;
+		ProbeWinner = 0;
 	}
-	return best;
+	ProbeReferences[lane] = reference;
+	GroupMemoryBarrierWithGroupSync();
+
+	uint count = 0;
+	[branch] if (reference) {
+		[loop] for (uint j = 0; j < kProbeRays; ++j)
+			count += ProbeReferences[j] == reference;
+	}
+	const uint priority = count >= kProbeOpenRays.x ? count * kProbeRays + (kProbeRays - 1u - lane) : 0u;
+	const uint winner = WaveActiveMax(priority);
+	const int balance = WaveActiveSum(inside);
+	if (WaveIsFirstLane()) {
+		InterlockedMax(ProbeWinner, winner);
+		InterlockedAdd(ProbeBalance, balance);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	return ProbeBalance > 0 && ProbeWinner ? ProbeReferences[kProbeRays - 1u - ProbeWinner % kProbeRays] : 0u;
 }
 
-/** @brief Reduces each lamp's clearance to the least that lets enough light out. */
-[numthreads(1, 1, 1)] void MeasureLamps(uint3 id : SV_DispatchThreadID) {
+/** @brief Rank equal distances by probe index so each opening threshold has a single writer. */
+float4 FixtureClearances(uint lane, float last, float limit)
+{
+	ProbeDistances[lane] = last;
+	GroupMemoryBarrierWithGroupSync();
+	uint rank = 1u;
+	[loop] for (uint j = 0; j < kProbeRays; ++j)
+	{
+		const float other = ProbeDistances[j];
+		rank += other < last || (other == last && j < lane);
+	}
+	[unroll] for (uint i = 0; i < 4u; ++i)
+		if (rank == kProbeOpenRays[i])
+			ProbeClearances[i] = min(limit, last + kProbeMargin);
+	GroupMemoryBarrierWithGroupSync();
+	return float4(ProbeClearances[0], ProbeClearances[1], ProbeClearances[2], ProbeClearances[3]);
+}
+
+/** @brief Each group measures one lamp with one thread per probe direction. */
+[numthreads(kProbeRays, 1, 1)] void MeasureLamps(uint3 id : SV_GroupID, uint lane : SV_GroupIndex) {
 	HitLight light = Lights[id.x];
-	const bool deferred = light.reserved == kDeferredFixture;
-	[branch] if (light.reserved && !deferred) {
+	const float limit = light.colorClearance.w;
+	float4 clearance = limit;
+	[branch] if (!light.reserved && StaticCount && limit > 0 && limit < kDirectCarriedLamp && light.reference != kHitAnyFixture) {
+		const float radius = light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
+		const float2 xi = Random::R2Sequence(float(lane), 0);
+		const float z = 1 - 2 * (lane + 0.5f) / kProbeRays;
+		float2 around;
+		sincos(Math::TAU * xi.x, around.y, around.x);
+		const float3 outward = float3(around * sqrt(1 - z * z), z);
+		RayDesc ray;
+		ray.Origin = light.positionRadius.xyz + DirectionThroughDisk(outward, radius, xi.yx) - outward;
+		ray.Direction = outward;
+		ray.TMin = 0;
+		ray.TMax = limit;
+		float last = LastFixtureSurface(light, ray);
+		ray.Origin = light.positionRadius.xyz;
+		int inside = 0;
+		const ProbeExit probe = FirstSurface(light, ray, inside);
+		const uint enclosure = EnclosingObject(lane, probe.reference, inside);
+		if (enclosure) {
+			light.reference = enclosure;
+			light.colorClearance.w = kMaxBurial;
+			last = probe.reference == enclosure ? probe.distance : kNoExit;
+		}
+		clearance = FixtureClearances(lane, last, light.colorClearance.w);
+	}
+	if (lane)
+		return;
+	[branch] if (light.reserved && light.reserved != kDeferredFixture) {
 		const HitLight cached = PriorLamps[light.reserved - 1u];
 		light.reference = cached.reference;
 		light.colorClearance.w = cached.colorClearance.w;
 		light.clearances0 = cached.clearances0;
 		light.clearances1 = cached.clearances1;
-		light.reserved = 0;
-		MeasuredLights[id.x] = light;
-		return;
+	} else {
+		light.clearances0 = PackClearances(clearance.xy);
+		light.clearances1 = PackClearances(clearance.zw);
 	}
 	light.reserved = 0;
-	const float limit = light.colorClearance.w;
-	float4 clearance = limit;
-	if (!deferred && StaticCount && limit > 0 && limit < kDirectCarriedLamp && light.reference != kHitAnyFixture) {
-		const float radius = light.attenuation.z > 0 ? light.attenuation.w : light.attenuation.y;
-		float last[kProbeRays];
-		ProbeExit exits[kProbeRays];
-		int inside = 0;
-		[loop] for (uint i = 0; i < kProbeRays; ++i)
-		{
-			const float2 xi = Random::R2Sequence(float(i), 0);
-			const float z = 1 - 2 * (i + 0.5f) / kProbeRays;
-			float2 around;
-			sincos(Math::TAU * xi.x, around.y, around.x);
-			const float3 outward = float3(around * sqrt(1 - z * z), z);
-			RayDesc ray;
-			ray.Origin = light.positionRadius.xyz + DirectionThroughDisk(outward, radius, xi.yx) - outward;
-			ray.Direction = outward;
-			ray.TMin = 0;
-			ray.TMax = limit;
-			last[i] = LastFixtureSurface(light, ray);
-			ray.Origin = light.positionRadius.xyz;
-			exits[i] = FirstSurface(light, ray, inside);
-		}
-		const uint enclosure = EnclosingObject(exits, inside);
-		if (enclosure) {
-			light.reference = enclosure;
-			light.colorClearance.w = kMaxBurial;
-			clearance = kMaxBurial;
-			[loop] for (uint i = 0; i < kProbeRays; ++i)
-				last[i] = exits[i].reference == enclosure ? exits[i].distance : kNoExit;
-		}
-		[loop] for (uint j = 0; j < kProbeRays; ++j)
-		{
-			uint open = 0;
-			[loop] for (uint k = 0; k < kProbeRays; ++k)
-				open += last[k] <= last[j];
-			clearance = select(open >= kProbeOpenRays, min(clearance, last[j] + kProbeMargin), clearance);
-		}
-	}
-	light.clearances0 = PackClearances(clearance.xy);
-	light.clearances1 = PackClearances(clearance.zw);
 	MeasuredLights[id.x] = light;
 }
 
@@ -820,7 +878,7 @@ void StoreDirectSample(uint2 pixel, float3 normal, float signedDistance, float u
 }
 
 /** @brief Resolve only from the completed opposite parity. Isolated receivers trace their own visibility. */
-bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float3 relative)
+bool ResolveDirectSample(uint2 pixel, int2 local, float3 normal, float signedDistance, float3 relative)
 {
 	const float distance = abs(signedDistance);
 	const float width = IlluminationReceiver::Window(distance, min(Filter.depthTolerance, IlluminationReceiver::kSpatialTolerance));
@@ -835,7 +893,8 @@ bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float
 	[unroll] for (uint i = 0; i < kAxialCount; ++i)
 	{
 		const int2 p = int2(pixel) + kShadowDirections[i];
-		const float depth = ReceiverDistance(p);
+		const int2 q = local + kShadowDirections[i];
+		const float depth = ReceiverDepths[q.y][q.x].x;
 		if (depth * signedDistance <= 0 || abs(depth - signedDistance) >= width)
 			continue;
 		if (instance != kHitNoResource && DirectPrimaryRecord(p).x != instance)
@@ -874,12 +933,14 @@ bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float
 	return true;
 }
 
-[numthreads(8, 8, 1)] void TraceDirectLighting(uint3 id : SV_DispatchThreadID)
+[numthreads(kShadowTileAxis, kShadowTileAxis, 1)] void TraceDirectLighting(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+	const ReceiverTile tile = LoadReceiverTile(group.xy, lane);
 	id.x = ShadowPixelX(id.x, id.y, TracePlane, TraceFrame, TraceFlags, Size.x);
 	if (any(id.xy >= Size))
 		return;
-	const float signedDistance = ReceiverDistance(id.xy);
+	const int2 local = int2(id.xy) - tile.origin;
+	const float signedDistance = ReceiverDepths[local.y][local.x].x;
 	const float distance = abs(signedDistance);
 	if (distance <= 0) {
 		if (PublishRaw) {
@@ -893,9 +954,9 @@ bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float
 		return;
 	}
 	const float3 relative = ViewDirection(id.xy) * distance;
-	const float3 normal = ReceiverNormal(id.xy, relative, distance);
+	const float3 normal = ReceiverNormal(tile.origin, local, relative, distance);
 	[branch] if (TracePlane) {
-		if (ResolveDirectSample(id.xy, normal, signedDistance, relative))
+		if (ResolveDirectSample(id.xy, local, normal, signedDistance, relative))
 			return;
 	}
 	const float3 world = Eye.xyz + relative;
@@ -907,13 +968,14 @@ bool ResolveDirectSample(uint2 pixel, float3 normal, float signedDistance, float
 	const float2 noise = IlluminationSampling::SequenceAtIndex(sequence, 0, IlluminationSampling::kLampStream).xy;
 	const float choice = IlluminationSampling::SequenceAtIndex(sequence, Stamp, IlluminationSampling::kLampStream).z;
 	ContactReceiver receiver;
+	receiver.tile = tile;
 	receiver.position = relative;
 	receiver.normal = normal;
 	receiver.distance = distance;
 	receiver.sheetOffset = ThinReceiver(id.xy, signedDistance < 0) ? 2 * offset : 0;
 	receiver.noise = Random::f1(random);
 	receiver.enabled = ContactLength > 0;
-	receiver.nearMover = HasMoving && !SuppressMovingContacts && MoverInContactRange(id.xy, distance);
+	receiver.nearMover = HasMoving && !SuppressMovingContacts && MoverInContactRange(tile, id.xy, signedDistance);
 	float4 visibility = 1;
 	float4 blocked = 0;
 	float unshadowed;
@@ -1151,13 +1213,45 @@ bool InsideVolume(int3 cell, int3 origin)
 	return all(cell >= origin) && all(cell < origin + int(kDirectVolumeSide));
 }
 
-[numthreads(4, 4, 4)] void UpdateDirectVolume(uint3 id : SV_DispatchThreadID) {
-	const uint half_ = kDirectVolumeSide / 2;
-	const uint dispatchIndex = id.z / half_;
-	const uint cascade = uint(VolumeOrigin[dispatchIndex].w);
-	const float cellSize = DirectVolumeCell(cascade);
-	const int side = int(kDirectVolumeSide);
-	const int3 origin = VolumeOrigin[cascade].xyz;
+void ClearVolumeCell(uint3 address)
+{
+	Volume[address] = 1;
+	if (ColouredSun)
+		Volume[address + uint3(0, 0, kDirectVolumeSunSlice)] = 1;
+}
+
+uint3 VolumeCorner(uint phase)
+{
+	return uint3(phase & 1u, (phase >> 1u) & 1u, phase >> 2u);
+}
+
+/** @brief Enumerate entering slabs once. Y excludes the X slab and Z excludes both. */
+bool EnteringCell(uint index, int3 origin, int3 previous, out int3 cell)
+{
+	const uint side = kDirectVolumeSide;
+	const uint3 span = uint3(abs(origin - previous));
+	const uint3 overlap = side - span;
+	const int3 start = select(origin > previous, previous + int(side), origin);
+	const int3 sharedStart = max(origin, previous);
+	const uint xCount = span.x * side * side;
+	if (index < xCount) {
+		cell = int3(start.x, origin.yz) + int3(index / (side * side), index % side, (index / side) % side);
+		return true;
+	}
+	index -= xCount;
+	const uint yCount = overlap.x * span.y * side;
+	if (index < yCount) {
+		cell = int3(sharedStart.x, start.y, origin.z) + int3((index / side) % overlap.x, index / (overlap.x * side), index % side);
+		return true;
+	}
+	index -= yCount;
+	cell = int3(sharedStart.xy, start.z) + int3(index % overlap.x, (index / overlap.x) % overlap.y, index / (overlap.x * overlap.y));
+	return index < overlap.x * overlap.y * span.z;
+}
+
+[numthreads(kDirectVolumeGroupSide, kDirectVolumeGroupSide, kDirectVolumeGroupSide)]
+void UpdateDirectVolume(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
+{
 	if (all(id == 0)) {
 		[unroll] for (uint c = 0; c < kDirectVolumeCascades; ++c)
 		{
@@ -1167,58 +1261,70 @@ bool InsideVolume(int3 cell, int3 origin)
 		}
 		Volume[uint3(kDirectOptionsTexel, 0, kDirectVolumeOriginSlice)] = float4(MicroShadows, ColouredSun, AuthoredFill, Exterior || !SunEnabled ? 1.0f : 0.0f);
 	}
-	const int3 block = int3(id.xy, id.z - dispatchIndex * half_) * 2;
+	const uint halfSide = kDirectVolumeSide / 2u;
+	const int side = int(kDirectVolumeSide);
+	uint cascade = 0;
+	[unroll] for (uint c = 1; c < kDirectVolumeCascades; ++c)
+		if (group.z >= uint(VolumeOrigin[c].w))
+			cascade = c;
+	const uint z = id.z - uint(VolumeOrigin[cascade].w) * kDirectVolumeGroupSide;
+	const int3 origin = VolumeOrigin[cascade].xyz;
 	const int3 previous = PreviousOrigin[cascade].xyz;
 	const int phase = PreviousOrigin[cascade].w;
-	const int3 first = origin + ((block - origin) % side + side) % side;
-	const bool contiguous = InsideVolume(first + 1, origin);
-	const bool resident = HistoryValid && (all(origin == previous) ||
-		(contiguous && InsideVolume(first, previous) && InsideVolume(first + 1, previous)));
-	if (resident && phase < 0)
-		return;
-	const uint start = resident ? uint(phase) : 0;
-	const uint end = resident ? start + 1 : kDirectVolumePhases;
-	[loop] for (uint corner = start; corner < end; ++corner)
-	{
-		const int3 offset = int3(corner & 1, (corner >> 1) & 1, corner >> 2);
-		const int3 slot = block + offset;
-		const int3 cell = contiguous ? first + offset : origin + ((slot - origin) % side + side) % side;
-		const bool known = HistoryValid && InsideVolume(cell, previous);
-		const uint3 address = uint3(slot.xy, uint(slot.z) + cascade * kDirectVolumeSide);
-		if (int(corner) != phase) {
-			if (known)
-				continue;
-			if (!HistoryValid || !(ExposedVolume & (1u << cascade))) {
-				Volume[address] = 1;
-				if (ColouredSun)
-					Volume[address + uint3(0, 0, kDirectVolumeSunSlice)] = 1;
-				continue;
-			}
+	const uint phaseDepth = (phase >= 0 || !HistoryValid) ? halfSide : 0u;
+	const uint3 base = uint3(0, 0, cascade * kDirectVolumeSide);
+	int3 cell;
+	uint3 address;
+	bool known = false;
+	[branch] if (z < phaseDepth) {
+		const uint3 block = uint3(id.xy, z) * 2u;
+		[branch] if (!HistoryValid) {
+			[unroll] for (uint corner = 0; corner < kDirectVolumePhases; ++corner)
+				if (int(corner) != phase)
+					ClearVolumeCell(base + block + VolumeCorner(corner));
+			if (phase < 0)
+				return;
 		}
-		const bool reuse = known && (WarmVolume & (1u << cascade)) != 0;
-		const float blend = min(1.0f, kVolumeBlend * float(1u << cascade));
-		const float3 world = (float3(cell) + 0.5f) * cellSize;
-		uint random = Random::murmur3(asuint(cell), Stamp * kDirectVolumeCascades + cascade);
-		uint cellSeed = Random::murmur3(asuint(cell), cascade);
-		const float2 noise = Random::f2(cellSeed);
-		// The player's body would otherwise shade the viewmodel and the air around the camera.
-		const bool useMoving = HasMoving && length(world - Eye.xyz) > kVolumeMovingClearance;
-		static const uint kVolumeRays = 2;
-		const ContactReceiver receiver = (ContactReceiver)0;
-		float4 visibility = 1;
-		float unshadowed;
-		float3 blocked;
-		visibility.rgb = LampVisibility(world, world, receiver, false, kVolumeRays, useMoving, noise, Random::f1(random), random, unshadowed, blocked);
-		if (SunEnabled) {
-			bool moverBlocks;
-			float3 sun = SunVisibility(world, receiver, useMoving, noise, false, moverBlocks);
-			sun = moverBlocks ? 0.0f : sun;
-			visibility.a = PeakChannel(sun);
-			if (ColouredSun) {
-				const uint3 sunAddress = address + uint3(0, 0, kDirectVolumeSunSlice);
-				Volume[sunAddress] = float4(reuse ? lerp(Volume[sunAddress].rgb, sun, blend) : sun, 0);
-			}
+		const uint3 slot = block + VolumeCorner(uint(phase));
+		address = base + slot;
+		cell = origin + ((int3(slot) - origin) % side + side) % side;
+		known = HistoryValid && (all(origin == previous) || InsideVolume(cell, previous));
+	} else {
+		const uint index = id.x + halfSide * (id.y + halfSide * (z - phaseDepth));
+		if (!EnteringCell(index, origin, previous, cell))
+			return;
+		// The phase already owns these cells, even when scrolling exceeds the extra ray budget.
+		if (phase >= 0 && all((uint3(cell) & 1u) == VolumeCorner(uint(phase))))
+			return;
+		address = base + uint3((cell % side + side) % side);
+		if (!(ExposedVolume & (1u << cascade))) {
+			ClearVolumeCell(address);
+			return;
 		}
-		Volume[address] = reuse ? lerp(Volume[address], visibility, blend) : visibility;
 	}
+	const bool reuse = known && (WarmVolume & (1u << cascade)) != 0;
+	const float blend = min(1.0f, kVolumeBlend * float(1u << cascade));
+	const float3 world = (float3(cell) + 0.5f) * DirectVolumeCell(cascade);
+	uint random = Random::murmur3(asuint(cell), Stamp * kDirectVolumeCascades + cascade);
+	uint cellSeed = Random::murmur3(asuint(cell), cascade);
+	const float2 noise = Random::f2(cellSeed);
+	// The player's body would otherwise shade the viewmodel and the air around the camera.
+	const bool useMoving = HasMoving && length(world - Eye.xyz) > kVolumeMovingClearance;
+	static const uint kVolumeRays = 2;
+	const ContactReceiver receiver = (ContactReceiver)0;
+	float4 visibility = 1;
+	float unshadowed;
+	float3 blocked;
+	visibility.rgb = LampVisibility(world, world, receiver, false, kVolumeRays, useMoving, noise, Random::f1(random), random, unshadowed, blocked);
+	if (SunEnabled) {
+		bool moverBlocks;
+		float3 sun = SunVisibility(world, receiver, useMoving, noise, false, moverBlocks);
+		sun = moverBlocks ? 0.0f : sun;
+		visibility.a = PeakChannel(sun);
+		if (ColouredSun) {
+			const uint3 sunAddress = address + uint3(0, 0, kDirectVolumeSunSlice);
+			Volume[sunAddress] = float4(reuse ? lerp(Volume[sunAddress].rgb, sun, blend) : sun, 0);
+		}
+	}
+	Volume[address] = reuse ? lerp(Volume[address], visibility, blend) : visibility;
 }

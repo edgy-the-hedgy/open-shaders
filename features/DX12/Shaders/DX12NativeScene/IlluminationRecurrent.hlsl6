@@ -182,6 +182,7 @@ float PlaneWeight(int2 pixel, float depth, float3 position, float3 normal, float
 static const float kMaxHistory = 32.0f;
 static const float kDiffuseReach = 1024.0f;
 static const uint kChangeTile = 16u;
+static const float kEmptyTile = -1.0f;  // Passing motion and light history ages are otherwise nonnegative.
 static const float kChangeBlend = 0.35f;
 static const float kRareLight = 16.0f;  // A ray this many times brighter than its tile is spread over the tile, because a dark pixel would show it as a dot.
 static const float kDarkestTile = 1e-4f;
@@ -360,6 +361,7 @@ namespace LightChange
 		}
 		GroupMemoryBarrierWithGroupSync();
 		Sums sum = (Sums)0;
+		sum.change.w = kEmptyTile;
 		if (WaveActiveAnyTrue(index == 0)) {
 			[loop] for (uint i = WaveGetLaneIndex(); i < WaveCount; i += WaveGetLaneCount())
 				sum = Add(sum, Waves[i]);
@@ -398,7 +400,7 @@ namespace LightChange
 			dot(ShadingNormal(guide.y), shading) < GI.normalAgreement)
 			return (Tile)0;
 		const float3 normal = GeometricNormal(guide.y), position = PixelRay(previous) * expected;
-		const float age = PreviousFlow[clamp(middle, 0, last)].w;
+		const float age = max(PreviousFlow[clamp(middle, 0, last)].w, 0);
 		const float around = saturate(kNeighbourShare / max(age, 1));
 		Tile same = (Tile)0, loose = (Tile)0;
 		float2 weights = 0;
@@ -414,10 +416,11 @@ namespace LightChange
 			const float match = float(GuideDepth(neighbour) > 0 && GuideMoves(neighbour) == moving) / (1 + away * away * away * away);
 			loose.spread += light * w;
 			loose.flow += flow.xyz * (w * light.a);
-			loose.age += flow.w * w;
+			const float neighbourAge = max(flow.w, 0);
+			loose.age += neighbourAge * w;
 			same.spread += light * (w * match);
 			same.flow += flow.xyz * (w * light.a * match);
-			same.age += flow.w * (w * match);
+			same.age += neighbourAge * (w * match);
 			weights += w * float2(1, match);
 		}
 		const bool found = weights.y > kMinimumWeight;
@@ -445,7 +448,8 @@ namespace LightChange
 	static const float kTileHistory = 64.0f;
 	static const float kCalmBlend = 0.02f;  // Forgetting rare bright rays sooner would make their absence look like a lamp going out.
 	const uint2 p = id.xy, tile = group.xy;
-	const bool used = (Signals & kHitGI) != 0 && all(p < Size) && LightChange::Raw[p].r >= 0 && DiffuseDepth(p) > 0;
+	const float depth = DiffuseDepth(p);
+	const bool used = (Signals & kHitGI) != 0 && all(p < Size) && LightChange::Raw[p].r >= 0 && depth > 0;
 	const float3 light = used ? LightChange::Raw[p].rgb : 0;
 	const float brightness = dot(light, kLuminance);
 	LightChange::Sums mine = (LightChange::Sums)0;
@@ -480,6 +484,8 @@ namespace LightChange
 	const LightChange::Tile kept = LightChange::Kept;
 	const float limit = RareLightLimit(kept.spread.a, packedDistance);
 
+	// A sparse receiver without a current sample can still take history or light from its neighbours.
+	mine.change.w = depth <= 0 ? kEmptyTile : 0;
 	if (all(p < Size)) {
 		const float2 previous = float2(p) + Receivers[uint3(p, RaytracedIllumination::kMotion)].xy * Size;
 		const int2 q = int2(round(previous));
@@ -487,7 +493,7 @@ namespace LightChange
 		[branch] if ((History & kHitGI) && used && Inside(q))
 		{
 			const uint2 guide = LightChange::PreviousGuide[q];
-			const float expected = DiffuseDepth(p) + Receivers[uint3(p, RaytracedIllumination::kSpecularDepthDelta)].a;
+			const float expected = depth + Receivers[uint3(p, RaytracedIllumination::kSpecularDepthDelta)].a;
 			const float3 shading = Receivers[uint3(p, RaytracedIllumination::kSurface)].xyz;
 			if (DiffuseState(LightChange::PreviousState[q]).x >= min(HistoryCapacity(GI), kFreshAge) && expected > 0 && GuideMoves(guide) == moving && GuideDepth(guide) > 0 &&
 				abs(GuideDepth(guide) - expected) <= HistoryWindow(GI, moving, expected) + kHistoryFloor &&
@@ -505,15 +511,24 @@ namespace LightChange
 
 	const bool sampled = sum.count > 0;
 	const float4 fresh = max(sum.spread / max(sum.count, 1), float4(0, 0, 0, kDarkestTile));
+	const bool empty = sum.change.w < 0;
 	const float age = min(kept.age + float(sampled), kTileHistory);
 	const float blend = sampled ? 1 / max(age, 1) : 0;
 	const float4 spread = lerp(kept.spread, fresh, blend);
 	LightChange::Spread[tile] = spread;
-	LightChange::Flow[tile] = float4(lerp(kept.flow * kept.spread.a, sum.flow.xyz / max(sum.flow.w, EPSILON_DIVISION) * fresh.a, blend) / max(spread.a, kDarkestTile), age);
+	LightChange::Flow[tile] = float4(lerp(kept.flow * kept.spread.a, sum.flow.xyz / max(sum.flow.w, EPSILON_DIVISION) * fresh.a, blend) / max(spread.a, kDarkestTile), empty ? kEmptyTile : age);
 
 	const float4 last = (History & kHitGI) ? LightChange::Previous[tile] : 0;
 	const float unevenness = lerp(last.w, sum.change.z, sum.change.z > last.w ? kChangeBlend : kCalmBlend);
-	LightChange::Output[tile] = float4(lerp(last.xy, sum.change.xy, kChangeBlend), max(last.z * kPassingFade, sum.change.w), unevenness);
+	LightChange::Output[tile] = float4(lerp(last.xy, sum.change.xy, kChangeBlend), max(last.z * kPassingFade, max(sum.change.w, 0)), unevenness);
+}
+
+/** @brief The group-uniform check must precede the shared depth gather and its barriers. */
+bool EmptyDiffuseTile(Texture2D<float4> flow, uint2 group)
+{
+	[branch] if (Signals & kHitGI)
+		return flow[group / (kChangeTile / kIlluminationGroup)].w < 0;
+	return false;
 }
 
 namespace Diffuse
@@ -624,16 +639,19 @@ namespace Diffuse
 	}
 }
 
-[numthreads(kIlluminationGroup, kIlluminationGroup, 1)] void AccumulateDiffuse(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
+[numthreads(kIlluminationGroup, kIlluminationGroup, 1)] void AccumulateDiffuse(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
 	const uint2 p = id.xy;
+	[branch] if (EmptyDiffuseTile(Diffuse::Flow, group.xy)) {
+		if (all(p < Size))
+			Diffuse::Guide[p] = 0;
+		return;
+	}
 	Diffuse::GatherTile(p, index);
 	if (any(p >= Size))
 		return;
 	const float depth = Diffuse::DepthTile[Diffuse::DepthIndex(p)];
 	if (depth <= 0) {
 		Diffuse::Guide[p] = 0;
-		Diffuse::Output[p] = 0;
-		Diffuse::State[p] = 0;
 		return;
 	}
 	const float3 ray = PixelRay(p);
@@ -770,7 +788,7 @@ namespace DiffuseBlur
 }
 
 /** @brief Averages nearby light on the same surface. Its result is the next frame's history, so every frame starts from a cleaner picture. */
-[numthreads(8, 8, 1)] void BlurDiffuse(uint3 id : SV_DispatchThreadID) {
+[numthreads(kIlluminationGroup, kIlluminationGroup, 1)] void BlurDiffuse(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
 	static const float kLargestRadius = 30.0f, kSmallestRadius = 6.0f, kSettledRadiusAge = 24.0f;
 	static const float kFreshHitShare = 0.3f, kSettledHitShare = 0.05f;  // Radius as a share of the ray length, which keeps contact shadows.
 	static const float kNormalPower = 12.0f;
@@ -779,14 +797,18 @@ namespace DiffuseBlur
 	const uint2 p = id.xy;
 	if (any(p >= Size))
 		return;
-	const uint2 guide = DiffuseBlur::Guide[p];
+	uint2 guide = 0;
+	[branch] if (!EmptyDiffuseTile(DiffuseBlur::Flow, group.xy))
+		guide = DiffuseBlur::Guide[p];
 	const float depth = GuideDepth(guide);
-	const float4 centre = DiffuseBlur::Input[p];
-	const float4 state = DiffuseState(DiffuseBlur::State[p]);
-	if (depth <= 0) {
-		DiffuseBlur::Store(p, centre, state);
+	// Invalid guides exclude scratch from every tap. Publish cleared channels only on the last pass.
+	[branch] if (depth <= 0) {
+		if (FinalPass(kDiffuseSignals))
+			DiffuseBlur::Store(p, 0, 0);
 		return;
 	}
+	const float4 centre = DiffuseBlur::Input[p];
+	const float4 state = DiffuseState(DiffuseBlur::State[p]);
 	const float3 shading = ShadingNormal(guide.y), normal = GeometricNormal(guide.y);
 	const float3 ray = PixelRay(p), position = ray * depth;
 	const uint active = PassIndex() == 0 ? Signals : Signals & ~Performance;

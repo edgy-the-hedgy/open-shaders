@@ -276,13 +276,25 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 			return false;
 	}
 	const float2 uv = DisplaceSurface(f, data, landscape, m);
-	const bool hasMap = ReadResponse(part, f.moving, f.mapped, uv, f.footprint, m.rmaos);
-	if (!hasMap)
-		m.rmaos = float4(1, 0, 1, kNeutralF0);
+	const uint features = kPhysicalProjected | kPhysicalCoat | kPhysicalFuzz | kPhysicalThin | kPhysicalFoliage | kPhysicalSubsurface | kPhysicalHair | kPhysicalGlint;
+	bool authored = legacy || (m.flags & features);
+	[branch] if (!legacy) {
+		if (ReadResponse(part, f.moving, f.mapped, uv, f.footprint, m.rmaos)) {
+			authored = true;
+		} else {
+			// Terrain blends every layer, and a marked material can qualify by emission alone.
+			if (!landscape && !authored && !(m.flags & kPhysicalMarked))
+				return false;
+			m.rmaos = float4(1, 0, 1, kNeutralF0);
+		}
+	}
+	const bool mappedNormal = f.mapped && any(f.t) && data.normalTexture != kHitNoResource && !(m.flags & kPhysicalModelNormal);
+	float4 normalGloss = float4(0.5f, 0.5f, 1, 1);
+	[branch] if (legacy || mappedNormal)
+		normalGloss = MapAt(f, data.normalTexture, part.addressFlags, uv, normalGloss);
 	[branch] if (legacy) {
 		const float2 spec = saturate(UnpackUV(part.responseScales));
-		const float glossMask = MapAt(f, data.normalTexture, part.addressFlags, uv, 1).a;
-		m.rmaos = float4(spec.x, 0, 1, spec.y * glossMask);
+		m.rmaos = float4(spec.x, 0, 1, spec.y * normalGloss.a);
 		if (m.flags & kPhysicalComplex) {
 			const float4 mask = MapAt(f, data.heightTexture, part.addressFlags, uv, 0);
 			const float env = saturate(mask.r * UnpackUV(data.params.heightOffset).y);
@@ -312,9 +324,8 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 	m.glowRelief = 1;
 	[branch] if (m.shifted && (m.flags & kPhysicalLiveGlow) && part.glowTexture != kHitNoResource)
 		m.glowRelief = GlowRelief(f, part, uv);
-	[branch] if (f.mapped && any(f.t) && data.normalTexture != kHitNoResource && !(m.flags & kPhysicalModelNormal)) {
-		const float3 raw = MapAt(f, data.normalTexture, part.addressFlags, uv, float4(0.5f, 0.5f, 1, 1)).xyz;
-		m.normal = TangentNormal(f, raw);
+	[branch] if (mappedNormal) {
+		m.normal = TangentNormal(f, normalGloss.xyz);
 		m.sharpNormal = SharpMap(f, data.normalTexture);
 		m.referenceNormal = m.shifted ? TangentNormal(f, MapAt(f, data.normalTexture, part.addressFlags, f.uv, float4(0.5f, 0.5f, 1, 1)).xyz) : m.normal;
 	} else {
@@ -324,8 +335,7 @@ bool ReadPhysicalLayer(SurfaceFrame f, HitPart part, float4 vertex, bool landsca
 	ReadFeatures(f, data, uv, vertexTint, m);
 	if (m.flags & kPhysicalProjected)
 		ProjectMaterial(f, data.params, (m.flags & kPhysicalVertexAlpha) ? vertex.a : 1, m);
-	return legacy || hasMap || (m.flags & (kPhysicalProjected | kPhysicalCoat | kPhysicalFuzz | kPhysicalThin | kPhysicalFoliage | kPhysicalSubsurface | kPhysicalHair | kPhysicalGlint)) ||
-		((m.flags & kPhysicalMarked) && any(m.emission > 0));
+	return authored || ((m.flags & kPhysicalMarked) && any(m.emission > 0));
 }
 
 bool ReadPhysicalSurface(SurfaceFrame f, HitInstance instance, HitPart part, uint primitive, float2 bary, out PhysicalSurface m)
@@ -512,7 +522,7 @@ float3 PhysicalDirect(PhysicalSurface m, SurfaceEnergy e, SurfaceFrame f, float3
 	}
 	const float openness = saturate(dot(m.normal, f.n) + m.smoothing);
 	const float bump = saturate(dot(f.n, light) + 2 * openness * openness - 1);
-	const float relief = lerp(1, bump, micro) * HeightVisibility(m, f, light);
+	const float relief = lerp(1, bump, micro) * (f.primary ? HeightVisibility(m, f, light) : 1);
 	const float visibility = relief * lerp(1, ApproximateDirectOcculusion(m.rmaos.b, nl), micro);
 	float3 value = e.diffuse * nl + transmission;
 	[branch] if (specular) {

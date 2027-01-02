@@ -36,7 +36,7 @@ namespace DX12Native
 	namespace
 	{
 		constexpr UINT kCommandSlots = 4;
-		constexpr UINT kGroupSize = 8;
+		constexpr UINT kGroupSize = kShadowTileAxis;
 		constexpr UINT kInputViews = 2, kOutputViews = 4, kViews = kInputViews + kOutputViews;
 		constexpr uint32_t kFilterToScreen = UINT32_MAX;
 		constexpr std::array kFilterSteps{ 1u, 2u, 4u, 8u };
@@ -102,7 +102,7 @@ namespace DX12Native
 			uint32_t windowSun, exterior, reuseScreen;
 			DX12::NativeFilterSettings filter;
 			std::array<uint32_t, 2> reserved;
-			uint32_t publishRaw, warmVolume, volumeCount, exposedVolume;
+			uint32_t publishRaw, warmVolume, volumeLayers, exposedVolume;
 			uint32_t changedOccluders, suppressMovingContacts, hasThinSheets, canOwnDirect;
 		};
 		static_assert(sizeof(Constants) % 16 == 0);
@@ -631,6 +631,9 @@ namespace DX12Native
 			constexpr uint32_t kPriorityFrames = kOuterCascades * kDirectVolumePhases;
 			constexpr int kCells = kDirectVolumeSide * kDirectVolumeSide * kDirectVolumeSide;
 			constexpr int kPhaseCells = kCells / kDirectVolumePhases;
+			constexpr uint32_t kPhaseSide = kDirectVolumeSide / 2u;
+			constexpr uint32_t kLayerCells = kPhaseSide * kPhaseSide * kDirectVolumeGroupSide;
+			static_assert(kPhaseCells == kLayerCells * kDirectVolumeGroups);
 			constexpr int kScrollBudget = kPhaseCells / 2;
 			if (!valid || changed)
 				next.priorityFrames = kPriorityFrames;
@@ -643,9 +646,10 @@ namespace DX12Native
 				const uint32_t interval = 1u << c;
 				const bool refresh = urgent ? (c == 0 || c == 1 + next.volumeStep % kOuterCascades) :
 				                              (next.volumeStep + 1u) % interval == interval / 2u;
+				// Each cascade starts at this group layer. Skipped cascades share the next start.
+				constants.origin[c][3] = int32_t(constants.volumeLayers);
 				if (valid && !refresh && next.origin[c] == previous.origin[c])
 					continue;
-				constants.origin[constants.volumeCount++][3] = int32_t(c);
 				const int phase = refresh ? int(next.phases[c]++ % kDirectVolumePhases) : -1;
 				constants.previousOrigin[c][3] = phase;
 				int overlap = 1, refreshed = 1;
@@ -656,7 +660,11 @@ namespace DX12Native
 					if (refresh)
 						refreshed *= (count + ((begin & 1) == ((phase >> axis) & 1))) / 2;
 				}
-				const int entering = kCells - overlap - (refresh ? kPhaseCells - refreshed : 0);
+				if (refresh || !valid)
+					constants.volumeLayers += kDirectVolumeGroups;
+				const uint32_t exposed = uint32_t(kCells - overlap);
+				constants.volumeLayers += (exposed + kLayerCells - 1u) / kLayerCells;
+				const int entering = int(exposed) - (refresh ? kPhaseCells - refreshed : 0);
 				if (valid && entering <= remaining) {
 					constants.exposedVolume |= 1u << c;
 					remaining -= entering;
@@ -673,6 +681,7 @@ namespace DX12Native
 					updates += kPhaseCells;
 			}
 			TracyPlot("DX12.Direct.VolumeCells", int64_t(updates));
+			TracyPlot("DX12.Direct.VolumeLayers", int64_t(constants.volumeLayers));
 			TracyPlot("DX12.Direct.ScrollCells", int64_t(kScrollBudget - remaining));
 			TracyPlot("DX12.Direct.VolumeCold", int64_t(!valid));
 		}
@@ -838,7 +847,7 @@ namespace DX12Native
 			};
 			list->ResourceBarrier(UINT(std::size(outputs)), outputs);
 			list->SetPipelineState(program.direct[World].get());
-			list->Dispatch(kDirectVolumeGroups, kDirectVolumeGroups, kDirectVolumeGroups * constants.volumeCount);
+			list->Dispatch(kDirectVolumeGroups, kDirectVolumeGroups, constants.volumeLayers);
 #ifdef TRACY_ENABLE
 			slot.timing.Mark(list, DirectTiming::VolumeReady);
 #endif

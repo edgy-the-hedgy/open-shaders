@@ -96,7 +96,9 @@ float3 VisibilityOrigin(float3 front, SurfaceFrame f, bool sheet, float3 directi
 float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame f, PhysicalSurface m, bool physical, bool reflection,
 	uint directWeight, out float3 throughput, out float3 ambient)
 {
-	const SurfaceEnergy energy = ResolveEnergy(m, f.v);
+	SurfaceEnergy energy = (SurfaceEnergy)0;
+	[branch] if (physical)
+		energy = ResolveEnergy(m, f.v);
 	const bool sheet = physical && ThinSheet(m);
 	throughput = reflection ? (physical ? energy.reflected : m.rmaos.aaa) : (physical ? energy.ambient : m.base);
 	ambient = 0;
@@ -105,11 +107,13 @@ float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame 
 	[branch] if (!directWeight)
 		return ambient;
 	float3 value = ambient;
-	const float3 sun = LightingVector(kHitAmbientAxes);
 	const float3 directional = LightingVector(kHitAmbientAxes + 1);
-	const float3 sunResponse = physical ? PhysicalDirect(m, energy, f, sun, 0, 1, reflection) : m.base * saturate(dot(n, sun));
-	[branch] if (any(sunResponse > 0) && any(directional > 0))
-		value += sunResponse * directional * SunArrival(VisibilityOrigin(world, f, sheet, sun), sun);
+	[branch] if (any(directional > 0)) {
+		const float3 sun = LightingVector(kHitAmbientAxes);
+		const float3 sunResponse = physical ? PhysicalDirect(m, energy, f, sun, 0, 1, reflection) : m.base * saturate(dot(n, sun));
+		[branch] if (any(sunResponse > 0))
+			value += sunResponse * directional * SunArrival(VisibilityOrigin(world, f, sheet, sun), sun);
+	}
 
 	PhysicalLamps lamps = GatherSurfaceLights(world);
 	const uint count = lamps.count;
@@ -133,6 +137,8 @@ float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame 
 		const float distance = sqrt(d2);
 		const float3 l = delta / distance;
 		const float falloff = NativeLightFalloff(light.positionRadius, light.spot, light.attenuation, d2, distance, l);
+		if (falloff == 0)
+			continue;
 		const float3 response = physical ? PhysicalDirect(m, energy, f, l, LampAngle(light, distance), 1, reflection) : m.base * saturate(dot(n, l));
 		const float3 contribution = light.colorClearance.rgb * falloff * response;
 		const float score = max(contribution.r, max(contribution.g, contribution.b));
@@ -153,46 +159,38 @@ float3 ShadeBounceLights(float3 world, float3 n, float lampChoice, SurfaceFrame 
 	return value;
 }
 
-/** @brief Reports a surface whose glow already reaches the scene as a lamp. */
-bool GlowsAsLamp(BounceHit hit)
-{
-	if (!(Flags & kHitGlowLamps) || hit.instance >= (hit.moving ? MovingCount : StaticCount))
-		return false;
-	const uint address = hit.instance * sizeof(HitInstance);
-	if (hit.moving) {
-		const HitInstance mover = MovingDirectory.Load<HitInstance>(address);
-		return (FindPart(MovingDirectory, mover, MovingCount, hit.primitive).flags & kIlluminationGlowing) != 0;
-	}
-	const HitInstance instance = StaticDirectory.Load<HitInstance>(address);
-	return (FindPart(StaticDirectory, instance, StaticCount, hit.primitive).flags & kIlluminationGlowing) != 0;
-}
-
-float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice, uint directWeight, out BouncePath next)
+float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, float lampChoice, uint directWeight,
+	out BouncePath next, out bool glowLamp)
 {
 	next = (BouncePath)0;
+	glowLamp = false;
 	if (hit.instance >= (hit.moving ? MovingCount : StaticCount))
 		return 0;
 	const uint address = hit.instance * sizeof(HitInstance);
 	HitInstance instance;
 	HitPart part;
 	float3 normal = 0;
+	float4 movingTangent = 0;
 	uint3 packedUV = 0;
 	if (hit.moving) {
 		instance = MovingDirectory.Load<HitInstance>(address);
 		part = FindPart(MovingDirectory, instance, MovingCount, hit.primitive);
+		if (instance.offset == kHitNoResource)
+			part.hasUV = 0;
 		if (instance.geometry != kHitNoResource) {
 			const uint3 indices = Geometry[NonUniformResourceIndex(instance.geometry + 1)].Load3(12 * hit.primitive);
 			float3 p[3];
 			[unroll] for (uint i = 0; i < 3; ++i)
 			{
 				p[i] = asfloat(Geometry[NonUniformResourceIndex(instance.geometry)].Load3(12 * indices[i]));
-				if (instance.offset != kHitNoResource)
+				if (part.hasUV)
 					packedUV[i] = MovingDirectory.Load(instance.offset + 4 * indices[i]);
 			}
-			normal = cross(p[1] - p[0], p[2] - p[0]);
+			const float3 edge1 = p[1] - p[0], edge2 = p[2] - p[0];
+			normal = cross(edge1, edge2);
+			if ((instance.materialKey & kHitHasResponse) && part.hasUV)
+				movingTangent = MovingTangent(edge1, edge2, packedUV);
 		}
-		if (instance.offset == kHitNoResource)
-			part.hasUV = 0;
 	} else {
 		instance = StaticDirectory.Load<HitInstance>(address);
 		part = FindPart(StaticDirectory, instance, StaticCount, hit.primitive);
@@ -202,6 +200,7 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 			packedUV = record.yzw;
 		}
 	}
+	glowLamp = !reflection && (Flags & kHitGlowLamps) && (part.flags & kIlluminationGlowing);
 	normal = mul(normal, hit.worldToObject);
 	const bool hasNormal = dot(normal, normal) > EPSILON_LENGTH_SQ_DEGENERATE && all(isfinite(normal));
 	if (!hasNormal && !reflection)
@@ -223,8 +222,9 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 	f.span = max(rcp(float(kHitTextureSide)), f.footprint) / kHitTextureSide;
 	PhysicalSurface m = (PhysicalSurface)0;
 	bool physical = false;
-	[branch] if ((instance.materialKey & kHitHasResponse) && f.mapped) {
-		const float4 tangent = LocalTangent(hit.moving, instance, hit.primitive);
+	const bool material = part.physicalOffset != kHitNoResource || part.responseTexture != kHitNoResource || part.firstLayer != kHitNoResource;
+	[branch] if ((instance.materialKey & kHitHasResponse) && f.mapped && material) {
+		const float4 tangent = hit.moving ? movingTangent : StaticTangent(instance, hit.primitive);
 		const float3 t = mul(tangent.xyz, hit.worldToObject);
 		f.t = SafeDirection(t - dot(t, f.n) * f.n, 0);
 		f.b = cross(f.n, f.t) * tangent.w;
@@ -237,7 +237,7 @@ float4 ShadeHit(BounceHit hit, float3 world, float3 incident, bool reflection, f
 		m.normal = f.n;
 		m.rmaos = float4(1, 0, 1, kNeutralF0);
 	}
-	if (!reflection && (Flags & kHitGlowLamps) && (part.flags & kIlluminationGlowing))
+	if (glowLamp)
 		m.emission = 0;
 	[branch] if (!hasNormal) {
 		float3 ambient = 0;

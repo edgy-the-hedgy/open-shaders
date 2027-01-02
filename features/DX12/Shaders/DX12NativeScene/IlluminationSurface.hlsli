@@ -83,32 +83,23 @@ HitPart LoadLayer(bool moving, HitPart part, uint layer)
 	return StaticDirectory.Load<HitPart>(address);
 }
 
-float4 LocalTangent(bool moving, HitInstance instance, uint primitive)
+float4 StaticTangent(HitInstance instance, uint primitive)
 {
-	if (instance.geometry == kHitNoResource)
+	if (instance.geometry == kHitNoResource || !(instance.attributeFlags & kHitHasTangent))
 		return 0;
-	if (!moving) {
-		if (!(instance.attributeFlags & kHitHasTangent))
-			return 0;
-		const uint packed = Geometry[NonUniformResourceIndex(instance.geometry)].Load(
-			instance.attributes + primitive * HitAttributeStride(instance.attributeFlags));
-		if (packed == 0)
-			return 0;
-		return float4(float3((packed >> uint3(0, 10, 20)) & 1023) * (2.0f / 1023.0f) - 1, (packed >> 30) == 1 ? 1 : -1);
-	}
-	if (instance.offset == kHitNoResource)
+	const uint packed = Geometry[NonUniformResourceIndex(instance.geometry)].Load(
+		instance.attributes + primitive * HitAttributeStride(instance.attributeFlags));
+	if (packed == 0)
 		return 0;
-	const uint3 indices = Geometry[NonUniformResourceIndex(instance.geometry + 1)].Load3(12 * primitive);
-	float3 positions[3];
-	float2 uv[3];
-	[unroll] for (uint i = 0; i < 3; ++i)
-	{
-		positions[i] = asfloat(Geometry[NonUniformResourceIndex(instance.geometry)].Load3(12 * indices[i]));
-		uv[i] = UnpackUV(MovingDirectory.Load(instance.offset + 4 * indices[i]));
-	}
-	const float2 a = uv[1] - uv[0], b = uv[2] - uv[0];
+	return float4(float3((packed >> uint3(0, 10, 20)) & 1023) * (2.0f / 1023.0f) - 1, (packed >> 30) == 1 ? 1 : -1);
+}
+
+float4 MovingTangent(float3 edge1, float3 edge2, uint3 packedUV)
+{
+	const float2 origin = UnpackUV(packedUV.x);
+	const float2 a = UnpackUV(packedUV.y) - origin, b = UnpackUV(packedUV.z) - origin;
 	const float det = a.x * b.y - a.y * b.x;
-	const float3 tangent = (positions[1] - positions[0]) * b.y - (positions[2] - positions[0]) * a.y;
+	const float3 tangent = edge1 * b.y - edge2 * a.y;
 	if (abs(det) < EPSILON_DIVISION_FINE || !(dot(tangent, tangent) > EPSILON_LENGTH_SQ_DEGENERATE))
 		return 0;
 	return float4(normalize(tangent) * sign(det), sign(det));

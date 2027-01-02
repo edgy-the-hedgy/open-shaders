@@ -191,6 +191,10 @@ In interiors, sunlight enters a room only through the windows Interior Sun knows
 
 ## DevBench
 
+The direct pass measures each uncached fixture with 64 parallel probes. Screen visibility shares full-precision depth between nearby pixels and reads the original texture for contacts outside the tile. The forward volume refreshes the same phases and schedules newly exposed cells separately. In Tracy, `DX12.Direct.VolumeLayers` counts dispatched group layers, including padding. `DX12.Direct.VolumeCells` counts cells scheduled for lighting.
+
+Native diffuse reconstruction skips tiles with no receivers. A black sample or a skipped checkerboard position still counts as a receiver when it has valid depth. Secondary shading reuses moving triangle data and normal maps while keeping the same texture footprints.
+
 Set `direct.checkerboard` for direct visibility and `directBounce` to 0 for Current path, 1 for Additional bounce or 2 for Hybrid. Use `secondBounce` for GI and `reflectionBounce` for reflections. Each of `directSurvival`, `giSurvival` and `reflectionSurvival` accepts 100, 50 or 25.
 
 Compare the same camera and resolution in Dragonsreach and outdoors. Check moving silhouettes, glass and water while switching densities. In Tracy, compare `DX12.Direct.VisibilityGpuMs` and `DX12.Direct.ReconstructionGpuMs` together. Under `DX12.Illumination`, compare `TraceGpuMs` and `ReconstructionGpuMs` alongside `DirectBounceRays`, `GISecondRays`, `ReflectionSecondRays`, `SecondaryShadowQueries` and `SharedAORays`. Hybrid contributes to secondary shadow queries.

@@ -107,9 +107,8 @@ float4 ScreenRadiance(float3 world, float3 incident, BounceHit hit, bool reflect
 	return 0;
 }
 
-float4 CachedRadiance(float3 world, float3 incident, uint instance, bool approximate)
+float4 CachedRadiance(uint key, float3 incident)
 {
-	const uint key = SurfaceCacheKey(world, instance) ^ (approximate ? kApproximateSurface : 0u);
 	const uint2 pixel = RaytracedIllumination::CachePixel(key);
 	const uint last = RadianceCache[uint3(pixel, 0)];
 	if (last && Stamp - last <= kCacheLifetime && RadianceCache[uint3(pixel, 1)] == key) {
@@ -157,19 +156,21 @@ float4 TraceBounce(float3 position, float3 normal, float3 direction, bool reflec
 	const float3 world = ray.Origin + direction * hit.distance;
 	const bool shade = dedicated || (Flags & (reflection ? kHitOffscreenReflection : kHitOffscreenGI)) != 0;
 	float4 lit = 0;
+	bool glowLamp = false;
 	[branch] if (shade) {
 		CountTrace(kShadeCount, 1);
-		lit = ShadeHit(hit, world, direction, reflection, lampChoice, directWeight, next);
+		lit = ShadeHit(hit, world, direction, reflection, lampChoice, directWeight, next, glowLamp);
 	}
 	// The screen and the cache hold the glow as well, which a lamp already stands for.
-	[branch] if (lit.a <= 0 && (reflection || !(SunMode & kDirectOnly)) && (reflection || !shade || !GlowsAsLamp(hit))) {
+	[branch] if (lit.a <= 0 && (reflection || !(SunMode & kDirectOnly)) && !glowLamp) {
 		lit = ScreenRadiance(world, direction, hit, reflection, next);
 		CountTrace(kScreenCount, uint(lit.a > 0));
 		[branch] if (lit.a <= 0 && !hit.moving) {
-			lit = CachedRadiance(world, direction, hit.instance, false);
+			const uint key = SurfaceCacheKey(world, hit.instance);
+			lit = CachedRadiance(key, direction);
 			CountTrace(kCacheCount, uint(lit.a > 0));
 			[branch] if (lit.a <= 0 && shade && HasNativeMaterials) {
-				lit = CachedRadiance(world, direction, hit.instance, true);
+				lit = CachedRadiance(key ^ kApproximateSurface, direction);
 				CountTrace(kCacheFallback, uint(lit.a > 0));
 			}
 		}
