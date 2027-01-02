@@ -35,7 +35,7 @@ namespace ExternalEmittance
 		return a_geometry ? a_geometry->GetUserData() : nullptr;
 	}
 
-	static const RE::ExtraEmittanceSource* GetEmittanceSource(const RE::TESObjectREFR* a_ref)
+	const RE::ExtraEmittanceSource* GetEmittanceSource(const RE::TESObjectREFR* a_ref)
 	{
 		return a_ref ? a_ref->extraList.GetByType<RE::ExtraEmittanceSource>() : nullptr;
 	}

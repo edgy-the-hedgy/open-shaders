@@ -19,6 +19,7 @@
 #include "RE/B/BSTextureSet.h"
 #include "RE/N/NiAlphaProperty.h"
 #include "RE/N/NiSourceTexture.h"
+#include "WindowSky.h"
 
 namespace DX12
 {
@@ -145,6 +146,30 @@ namespace DX12
 			read(textures->GetTexturePath(kGlowTexture));
 	}
 
+	/** @brief Marks glass that the game can color with the sky. Placement clears Own Emit on such glass, so its glow is read here. */
+	inline void CaptureWindow(IlluminationPart& part, const RE::BSShaderProperty& property, const RE::BSGeometry& geometry,
+		const RE::BSLightingShaderMaterialBase& lighting, RE::BSTextureSet* textures)
+	{
+		const bool external = property.flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kExternalEmittance) &&
+		                      *reinterpret_cast<const uintptr_t*>(&property) == RE::VTABLE_BSLightingShaderProperty[0].address();
+		const bool authored = part.physical && (part.physical->params.flags & DX12Native::kPhysicalMarked) != 0;
+		if (part.glowPath.empty() && external && !authored)
+			CaptureGlowMap(part, lighting, textures);
+		// Physical glass without a glow map is drawn dark, while vanilla glass then glows evenly.
+		if (part.glowPath.empty() && (authored || !external))
+			return;
+		if (!external && !part.Glows())
+			return;
+		const auto* ref = geometry.GetUserData();
+		part.window = true;
+		part.skyReference = ref ? ref->GetFormID() : 0;
+		part.skyGlow = part.emission;
+		if (!external)
+			return;
+		const bool lit = static_cast<const RE::BSLightingShaderProperty&>(property).emissiveMult > 0;
+		part.skyGlow = float3(lit ? 1.f : 0.f);
+	}
+
 	/** @brief Copies diffuse parameters once from a live lighting surface, without retaining game resources. */
 	[[nodiscard]] inline IlluminationSource CaptureIlluminationSource(const RE::BSShaderProperty* property, RE::BSGraphics::VertexDesc desc,
 		const RE::NiAlphaProperty* cutout = nullptr, const RE::BSGeometry* geometry = nullptr,
@@ -232,6 +257,8 @@ namespace DX12
 		}
 		if (!terrain) {
 			CapturePhysicalMaterial(part, *property, lighting, textures, geometry, placement, ordinal);
+			if (geometry)
+				CaptureWindow(part, *property, *geometry, lighting, textures);
 			if (part.physical && (part.physical->params.flags & (DX12Native::kPhysicalVertexColor | DX12Native::kPhysicalVertexAlpha)))
 				source.colorOffset = layout.color;
 		}

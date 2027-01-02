@@ -1411,7 +1411,8 @@ json DX12NativeScene::GetStatus() const
 		{ "shadowMapDrawsSkipped", replacement.Skipped() }, { "shadowMapDrawsExecuted", replacement.Drawn() },
 		{ "lastShadowMapDrawFrame", replacement.LastDrawnFrame() } };
 	if (const auto lamps = glowingSurfaces.Get())
-		status["directLighting"].update({ { "glowingSurfaces", lamps->size() }, { "movingGlowingSurfaces", std::ranges::count(*lamps, true, &DX12Native::GlowEmitter::moving) } });
+		status["directLighting"].update({ { "glowingSurfaces", lamps->size() }, { "movingGlowingSurfaces", std::ranges::count(*lamps, true, &DX12Native::GlowEmitter::moving) },
+			{ "skyWindows", std::ranges::count_if(*lamps, [](const auto& lamp) { return lamp.window && lamp.region != 0; }) } });
 	status["trace"] = { { "lastOutcome", magic_enum::enum_name(runtime->shadows.LastOutcome()) }, { "lights", runtime->shadows.LastLightCount() },
 		{ "producedVisibilitySlices", runtime->shadows.LastLightCount() },
 		{ "preset", "Raw" } };

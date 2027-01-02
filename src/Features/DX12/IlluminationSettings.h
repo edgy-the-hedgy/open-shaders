@@ -102,6 +102,7 @@ namespace DX12
 		static constexpr Util::Range kContactLength{ 1.0f, 24.0f };
 		static constexpr Util::Range kMicroShadows{ 0.0f, 1.0f };
 		static constexpr Util::Range kGlowStrength{ 0.0f, 4.0f };
+		static constexpr Util::Range kWindowStrength{ 0.0f, 4.0f };
 		static constexpr Util::Range kAuthoredFill{ 0.0f, 1.0f };
 
 		bool enabled = true;
@@ -118,11 +119,13 @@ namespace DX12
 		bool contactShadows = true;
 		bool colouredShadows = true;
 		bool glowLamps = true;
+		bool windowLight = true;
 		float samples = 1.0f;
 		float lampSize = 2.0f;
 		float contactLength = 6.0f;
 		float microShadows = 1.0f;
 		float glowStrength = 1.0f;
+		float windowStrength = 1.4f;
 		float sunSoftness = 0.5f;
 		float fixtureClearance = 32.0f;
 		float authoredFill = 0.0f;
@@ -137,7 +140,7 @@ namespace DX12
 
 	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(
 		DirectLightingSettings, enabled, allLampsCastShadows, shadows, dominantLight, stochastic, mode, filter, samples, lampSize, sunSoftness, fixtureClearance,
-		sizeByReach, characterReceivers, characterCasters, contactShadows, colouredShadows, glowLamps, contactLength, microShadows, glowStrength, authoredFill)
+		sizeByReach, characterReceivers, characterCasters, contactShadows, colouredShadows, glowLamps, windowLight, contactLength, microShadows, glowStrength, windowStrength, authoredFill)
 
 	/** @brief Loads valid overrides individually, falling back to defaults for missing or malformed values. */
 	inline void from_json(const nlohmann::json& input, DirectLightingSettings& values)
@@ -170,7 +173,9 @@ namespace DX12
 		toggle("contactShadows", values.contactShadows);
 		toggle("colouredShadows", values.colouredShadows);
 		toggle("glowLamps", values.glowLamps);
+		toggle("windowLight", values.windowLight);
 		slider("glowStrength", values.glowStrength, values.kGlowStrength);
+		slider("windowStrength", values.windowStrength, values.kWindowStrength);
 		slider("contactLength", values.contactLength, values.kContactLength);
 		slider("microShadows", values.microShadows, values.kMicroShadows);
 		slider("samples", values.samples, values.kSamples);

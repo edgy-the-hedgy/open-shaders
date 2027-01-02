@@ -6,6 +6,7 @@
 #include "IlluminationCrop.h"
 #include "IlluminationTextures.h"
 #include "Utils/TracyZones.h"
+#include "WindowSky.h"
 
 namespace DX12Native
 {
@@ -68,7 +69,7 @@ namespace DX12Native
 		}
 
 		void SamplePart(const DX12::Shape& shape, size_t first, size_t last, const float3& emission, const TileColor& glow, const TileColor& base,
-			const DX12::IlluminationPart& part, std::vector<GlowSample>& samples)
+			const DX12::IlluminationPart& part, std::vector<GlowSample>& samples, float dimmest = kMinGlowRadiance)
 		{
 			if (last <= first)
 				return;
@@ -115,7 +116,7 @@ namespace DX12Native
 						DirectX::XMStoreFloat3(&linear, DirectX::XMColorSRGBToRGB(DirectX::XMLoadFloat3(&rgb)));
 						radiance *= linear;
 					}
-					if (PeakChannel(radiance) >= kMinGlowRadiance)
+					if (PeakChannel(radiance) >= dimmest)
 						samples.push_back({ p[0] * a + p[1] * b.x + p[2] * b.y, normal, radiance, doubled * 0.5f * stride / points.size() });
 				}
 			}
@@ -150,16 +151,18 @@ namespace DX12Native
 		}
 
 		/** @brief Adds the lamps of one shape. Returns false while a texture is loading. */
-		bool SearchShape(const DX12::Shape& shape, Emitters& emitters)
+		bool SearchShape(const DX12::Shape& shape, Emitters& emitters, bool still)
 		{
 			constexpr float kNeutral = 0.18f;
 			const auto& parts = shape.illumination->parts;
 			const size_t triangles = shape.indices.size() / 3;
-			std::vector<GlowSample> samples;
-			bool loaded = true;
+			std::vector<GlowSample> samples, ownGlow, panes;
+			bool loaded = true, named = false;
+			uint32_t reference = shape.source.formID;
 			for (size_t i = 0; i < parts.size(); ++i) {
 				const auto& part = parts[i];
-				if (!part.Glows())
+				const bool window = still && part.window, listed = still && part.Glows() && IsListedWindow(part.path);
+				if (!window && !part.Glows())
 					continue;
 				TileColor glow, base;
 				const bool plain = (part.flags & DX12::kIlluminationSelfLit) != 0 ||
@@ -170,17 +173,39 @@ namespace DX12Native
 					continue;
 				}
 				const size_t last = i + 1 < parts.size() ? parts[i + 1].firstTriangle : triangles;
-				SamplePart(shape, part.firstTriangle, std::min(last, triangles), plain ? part.emission : part.emission * part.tint,
-					glow, base, part, samples);
+				const auto sample = [&](const float3& emission, std::vector<GlowSample>& output, float dimmest) {
+					SamplePart(shape, part.firstTriangle, std::min(last, triangles), plain ? emission : emission * part.tint, glow, base, part, output, dimmest);
+				};
+				if (part.Glows())
+					sample(part.emission, window || listed ? ownGlow : samples, kMinGlowRadiance);
+				if (window || listed) {
+					std::vector<GlowSample> glass;
+					sample(window ? part.skyGlow : part.emission, glass, 0.0f);
+					KeepPanes(glass);
+					panes.insert(panes.end(), glass.begin(), glass.end());
+				}
+				if (window && !reference)
+					reference = part.skyReference;
+				named |= listed;
 			}
 			AppendGlowEmitters(samples, emitters);
+			for (auto* group : { &ownGlow, &panes }) {
+				const size_t first = emitters.size();
+				AppendGlowEmitters(*group, emitters);
+				for (auto& emitter : std::span(emitters).subspan(first)) {
+					emitter.window = group == &panes;
+					emitter.glows = !emitter.window;
+					emitter.listed = named;
+					emitter.reference = reference;
+				}
+			}
 			return loaded;
 		}
 
 		void SearchMover(MovingGlow& mover)
 		{
 			auto emitters = std::make_shared<Emitters>();
-			if (SearchShape(*mover.shape, *emitters))
+			if (SearchShape(*mover.shape, *emitters, false))
 				mover.emitters.store(std::move(emitters), std::memory_order_release);
 		}
 
@@ -191,7 +216,7 @@ namespace DX12Native
 			bool loaded = true;
 			for (const auto& shape : inputs.geometry)
 				if (shape && shape->illumination && emitters->size() < kMaxEmitters)
-					loaded &= SearchShape(*shape, *emitters);
+					loaded &= SearchShape(*shape, *emitters, true);
 			if (emitters->size() > kMaxEmitters)
 				emitters->resize(kMaxEmitters);
 			result.store(std::move(emitters), std::memory_order_release);
@@ -208,6 +233,7 @@ namespace DX12Native
 			return;
 		state = std::make_shared<State>();
 		moving.clear();
+		found = linked = nullptr;
 		published.store(nullptr, std::memory_order_release);
 		observed.reset();
 		observedScope = 0;
@@ -218,13 +244,27 @@ namespace DX12Native
 		return published.load(std::memory_order_acquire);
 	}
 
-	void GlowingSurfaces::Publish(const std::vector<GlowingMover>& movers)
+	void GlowingSurfaces::RefreshWindows(uint32_t frame)
 	{
 		auto fixed = state->result.load(std::memory_order_acquire);
+		const bool searched = found != fixed;
+		if (!fixed || (!searched && frame - lastLink < kRetryFrames))
+			return;
+		found = std::move(fixed);
+		lastLink = frame;
+		auto fresh = std::make_shared<Emitters>(*found);
+		RefreshWindowLinks(*fresh);
+		if (searched || !std::ranges::equal(*fresh, *linked, {}, &GlowEmitter::region, &GlowEmitter::region))
+			linked = std::move(fresh);
+	}
+
+	void GlowingSurfaces::Publish(const std::vector<GlowingMover>& movers)
+	{
+		auto fixed = linked;
 		std::shared_ptr<Emitters> combined;
 		for (const auto& mover : movers) {
-			const auto found = moving.find(mover.shape.get());
-			const auto emitters = found != moving.end() ? found->second->emitters.load(std::memory_order_acquire) : nullptr;
+			const auto known = moving.find(mover.shape.get());
+			const auto emitters = known != moving.end() ? known->second->emitters.load(std::memory_order_acquire) : nullptr;
 			if (!emitters || emitters->empty())
 				continue;
 			if (!combined)
@@ -246,6 +286,7 @@ namespace DX12Native
 			Reset();
 			observedScope = scope;
 		}
+		RefreshWindows(frame);
 		Publish(movers);
 		if (state->running.load(std::memory_order_acquire) || state->failed.load(std::memory_order_relaxed) || frame - lastAttempt < kRetryFrames)
 			return;

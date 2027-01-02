@@ -39,11 +39,13 @@ namespace DX12Native
 	private:
 		struct State;
 		struct MovingGlow;
+		void RefreshWindows(uint32_t frame);
 		void Publish(const std::vector<GlowingMover>& movers);
 		std::shared_ptr<State> state;
 		std::unordered_map<const DX12::Shape*, std::shared_ptr<MovingGlow>> moving;
 		std::atomic<std::shared_ptr<const Emitters>> published;
+		std::shared_ptr<const Emitters> found, linked;
 		std::weak_ptr<const DX12::Grid> observed;
-		uint32_t observedScope = 0, lastAttempt = 0;
+		uint32_t observedScope = 0, lastAttempt = 0, lastLink = 0;
 	};
 }

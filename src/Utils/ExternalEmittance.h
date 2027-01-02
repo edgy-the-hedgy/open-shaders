@@ -10,6 +10,9 @@ namespace ExternalEmittance
 	/** @brief Returns whether a tri shape combines external emittance with authored Own Emit. */
 	bool UsesOwnEmit(const RE::BSRenderPass& a_pass);
 
+	/** @brief Returns what gives a placed object its external color, or null. */
+	const RE::ExtraEmittanceSource* GetEmittanceSource(const RE::TESObjectREFR* a_ref);
+
 	/**
 	 * @brief Check whether the external emittance flag should be suppressed for a render pass.
 	 *
